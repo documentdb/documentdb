@@ -808,7 +808,7 @@ extension_documentdb_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nsc
 		bool hasTruncatedIndexTerms = false;
 		uint32_t multiKeyPerPathStatus = 0;
 		uint32_t truncatedPathBitMask = 0;
-		if (options->enableMetadataBasedTracking)
+		if (options->enableMetadataBasedTracking && getopclassMetadataFunc != NULL)
 		{
 			bool indexHasArraysBool = false;
 			uint64_t opclassMetadata = DatumGetUInt64(DirectFunctionCall1(
@@ -1165,6 +1165,7 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 						   void (*writeStringFunc)(const char *, const char *, void *))
 {
 	bool isMultiKey;
+	bool isMultiKeyKnown = true;
 	List *multiKeyPerPathList = NIL;
 	bool hasCorrelatedTerms = false;
 	bool isTruncated = false;
@@ -1185,7 +1186,14 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 	}
 	else
 	{
-		isMultiKey = DatumGetBool(DirectFunctionCall1(multiKeyStatusFunc,
+		/*
+		 * An alternate index AM need not register get_multikey_status.  Then
+		 * whether the index holds arrays is not known: assume it does, which
+		 * only widens the bounds shown, and do not report it.
+		 */
+		isMultiKeyKnown = multiKeyStatusFunc != NULL;
+		isMultiKey = !isMultiKeyKnown ||
+					 DatumGetBool(DirectFunctionCall1(multiKeyStatusFunc,
 													  PointerGetDatum(index_rel)));
 
 		if (options != NULL && options->enableCompositeReducedCorrelatedTerms &&
@@ -1199,7 +1207,11 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 	}
 
 
-	writeBoolFunc("isMultiKey", isMultiKey, state);
+	if (isMultiKeyKnown)
+	{
+		writeBoolFunc("isMultiKey", isMultiKey, state);
+	}
+
 	if (multiKeyPerPathList != NIL)
 	{
 		writeStringListFunc("multiKeyPaths", multiKeyPerPathList, state);
@@ -1436,6 +1448,7 @@ ExplainCompositeScanCore(IndexScanDesc scan, void *state,
 		(BsonGinCompositePathOptions *) scan->indexRelation->rd_opcoptions[0];
 
 	bool hasMultiKey = false;
+	bool isMultiKeyKnown = true;
 	List *multiKeyPerPathList = NIL;
 	bool hasCorrelatedReducedTerms = false;
 	bool hasTruncation = false;
@@ -1464,7 +1477,10 @@ ExplainCompositeScanCore(IndexScanDesc scan, void *state,
 	}
 	else
 	{
-		hasMultiKey = DatumGetBool(DirectFunctionCall1(multiKeyStatusFunc,
+		/* As in ExplainCompositeProperties: the AM may not say */
+		isMultiKeyKnown = multiKeyStatusFunc != NULL;
+		hasMultiKey = !isMultiKeyKnown ||
+					  DatumGetBool(DirectFunctionCall1(multiKeyStatusFunc,
 													   PointerGetDatum(
 														   scan->indexRelation)));
 		if (options->enableCompositeReducedCorrelatedTerms && hasMultiKey)
@@ -1477,7 +1493,11 @@ ExplainCompositeScanCore(IndexScanDesc scan, void *state,
 		hasTruncation = GetIndexTruncationStatus(scan->indexRelation);
 	}
 
-	writerFuncs->writeBool("isMultiKey", hasMultiKey, state);
+	if (isMultiKeyKnown)
+	{
+		writerFuncs->writeBool("isMultiKey", hasMultiKey, state);
+	}
+
 	if (multiKeyPerPathList != NIL)
 	{
 		writerFuncs->writeStringList("multiKeyPaths", multiKeyPerPathList, state);
