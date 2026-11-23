@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/customscan/custom_distinct_scan.c
  *
@@ -127,7 +128,6 @@ static bool IsSafeFirstAggregateFunctionOid(Oid aggregateFunctionOid);
 static bool HasOnlySafeGroupFirstAggrefs(PlannerInfo *root,
 										 bool *hasOrderBy);
 
-extern bool EnableDistinctCustomScan;
 extern bool EnableDistinctScanForOrderedGroupFirst;
 extern bool EnableDistinctSkipScanOnKey;
 
@@ -226,8 +226,7 @@ AddDistinctCustomScanWrapper(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *
 	 * grouping expression is present (no accumulators). We instead walk the
 	 * top-level target list for Aggref nodes.
 	 */
-	bool distinctScenario = EnableDistinctCustomScan &&
-							root->distinct_pathkeys != NIL &&
+	bool distinctScenario = root->distinct_pathkeys != NIL &&
 							list_length(root->distinct_pathkeys) == list_length(
 		root->query_pathkeys);
 	bool groupScenario = root->group_pathkeys != NIL && root->query_pathkeys != NIL &&

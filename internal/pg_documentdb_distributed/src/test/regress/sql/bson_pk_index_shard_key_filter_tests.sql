@@ -109,8 +109,6 @@ SET documentdb.next_collection_index_id TO 18400;
 
 SET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters TO on;
 
--- Pushing a $group / sort on _id down to the primary key index requires this companion GUC.
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 
 -- avoid sequential scans being preferred on small tables so the index choice is visible
 SET enable_seqscan TO off;
@@ -171,7 +169,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
 -- rows from a different logical collection sharing the shard).
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -188,7 +185,6 @@ ROLLBACK;
 -- the object_id filter on the probe-side _id_ index.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -243,7 +239,6 @@ SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nativ
 BEGIN;
 set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -283,7 +278,6 @@ SELECT FORMAT('ANALYZE documentdb_data.documents_%s', :nocolo_id) \gexec
 SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocolo", "pipeline": [ { "$count": "total" } ], "cursor": {} }');
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -294,7 +288,6 @@ ROLLBACK;
 SELECT document FROM bson_aggregation_find('pkdb', '{ "find": "pk_nocolo", "filter": { "_id": 5 } }');
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -309,7 +302,6 @@ ROLLBACK;
 -- with its shard_key_value, as the (shard_key_value, object_id) index requires.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -325,7 +317,6 @@ ROLLBACK;
 -- Index Cond carries '(shard_key_value = <collId>) AND (object_id = ...)'.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -342,7 +333,6 @@ ROLLBACK;
 -- an _id filter keeps the same ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -359,7 +349,6 @@ ROLLBACK;
 -- ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -391,7 +380,6 @@ SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocol
 BEGIN;
 set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -407,7 +395,6 @@ ROLLBACK;
 -- keeps the ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -463,7 +450,6 @@ ROLLBACK;
 
 RESET documentdb.enableNativeColocation;
 RESET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters;
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 RESET enable_seqscan;
 RESET documentdb.forceUseIndexIfAvailable;
 RESET citus.propagate_set_commands;

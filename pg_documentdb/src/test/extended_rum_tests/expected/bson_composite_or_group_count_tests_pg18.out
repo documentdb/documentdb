@@ -10,8 +10,6 @@ SET documentdb.enableExtendedExplainPlans TO on;
 SET documentdb.enableExplainScanIndexCosts TO off;
 SET documentdb.enable_merge_sort_for_in_prefix TO on;
 -- Allow group-by pushdown onto a compound _id index (the group scenarios below).
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
 -- Required to build the case-insensitive (collation) composite index below.
 SET documentdb_core.enableCollation TO on;
 SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
@@ -34,7 +32,7 @@ SET enable_bitmapscan TO off;
 -- Non-multi-key composite index over the scalar (cat, sub, ord) predicate keys.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('grpq_db',
     '{ "createIndexes": "docs", "indexes": [ { "key": { "cat": 1, "sub": 1, "ord": -1 }, "name": "idx_cat_sub_ord", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_group_count_tests.sql:39: NOTICE:  creating collection
+psql:sql/bson_composite_or_group_count_tests.sql:37: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }

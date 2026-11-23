@@ -728,8 +728,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SELECT document FROM bson_aggregation_pipeline('db',
   '{ "aggregate": "grp_dist_more", "hint": "idx_xy_composite", "pipeline": [
@@ -836,15 +834,12 @@ ROLLBACK;
 -- the gate must match both indexorderbys against
 -- group_pathkeys. Pins 8 unique (x,y) tuples so a
 -- single-column / off-by-one match shows up as a data + plan
--- diff. enableWriteDocumentsInRepath mirrors the upstream
--- pushdown test setup.
+-- difference.
 -- ------------------------------------------------------------
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SELECT document FROM bson_aggregation_pipeline('db',
   '{ "aggregate": "grp_dist_more", "hint": "idx_xy_composite", "pipeline": [

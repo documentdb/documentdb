@@ -1,7 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
  * src/aggregation/bson_aggregation_pipeline.c
  *
@@ -95,7 +94,6 @@ extern int MaxAggregationStagesAllowed;
 extern bool ForceGroupSubqueryElimination;
 extern bool RemoveMatchNamespaceFilters;
 extern bool EnableOrderByIndexTerm;
-extern bool EnableGroupByCompoundIdIndexPushdown;
 extern bool EnableScalarAggregateIndexPushdown;
 extern bool EnableScalarAggregateAccumulatorPathCollection;
 extern bool EnableProjectPushUpBeforeUnwindWithGroup;
@@ -8339,17 +8337,14 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 	 * For multi-field document _id with index pushdown, decompose into
 	 * individual per-field GROUP BY expressions.
 	 */
-	bool canUseDecomposedGroupBy = isValidForIndexPushdownWithGroupKey &&
-								   idValue.value_type == BSON_TYPE_DOCUMENT &&
-								   numGroupByFields > 1 &&
-								   !isGroupConstant;
-	if (canUseDecomposedGroupBy)
+	bool useDecomposedGroupBy = isValidForIndexPushdownWithGroupKey &&
+								idValue.value_type == BSON_TYPE_DOCUMENT &&
+								numGroupByFields > 1 &&
+								!isGroupConstant;
+	if (useDecomposedGroupBy)
 	{
 		ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_DECOMPOSED_GROUP_BY);
 	}
-
-	bool useDecomposedGroupBy = canUseDecomposedGroupBy &&
-								EnableGroupByCompoundIdIndexPushdown;
 
 	Const *idFieldText = MakeTextConst("_id", 3);
 

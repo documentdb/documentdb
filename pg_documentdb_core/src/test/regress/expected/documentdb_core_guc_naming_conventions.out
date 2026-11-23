@@ -17,8 +17,7 @@ CREATE TEMP TABLE documentdb_core_guc_naming_baseline (name text);
 INSERT INTO documentdb_core_guc_naming_baseline (name) VALUES
     ('documentdb_core.bsonUseEJson'),
     ('documentdb_core.enableBsonSelectivityFromBtreeStats'),
-    ('documentdb_core.enableCollation'),
-    ('documentdb_core.enableWriteDocumentsInRepath');
+    ('documentdb_core.enableCollation');
 -- Non-conforming GUCs that are not grandfathered by the baseline.
 SELECT
     NOT EXISTS (

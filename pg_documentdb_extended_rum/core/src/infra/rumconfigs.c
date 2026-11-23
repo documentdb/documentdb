@@ -5,7 +5,8 @@
  *
  * SPDX-License-Identifier: MIT
  *
- * Portions Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Portions Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  * Portions Copyright (c) 2015-2022, Postgres Professional
  * Portions Copyright (c) 1996-2016, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -177,7 +178,7 @@ PGDLLEXPORT bool RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped =
 	RUM_DEFAULT_ENABLE_VACUUM_CLEANUP_POSTING_TREE_PRUNING_IF_BULK_DELETE_SKIPPED;
 
 /* rumget.c */
-/* FeatureFlag: Added in v0.109, Pending stabilization, enable on v1.3 */
+/* FeatureFlag: Added in v0.109, Pending stabilization, enable on v1.4 */
 #define RUM_DEFAULT_ENABLE_SUPPORT_DEAD_INDEX_ITEMS false
 PGDLLEXPORT bool RumEnableSupportDeadIndexItems =
 	RUM_DEFAULT_ENABLE_SUPPORT_DEAD_INDEX_ITEMS;

@@ -1,11 +1,7 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
-
--- Pin the default-on custom scan off; each custom-scan case enables it locally.
-SET documentdb.enableDistinctCustomScan TO off;
 
 SET documentdb.defaultUseCompositeOpClass TO on;
 SET documentdb_core.enableCollation TO on;
@@ -36,23 +32,11 @@ SELECT COUNT(documentdb_api.insert_one(
 FROM generate_series(1, 400) AS i;
 ANALYZE documentdb_data.documents_20200;
 
--- Test 1: Ordered pushdown without the custom scan.
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
-$cmd$);
-ROLLBACK;
-
 -- Test 2: The custom scan skips duplicate collated index entries.
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -67,7 +51,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 2 } }')
 $cmd$);
@@ -82,7 +65,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value" }')
 $cmd$);
@@ -97,7 +79,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
@@ -130,7 +111,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_truncated", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
@@ -166,7 +146,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_array", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -196,7 +175,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_nested", "key": "nested.value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -211,7 +189,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "query": { "value": { "$gte": "cafe" } }, "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -228,7 +205,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -251,7 +227,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_mixed", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -266,7 +241,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enable_distinct_exists_filter_pushdown TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 2 } }')
@@ -288,7 +262,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation", "key": "value", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -324,7 +297,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_compound", "key": "value", "query": { "category": "group" }, "collation": { "locale": "en", "strength": 1 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -362,7 +334,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_response", "key": "value", "collation": { "locale": "fr", "strength": 2 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -376,7 +347,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_response", "key": "nested.value", "collation": { "locale": "fr", "strength": 2 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -390,7 +360,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_response", "key": "numeric", "collation": { "locale": "en", "strength": 1, "numericOrdering": true } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -427,7 +396,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_response_compound", "key": "value", "query": { "category": "group" }, "collation": { "locale": "fr", "strength": 2 } }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -447,7 +415,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_id", "key": "_id", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$);
@@ -481,7 +448,6 @@ SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
 SET LOCAL documentdb.enable_group_by_multi_key_sort_pushdown TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enable_distinct_multi_key_sort_pushdown TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_multikey", "key": "value", "query": { "category": "group" }, "hint": "idx_category_value_en_s1_mk", "collation": { "locale": "en", "strength": 1 } }')
@@ -507,21 +473,7 @@ SELECT documentdb_api_internal.bson_dollar_project_catalog(document,
   '{}', 'en-u-ks-level1')
 FROM result;
 
--- Ordered distinct must also work without the skip-scan executor.
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_multikey", "key": "value", "query": { "category": "group" }, "hint": "idx_category_value_en_s1_mk", "collation": { "locale": "en", "strength": 1 } }')
-$cmd$);
-WITH result AS (
-  SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_multikey", "key": "value", "query": { "category": "group" }, "hint": "idx_category_value_en_s1_mk", "collation": { "locale": "en", "strength": 1 } }')
-)
-SELECT documentdb_api_internal.bson_dollar_project_catalog(document,
-  '{ "count": { "$size": "$values" }, "matches": { "$setEquals": [ "$values", [ "cafe", "tea" ] ] } }',
-  '{}', 'en-u-ks-level1')
-FROM result;
-
 -- A strength mismatch cannot use the index's ordering and keeps the accent.
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_collation_multikey", "key": "value", "query": { "category": "group" }, "collation": { "locale": "en", "strength": 2 } }')
 $cmd$);

@@ -7,8 +7,6 @@ SET documentdb.next_collection_index_id TO 8600;
 SELECT pg_catalog.set_config('documentdb.alternate_index_handler_name', 'extended_rum', false), extname FROM pg_extension WHERE extname = 'documentdb_extended_rum';
 
 set documentdb.defaultUseCompositeOpClass to on;
-set documentdb.enableGroupByCompoundIdIndexPushdown to on;
-set documentdb_core.enableWriteDocumentsInRepath to on;
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'group_idx_db', '{ "createIndexes": "group_push", "indexes": [ { "name": "a_1", "key": { "a": 1 } }, { "name": "b_c_1", "key": { "b": 1, "c": 1 } } ] }', TRUE);
@@ -99,11 +97,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- EDGE CASE: accumulator references grouped field (was the original bug)
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');
 
--- EDGE CASE: GUC off - should NOT decompose
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO off;
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "count": { "$sum": 1 } } } ] }');
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-
 -----------------------------------------------------------------------------------------------------
 -- these don't work:
 -- does not work with inequality prefix
@@ -114,7 +107,6 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 
 BEGIN;
 set citus.enable_local_execution to off;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local enable_seqscan to off;
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "offset": "$$myVar" }, "count": { "$sum": 1 } } } ], "let": { "myVar": 42 } }');
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');

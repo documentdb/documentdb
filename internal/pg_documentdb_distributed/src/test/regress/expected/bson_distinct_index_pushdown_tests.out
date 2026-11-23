@@ -55,7 +55,7 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push", "key": "a" }')
 $cmd$);
-                                                                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                                                                              
+                                                                                                                                                                                                                                                                                                                                run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -63,7 +63,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text) AS document FROM documentdb_data.documents_1984601_198460002 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '1984601'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "a" : true }'::documentdb_core.bson))) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text)))
                ->  Unique
@@ -89,7 +89,7 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push", "key": "a", "query": { "a": { "$gte": 5 } } }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                                                                            run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                             
+                                                                                                                                                                                                                                                                                                                                                                                               run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -97,7 +97,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text) AS document FROM documentdb_data.documents_1984601_198460002 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND ((collection.shard_key_value OPERATOR(pg_catalog.=) '1984601'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "a" : true }'::documentdb_core.bson))) agg_stage_1
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text)))
                ->  Unique
@@ -158,7 +158,7 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push", "key": "a" }')
 $cmd$);
-                                                                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                                                                              
+                                                                                                                                                                                                                                                                                                                                run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -166,7 +166,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text) AS document FROM documentdb_data.documents_1984601_198460002 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '1984601'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "a" : true }'::documentdb_core.bson))) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, 'a'::text)))
                ->  Unique
@@ -234,7 +234,7 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push_mk", "key": "arr" }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                 run_explain_and_trim                                                                                                                                                                                                                                                                                                 
+                                                                                                                                                                                                                                                                                                                                   run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -242,7 +242,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, 'arr'::text) AS document FROM documentdb_data.documents_1984602_198460004 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '1984602'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "arr" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "arr" : true }'::documentdb_core.bson))) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, 'arr'::text)))
                ->  Unique
@@ -307,7 +307,7 @@ SET LOCAL citus.explain_analyze_sort_method TO taskId;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push_sharded", "key": "a" }')
 $cmd$);
-                                                                                                                                                                                                        run_explain_and_trim                                                                                                                                                                                                        
+                                                                                                                                                                                                                                    run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -323,7 +323,7 @@ $cmd$);
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(document, 'a'::text) AS document FROM documentdb_data.documents_1984603_198460008 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(document, '{ "a" : true }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  Unique
                                        Output: (documentdb_api_catalog.bson_distinct_unwind(document, 'a'::text))
                                        ->  ProjectSet
@@ -338,7 +338,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('85_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg(intermediate_result.document)
                ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
@@ -385,7 +385,7 @@ SET LOCAL citus.explain_analyze_sort_method TO taskId;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push_sharded", "key": "a" }')
 $cmd$);
-                                                                                                                                                                                                        run_explain_and_trim                                                                                                                                                                                                        
+                                                                                                                                                                                                                                    run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -401,7 +401,7 @@ $cmd$);
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(document, 'a'::text) AS document FROM documentdb_data.documents_1984603_198460008 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(document, '{ "a" : true }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  Unique
                                        Output: (documentdb_api_catalog.bson_distinct_unwind(document, 'a'::text))
                                        ->  ProjectSet
@@ -416,7 +416,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('92_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg(intermediate_result.document)
                ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
@@ -482,12 +482,11 @@ SET LOCAL documentdb_core.enableCollation TO on;
 SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
 SET LOCAL documentdb.enableIndexMetadataGlobalTracking TO on;
 SET LOCAL documentdb.enable_group_by_multi_key_sort_pushdown TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enable_distinct_multi_key_sort_pushdown TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push_collated_mk", "key": "value", "query": { "category": "group" }, "collation": { "locale": "en", "strength": 1 } }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                                                                                               
+                                                                                                                                                                                                                                                                                                                                           run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -503,7 +502,7 @@ $cmd$);
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(document, 'value'::text, 'en-u-ks-level1'::text) AS document FROM documentdb_data.documents_1984604_198460018 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "category" : "group", "collation" : "en-u-ks-level1" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "value" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(document, '{ "value" : true }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  Unique
                                        Output: (documentdb_api_catalog.bson_distinct_unwind(document, 'value'::text, 'en-u-ks-level1'::text))
                                        ->  Sort
@@ -518,7 +517,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('329_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_1
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg(intermediate_result.document)
                ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
@@ -542,7 +541,7 @@ SET LOCAL documentdb.enable_distinct_multi_key_sort_pushdown TO on;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('dist_idx_db', '{ "distinct": "dist_push_collated_mk", "key": "value", "query": { "category": "group" }, "collation": { "locale": "en", "strength": 1 } }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                                                                                               
+                                                                                                                                                                                                                                                                                                                                           run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -558,7 +557,7 @@ $cmd$);
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(document, 'value'::text, 'en-u-ks-level1'::text) AS document FROM documentdb_data.documents_1984604_198460018 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "category" : "group", "collation" : "en-u-ks-level1" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "value" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(document, '{ "value" : true }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  Unique
                                        Output: (documentdb_api_catalog.bson_distinct_unwind(document, 'value'::text, 'en-u-ks-level1'::text))
                                        ->  ProjectSet
@@ -573,7 +572,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('335_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_1
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg(intermediate_result.document)
                ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result

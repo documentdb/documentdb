@@ -18,7 +18,6 @@ set documentdb.enableExtendedExplainPlans to on;
 set documentdb.enableExplainScanIndexCosts to off;
 -- The distinct order-by pushdown is a prerequisite for everything below.
 -- The skip scan is the payoff of the pushdown, so keep it on to observe it.
-set documentdb.enableDistinctCustomScan to on;
 -- Force index usage and reject bitmap scans so the ordered index-scan shape (and
 -- any order-by pushdown) surfaces deterministically. A bitmap scan cannot carry
 -- the index ordering, so it would force a Sort/HashAggregate regardless.
@@ -877,7 +876,6 @@ BEGIN;
 SET LOCAL documentdb.enable_distinct_multi_key_sort_pushdown TO off;
 SET LOCAL enable_incremental_sort TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('dmk_db', '{ "find": "point_gap_recs", "filter": { "b": null }, "sort": { "a": 1, "c": 1 }, "hint": "idx_gap_abc" }')
 $cmd$);

@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/commands/create_indexes.c
  *
@@ -1944,12 +1944,7 @@ ParseCreateIndexesArg(Datum *dbNameDatum, pgbson *arg)
 	}
 	else
 	{
-		/*
-		 * Fallback when the new namespace validation GUC is off: preserve the
-		 * legacy gateway behavior of blocking createIndexes on the 'admin'
-		 * and 'config' databases entirely. This restores the pre-feature-flag
-		 * safety net so that turning the GUC off becomes a clean revert.
-		 */
+		/* Preserve the disabled mode's rejection of config/admin index creation. */
 		char *databaseName = TextDatumGetCString(*dbNameDatum);
 		if (strcmp(databaseName, "admin") == 0 ||
 			strcmp(databaseName, "config") == 0)

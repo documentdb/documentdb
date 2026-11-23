@@ -106,8 +106,6 @@ SET documentdb.next_collection_index_id TO 18400;
 -- non-colocated $lookup (scenario 3, right column) likewise carries
 -- '(shard_key_value = <collId>) AND (object_id = ...)'.
 SET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters TO on;
--- Pushing a $group / sort on _id down to the primary key index requires this companion GUC.
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 -- avoid sequential scans being preferred on small tables so the index choice is visible
 SET enable_seqscan TO off;
 SET documentdb.forceUseIndexIfAvailable TO on;
@@ -206,7 +204,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
 -- rows from a different logical collection sharing the shard).
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -222,7 +219,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document, collection.object_id AS lookup_filter FROM documentdb_data.documents_18401_1840002 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document, collection_0_1.object_id AS "objectId" FROM documentdb_data.documents_18401_1840002 collection_0_1 WHERE (documentdb_api_internal.bson_indexopt_scan(collection_0_1.document) AND (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '18401'::bigint))) lookup_right_query_stage_0 WHERE (lookup_right_query_stage_0."objectId" OPERATOR(documentdb_core.=) lookup_stage_1.lookup_filter)) "lookupRight_stage_1" ON (true))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Nested Loop
                Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(documentdb_api_catalog.bson_array_agg(collection_0_1.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson)), true)
                ->  Seq Scan on documentdb_data.documents_18401_1840002 collection
@@ -242,7 +239,6 @@ ROLLBACK;
 -- the object_id filter on the probe-side _id_ index.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -258,7 +254,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_array(collection.document, '{ "_id" : "a" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_18401_1840002 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document, collection_0_1.object_id AS "objectId" FROM documentdb_data.documents_18401_1840002 collection_0_1 WHERE (documentdb_api_internal.bson_indexopt_scan(collection_0_1.document) AND (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '18401'::bigint))) lookup_right_query_stage_0 WHERE (lookup_right_query_stage_0."objectId" OPERATOR(documentdb_core.=) ANY (lookup_stage_1.lookup_filter))) "lookupRight_stage_1" ON (true))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Nested Loop
                Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(documentdb_api_catalog.bson_array_agg(collection_0_1.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson)), true)
                ->  Seq Scan on documentdb_data.documents_18401_1840002 collection
@@ -423,7 +419,6 @@ SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nativ
 BEGIN;
 set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -439,7 +434,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_18401_1840002 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document) UNION ALL SELECT collection_0_1.document FROM documentdb_data.documents_18404_1840008 collection_0_1 WHERE documentdb_api_internal.bson_indexopt_scan(collection_0_1.document)) agg_stage_0 WHERE (document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery)
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Append
                ->  Seq Scan on documentdb_data.documents_18401_1840002 collection
                      Output: collection.document
@@ -518,7 +513,6 @@ SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocol
 
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -531,7 +525,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection.document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1))
                ->  Index Only Scan using _id_ on documentdb_data.documents_18405_1840010 collection
@@ -549,7 +543,6 @@ SELECT document FROM bson_aggregation_find('pkdb', '{ "find": "pk_nocolo", "filt
 
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -562,7 +555,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document
                Index Cond: ((collection.shard_key_value = '18405'::bigint) AND (collection.object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "5" } }'::documentdb_core.bson))
@@ -577,7 +570,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE (documentdb_api_catalog.bson_dollar_in(document, '{ "_id" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.=) ANY (ARRAY['{ "" : { "$numberInt" : "5" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "6" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "7" } }'::documentdb_core.bson])) AND ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document
                Index Cond: ((collection.shard_key_value = '18405'::bigint) AND (collection.object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : { \"$numberInt\" : \"5\" } }","{ \"\" : { \"$numberInt\" : \"6\" } }","{ \"\" : { \"$numberInt\" : \"7\" } }"}'::documentdb_core.bson[])))
@@ -591,7 +584,6 @@ ROLLBACK;
 -- with its shard_key_value, as the (shard_key_value, object_id) index requires.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -607,7 +599,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document, collection.object_id AS lookup_filter FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document, collection_0_1.object_id AS "objectId" FROM documentdb_data.documents_18405_1840010 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) lookup_right_query_stage_0 WHERE (lookup_right_query_stage_0."objectId" OPERATOR(documentdb_core.=) lookup_stage_1.lookup_filter)) "lookupRight_stage_1" ON (true))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Nested Loop
                Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(documentdb_api_catalog.bson_array_agg(collection_0_1.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson)), true)
                ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
@@ -627,7 +619,6 @@ ROLLBACK;
 -- Index Cond carries '(shard_key_value = <collId>) AND (object_id = ...)'.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -643,7 +634,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_array(collection.document, '{ "_id" : "a" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document, collection_0_1.object_id AS "objectId" FROM documentdb_data.documents_18405_1840010 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) lookup_right_query_stage_0 WHERE (lookup_right_query_stage_0."objectId" OPERATOR(documentdb_core.=) ANY (lookup_stage_1.lookup_filter))) "lookupRight_stage_1" ON (true))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Nested Loop
                Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(documentdb_api_catalog.bson_array_agg(collection_0_1.document, 'matched'::text), '{ "matched" : [  ] }'::documentdb_core.bson)), true)
                ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
@@ -664,7 +655,6 @@ ROLLBACK;
 -- an _id filter keeps the same ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -678,7 +668,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'c'::text, documentdb_api_internal.bsonsumwithexpr('{ }'::documentdb_core.bson, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_1 ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Sort
                Output: agg_stage_1.document, (documentdb_api_catalog.bson_orderby(agg_stage_1.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson))
                Sort Key: (documentdb_api_catalog.bson_orderby(agg_stage_1.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
@@ -702,7 +692,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'c'::text, documentdb_api_internal.bsonsumwithexpr('{ }'::documentdb_core.bson, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery) AND ((collection.object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson)) AND ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_2 ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Sort
                Output: agg_stage_2.document, (documentdb_api_catalog.bson_orderby(agg_stage_2.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson))
                Sort Key: (documentdb_api_catalog.bson_orderby(agg_stage_2.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
@@ -724,7 +714,6 @@ ROLLBACK;
 -- ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -737,7 +726,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document, documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)
                Index Cond: (collection.shard_key_value = '18405'::bigint)
@@ -752,7 +741,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) USING OPERATOR(documentdb_api_internal.>>>) NULLS LAST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan Backward using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document, documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)
                Index Cond: (collection.shard_key_value = '18405'::bigint)
@@ -767,7 +756,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document, documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)
                Index Cond: ((collection.shard_key_value = '18405'::bigint) AND (collection.object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson))
@@ -782,7 +771,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM documentdb_data.documents_18405_1840010 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) USING OPERATOR(documentdb_api_internal.>>>) NULLS LAST
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Index Scan Backward using _id_ on documentdb_data.documents_18405_1840010 collection
                Output: document, documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::documentdb_core.bson)
                Index Cond: ((collection.shard_key_value = '18405'::bigint) AND (collection.object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson))
@@ -857,7 +846,6 @@ SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocol
 BEGIN;
 set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -873,7 +861,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) UNION ALL SELECT collection_0_1.document FROM documentdb_data.documents_18408_1840063 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '18408'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) agg_stage_0 WHERE (document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery)
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Append
                ->  Index Scan using _id_ on documentdb_data.documents_18405_1840010 collection
                      Output: collection.document
@@ -892,7 +880,6 @@ ROLLBACK;
 -- keeps the ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -905,7 +892,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, '_id'::text) AS document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "_id" : true }'::documentdb_core.bson))) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, '_id'::text)))
                ->  Unique
@@ -926,7 +913,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_catalog.bson_distinct_agg(document) AS document FROM (SELECT DISTINCT documentdb_api_catalog.bson_distinct_unwind(collection.document, '_id'::text) AS document FROM documentdb_data.documents_18405_1840010 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery) AND ((collection.object_id OPERATOR(documentdb_core.>) '{ "" : { "$numberInt" : "0" } }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<=) '{ "" : { "$numberDouble" : "Infinity" } }'::documentdb_core.bson)) AND ((collection.shard_key_value OPERATOR(pg_catalog.=) '18405'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_distinct_exists(collection.document, '{ "_id" : true }'::documentdb_core.bson))) agg_stage_1
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_distinct_agg((documentdb_api_catalog.bson_distinct_unwind(collection.document, '_id'::text)))
                ->  Unique
@@ -1001,7 +988,7 @@ $cmd$);
          Tasks Shown: One of 8
          ->  Task
                Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document FROM documentdb_data.documents_18409_1840090 collection WHERE documentdb_api_internal.bson_indexopt_scan(document)
-               Node: host=localhost port=58070 dbname=regression
+               Node: host=localhost port=59516 dbname=regression
                ->  Aggregate
                      Output: worker_partial_agg('xxxx'::oid, 1)
                      ->  Index Only Scan using _id_ on documentdb_data.documents_18409_1840090 collection
@@ -1028,7 +1015,7 @@ $cmd$);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection.document FROM documentdb_data.documents_18409_1840096 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Aggregate
                Output: documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1))
                ->  Index Scan using _id_ on documentdb_data.documents_18409_1840096 collection
@@ -1059,7 +1046,7 @@ $cmd$);
          Tasks Shown: One of 8
          ->  Task
                Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document FROM documentdb_data.documents_18409_1840090 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "label" : "alpha", "collation" : "en-u-ks-level2" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
-               Node: host=localhost port=58070 dbname=regression
+               Node: host=localhost port=59516 dbname=regression
                ->  Aggregate
                      Output: worker_partial_agg('xxxx'::oid, 1)
                      ->  Seq Scan on documentdb_data.documents_18409_1840090 collection
@@ -1070,7 +1057,6 @@ $cmd$);
 ROLLBACK;
 RESET documentdb.enableNativeColocation;
 RESET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters;
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 RESET enable_seqscan;
 RESET documentdb.forceUseIndexIfAvailable;
 RESET citus.propagate_set_commands;

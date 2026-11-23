@@ -2605,8 +2605,6 @@ SELECT documentdb_api.drop_collection('runtime_sort_db', 'runtime_sort_coll');
 -- Composite op class + compound-id pushdown + repath write are what turn the
 -- $group into a GroupAggregate over an ordered index scan (no Sort).
 SET documentdb.defaultUseCompositeOpClass TO on;
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 SET enable_seqscan TO off;

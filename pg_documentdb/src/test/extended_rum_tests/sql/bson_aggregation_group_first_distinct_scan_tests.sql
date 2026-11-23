@@ -288,8 +288,7 @@ ROLLBACK;
 
 -- ============================================================
 -- B8: Compound _id constructor ({ x: "$x", y: "$y" }) over the
--- composite index idx_xy, with enableGroupByCompoundIdIndexPushdown
--- ON. The aggregation rewriter decomposes the compound _id into
+-- composite index idx_xy. The aggregation rewriter decomposes the compound _id into
 -- per-field GROUP BY expressions, the planner lines them up with the
 -- per-column index orderbys, and the wrapper MUST fire. Each compound
 -- group has exactly one document, so $first picks that document.
@@ -299,8 +298,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SELECT document FROM bson_aggregation_pipeline('db',
   '{ "aggregate": "grp_first", "hint": "idx_xy", "pipeline": [
@@ -359,8 +356,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SELECT document FROM bson_aggregation_pipeline('db',
   '{ "aggregate": "grp_first", "hint": "idx_xy", "pipeline": [

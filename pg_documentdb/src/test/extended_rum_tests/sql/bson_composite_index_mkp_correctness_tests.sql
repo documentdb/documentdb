@@ -89,7 +89,6 @@ SELECT documentdb_api.insert_one('mkp_correctness', 'truncated_distinct',
 SELECT documentdb_api.insert_one('mkp_correctness', 'truncated_distinct',
     format('{"_id":2,"a":"%sB"}', repeat('p', 160))::bson);
 RESET documentdb.indexTermLimitOverride;
-SET documentdb.enableDistinctCustomScan TO on;
 SET enable_hashagg TO off;
 SELECT document FROM bson_aggregation_distinct('mkp_correctness',
     '{"distinct":"truncated_distinct","key":"a","query":{"_id":{"$gt":0}},"hint":{"a":1,"_id":1}}');

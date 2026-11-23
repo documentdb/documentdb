@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core, documentdb_api, documentdb_api_internal, public;
 SET documentdb.next_collection_id TO 25708000;
 SET documentdb.next_collection_index_id TO 25708000;
@@ -556,39 +558,7 @@ SELECT documentdb_api.drop_collection('testdb', 'agg_source');
 (1 row)
 
 -- ===================================================================
--- 19. Flag-off behaviour: gate disengaged for config/local reserved names
--- ===================================================================
-SET documentdb.enableNewNamespaceValidation TO off;
--- Reserved names should now be allowed because the gate is off.
-SELECT documentdb_api.create_collection('local', 'oplog.rs');
-NOTICE:  creating collection
- create_collection 
--------------------
- t
-(1 row)
-
-SELECT documentdb_api.drop_collection('local', 'oplog.rs');
- drop_collection 
------------------
- t
-(1 row)
-
-SELECT documentdb_api.create_collection('config', 'locks');
-NOTICE:  creating collection
- create_collection 
--------------------
- t
-(1 row)
-
-SELECT documentdb_api.drop_collection('config', 'locks');
- drop_collection 
------------------
- t
-(1 row)
-
-RESET documentdb.enableNewNamespaceValidation;
--- ===================================================================
--- 20. create_indexes_non_concurrently on reserved namespaces should fail
+-- 19. create_indexes_non_concurrently on reserved namespaces should fail
 --     (covers the second of three createIndexes entry points; the third
 --      entry point is the utility-hook CALL path -- exercised in
 --      production via the gateway, not reachable from regress.)
@@ -607,7 +577,7 @@ ERROR:  System namespace provided is invalid: config.system.indexBuilds
 SELECT documentdb_api_internal.create_indexes_non_concurrently('local', '{"createIndexes": "oplog.rs", "indexes": [{"key": {"a": 1}, "name": "nci_idx_5"}]}');
 ERROR:  The namespace local.oplog.rs is reserved and cannot be used
 -- ===================================================================
--- 21. Error-precedence edge case: empty indexes:[] on a reserved
+-- 20. Error-precedence edge case: empty indexes:[] on a reserved
 --     namespace must throw IllegalOperation BEFORE the parser throws
 --     BadValue. Covered for both reachable entry points.
 -- ===================================================================
@@ -630,51 +600,7 @@ SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexe
 (1 row)
 
 -- ===================================================================
--- 22. GUC-off behavior for createIndexes: fallback blocks ALL admin
---     and config createIndexes (matches legacy gateway pre-check
---     behavior so that turning the GUC off is a clean revert).
--- ===================================================================
-SET documentdb.enableNewNamespaceValidation TO off;
--- With GUC off, createIndexes on ANY config/admin collection is blocked
--- by the fallback (regardless of whether the name is reserved).
-SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexes": "transactions", "indexes": []}');
-                                                                                                   retval                                                                                                    | ok | requests 
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----+----------
- { "raw" : { "defaultShard" : { "ok" : { "$numberInt" : "0" }, "errmsg" : "Cannot create indexes in config or admin databases", "code" : { "$numberInt" : "100663325" } } }, "ok" : { "$numberInt" : "0" } } | f  | { }
-(1 row)
-
-SELECT documentdb_api_internal.create_indexes_non_concurrently('config', '{"createIndexes": "chunks", "indexes": []}');
-ERROR:  Cannot create indexes in config or admin databases
-SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexes": "guc_off_user_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_1"}]}');
-                                                                                                   retval                                                                                                    | ok | requests 
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----+----------
- { "raw" : { "defaultShard" : { "ok" : { "$numberInt" : "0" }, "errmsg" : "Cannot create indexes in config or admin databases", "code" : { "$numberInt" : "100663325" } } }, "ok" : { "$numberInt" : "0" } } | f  | { }
-(1 row)
-
-SELECT documentdb_api_internal.create_indexes_non_concurrently('admin', '{"createIndexes": "user_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_2"}]}');
-ERROR:  Cannot create indexes in config or admin databases
--- With GUC off, createIndexes on a normal database still works.
-SELECT documentdb_api.create_collection('testdb', 'guc_off_normal_coll');
-NOTICE:  creating collection
- create_collection 
--------------------
- t
-(1 row)
-
-SELECT * FROM documentdb_api.create_indexes_background('testdb', '{"createIndexes": "guc_off_normal_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_3"}]}');
-                                                                                                                retval                                                                                                                | ok |                                      requests                                       
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----+-------------------------------------------------------------------------------------
- { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } } | t  | { "indexRequest" : { "cmdType" : "C", "ids" : [ { "$numberInt" : "25708038" } ] } }
-(1 row)
-
-SELECT documentdb_api.drop_collection('testdb', 'guc_off_normal_coll');
- drop_collection 
------------------
- t
-(1 row)
-
--- ===================================================================
--- 23. We should always allow drop on system collection and config and chunks collections for compat
+-- 21. We should always allow drop on system collection and config and chunks collections for compat
 -- ===================================================================
 SELECT documentdb_api.drop_collection('db', 'system.collection');
  drop_collection 
@@ -694,20 +620,20 @@ SELECT documentdb_api.drop_collection('config', 'chunks');
  f
 (1 row)
 
-BEGIN;
-SET LOCAL documentdb.enableNewNamespaceValidation TO off;
-SELECT documentdb_api.create_collection('config','chunks');
+-- Keep one reserved-namespace opt-out case while the flag remains available.
+SET documentdb.enableNewNamespaceValidation TO off;
+SELECT documentdb_api.create_collection('local', 'startup_log');
 NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
-SELECT documentdb_api.drop_collection('config', 'chunks');
+RESET documentdb.enableNewNamespaceValidation;
+SELECT documentdb_api.drop_collection('local', 'startup_log');
  drop_collection 
 -----------------
  t
 (1 row)
 
-ROLLBACK;
-RESET documentdb.enableNewNamespaceValidation;
+RESET search_path;

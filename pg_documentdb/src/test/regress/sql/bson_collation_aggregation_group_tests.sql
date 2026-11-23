@@ -111,7 +111,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
     ], "collation": { "locale": "en", "strength": 1 } }');
 
 -- Decomposed multi-field grouping uses the command collation for every key field.
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 EXPLAIN (COSTS OFF, VERBOSE ON)
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "group_collation_test", "pipeline": [
@@ -131,7 +130,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
         } },
         { "$sort": { "firstId": 1 } }
     ], "collation": { "locale": "en", "strength": 1 } }');
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 
 -- The command collation also applies to a computed string key.
 SELECT document FROM bson_aggregation_pipeline('db',

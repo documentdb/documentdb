@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/query/bson_dollar_operators.c
  *
@@ -294,7 +294,6 @@ typedef struct
 
 typedef bool (*IsQueryFilterNullFunc)(const TraverseValidateState *state);
 extern bool EnableCollation;
-extern bool EnableExistentialNullArrayMatch;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -1697,7 +1696,7 @@ bson_dollar_nin(PG_FUNCTION_ARGS)
 	PgbsonInitIterator(document, &documentIterator);
 
 	const TraverseBsonExecutionFuncs *execFuncs = &CompareExecutionFuncs;
-	if (EnableExistentialNullArrayMatch && state.hasNull)
+	if (state.hasNull)
 	{
 		/* $nin with null: existential null semantics, same as $in. */
 		state.traverseState.compareResult = CompareResult_Mismatch;
@@ -4090,7 +4089,7 @@ BsonDollarInCore(PG_FUNCTION_ARGS, bool hasObjectIdArg)
 	IsQueryFilterNullFunc queryNullFunc = IsQueryFilterNullForDollarIn;
 
 	const TraverseBsonExecutionFuncs *execFuncs = &CompareExecutionFuncs;
-	if (EnableExistentialNullArrayMatch && state.hasNull)
+	if (state.hasNull)
 	{
 		/*
 		 * $in with null: seed Mismatch so a null/missing path (PathNotFound) is
@@ -4494,9 +4493,8 @@ CompareVisitTopLevelFieldForNulls(pgbsonelement *element, const
 		return false;
 	}
 
-	/* Preserve a PathNotFound latched from an earlier array position. When the GUC is enabled. */
-	if (!EnableExistentialNullArrayMatch ||
-		validateState->compareResult != CompareResult_PathNotFound)
+	/* Preserve a PathNotFound latched from an earlier array position. */
+	if (validateState->compareResult != CompareResult_PathNotFound)
 	{
 		validateState->compareResult = CompareResult_Mismatch;
 	}
@@ -4560,14 +4558,9 @@ CompareSetTraverseResultForNulls(void *state, TraverseBsonResult traverseResult)
 			 * already latched by another array position, since null-equality is existential across
 			 * implicitly traversed positions (PathNotFound wins over Mismatch). This runs before the
 			 * array's document-element scan, so an element that genuinely lacks the field can still
-			 * re-establish PathNotFound and match. When the feature is disabled, retain the legacy
-			 * behavior of treating it as a missing path.
+			 * re-establish PathNotFound and match.
 			 */
-			if (!EnableExistentialNullArrayMatch)
-			{
-				validateState->compareResult = CompareResult_PathNotFound;
-			}
-			else if (validateState->compareResult != CompareResult_PathNotFound)
+			if (validateState->compareResult != CompareResult_PathNotFound)
 			{
 				validateState->compareResult = CompareResult_Mismatch;
 			}

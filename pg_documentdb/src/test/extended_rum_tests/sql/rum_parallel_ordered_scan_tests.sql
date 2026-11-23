@@ -147,38 +147,11 @@ WITH r1 AS (SELECT document FROM bson_aggregation_find('pord_db',
 SELECT COUNT(*) FROM r1;
 
 -- ============================================================
--- Parallel ordered scan: distinct query
--- Exercises parallel index scan with distinct pushdown on the
--- createdAt field (10 distinct year values: 2015-2024).
--- enableDistinctCustomScan is explicitly off here to keep coverage
--- of the non-custom-scan distinct pushdown path.
--- ============================================================
-SET documentdb.enableDistinctCustomScan TO off;
-
--- Verify distinct plan uses parallel scan on RUM index
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_distinct('pord_db',
-    '{ "distinct": "ordered_scan", "key": "createdAt" }');
-
--- Distinct values: should return 10 distinct dates (one per year 2015-2024)
-SELECT document FROM bson_aggregation_distinct('pord_db',
-    '{ "distinct": "ordered_scan", "key": "createdAt" }');
-
--- Distinct with filter: only years 2017-2019 (3 distinct values)
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_distinct('pord_db',
-    '{ "distinct": "ordered_scan", "key": "createdAt", "query": { "createdAt": { "$gte": { "$date": "2017-01-01T00:00:00Z" }, "$lt": { "$date": "2020-01-01T00:00:00Z" } } } }');
-
-SELECT document FROM bson_aggregation_distinct('pord_db',
-    '{ "distinct": "ordered_scan", "key": "createdAt", "query": { "createdAt": { "$gte": { "$date": "2017-01-01T00:00:00Z" }, "$lt": { "$date": "2020-01-01T00:00:00Z" } } } }');
-
-RESET documentdb.enableDistinctCustomScan;
-
--- ============================================================
 -- Parallel ordered scan: custom distinct scan
--- With enableDistinctCustomScan, the planner wraps the index scan
--- in a DocumentDBApiDistinctQueryScan node that skips duplicate
+-- The planner wraps eligible index scans in a
+-- DocumentDBApiDistinctQueryScan node that skips duplicate
 -- index entries, scanning only one row per distinct value.
 -- ============================================================
-SET documentdb.enableDistinctCustomScan TO on;
 
 -- Ensure stats are up to date for deterministic plans
 SELECT FORMAT('ANALYZE documentdb_data.documents_%s', :pord_col) \gexec
@@ -197,8 +170,6 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_distinct('pord_db',
 
 SELECT document FROM bson_aggregation_distinct('pord_db',
     '{ "distinct": "ordered_scan", "key": "createdAt", "query": { "createdAt": { "$gte": { "$date": "2017-01-01T00:00:00Z" }, "$lt": { "$date": "2020-01-01T00:00:00Z" } } } }');
-
-RESET documentdb.enableDistinctCustomScan;
 
 -- Cleanup
 RESET parallel_tuple_cost;

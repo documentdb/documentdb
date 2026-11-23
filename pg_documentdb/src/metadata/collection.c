@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/metadata/collection.c
  *
@@ -1471,7 +1471,6 @@ CompareStringPointers(const void *a, const void *b)
  * 'admin' names (and any 'local' names beginning with 'system.') are already
  * blocked earlier in ValidateCollectionNameForValidSystemNamespace via the
  * system.* allowlist + NonWritable checks, so they are not duplicated here.
- * Gated by the EnableNewNamespaceValidation GUC.
  */
 static void
 ValidateSystemNamespace(const char *databaseName, const char *collectionName)

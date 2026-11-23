@@ -1552,8 +1552,7 @@ SELECT documentdb_api.insert_one('db','group_deep_null_test','{ "_id": "e09", "v
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
--- Verify enableWriteDocumentsInRepath off/on produces identical results.
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
+-- Preserve document group keys across null and missing intermediate paths.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_null_path_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "province": "$g_home.province" }, "names": { "$push": "$name" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.province": 1 } } ] }');
                                                  document                                                 
 ----------------------------------------------------------------------------------------------------------
@@ -1586,40 +1585,6 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep
  { "_id" : "e09", "result" : [ "arr1", "arr2" ] }
 (9 rows)
 
-SET documentdb_core.enableWriteDocumentsInRepath TO off;
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_null_path_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "province": "$g_home.province" }, "names": { "$push": "$name" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.province": 1 } } ] }');
-                                                 document                                                 
-----------------------------------------------------------------------------------------------------------
- { "_id" : {  }, "names" : [ "Charlie" ], "count" : { "$numberInt" : "1" } }
- { "_id" : { "province" : null }, "names" : [ "Bob", "Eve", "Frank" ], "count" : { "$numberInt" : "3" } }
- { "_id" : { "province" : "Beijing" }, "names" : [ "Diana" ], "count" : { "$numberInt" : "1" } }
- { "_id" : { "province" : "Shanghai" }, "names" : [ "Alice" ], "count" : { "$numberInt" : "1" } }
-(4 rows)
-
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "deep": "$val.a.b" }, "ids": { "$push": "$_id" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.deep": 1 } } ] }');
-                                             document                                              
----------------------------------------------------------------------------------------------------
- { "_id" : {  }, "ids" : [ "e04", "e02", "e03", "e05", "e07" ], "count" : { "$numberInt" : "5" } }
- { "_id" : { "deep" : null }, "ids" : [ "e08", "e06" ], "count" : { "$numberInt" : "2" } }
- { "_id" : { "deep" : [ "arr1", "arr2" ] }, "ids" : [ "e09" ], "count" : { "$numberInt" : "1" } }
- { "_id" : { "deep" : "deep_ok" }, "ids" : [ "e01" ], "count" : { "$numberInt" : "1" } }
-(4 rows)
-
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$project": { "result": "$val.a.b" } }, { "$sort": { "_id": 1 } } ] }');
-                     document                     
---------------------------------------------------
- { "_id" : "e01", "result" : "deep_ok" }
- { "_id" : "e02" }
- { "_id" : "e03" }
- { "_id" : "e04" }
- { "_id" : "e05" }
- { "_id" : "e06", "result" : null }
- { "_id" : "e07" }
- { "_id" : "e08" }
- { "_id" : "e09", "result" : [ "arr1", "arr2" ] }
-(9 rows)
-
-RESET documentdb_core.enableWriteDocumentsInRepath;
 SELECT documentdb_api.drop_collection('db', 'group_null_path_test');
  drop_collection 
 -----------------
@@ -1634,7 +1599,7 @@ SELECT documentdb_api.drop_collection('db', 'group_deep_null_test');
 
 -- minimum int64 leaving moving $sum and $avg windows
 SELECT documentdb_api.insert_one('db','sumavg_int64_min_window','{ "_id": 1, "value": { "$numberLong": "-9223372036854775808" } }');
-psql:sql/bson_aggregation_pipeline_tests_sumavg_group.sql:520: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_sumavg_group.sql:509: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1706,7 +1671,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 (11 rows)
 
 SELECT documentdb_api.drop_collection('db', 'sortgroup_safe_view');
-psql:sql/bson_aggregation_pipeline_tests_sumavg_group.sql:551: NOTICE:  table "documents_25702022" does not exist, skipping
+psql:sql/bson_aggregation_pipeline_tests_sumavg_group.sql:540: NOTICE:  table "documents_25702022" does not exist, skipping
  drop_collection 
 -----------------
  t
