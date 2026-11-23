@@ -307,13 +307,15 @@ for sqlFile in $(ls $scriptDir/sql/*.sql); do
     fi
 done
 
-# Validate group compound id correctness test output equivalence.
-for validationFileName in $(ls ./expected/bson_group_compound_id_correctness_pushdown.out ./expected/bson_group_compound_id_correctness_inline.out ./expected/bson_group_compound_id_correctness_pushdown_inline.out 2>/dev/null); do
-    baseFileName=./expected/bson_group_compound_id_correctness.out;
-    $diff -s -I '^-- Test: enableGroupByCompoundIdIndexPushdown=' -I 'SET citus.next_shard_id' -I 'SET documentdb.next_collection_id' -I 'SET documentdb.next_collection_index_id' -I 'SET documentdb.enableGroupByCompoundIdIndexPushdown' \
-        $baseFileName $validationFileName;
-    if [ $? -ne 0 ]; then echo "Validation failed on '${baseFileName}' against '${validationFileName}' error code $?"; exit 1; fi;
-done
+# Validate the retained compound group-key correctness outputs.
+if ! $diff -s -I '^-- Compound document group-key correctness' \
+    -I 'SET citus.next_shard_id' -I 'SET documentdb.next_collection_id' \
+    -I 'SET documentdb.next_collection_index_id' \
+    ./expected/bson_group_compound_id_correctness_pushdown.out \
+    ./expected/bson_group_compound_id_correctness_pushdown_inline.out; then
+    echo "Compound group-key correctness outputs differ between execution variants.";
+    exit 1;
+fi
 
 echo "Skipped duplicate checks on $skippedDuplicateCheckFile"
 echo "Validation checks done."

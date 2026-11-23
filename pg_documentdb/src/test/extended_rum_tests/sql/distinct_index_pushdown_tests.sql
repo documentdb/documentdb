@@ -1,11 +1,5 @@
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
 
--- enableDistinctCustomScan is enabled by default starting in v116. Pin it off
--- here so Tests 1-20 keep exercising the non-custom-scan distinct plan shape;
--- Tests 21-28 toggle it explicitly with SET LOCAL. Remove this pin when the
--- flag is retired.
-SET documentdb.enableDistinctCustomScan TO off;
-
 -- ============================================================
 -- Setup: Create collection with varied data for distinct tests
 -- ============================================================
@@ -322,7 +316,7 @@ $cmd$);
 ROLLBACK;
 
 -- ============================================================
--- Custom Scan (enableDistinctCustomScan) Tests
+-- Custom distinct scan tests
 -- This mode wraps index scans to skip duplicate index entries,
 -- scanning only one row per distinct value instead of all rows.
 -- ============================================================
@@ -341,23 +335,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
-
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-$cmd$);
-ROLLBACK;
-
--- ============================================================
--- Test 28: EXPLAIN distinct with custom scan OFF (pushdown still ON)
--- Without custom scan, the plan should NOT show the
--- DocumentDBApiDistinctQueryScan wrapper node.
--- ============================================================
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -373,7 +350,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -381,42 +357,12 @@ $cmd$, p_ignore_heap_fetches => true);
 ROLLBACK;
 
 -- ============================================================
--- Test 30: EXPLAIN ANALYZE with custom scan OFF - verify row counts
--- Without custom scan, all 4000 rows should be scanned from index.
+-- Test 31: The custom scan returns every distinct value.
 -- ============================================================
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
-
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-$cmd$, p_ignore_heap_fetches => true);
-ROLLBACK;
-
--- ============================================================
--- Test 31: Correctness - custom scan ON returns same results
--- Verify that the distinct values are identical with custom scan
--- ON and OFF.
--- ============================================================
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
-
-WITH r1 AS (
-  SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-)
-SELECT bson_dollar_project(document, '{ "values": 1 }') FROM r1;
-ROLLBACK;
-
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
 
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -437,7 +383,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -450,7 +395,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -468,7 +412,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -485,7 +428,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x", "query": { "x": { "$gte": 3 } } }')
@@ -508,7 +450,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan_mk", "key": "arr" }')
@@ -526,7 +467,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
@@ -573,7 +513,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status" }')
@@ -660,7 +599,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$

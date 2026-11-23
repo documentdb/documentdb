@@ -494,24 +494,13 @@ SELECT documentdb_api.insert_one('db','group_deep_null_test','{ "_id": "e07", "v
 SELECT documentdb_api.insert_one('db','group_deep_null_test','{ "_id": "e08" }');
 SELECT documentdb_api.insert_one('db','group_deep_null_test','{ "_id": "e09", "val": { "a": [{ "b": "arr1" }, { "b": "arr2" }] } }');
 
--- Verify enableWriteDocumentsInRepath off/on produces identical results.
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
+-- Preserve document group keys across null and missing intermediate paths.
 
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_null_path_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "province": "$g_home.province" }, "names": { "$push": "$name" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.province": 1 } } ] }');
 
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "deep": "$val.a.b" }, "ids": { "$push": "$_id" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.deep": 1 } } ] }');
 
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$project": { "result": "$val.a.b" } }, { "$sort": { "_id": 1 } } ] }');
-
-SET documentdb_core.enableWriteDocumentsInRepath TO off;
-
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_null_path_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "province": "$g_home.province" }, "names": { "$push": "$name" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.province": 1 } } ] }');
-
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$sort": { "_id": 1 } }, { "$group": { "_id": { "deep": "$val.a.b" }, "ids": { "$push": "$_id" }, "count": { "$sum": 1 } } }, { "$sort": { "_id.deep": 1 } } ] }');
-
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_deep_null_test", "pipeline": [ { "$project": { "result": "$val.a.b" } }, { "$sort": { "_id": 1 } } ] }');
-
-RESET documentdb_core.enableWriteDocumentsInRepath;
 
 SELECT documentdb_api.drop_collection('db', 'group_null_path_test');
 SELECT documentdb_api.drop_collection('db', 'group_deep_null_test');

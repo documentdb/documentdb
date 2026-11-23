@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- documentdb GUC snake_case naming convention enforcement.
 --
 -- All GUCs registered under the 'documentdb.' prefix must be snake_case, i.e. match
@@ -49,7 +51,6 @@ INSERT INTO documentdb_guc_naming_baseline (name) VALUES
     ('documentdb.enableDataTableWithoutCreationTime'),
     ('documentdb.enableDeadIndexEntryMarkingByTTLTask'),
     ('documentdb.enableDebugQueryText'),
-    ('documentdb.enableDistinctCustomScan'),
     ('documentdb.enableDollarSampleHeapSkipReservoirScan'),
     ('documentdb.enableDynamicCursors'),
     ('documentdb.enableExplainScanIndexCosts'),
@@ -58,7 +59,6 @@ INSERT INTO documentdb_guc_naming_baseline (name) VALUES
     ('documentdb.enableExtendedIndexes'),
     ('documentdb.enableFailureOnParallelIndexArrays'),
     ('documentdb.enableGenerateNonExistsTerm'),
-    ('documentdb.enableGroupByCompoundIdIndexPushdown'),
     ('documentdb.enableIndexMetadataGlobalTracking'),
     ('documentdb.enableIndexOnlyScanForFindProject'),
     ('documentdb.enableIndexPathKeySummarization'),

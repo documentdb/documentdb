@@ -98,7 +98,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
     ], "collation": { "locale": "en", "strength": 1 } }');
 
 -- Decomposed multi-field grouping uses the command collation for every key field.
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 -- This matches the decomposed $sum pipeline used by the true multinode test.
 EXPLAIN (COSTS OFF, VERBOSE ON)
 SELECT document FROM bson_aggregation_pipeline('db',

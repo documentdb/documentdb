@@ -105,8 +105,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -208,8 +206,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -279,8 +275,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -354,8 +348,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 
 -- An equality-constrained path between compound group paths must remain part
@@ -434,8 +426,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 
 -- Exercise a page-spanning scan after updates and deletes have left dead

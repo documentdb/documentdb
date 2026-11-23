@@ -1,9 +1,4 @@
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
--- enableDistinctCustomScan is enabled by default starting in v116. Pin it off
--- here so Tests 1-20 keep exercising the non-custom-scan distinct plan shape;
--- Tests 21-28 toggle it explicitly with SET LOCAL. Remove this pin when the
--- flag is retired.
-SET documentdb.enableDistinctCustomScan TO off;
 -- ============================================================
 -- Setup: Create collection with varied data for distinct tests
 -- ============================================================
@@ -66,19 +61,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_push", "key": "a" }')
 $cmd$);
-                                       run_explain_and_trim                                        
----------------------------------------------------------------------------------------------------
+                                          run_explain_and_trim
+---------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'a'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'a'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'a'::text)
-               ->  Index Only Scan using idx_a on documentdb_data.documents_19900 collection
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
                      Output: collection.document
-                     Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+                     ->  Index Only Scan using idx_a on documentdb_data.documents_19900 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -91,19 +88,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_push", "key": "nested.field" }')
 $cmd$);
-                                             run_explain_and_trim                                             
---------------------------------------------------------------------------------------------------------------
+                                                run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'nested.field'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'nested.field'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'nested.field'::text)
-               ->  Index Only Scan using idx_nested on documentdb_data.documents_19900 collection
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
                      Output: collection.document
-                     Index Cond: (collection.document @>= '{ "nested.field" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "nested.field" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+                     ->  Index Only Scan using idx_nested on documentdb_data.documents_19900 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "nested.field" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "nested.field" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -117,19 +116,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_push", "key": "a" }')
 $cmd$);
-                                       run_explain_and_trim                                        
----------------------------------------------------------------------------------------------------
+                                          run_explain_and_trim
+---------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'a'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'a'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'a'::text)
-               ->  Index Only Scan using idx_a on documentdb_data.documents_19900 collection
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
                      Output: collection.document
-                     Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+                     ->  Index Only Scan using idx_a on documentdb_data.documents_19900 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -487,19 +488,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_trunc", "key": "bigstr" }')
 $cmd$);
-                                          run_explain_and_trim                                          
---------------------------------------------------------------------------------------------------------
+                                             run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'bigstr'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'bigstr'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'bigstr'::text)
-               ->  Index Scan using idx_bigstr on documentdb_data.documents_19902 collection
-                     Output: collection.shard_key_value, collection.object_id, collection.document
-                     Index Cond: (collection.document @>= '{ "bigstr" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "bigstr" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+                     Output: collection.document
+                     ->  Index Scan using idx_bigstr on documentdb_data.documents_19902 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "bigstr" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "bigstr" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -512,19 +515,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_trunc", "key": "bigdoc" }')
 $cmd$);
-                                          run_explain_and_trim                                          
---------------------------------------------------------------------------------------------------------
+                                             run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'bigdoc'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'bigdoc'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'bigdoc'::text)
-               ->  Index Scan using idx_bigdoc on documentdb_data.documents_19902 collection
-                     Output: collection.shard_key_value, collection.object_id, collection.document
-                     Index Cond: (collection.document @>= '{ "bigdoc" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "bigdoc" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+                     Output: collection.document
+                     ->  Index Scan using idx_bigdoc on documentdb_data.documents_19902 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "bigdoc" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "bigdoc" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -537,19 +542,21 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_trunc", "key": "bigbin" }')
 $cmd$);
-                                          run_explain_and_trim                                          
---------------------------------------------------------------------------------------------------------
+                                             run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'bigbin'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'bigbin'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'bigbin'::text)
-               ->  Index Scan using idx_bigbin on documentdb_data.documents_19902 collection
-                     Output: collection.shard_key_value, collection.object_id, collection.document
-                     Index Cond: (collection.document @>= '{ "bigbin" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "bigbin" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+                     Output: collection.document
+                     ->  Index Scan using idx_bigbin on documentdb_data.documents_19902 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "bigbin" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "bigbin" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -627,24 +634,26 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_trunc", "key": "bigstr", "query": { "tag": "str" } }')
 $cmd$);
-                                          run_explain_and_trim                                          
---------------------------------------------------------------------------------------------------------
+                                             run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'bigstr'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'bigstr'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'bigstr'::text)
-               ->  Index Scan using idx_bigstr on documentdb_data.documents_19902 collection
-                     Output: collection.shard_key_value, collection.object_id, collection.document
-                     Index Cond: (collection.document @>= '{ "bigstr" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "bigstr" : { "$numberInt" : "1" } }'::bson)
-                     Filter: (collection.document @= '{ "tag" : "str" }'::bson)
-(11 rows)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+                     Output: collection.document
+                     ->  Index Scan using idx_bigstr on documentdb_data.documents_19902 collection
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "bigstr" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "bigstr" : { "$numberInt" : "1" } }'::bson)
+                           Filter: (collection.document @= '{ "tag" : "str" }'::bson)
+(13 rows)
 
 ROLLBACK;
 -- ============================================================
--- Custom Scan (enableDistinctCustomScan) Tests
+-- Custom distinct scan tests
 -- This mode wraps index scans to skip duplicate index entries,
 -- scanning only one row per distinct value instead of all rows.
 -- ============================================================
@@ -672,7 +681,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 $cmd$);
@@ -694,34 +702,6 @@ $cmd$);
 
 ROLLBACK;
 -- ============================================================
--- Test 28: EXPLAIN distinct with custom scan OFF (pushdown still ON)
--- Without custom scan, the plan should NOT show the
--- DocumentDBApiDistinctQueryScan wrapper node.
--- ============================================================
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-$cmd$);
-                                       run_explain_and_trim                                        
----------------------------------------------------------------------------------------------------
- Aggregate
-   Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'x'::text)))
-   ->  Unique
-         Output: (bson_distinct_unwind(collection.document, 'x'::text))
-         ->  ProjectSet
-               Output: bson_distinct_unwind(collection.document, 'x'::text)
-               ->  Index Only Scan using idx_x on documentdb_data.documents_19903 collection
-                     Output: collection.document
-                     Index Cond: (collection.document @>= '{ "x" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "x" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
-
-ROLLBACK;
--- ============================================================
 -- Test 29: EXPLAIN ANALYZE with custom scan ON - verify row counts
 -- With 4000 rows and 4 distinct values, the custom scan should
 -- produce only ~4 rows from the index (not 4000).
@@ -730,7 +710,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -753,58 +732,12 @@ $cmd$, p_ignore_heap_fetches => true);
 
 ROLLBACK;
 -- ============================================================
--- Test 30: EXPLAIN ANALYZE with custom scan OFF - verify row counts
--- Without custom scan, all 4000 rows should be scanned from index.
+-- Test 31: The custom scan returns every distinct value.
 -- ============================================================
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
-SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
-EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-$cmd$, p_ignore_heap_fetches => true);
-                                                  run_explain_and_trim                                                  
-------------------------------------------------------------------------------------------------------------------------
- Aggregate (actual rows=1 loops=1)
-   Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'x'::text)))
-   ->  Unique (actual rows=4 loops=1)
-         Output: (bson_distinct_unwind(collection.document, 'x'::text))
-         ->  ProjectSet (actual rows=4000 loops=1)
-               Output: bson_distinct_unwind(collection.document, 'x'::text)
-               ->  Index Only Scan using idx_x on documentdb_data.documents_19903 collection (actual rows=4000 loops=1)
-                     Output: collection.document
-                     Index Cond: (collection.document @>= '{ "x" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "x" : { "$numberInt" : "1" } }'::bson)
-                     Heap Fetches: xxx
-(11 rows)
-
-ROLLBACK;
--- ============================================================
--- Test 31: Correctness - custom scan ON returns same results
--- Verify that the distinct values are identical with custom scan
--- ON and OFF.
--- ============================================================
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
-WITH r1 AS (
-  SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
-)
-SELECT bson_dollar_project(document, '{ "values": 1 }') FROM r1;
-                                                bson_dollar_project                                                
--------------------------------------------------------------------------------------------------------------------
- { "values" : [ { "$numberInt" : "0" }, { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }
-(1 row)
-
-ROLLBACK;
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO off;
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 )
@@ -831,7 +764,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 )
@@ -847,7 +779,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -884,7 +815,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 )
@@ -904,7 +834,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 WITH r1 AS (
   SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x", "query": { "x": { "$gte": 3 } } }')
 )
@@ -950,7 +879,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan_mk", "key": "arr" }')
 $cmd$);
@@ -986,7 +914,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_cscan", "key": "x" }')
 $cmd$);
@@ -1042,20 +969,22 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status" }')
 $cmd$, p_ignore_heap_fetches => true);
-                                                        run_explain_and_trim                                                        
-------------------------------------------------------------------------------------------------------------------------------------
+                                                          run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------------
  Aggregate (actual rows=1 loops=1)
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'status'::text)))
    ->  Unique (actual rows=5 loops=1)
          Output: (bson_distinct_unwind(collection.document, 'status'::text))
-         ->  ProjectSet (actual rows=500 loops=1)
+         ->  ProjectSet (actual rows=5 loops=1)
                Output: bson_distinct_unwind(collection.document, 'status'::text)
-               ->  Index Only Scan using idx_status_ordered on documentdb_data.documents_19905 collection (actual rows=500 loops=1)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan) (actual rows=5 loops=1)
                      Output: collection.document
-                     Index Cond: (collection.document @>= '{ "status" : { "$minKey" : 1 } }'::bson)
-                     Order By: (collection.document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
-                     Heap Fetches: xxx
-(11 rows)
+                     ->  Index Only Scan using idx_status_ordered on documentdb_data.documents_19905 collection (actual rows=5 loops=1)
+                           Output: collection.document
+                           Index Cond: (collection.document @>= '{ "status" : { "$minKey" : 1 } }'::bson)
+                           Order By: (collection.document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
+                           Heap Fetches: xxx
+(13 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -1066,7 +995,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status" }')
 $cmd$, p_ignore_heap_fetches => true);
@@ -1123,20 +1051,22 @@ SET LOCAL enable_hashagg TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status", "query": { "status": { "$gte": "closed" } } }')
 $cmd$, p_ignore_heap_fetches => true);
-                                                                        run_explain_and_trim                                                                        
---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                           run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate (actual rows=1 loops=1)
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'status'::text)))
    ->  Unique (actual rows=3 loops=1)
          Output: (bson_distinct_unwind(collection.document, 'status'::text))
-         ->  ProjectSet (actual rows=300 loops=1)
+         ->  ProjectSet (actual rows=3 loops=1)
                Output: bson_distinct_unwind(collection.document, 'status'::text)
-               ->  Index Only Scan using idx_status_ordered on documentdb_data.documents_19905 collection (actual rows=300 loops=1)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan) (actual rows=3 loops=1)
                      Output: collection.document
-                     Index Cond: ((collection.document @>= '{ "status" : "closed" }'::bson) AND (collection.document @>= '{ "status" : { "$minKey" : 1 } }'::bson))
-                     Order By: (collection.document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
-                     Heap Fetches: xxx
-(11 rows)
+                     ->  Index Only Scan using idx_status_ordered on documentdb_data.documents_19905 collection (actual rows=3 loops=1)
+                           Output: collection.document
+                           Index Cond: ((collection.document @>= '{ "status" : "closed" }'::bson) AND (collection.document @>= '{ "status" : { "$minKey" : 1 } }'::bson))
+                           Order By: (collection.document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
+                           Heap Fetches: xxx
+(13 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -1226,7 +1156,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status" }')
@@ -1265,12 +1194,12 @@ SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_ios", "key": "status" }')
 $cmd$, p_ignore_heap_fetches => true);
-                                                   run_explain_and_trim                                                   
---------------------------------------------------------------------------------------------------------------------------
+                                                     run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------------------
  Aggregate (actual rows=1 loops=1)
    ->  Unique (actual rows=5 loops=1)
-         ->  ProjectSet (actual rows=500 loops=1)
-               ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=500 loops=1)
+         ->  ProjectSet (actual rows=5 loops=1)
+               ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=5 loops=1)
                      namespaceName: db.dist_ios
                      indexName: idx_status_ordered
                      indexKey: {"status": 1}
@@ -1279,11 +1208,12 @@ $cmd$, p_ignore_heap_fetches => true);
                      innerScanLoops: 5 loops
                      scanType: ordered
                      scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 500)]
-                     ->  Index Only Scan using idx_status_ordered on documents_19905 collection (actual rows=500 loops=1)
-                           Index Cond: (document @>= '{ "status" : { "$minKey" : 1 } }'::bson)
-                           Order By: (document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
-                           Heap Fetches: xxx
-(16 rows)
+                     ->  Custom Scan (DocumentDBApiDistinctQueryScan) (actual rows=5 loops=1)
+                           ->  Index Only Scan using idx_status_ordered on documents_19905 collection (actual rows=5 loops=1)
+                                 Index Cond: (document @>= '{ "status" : { "$minKey" : 1 } }'::bson)
+                                 Order By: (document |-<> '{ "status" : { "$numberInt" : "1" } }'::bson)
+                                 Heap Fetches: xxx
+(17 rows)
 
 ROLLBACK;
 -- ============================================================

@@ -112,8 +112,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -248,8 +246,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -348,8 +344,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
@@ -437,8 +431,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 -- An equality-constrained path between compound group paths must remain part
 -- of the preserved index prefix when the trailing suffix is skipped.
@@ -491,7 +483,7 @@ SELECT COUNT(documentdb_api.insert_one(
         i % 29,
         CASE WHEN i % 5 = 0 THEN 'true' ELSE 'false' END)::bson))
 FROM generate_series(1, 800) AS i;
-psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:404: NOTICE:  creating collection
+psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:396: NOTICE:  creating collection
  count 
 -------
    800
@@ -530,8 +522,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb_api.forceUseIndexIfAvailable TO on;
 -- Exercise a page-spanning scan after updates and deletes have left dead
 -- index tuples, with a trailing range and a residual filter.

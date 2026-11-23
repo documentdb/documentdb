@@ -10,8 +10,6 @@ SELECT pg_catalog.set_config('documentdb.alternate_index_handler_name', 'extende
 (1 row)
 
 set documentdb.defaultUseCompositeOpClass to on;
-set documentdb.enableGroupByCompoundIdIndexPushdown to on;
-set documentdb_core.enableWriteDocumentsInRepath to on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'group_idx_db', '{ "createIndexes": "group_push", "indexes": [ { "name": "a_1", "key": { "a": 1 } }, { "name": "b_c_1", "key": { "b": 1, "c": 1 } } ] }', TRUE);
 NOTICE:  creating collection
@@ -352,18 +350,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
          Order By: ((collection.document |-<> '{ "b" : { "$numberInt" : "1" } }'::bson) AND (collection.document |-<> '{ "c" : { "$numberInt" : "1" } }'::bson))
 (7 rows)
 
--- EDGE CASE: GUC off - should NOT decompose
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO off;
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "count": { "$sum": 1 } } } ] }');
-                                                                              QUERY PLAN                                                                              
----------------------------------------------------------------------
- HashAggregate
-   Group Key: bson_expression_get(document, '{ "" : { "b" : "$b", "c" : "$c" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
-   ->  Index Scan using _id_ on documents_8601_860002 collection
-         Index Cond: (shard_key_value = '8601'::bigint)
-(4 rows)
-
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 ---------------------------------------------------------------------
 -- these don't work:
 -- does not work with inequality prefix
@@ -388,7 +374,6 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 
 BEGIN;
 set citus.enable_local_execution to off;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local enable_seqscan to off;
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "offset": "$$myVar" }, "count": { "$sum": 1 } } } ], "let": { "myVar": 42 } }');
                                                                                                                                                      QUERY PLAN                                                                                                                                                     
@@ -397,7 +382,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  HashAggregate
                Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : "$b", "offset" : "$$myVar" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE, "let" : { "myVar" : { "$literal" : { "$numberInt" : "42" } } } }'::documentdb_core.bson)
                ->  Bitmap Heap Scan on documents_8601_860002 collection
@@ -407,7 +392,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 (11 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         QUERY PLAN
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -415,7 +400,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('b'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'c'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'max_b'::text, documentdb_api_internal.bsonmaxwithexpr(document, '{ "" : "$b" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'sum_c'::text, documentdb_api_internal.bsonsumwithexpr(document, '{ "" : "$c" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document FROM documentdb_data.documents_8601_860002 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '8601'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "b" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "c" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  GroupAggregate
                Output: documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('b'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'c'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))), 'max_b'::text, documentdb_api_internal.bsonmaxwithexpr(document, '{ "" : "$b" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'sum_c'::text, documentdb_api_internal.bsonsumwithexpr(document, '{ "" : "$c" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -426,7 +411,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 (14 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": "$b", "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    QUERY PLAN
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -434,7 +419,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'max_b'::text, documentdb_api_internal.bsonmaxwithexpr(document, '{ "" : "$b" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'sum_c'::text, documentdb_api_internal.bsonsumwithexpr(document, '{ "" : "$c" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document FROM documentdb_data.documents_8601_860002 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '8601'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "b" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  GroupAggregate
                Output: documentdb_core.bson_repath_and_build('_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'max_b'::text, documentdb_api_internal.bsonmaxwithexpr(document, '{ "" : "$b" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'sum_c'::text, documentdb_api_internal.bsonsumwithexpr(document, '{ "" : "$c" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -633,7 +618,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$a" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using a_1 on documents_8601_860004 collection
@@ -642,7 +627,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -660,7 +645,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using b_c_1 on documents_8601_860004 collection
@@ -669,7 +654,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -688,7 +673,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$a" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using a_1 on documents_8601_860004 collection
@@ -697,7 +682,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -716,7 +701,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using b_c_1 on documents_8601_860004 collection
@@ -725,7 +710,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -744,7 +729,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using b_c_1 on documents_8601_860004 collection
@@ -753,7 +738,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -761,7 +746,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 -- single-field document _id pushdown (sharded)
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "a": "$a" }, "count": { "$sum": 1 } } } ] }')$$);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -778,7 +763,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(document, '{ "" : { "a" : "$a" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'count'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM documentdb_data.documents_8601_860004 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : { "a" : "$a" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Output: '_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : { "a" : "$a" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'count'::text, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : { ""$numberInt"" : ""1"" } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record)
                                        Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : { "a" : "$a" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -790,7 +775,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('79_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
                Function Call: read_intermediate_result('79_1'::text, 'binary'::citus_copy_format)
@@ -798,7 +783,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b" }, "count": { "$sum": 1 } } } ] }')$$);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -815,7 +800,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : "$b" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'count'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM documentdb_data.documents_8601_860004 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "b" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : "$b" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Output: '_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : "$b" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'count'::text, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : { ""$numberInt"" : ""1"" } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record)
                                        Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -827,7 +812,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('81_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
                Function Call: read_intermediate_result('81_1'::text, 'binary'::citus_copy_format)
@@ -836,7 +821,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- multi-field document _id pushdown (sharded)
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "count": { "$sum": 1 } } } ] }')$$);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -853,7 +838,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                            Tasks Shown: One of 8
                            ->  Task
                                  Query: SELECT '_id'::text AS c1, documentdb_core.bson_repath_and_build('b'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'c'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c2, 'count'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4, documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS "?junk?0", documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS "?junk?1" FROM documentdb_data.documents_8601_860004 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "b" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "c" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Output: '_id'::text, documentdb_core.bson_repath_and_build('b'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'c'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))), 'count'::text, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : { ""$numberInt"" : ""1"" } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                                        Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$b" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$c" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -865,7 +850,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('83_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
                Function Call: read_intermediate_result('83_1'::text, 'binary'::citus_copy_format)
@@ -887,7 +872,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: (documentdb_api_internal.bson_expression_get(document, '{ "" : "$b.nested" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (documentdb_api_internal.bson_expression_get(document, '{ "" : "$c.nested" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                                        ->  Sort
@@ -896,7 +881,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -915,7 +900,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: (documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : { "$add" : [ "$b", { "$numberInt" : "1" } ] }, "c" : "$c" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                                        ->  Sort
@@ -924,7 +909,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -943,7 +928,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: (documentdb_api_internal.bson_expression_get(document, '{ "" : { "b" : "$b", "c" : "constant" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                                        ->  Sort
@@ -952,7 +937,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -974,7 +959,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using id_a_1 on documents_8601_860004 collection
@@ -983,7 +968,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -1002,7 +987,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Scan using id_a_1 on documents_8601_860004 collection
@@ -1011,7 +996,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -1030,7 +1015,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : { "docId" : "$_id" } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using id_a_1 on documents_8601_860004 collection
@@ -1039,7 +1024,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -1058,7 +1043,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), documentdb_api_internal.bson_expression_get(document, '{ "" : "$a" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using id_a_1 on documents_8601_860004 collection
@@ -1067,7 +1052,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -1086,7 +1071,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
                            Task Count: 8
                            Tasks Shown: One of 8
                            ->  Task
-                                 Node: host=localhost port=58070 dbname=regression
+                                 Node: host=localhost port=59516 dbname=regression
                                  ->  GroupAggregate
                                        Group Key: documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                        ->  Index Only Scan using id_a_1 on documents_8601_860004 collection
@@ -1095,7 +1080,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Node: host=localhost port=58070 dbname=regression
+         Node: host=localhost port=59516 dbname=regression
          ->  Function Scan on read_intermediate_result intermediate_result
 (21 rows)
 
@@ -1138,7 +1123,7 @@ ORDER BY ord;
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Node: host=localhost port=58070 dbname=regression
+               Node: host=localhost port=59516 dbname=regression
                ->  GroupAggregate
                      ->  Index Scan using a_1 on documents_8601_860004 collection
                            Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "a" : { "fullScan" : true } }'::documentdb_core.bson)

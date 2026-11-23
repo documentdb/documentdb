@@ -12,8 +12,6 @@ SET documentdb.next_collection_index_id TO 9700;
 -- Composite op class + compound-id index pushdown are what turn a $group into a
 -- GroupAggregate over an ordered index scan with no Sort.
 SET documentdb.defaultUseCompositeOpClass TO on;
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;

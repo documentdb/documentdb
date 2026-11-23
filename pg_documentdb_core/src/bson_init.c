@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/bson_init.c
  *
@@ -28,11 +29,6 @@ bool BsonTextUseJsonRepresentation = DEFAULT_BSON_TEXT_USE_JSON_REPRESENTATION;
 /* Added in v0.108, Pending stabilization, enable in v1.6 */
 #define DEFAULT_ENABLE_COLLATION false
 bool EnableCollation = DEFAULT_ENABLE_COLLATION;
-
-/* FeatureFlag */
-/* Added on v0.114, enabled on v0.117, remove after v1.1 */
-#define DEFAULT_ENABLE_WRITE_DOCUMENTS_IN_REPATH true
-bool EnableWriteDocumentsInRepath = DEFAULT_ENABLE_WRITE_DOCUMENTS_IN_REPATH;
 
 /* FeatureFlag */
 /* Added in v0.114, Pending stabilization, enable in v1.6 */
@@ -67,14 +63,6 @@ InitDocumentDBCoreConfigurations(const char *prefix)
 			"Determines whether collation is supported."),
 		NULL, &EnableCollation,
 		DEFAULT_ENABLE_COLLATION,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enableWriteDocumentsInRepath", prefix),
-		gettext_noop(
-			"Whether to enable writing documents during bson repath and build."),
-		NULL, &EnableWriteDocumentsInRepath,
-		DEFAULT_ENABLE_WRITE_DOCUMENTS_IN_REPATH,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(

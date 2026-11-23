@@ -279,7 +279,7 @@ bool EnableRequestIndexNameCache = DEFAULT_ENABLE_REQUEST_INDEX_NAME_CACHE;
 bool EnableGroupByMultiKeySortPushdown =
 	DEFAULT_ENABLE_GROUP_BY_MULTI_KEY_SORT_PUSHDOWN;
 
-/* Added in v0.117, pending stabilization, enable in v1.3 */
+/* Added in v0.117, pending stabilization, enable in v1.4 */
 #define DEFAULT_ENABLE_DISTINCT_MULTI_KEY_SORT_PUSHDOWN false
 bool EnableDistinctMultiKeySortPushdown =
 	DEFAULT_ENABLE_DISTINCT_MULTI_KEY_SORT_PUSHDOWN;
@@ -316,12 +316,7 @@ bool EnableComparableTerms = DEFAULT_ENABLE_COMPARABLE_TERMS;
 #define DEFAULT_ENABLE_ORDER_BY_INDEX_TERM false
 bool EnableOrderByIndexTerm = DEFAULT_ENABLE_ORDER_BY_INDEX_TERM;
 
-/* Added on v0.112, enabled on v0.117, remove after v1.1 */
-#define DEFAULT_ENABLE_GROUP_BY_COMPOUND_ID_INDEX_PUSHDOWN true
-bool EnableGroupByCompoundIdIndexPushdown =
-	DEFAULT_ENABLE_GROUP_BY_COMPOUND_ID_INDEX_PUSHDOWN;
-
-/* Added in v0.117, Pending stabilization, enable in v1.3 */
+/* Added in v0.117, Pending stabilization, enable in v1.4 */
 #define DEFAULT_ENABLE_SCALAR_AGGREGATE_INDEX_PUSHDOWN false
 bool EnableScalarAggregateIndexPushdown =
 	DEFAULT_ENABLE_SCALAR_AGGREGATE_INDEX_PUSHDOWN;
@@ -403,10 +398,6 @@ bool EnableSkipParallelPlansWithoutStats =
 /* Added in v0.114, enabled in v0.114, remove after v1.2 */
 #define DEFAULT_ENABLE_INDEX_PATH_KEY_SUMMARIZATION true
 bool EnableIndexPathKeySummarization = DEFAULT_ENABLE_INDEX_PATH_KEY_SUMMARIZATION;
-
-/* Added in v0.114, enabled in v0.117, remove after v1.1 */
-#define DEFAULT_ENABLE_DISTINCT_CUSTOM_SCAN true
-bool EnableDistinctCustomScan = DEFAULT_ENABLE_DISTINCT_CUSTOM_SCAN;
 
 /* Added in v1.0, enabled in v1.0, remove after v1.3 */
 #define DEFAULT_ENABLE_DISTINCT_SCAN_FOR_ORDERED_GROUP_FIRST true
@@ -506,7 +497,7 @@ bool EnableSampleScanPushdownForDynamicCursor =
 bool EnableAddShardKeyOnlyOnPrimaryKeyFilters =
 	DEFAULT_ENABLE_ADD_SHARD_KEY_ONLY_ON_PRIMARY_KEY_FILTERS;
 
-/* Added on v1.1, pending stabilization, enable on v1.3 */
+/* Added on v1.1, pending stabilization, enable on v1.4 */
 #define DEFAULT_ENABLE_SUBQUERY_PUSHDOWN_FOR_MATCH_ON_PERSISTED_CURSORS false
 bool EnableSubqueryPushdownForMatchOnPersistedCursors =
 	DEFAULT_ENABLE_SUBQUERY_PUSHDOWN_FOR_MATCH_ON_PERSISTED_CURSORS;
@@ -529,10 +520,6 @@ bool EnableNativePlannerIndexOnlyScan =
 #define DEFAULT_ENABLE_DOLLAR_SAMPLE_HEAP_SKIP_RESERVOIR_SCAN true
 bool EnableDollarSampleHeapSkipReservoirScan =
 	DEFAULT_ENABLE_DOLLAR_SAMPLE_HEAP_SKIP_RESERVOIR_SCAN;
-
-/* Added in v0.116, enabled in v0.116, remove after v1.1 */
-#define DEFAULT_ENABLE_EXISTENTIAL_NULL_ARRAY_MATCH true
-bool EnableExistentialNullArrayMatch = DEFAULT_ENABLE_EXISTENTIAL_NULL_ARRAY_MATCH;
 
 /* Added on v1.1, enabled on v1.1, remove after v1.3 */
 #define DEFAULT_ENABLE_MERGE_GENERATED_ID_CONSISTENCY true
@@ -606,7 +593,8 @@ bool EnableNonBlockingUniqueIndexBuild =
 #define DEFAULT_ENABLE_COMPACT_VACUUM_FULL true
 bool EnableCompactVacuumFull = DEFAULT_ENABLE_COMPACT_VACUUM_FULL;
 
-/* Added on v0.112, enabled on v0.115, remove after v1.1 */
+/* Retain namespace-validation opt-outs until existing overrides are reconciled. */
+/* Added on v0.112, enabled on v0.115, remove after v1.4 */
 #define DEFAULT_ENABLE_NEW_NAMESPACE_VALIDATION true
 bool EnableNewNamespaceValidation =
 	DEFAULT_ENABLE_NEW_NAMESPACE_VALIDATION;
@@ -1070,14 +1058,6 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.enableDistinctCustomScan", newGucPrefix),
-		gettext_noop(
-			"Whether or not to enable distinct custom scan."),
-		NULL, &EnableDistinctCustomScan,
-		DEFAULT_ENABLE_DISTINCT_CUSTOM_SCAN,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
 		psprintf("%s.enable_readwrite_any_database_role_enforcement", newGucPrefix),
 		gettext_noop(
 			"Whether standalone readWriteAnyDatabase role assignment and "
@@ -1538,14 +1518,6 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.enableGroupByCompoundIdIndexPushdown", newGucPrefix),
-		gettext_noop(
-			"Whether to enable compound document _id group-by decomposition for index pushdown."),
-		NULL, &EnableGroupByCompoundIdIndexPushdown,
-		DEFAULT_ENABLE_GROUP_BY_COMPOUND_ID_INDEX_PUSHDOWN,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
 		psprintf("%s.enable_scalar_aggregate_index_pushdown", newGucPrefix),
 		gettext_noop(
 			"Whether to enable index pushdown for scalar $group aggregates "
@@ -1906,18 +1878,6 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		NULL,
 		&EnableSupportObjectIdFunctionPfePushdown,
 		DEFAULT_ENABLE_SUPPORT_OBJECT_ID_FUNCTION_PFE_PUSHDOWN,
-		PGC_USERSET,
-		0,
-		NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enable_existential_null_array_match", newGucPrefix),
-		gettext_noop(
-			"Whether equality-to-null on a dotted path uses existential semantics "
-			"across an implicitly traversed array."),
-		NULL,
-		&EnableExistentialNullArrayMatch,
-		DEFAULT_ENABLE_EXISTENTIAL_NULL_ARRAY_MATCH,
 		PGC_USERSET,
 		0,
 		NULL, NULL, NULL);

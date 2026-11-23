@@ -8,7 +8,6 @@ SET citus.next_shard_id TO 121000;
 SET documentdb.next_collection_id TO 12100;
 SET documentdb.next_collection_index_id TO 12100;
 SET documentdb_core.enableCollation TO on;
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 SET citus.enable_local_execution TO off;
 SET citus.propagate_set_commands TO 'local';
@@ -31,7 +30,6 @@ CALL documentdb_distributed_test_helpers.place_collection_on_node(
 
 BEGIN;
 SET local documentdb_core.enableCollation TO on;
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET local enable_seqscan TO off;
 SET local enable_bitmapscan TO off;
 SET local enable_indexscan TO on;
@@ -85,7 +83,6 @@ CALL documentdb_distributed_test_helpers.place_collection_on_node(
 
 BEGIN;
 SET local documentdb_core.enableCollation TO on;
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET local enable_seqscan TO off;
 SET local enable_bitmapscan TO off;
 SET local enable_indexscan TO on;
@@ -240,5 +237,4 @@ FROM pg_dist_node WHERE groupid = 0 AND noderole = 'primary';
 RESET citus.enable_local_execution;
 RESET citus.propagate_set_commands;
 RESET documentdb.useLocalExecutionShardQueries;
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 RESET documentdb_core.enableCollation;

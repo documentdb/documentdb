@@ -6,7 +6,6 @@ SET citus.next_shard_id TO 121000;
 SET documentdb.next_collection_id TO 12100;
 SET documentdb.next_collection_index_id TO 12100;
 SET documentdb_core.enableCollation TO on;
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 SET citus.enable_local_execution TO off;
 SET citus.propagate_set_commands TO 'local';
@@ -57,7 +56,6 @@ CALL documentdb_distributed_test_helpers.place_collection_on_node(
     'group_collation_mn', 'decomposed', 1);
 BEGIN;
 SET local documentdb_core.enableCollation TO on;
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET local enable_seqscan TO off;
 SET local enable_bitmapscan TO off;
 SET local enable_indexscan TO on;
@@ -80,7 +78,7 @@ SELECT document FROM bson_aggregation_pipeline('group_collation_mn',
    Tasks Shown: All
    ->  Task
          Query: SELECT document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('category'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'region'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), 'firstId'::text, documentdb_api_internal.bsonminwithexpr(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'total'::text, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : "$value" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)) AS document FROM documentdb_data.documents_12101_121002 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '12101'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "category" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "region" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text))) agg_stage_1 ORDER BY (documentdb_api_internal.bson_orderby_index(document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
-         Node: host=localhost port=58081 dbname=postgres
+         Node: host=localhost port=60716 dbname=postgres
          ->  Sort
                Output: agg_stage_1.document, (documentdb_api_internal.bson_orderby_index(agg_stage_1.document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text))
                Sort Key: (documentdb_api_internal.bson_orderby_index(agg_stage_1.document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
@@ -175,7 +173,6 @@ CALL documentdb_distributed_test_helpers.place_collection_on_node(
     'group_collation_mn', 'decomposed_default', 1);
 BEGIN;
 SET local documentdb_core.enableCollation TO on;
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET local enable_seqscan TO off;
 SET local enable_bitmapscan TO off;
 SET local enable_indexscan TO on;
@@ -226,7 +223,7 @@ $cmd$, p_ignore_distributed_subplan_ids => true) AS plan(query_plan);
    Tasks Shown: All
    ->  Task
          Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "0" }, "firstId" : { "$numberInt" : "1" }, "total" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text) AS document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('category'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'region'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), 'firstId'::text, documentdb_api_internal.bsonminwithexpr(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'total'::text, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : "$value" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)) AS document FROM documentdb_data.documents_12102_121004 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '12102'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "category" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "region" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text))) agg_stage_1 ORDER BY (documentdb_api_internal.bson_orderby_index(documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "0" }, "firstId" : { "$numberInt" : "1" }, "total" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
-         Node: host=localhost port=58081 dbname=postgres
+         Node: host=localhost port=60716 dbname=postgres
          ->  Sort
                Output: (documentdb_api_internal.bson_dollar_project(agg_stage_1.document, '{ "_id" : { "$numberInt" : "0" }, "firstId" : { "$numberInt" : "1" }, "total" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_orderby_index(documentdb_api_internal.bson_dollar_project(agg_stage_1.document, '{ "_id" : { "$numberInt" : "0" }, "firstId" : { "$numberInt" : "1" }, "total" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text))
                Sort Key: (documentdb_api_internal.bson_orderby_index(documentdb_api_internal.bson_dollar_project(agg_stage_1.document, '{ "_id" : { "$numberInt" : "0" }, "firstId" : { "$numberInt" : "1" }, "total" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
@@ -420,5 +417,4 @@ FROM pg_dist_node WHERE groupid = 0 AND noderole = 'primary';
 RESET citus.enable_local_execution;
 RESET citus.propagate_set_commands;
 RESET documentdb.useLocalExecutionShardQueries;
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 RESET documentdb_core.enableCollation;

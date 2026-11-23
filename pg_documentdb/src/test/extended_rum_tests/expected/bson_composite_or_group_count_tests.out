@@ -9,8 +9,6 @@ SET documentdb.enableExtendedExplainPlans TO on;
 SET documentdb.enableExplainScanIndexCosts TO off;
 SET documentdb.enable_merge_sort_for_in_prefix TO on;
 -- Allow group-by pushdown onto a compound _id index (the group scenarios below).
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
 -- Required to build the case-insensitive (collation) composite index below.
 SET documentdb_core.enableCollation TO on;
 SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;

@@ -64,9 +64,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
--- Required by tests that use enableGroupByCompoundIdIndexPushdown (1.5, 1.10,
--- 2.5, 2.10). Set once here since SET LOCAL persists for the transaction.
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 ANALYZE documentdb_data.documents_9300;
 -- The b.y collection is created right after cpfx_test so it gets the next
 -- collection id; analyze it here so 1.12 / 2.12 plans are stable.
@@ -116,9 +113,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 
 -- ----------------------------------------------------------------
 -- 1.5 Multi-field group: sort{a,b,c}, group{a,b}, $first — hint idx_a_b
---     (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1, "c": 1 } },
@@ -127,7 +122,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
 
 -- ----------------------------------------------------------------
 -- 1.6 Multi-field group: sort{a,b,c}, group{a,b}, $first — hint idx_a_b_c
---     (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
@@ -139,7 +133,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
 -- 1.7 Sort and group match exactly: sort{a}, group{a}, $first — hint _id_
 --     Forces _id_ index so planner cannot pick a useful index.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1 } },
@@ -167,9 +160,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 
 -- ----------------------------------------------------------------
 -- 1.10 Sort and group match exactly: sort{a,b}, group{a,b}, $first — hint idx_a
---      (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1 } },
@@ -178,13 +169,11 @@ SELECT document FROM bson_aggregation_pipeline('db',
 
 -- ----------------------------------------------------------------
 -- 1.11 Sort and group match exactly: sort{a,b}, group{a,b}, $first — hint idx_a_b
---      (enableGroupByCompoundIdIndexPushdown required)
 --      Sort matches group exactly so the bsonfirstwithexpr ORDER BY clause is
 --      empty (no suffix to push). The compound
 --      group key is split into per-field expressions and the Subquery wrapper
 --      is removed (see 2.11). Results are unaffected.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1 } },
@@ -199,7 +188,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
 --      actually depends on the suffix being pushed into the accumulator.
 --      Forces _id_ index so planner cannot pick a useful index.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test_by", "pipeline": [
         { "$sort": { "a": 1, "b.y": 1 } },
@@ -227,9 +215,8 @@ SET LOCAL enable_hashagg TO off;
 -- ----------------------------------------------------------------
 -- 1.14 Multi-field group: sort{a,b,c}, group{a,b}, $first - prefer HashAgg.
 --      The same preferences as 1.13 must preserve compound grouping and
---      suffix ordering. Requires enableGroupByCompoundIdIndexPushdown.
+--      suffix ordering.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET LOCAL enable_hashagg TO on;
 SET LOCAL enable_sort TO off;
 SELECT document FROM bson_aggregation_pipeline('db',
@@ -240,7 +227,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
     ], "cursor": {}, "hint": "_id_" }');
 RESET enable_hashagg;
 RESET enable_sort;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 -- Restore the suite-wide settings cleared above.
 SET LOCAL enable_hashagg TO off;
 
@@ -272,7 +258,6 @@ SET LOCAL enable_hashagg TO off;
 -- 2.1 Single-field group: sort{a,b}, group{a}, $first — hint _id_
 --     Forces _id_ index so planner cannot pick a useful index.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1 } },
@@ -309,9 +294,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 -- ----------------------------------------------------------------
 -- 2.5 Multi-field group: sort{a,b,c}, group{a,b}, $first — hint idx_a_b
---     (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1, "c": 1 } },
@@ -320,7 +303,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 -- ----------------------------------------------------------------
 -- 2.6 Multi-field group: sort{a,b,c}, group{a,b}, $first — hint idx_a_b_c
---     (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
@@ -332,7 +314,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- 2.7 Sort and group match exactly: sort{a}, group{a}, $first — hint _id_
 --     Forces _id_ index so planner cannot pick a useful index.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1 } },
@@ -360,9 +341,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 -- ----------------------------------------------------------------
 -- 2.10 Sort and group match exactly: sort{a,b}, group{a,b}, $first — hint idx_a
---      (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1 } },
@@ -371,9 +350,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 -- ----------------------------------------------------------------
 -- 2.11 Sort and group match exactly: sort{a,b}, group{a,b}, $first — hint idx_a_b
---      (enableGroupByCompoundIdIndexPushdown required)
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test", "pipeline": [
         { "$sort": { "a": 1, "b": 1 } },
@@ -386,7 +363,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 --      Uses cpfx_test_by which has real nested b.y values.
 --      Forces _id_ index so planner cannot pick a useful index.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "cpfx_test_by", "pipeline": [
         { "$sort": { "a": 1, "b.y": 1 } },
@@ -417,7 +393,6 @@ SET LOCAL enable_hashagg TO off;
 --      Companion EXPLAIN for 1.14: split the compound _id into per-field
 --      group keys and retain GroupAggregate for the suffix ORDER BY.
 -- ----------------------------------------------------------------
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 SET LOCAL enable_hashagg TO on;
 SET LOCAL enable_sort TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -429,7 +404,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 $cmd$);
 RESET enable_hashagg;
 RESET enable_sort;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 -- Restore the suite-wide settings cleared above.
 SET LOCAL enable_hashagg TO off;
 
@@ -457,7 +431,6 @@ SET LOCAL enable_hashagg TO off;
 -- SECTION 3: Negative tests — optimization must NOT apply
 -- The optimization must leave these non-prefix shapes unchanged.
 -- ================================================================
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO off;
 
 -- ----------------------------------------------------------------
 -- 3.1 Group key is NOT a prefix of sort: sort{a,b}, group{b} — $first

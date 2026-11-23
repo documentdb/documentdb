@@ -1,9 +1,5 @@
 \i sql/distinct_exists_filter_pushdown_tests.sql
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
--- enableDistinctCustomScan is enabled by default starting in v116. Pin it off
--- here so these tests keep exercising the non-custom-scan distinct plan shape.
--- Remove this pin when the flag is retired.
-SET documentdb.enableDistinctCustomScan TO off;
 -- ============================================================
 -- Setup: a collection whose leading index key is the distinct
 -- path and a secondary key carries a range filter. The
@@ -13,7 +9,7 @@ SET documentdb.enableDistinctCustomScan TO off;
 -- ============================================================
 SET documentdb.defaultUseCompositeOpClass TO on;
 SELECT documentdb_api.insert_one('db', 'setup_sentinel_distinct_exists', '{ "_id": 0 }');
-psql:sql/distinct_exists_filter_pushdown_tests.sql:17: NOTICE:  creating collection
+psql:sql/distinct_exists_filter_pushdown_tests.sql:12: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -29,7 +25,7 @@ SET documentdb.next_collection_id TO 90200;
 SET documentdb.next_collection_index_id TO 90200;
 -- Leading key is the distinct path (category), secondary key is the range path (ts).
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "dist_exists", "indexes": [ { "key": { "category": 1, "ts": 1 }, "name": "idx_category_ts" } ] }', true);
-psql:sql/distinct_exists_filter_pushdown_tests.sql:24: NOTICE:  creating collection
+psql:sql/distinct_exists_filter_pushdown_tests.sql:19: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -52,19 +48,21 @@ SET LOCAL documentdb.enable_distinct_exists_filter_pushdown TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_exists", "key": "category", "query": { "ts": { "$gte": 100 } } }')
 $cmd$);
-                                                                               run_explain_and_trim                                                                               
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                  run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'category'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'category'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'category'::text)
-               ->  Index Only Scan using idx_category_ts on documentdb_data.documents_90200 collection
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
                      Output: collection.document
-                     Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
-                     Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+                     ->  Index Only Scan using idx_category_ts on documentdb_data.documents_90200 collection
+                           Output: collection.document
+                           Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
+                           Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -76,19 +74,21 @@ SET LOCAL documentdb.enable_distinct_exists_filter_pushdown TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_exists", "key": "category", "query": { "ts": { "$gte": 100 } } }')
 $cmd$);
-                                                                                           run_explain_and_trim                                                                                            
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'category'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'category'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'category'::text)
-               ->  Index Only Scan using idx_category_ts on documentdb_data.documents_90200 collection
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
                      Output: collection.document
-                     Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @<> '{ "category" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
-                     Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+                     ->  Index Only Scan using idx_category_ts on documentdb_data.documents_90200 collection
+                           Output: collection.document
+                           Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @<> '{ "category" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+                           Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- ============================================================
@@ -151,19 +151,21 @@ SET LOCAL enable_indexonlyscan TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_exists", "key": "category", "query": { "ts": { "$gte": 100 } } }')
 $cmd$);
-                                                                               run_explain_and_trim                                                                               
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                  run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'category'::text)))
    ->  Unique
          Output: (bson_distinct_unwind(collection.document, 'category'::text))
          ->  ProjectSet
                Output: bson_distinct_unwind(collection.document, 'category'::text)
-               ->  Index Scan using idx_category_ts on documentdb_data.documents_90200 collection
-                     Output: collection.shard_key_value, collection.object_id, collection.document
-                     Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
-                     Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
-(10 rows)
+               ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+                     Output: collection.document
+                     ->  Index Scan using idx_category_ts on documentdb_data.documents_90200 collection
+                           Output: collection.document
+                           Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
+                           Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
+(12 rows)
 
 ROLLBACK;
 -- 5b: Bitmap Heap Scan (serial) - the recheck uses the lowered OpExpr,
@@ -329,8 +331,8 @@ SET LOCAL min_parallel_index_scan_size TO 0;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "dist_exists", "key": "category", "query": { "ts": { "$gte": 100 } } }')
 $cmd$);
-                                                                                  run_explain_and_trim                                                                                  
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                     run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Aggregate
    Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'category'::text)))
    ->  Unique
@@ -340,11 +342,13 @@ $cmd$);
                Workers Planned: 1
                ->  ProjectSet
                      Output: bson_distinct_unwind(collection.document, 'category'::text)
-                     ->  Parallel Index Scan using idx_category_ts on documentdb_data.documents_90200 collection
-                           Output: collection.shard_key_value, collection.object_id, collection.document
-                           Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
-                           Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
-(13 rows)
+                     ->  Parallel Custom Scan (DocumentDBApiDistinctQueryScan)
+                           Output: collection.document
+                           ->  Parallel Index Scan using idx_category_ts on documentdb_data.documents_90200 collection
+                                 Output: collection.document
+                                 Index Cond: ((collection.document @>= '{ "ts" : { "$numberInt" : "100" } }'::bson) AND (collection.document @>= '{ "category" : { "$minKey" : 1 } }'::bson))
+                                 Order By: (collection.document |-<> '{ "category" : { "$numberInt" : "1" } }'::bson)
+(15 rows)
 
 ROLLBACK;
 RESET documentdb.enable_distinct_exists_filter_pushdown;
