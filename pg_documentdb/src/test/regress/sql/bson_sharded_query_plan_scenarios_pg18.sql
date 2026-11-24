@@ -1,0 +1,1 @@
+\i sql/bson_sharded_query_plan_scenarios.sql

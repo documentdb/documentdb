@@ -304,9 +304,14 @@ TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 					return false;
 				}
 				else if (funcExpr->funcid == BsonFullScanFunctionOid() ||
-						 funcExpr->funcid == BsonIndexOptScanFunctionOid())
+						 funcExpr->funcid == BsonIndexOptScanFunctionOid() ||
+						 (IsClusterVersionAtleast(DocDB_V1, 4, 0) &&
+						  funcExpr->funcid == ShardKeyQualFunctionOid()))
 				{
-					/* Strip planner markers. */
+					/*
+					 * Point reads bypass ordinary path rewriting, so strip
+					 * planner-only markers here as well.
+					 */
 					continue;
 				}
 				else if (IsClusterVersionAtleast(DocDB_V0, 112, 1))

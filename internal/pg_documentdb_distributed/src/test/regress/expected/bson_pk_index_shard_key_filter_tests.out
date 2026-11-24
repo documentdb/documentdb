@@ -978,7 +978,7 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
     '{ "aggregate": "pk_sharded", "pipeline": [ { "$count": "total" } ], "cursor": {} }')
 $cmd$);
-                                                                                                             run_explain_and_trim                                                                                                             
+                                                                                                                run_explain_and_trim                                                                                                                 
 ---------------------------------------------------------------------
  Aggregate
    Output: bson_repath_and_build('total'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson))
@@ -1007,15 +1007,15 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
     '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "a": 5 } }, { "$count": "total" } ], "cursor": {} }')
 $cmd$);
-                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                         run_explain_and_trim                                                                                                                                                                                                                                                                                                                         
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection.document FROM documentdb_data.documents_18409_1840096 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
-         Node: host=localhost port=59516 dbname=regression
+         Query: SELECT documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection.document FROM documentdb_data.documents_18409_1840096 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint) AND documentdb_api_internal.shard_key_qual(collection.document, '{ "a" : "hashed" }'::documentdb_core.bson, collection.shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
+         Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_core.bson_repath_and_build('total'::text, documentdb_api_internal.bsoncount(1))
                ->  Index Scan using _id_ on documentdb_data.documents_18409_1840096 collection
@@ -1036,7 +1036,7 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
     '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "label": "alpha" } }, { "$count": "total" } ], "cursor": {}, "collation": { "locale": "en", "strength": 2 } }')
 $cmd$);
-                                                                                                                                                                                 run_explain_and_trim                                                                                                                                                                                 
+                                                                                                                                                                                    run_explain_and_trim                                                                                                                                                                                     
 ---------------------------------------------------------------------
  Aggregate
    Output: bson_repath_and_build('total'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson))

@@ -55,6 +55,9 @@ BEGIN
   LOOP
     IF v_explain_row ~ '^\s+Disabled: true\s*$' THEN
       CONTINUE;
+    ELSIF v_explain_row ~ '^\s+Replaces: Scan on collection\s*$' THEN
+      -- Omit the generic replacement label, not physical scans or their quals.
+      CONTINUE;
     ELSIF p_normalize_window AND v_explain_row ~ '^\s+Window: ' THEN
       CONTINUE;
     ELSIF p_ignore_group_key AND v_explain_row ~ '^\s+Group Key: ' THEN

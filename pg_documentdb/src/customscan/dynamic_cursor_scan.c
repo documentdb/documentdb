@@ -845,7 +845,11 @@ UpdateAndClassifyPath(Path *inputPath, PlannerInfo *root, RelOptInfo *rel,
 				BitmapAndPath *bitmapAndPath = (BitmapAndPath *) bitmapQualPath;
 				if (collectionId != 0)
 				{
+					/* TODO: Dynamic cursors don't support sharded yet */
+					/* Pass false so this rewrite does not remove sharded hash quals. */
+					bool hasShardedShardPathClause = false;
 					Path *newPath = OptimizeAndTrimBitmapQualsForBitmapAnd(bitmapAndPath,
+																		   hasShardedShardPathClause,
 																		   collectionId);
 					if (newPath != NULL && newPath != (Path *) bitmapAndPath)
 					{

@@ -67,6 +67,12 @@ typedef struct ReplaceExtensionFunctionContext
 	/* whether or not the rel pathlist has dynamic streaming cursor scan filters */
 	bool hasDynamicStreamingContinuationScan;
 
+	/*
+	 * Remember accepted shard_key_qual so later rewrites can
+	 * remove derived hash checks while retaining exact BSON predicates.
+	 */
+	bool hasShardKeyQueryPlanQual;
+
 	/* Whether or not the index paths already has a primary key lookup */
 	IndexPath *primaryKeyLookupPath;
 
@@ -102,6 +108,8 @@ List * ReplaceExtensionFunctionOperatorsInRestrictionPaths(List *restrictInfo,
 void ReplaceExtensionFunctionOperatorsInPaths(PlannerInfo *root, RelOptInfo *rel,
 											  List *pathsList, PlanParentType parentType,
 											  ReplaceExtensionFunctionContext *context);
+void ReplaceExtensionFunctionOperatorsInPartialPaths(List *pathsList);
+void TrimShardKeyQualIndexClauses(IndexPath *indexPath);
 void ConsiderIndexOrderByPushdownForId(PlannerInfo *root, RelOptInfo *rel,
 									   RangeTblEntry *rte,
 									   Index rti,
@@ -152,8 +160,9 @@ void documentdb_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_c
 							   Selectivity *indexSelectivity, double *indexCorrelation,
 							   double *indexPages);
 
-Path * OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath, uint64_t
-											  collectionId);
+Path * OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath,
+											  bool hasShardedShardPathClause,
+											  uint64_t collectionId);
 
 Pointer HandleDistinctExistsSupportRequest(Node *supportRequest);
 #endif

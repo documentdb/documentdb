@@ -611,14 +611,11 @@ $cmd$);
                      Sort Key: (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
                      Sort Method: top-N heapsort  Memory: 26kB
                      ->  Bitmap Heap Scan on documents_964001_9640004 collection (actual rows=3334 loops=1)
-                           Recheck Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "14" } }'::documentdb_core.bson) AND (shard_key_value = '3904677705083871083'::bigint))
+                           Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "14" } }'::documentdb_core.bson)
                            Heap Blocks: exact=94
-                           ->  BitmapAnd (actual rows=0 loops=1)
                                  ->  Bitmap Index Scan on a_id (actual rows=3334 loops=1)
                                        Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "14" } }'::documentdb_core.bson)
-                                 ->  Bitmap Index Scan on _id_ (actual rows=3334 loops=1)
-                                       Index Cond: (shard_key_value = '3904677705083871083'::bigint)
-(19 rows)
+(16 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, TIMING OFF, ANALYZE ON, SUMMARY OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('sort_pushdown', '{ "find": "coll", "filter": {"a": {"$gt": 14}}, "sort": {"_id": 1}, "limit": 20 }')
@@ -735,7 +732,7 @@ $cmd$);
                      Sort Key: (documentdb_api_catalog.bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST
                      Sort Method: top-N heapsort  Memory: 26kB
                      ->  Seq Scan on documents_964001_9640004 collection (actual rows=6667 loops=1)
-                           Filter: ((document OPERATOR(documentdb_api_catalog.@*=) '{ "a" : [ { "$numberInt" : "14" }, { "$numberInt" : "22" } ] }'::documentdb_core.bson) AND ((shard_key_value = '3904677705083871083'::bigint) OR (shard_key_value = '-8641956760761651950'::bigint)))
+                           Filter: (document OPERATOR(documentdb_api_catalog.@*=) '{ "a" : [ { "$numberInt" : "14" }, { "$numberInt" : "22" } ] }'::documentdb_core.bson)
                            Rows Removed by Filter: 3333
 (14 rows)
 

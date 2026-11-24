@@ -1,0 +1,780 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_api, documentdb_core, documentdb_api_catalog;
+SET documentdb.next_collection_id TO 9930000;
+SET documentdb.next_collection_index_id TO 9930000;
+SET documentdb.enable_sharded_qual_planner_optimization TO on;
+SET documentdb_core.enableCollation TO on;
+SELECT to_regprocedure(
+    'documentdb_api_internal.shard_key_qual(documentdb_core.bson,documentdb_core.bson,int8)')
+    IS NOT NULL AS three_argument_marker;
+ three_argument_marker 
+-----------------------
+ t
+(1 row)
+
+SELECT documentdb_api.create_collection('shard_key_marker', 'by_tenant');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection(
+    'shard_key_marker', 'by_tenant', '{"tenantId":"hashed"}', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+SELECT documentdb_api.create_collection('shard_key_marker', 'by_tuple');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection(
+    'shard_key_marker', 'by_tuple', '{"tenantId":"hashed","regionCode":"hashed"}', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":1,"tenantId":1,"regionCode":"A"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":2,"tenantId":"A","regionCode":"B"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tuple', '{"_id":1,"tenantId":1,"regionCode":"A"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'unsharded', '{"_id":1,"tenantId":1,"regionCode":"A"}');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.compact(
+    '{"compact":"by_tenant","$db":"shard_key_marker","mode":"updateStats"}');
+                                    compact                                     
+--------------------------------------------------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" }, "bytesFreed" : { "$numberLong" : "0" } }
+(1 row)
+
+SELECT documentdb_api.compact(
+    '{"compact":"by_tuple","$db":"shard_key_marker","mode":"updateStats"}');
+                                    compact                                     
+--------------------------------------------------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" }, "bytesFreed" : { "$numberLong" : "0" } }
+(1 row)
+
+-- Rewritten SQL exposes the marker and original shard specification before trimming.
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1}}');
+                                                                                                                                        bson_get_rewritten_sql                                                                                                                                        
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                                                                    +
+    FROM documentdb_data.documents_9930001 collection                                                                                                                                                                                                                                                +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (shard_key_value = '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "tenantId" : "hashed" }'::bson, shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":{"$in":[1,2]}}}');
+                                                                                                                                                                                     bson_get_rewritten_sql                                                                                                                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                                                                                                                                                               +
+    FROM documentdb_data.documents_9930001 collection                                                                                                                                                                                                                                                                                                                                           +
+   WHERE (bson_dollar_in(document, '{ "tenantId" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }'::bson) AND ((shard_key_value = '4322365043291501017'::bigint) OR (shard_key_value = '-1389566185330078543'::bigint)) AND documentdb_api_internal.shard_key_qual(document, '{ "tenantId" : "hashed" }'::bson, shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"count":"by_tenant","query":{"tenantId":1}}');
+                                                                                                                                                                              bson_get_rewritten_sql                                                                                                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT documentdb_api_internal.bsoncommandcount(1) AS document                                                                                                                                                                                                                                                                                                                 +
+    FROM ( SELECT collection.document                                                                                                                                                                                                                                                                                                                                            +
+            FROM documentdb_data.documents_9930001 collection                                                                                                                                                                                                                                                                                                                    +
+           WHERE ((collection.document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (collection.shard_key_value = '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(collection.document, '{ "tenantId" : "hashed" }'::bson, collection.shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}');
+                                                                                                                                                                               bson_get_rewritten_sql                                                                                                                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                                                                                                                                                   +
+    FROM documentdb_data.documents_9930002 collection                                                                                                                                                                                                                                                                                                                               +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (document #= '{ "regionCode" : "A" }'::bsonquery) AND (shard_key_value = '4069450931086898267'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "tenantId" : "hashed", "regionCode" : "hashed" }'::bson, shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+-- No marker without a complete shard-hash qual, including collation-sensitive keys.
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tuple","filter":{"tenantId":1}}');
+                                                        bson_get_rewritten_sql                                                         
+---------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                     +
+    FROM documentdb_data.documents_9930002 collection                                                                                 +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{}}');
+                    bson_get_rewritten_sql                    
+--------------------------------------------------------------
+  SELECT document                                            +
+    FROM documentdb_data.documents_9930001 collection        +
+   WHERE documentdb_api_internal.bson_indexopt_scan(document)
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"unsharded","filter":{"tenantId":1}}');
+                                                                              bson_get_rewritten_sql                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                 +
+    FROM documentdb_data.documents_9930003 collection                                                                                                                             +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND ((shard_key_value = '9930003'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":"a"},"collation":{"locale":"en","strength":2}}');
+                                                               bson_get_rewritten_sql                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                  +
+    FROM documentdb_data.documents_9930001 collection                                                                                              +
+   WHERE ((document #= '{ "tenantId" : "a", "collation" : "en-u-ks-level2" }'::bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+-- Numeric keys can still supply a binary shard hash under a non-default collation.
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"collation":{"locale":"en","strength":2}}');
+                                                                                                                                                        bson_get_rewritten_sql                                                                                                                                                        
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                                                                                                    +
+    FROM documentdb_data.documents_9930001 collection                                                                                                                                                                                                                                                                                +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level2" }'::bsonquery) AND (shard_key_value = '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "tenantId" : "hashed" }'::bson, shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+-- Direct query-operator expansion and the custom point-lookup planner trim the marker.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}'
+$cmd$);
+                                                                      run_explain_and_trim                                                                       
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001
+   Output: document
+   Index Cond: ((documents_9930001.shard_key_value = '4322365043291501017'::bigint) AND (documents_9930001.object_id = '{ "" : { "$numberInt" : "1" } }'::bson))
+   Filter: (documents_9930001.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}';
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS ON)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1,"_id":1},"batchSize":1}')
+$cmd$);
+                                                               run_explain_and_trim                                                                
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001 collection  (cost=123123.00..1231230.00 rows=1 width=0)
+   Output: document
+   Index Cond: ((collection.shard_key_value = '4322365043291501017'::bigint) AND (collection.object_id = '{ "" : { "$numberInt" : "1" } }'::bson))
+   Filter: (collection.document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery)
+(4 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1,"_id":1},"batchSize":1}');
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+-- Ordinary scan paths must also remove the marker and preserve the real filters.
+SET enable_indexscan TO off;
+SET enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1}'
+$cmd$);
+                                   run_explain_and_trim                                    
+-------------------------------------------------------------------------------------------
+ Seq Scan on documentdb_data.documents_9930001
+   Output: document
+   Filter: (documents_9930001.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(3 rows)
+
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1}';
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_pipeline('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}')
+$cmd$);
+                                                               run_explain_and_trim                                                               
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on documentdb_data.documents_9930002 collection
+   Output: document
+   Filter: ((collection.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson) AND (collection.document @= '{ "regionCode" : "A" }'::bson))
+(3 rows)
+
+SELECT document FROM bson_aggregation_pipeline('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}');
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+-- Serial index paths remove the synthetic null test but retain the hash bound.
+SET enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1}'
+$cmd$);
+                                   run_explain_and_trim                                    
+-------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001
+   Output: document
+   Index Cond: (documents_9930001.shard_key_value = '4322365043291501017'::bigint)
+   Filter: (documents_9930001.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+-- Early ordering runs before synthetic marker index clauses are trimmed.
+BEGIN;
+SET LOCAL documentdb.enableOrderByIdOnCostFunction TO on;
+SET LOCAL documentdb.enableCompositeIndexPlanner TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":3,"tenantId":1}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":4,"tenantId":2}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- A single shard equality supplies forward and backward primary-key ordering.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":1}}')
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001 collection
+   Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
+   Index Cond: (collection.shard_key_value = '4322365043291501017'::bigint)
+   Filter: (collection.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":1}}');
+              document              
+------------------------------------
+ { "_id" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "3" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}')
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan Backward using _id_ on documentdb_data.documents_9930001 collection
+   Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::bson)
+   Index Cond: (collection.shard_key_value = '4322365043291501017'::bigint)
+   Filter: (collection.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}');
+              document              
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+ { "_id" : { "$numberInt" : "1" } }
+(2 rows)
+
+-- An object_id bound alone does not fix the leading shard column.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document -> '_id' AS id FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE object_id > '{"":1}'
+ORDER BY bson_orderby(document, '{"_id":1}') DESC
+$cmd$);
+                                             run_explain_and_trim                                              
+---------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: ((document -> '_id'::text)), (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+   Sort Key: (bson_orderby(documents_9930001.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) DESC
+   ->  Index Scan using _id_ on documentdb_data.documents_9930001
+         Output: (document -> '_id'::text), bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
+         Index Cond: (documents_9930001.object_id > '{ "" : { "$numberInt" : "1" } }'::bson)
+(6 rows)
+
+SELECT document -> '_id' AS id FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE object_id > '{"":1}'
+ORDER BY bson_orderby(document, '{"_id":1}') DESC;
+               id                
+---------------------------------
+ { "" : { "$numberInt" : "4" } }
+ { "" : { "$numberInt" : "3" } }
+ { "" : { "$numberInt" : "2" } }
+(3 rows)
+
+-- The binary primary key cannot supply collation-aware ordering.
+SAVEPOINT collated_ids;
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":"Z","tenantId":1}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'shard_key_marker', 'by_tenant', '{"_id":"a","tenantId":1}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1},"collation":{"locale":"en","strength":2}}')
+$cmd$);
+                                                                                                                                                                                           run_explain_and_trim                                                                                                                                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: (documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level2'::text)), (documentdb_api_internal.bson_orderby_index_reverse(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level2'::text))
+   Sort Key: (documentdb_api_internal.bson_orderby_index_reverse(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level2'::text)) DESC NULLS LAST
+   ->  Index Scan using _id_ on documentdb_data.documents_9930001 collection
+         Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level2'::text), documentdb_api_internal.bson_orderby_index_reverse(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level2'::text)
+         Index Cond: (collection.shard_key_value = '4322365043291501017'::bigint)
+         Filter: (collection.document @= '{ "tenantId" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level2" }'::bson)
+(7 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1},"collation":{"locale":"en","strength":2}}');
+              document              
+------------------------------------
+ { "_id" : "Z" }
+ { "_id" : "a" }
+ { "_id" : { "$numberInt" : "3" } }
+ { "_id" : { "$numberInt" : "1" } }
+(4 rows)
+
+ROLLBACK TO SAVEPOINT collated_ids;
+-- Disabling the marker retains the same native backward ordering.
+SET LOCAL documentdb.enable_sharded_qual_planner_optimization TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}')
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan Backward using _id_ on documentdb_data.documents_9930001 collection
+   Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::bson)
+   Index Cond: (collection.shard_key_value = '4322365043291501017'::bigint)
+   Filter: (collection.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}');
+              document              
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+ { "_id" : { "$numberInt" : "1" } }
+(2 rows)
+
+-- The late ordering hook also recognizes the shard equality.
+SET LOCAL documentdb.enable_sharded_qual_planner_optimization TO on;
+SET LOCAL documentdb.enableOrderByIdOnCostFunction TO off;
+SET LOCAL documentdb.enable_order_by_id_on_cost_function_with_stats TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}')
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan Backward using _id_ on documentdb_data.documents_9930001 collection
+   Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "tenantId" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), bson_orderby(document, '{ "_id" : { "$numberInt" : "-1" } }'::bson)
+   Index Cond: (collection.shard_key_value = '4322365043291501017'::bigint)
+   Filter: (collection.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1},"projection":{"_id":1},"sort":{"_id":-1}}');
+              document              
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+ { "_id" : { "$numberInt" : "1" } }
+(2 rows)
+
+ROLLBACK;
+-- Without a real bound, preserve the sole marker-derived B-tree scan key.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE documentdb_api_internal.shard_key_qual(
+    document, '{"tenantId":"hashed"}', shard_key_value)
+$cmd$);
+                     run_explain_and_trim                      
+---------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001
+   Output: document
+   Index Cond: (documents_9930001.shard_key_value IS NOT NULL)
+(3 rows)
+
+SELECT count(*) FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE documentdb_api_internal.shard_key_qual(
+    document, '{"tenantId":"hashed"}', shard_key_value);
+ count 
+-------
+     2
+(1 row)
+
+-- Parallel index paths receive the same provenance-based cleanup.
+SET documentdb.enablePerCollectionPlannerStatistics TO on;
+SET documentdb.enablePlannerStatisticsNewCollections TO on;
+SELECT documentdb_api.create_collection('shard_key_marker', 'parallel_tenant');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection(
+    'shard_key_marker', 'parallel_tenant', '{"tenantId":"hashed"}', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+SELECT count(documentdb_api.insert_one('shard_key_marker', 'parallel_tenant',
+    bson_build_document('_id'::text, i, 'tenantId'::text, i % 2)))
+FROM generate_series(1, 5000) AS documents(i);
+ count 
+-------
+  5000
+(1 row)
+
+SELECT documentdb_api.compact(
+    '{"compact":"parallel_tenant","$db":"shard_key_marker","mode":"updateStats"}');
+                                    compact                                     
+--------------------------------------------------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" }, "bytesFreed" : { "$numberLong" : "0" } }
+(1 row)
+
+SET enable_bitmapscan TO off;
+SET min_parallel_index_scan_size TO 0;
+SET min_parallel_table_scan_size TO 0;
+SET parallel_setup_cost TO 0;
+SET parallel_tuple_cost TO 0;
+SET max_parallel_workers_per_gather TO 2;
+SET parallel_leader_participation TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'parallel_tenant')
+WHERE document @@ '{"tenantId":1}'
+$cmd$);
+                                      run_explain_and_trim                                       
+-------------------------------------------------------------------------------------------------
+ Gather
+   Output: document
+   Workers Planned: 2
+   ->  Parallel Index Scan using _id_ on documentdb_data.documents_9930004
+         Output: document
+         Index Cond: (documents_9930004.shard_key_value = '4322365043291501017'::bigint)
+         Filter: (documents_9930004.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(7 rows)
+
+SELECT count(*) FROM documentdb_api.collection('shard_key_marker', 'parallel_tenant')
+WHERE document @@ '{"tenantId":1}';
+ count 
+-------
+  2500
+(1 row)
+
+-- Flag-off parallel paths retain native shard targeting without marker pruning.
+SET documentdb.enable_sharded_qual_planner_optimization TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'parallel_tenant')
+WHERE document @@ '{"tenantId":1}'
+$cmd$);
+                                      run_explain_and_trim                                       
+-------------------------------------------------------------------------------------------------
+ Gather
+   Output: document
+   Workers Planned: 2
+   ->  Parallel Index Scan using _id_ on documentdb_data.documents_9930004
+         Output: document
+         Index Cond: (documents_9930004.shard_key_value = '4322365043291501017'::bigint)
+         Filter: (documents_9930004.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(7 rows)
+
+SELECT count(*) FROM documentdb_api.collection('shard_key_marker', 'parallel_tenant')
+WHERE document @@ '{"tenantId":1}';
+ count 
+-------
+  2500
+(1 row)
+
+SET documentdb.enable_sharded_qual_planner_optimization TO on;
+RESET min_parallel_index_scan_size;
+RESET min_parallel_table_scan_size;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET max_parallel_workers_per_gather;
+RESET parallel_leader_participation;
+RESET enable_bitmapscan;
+RESET documentdb.enablePerCollectionPlannerStatistics;
+RESET documentdb.enablePlannerStatisticsNewCollections;
+RESET enable_seqscan;
+SELECT documentdb_api.drop_collection('shard_key_marker', 'parallel_tenant');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- The disabled path omits the marker without losing shard targeting or results.
+SET documentdb.enable_sharded_qual_planner_optimization TO off;
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1}}');
+                                                                                   bson_get_rewritten_sql                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                           +
+    FROM documentdb_data.documents_9930001 collection                                                                                                                                       +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (shard_key_value = '4322365043291501017'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}');
+                                                                                                              bson_get_rewritten_sql                                                                                                               
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                 +
+    FROM documentdb_data.documents_9930002 collection                                                                                                                                                                                             +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (document #= '{ "regionCode" : "A" }'::bsonquery) AND (shard_key_value = '4069450931086898267'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}'
+$cmd$);
+                                                                      run_explain_and_trim                                                                       
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documentdb_data.documents_9930001
+   Output: document
+   Index Cond: ((documents_9930001.shard_key_value = '4322365043291501017'::bigint) AND (documents_9930001.object_id = '{ "" : { "$numberInt" : "1" } }'::bson))
+   Filter: (documents_9930001.document @= '{ "tenantId" : { "$numberInt" : "1" } }'::bson)
+(4 rows)
+
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}';
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+SELECT document FROM bson_aggregation_count('shard_key_marker',
+    '{"count":"by_tenant","query":{"tenantId":1}}');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SET documentdb.enable_sharded_qual_planner_optimization TO on;
+-- A supported schema must contain the marker when the feature is enabled.
+BEGIN;
+ALTER FUNCTION documentdb_api_internal.shard_key_qual(
+    documentdb_core.bson, documentdb_core.bson, int8)
+    RENAME TO shard_key_qual_unavailable;
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+SELECT to_regprocedure(
+    'documentdb_api_internal.shard_key_qual(documentdb_core.bson,documentdb_core.bson,int8)')
+    IS NULL AS marker_unavailable;
+ marker_unavailable 
+--------------------
+ t
+(1 row)
+
+SAVEPOINT missing_marker;
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1}}');
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}');
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}'
+$cmd$);
+ERROR:  shard_key_qual function is unavailable
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT document FROM documentdb_api.collection('shard_key_marker', 'by_tenant')
+WHERE document @@ '{"tenantId":1,"_id":1}';
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1,"_id":1},"batchSize":1}');
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT document FROM bson_aggregation_pipeline('shard_key_marker',
+    '{"aggregate":"by_tuple","pipeline":[{"$match":{"tenantId":1,"regionCode":"A"}}],"cursor":{}}');
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+SELECT document FROM bson_aggregation_count('shard_key_marker',
+    '{"count":"by_tenant","query":{"tenantId":1}}');
+ERROR:  shard_key_qual function is unavailable
+ROLLBACK TO SAVEPOINT missing_marker;
+-- Disabling the optimization must not require the marker.
+SET LOCAL documentdb.enable_sharded_qual_planner_optimization TO off;
+SELECT document FROM bson_aggregation_find('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1,"_id":1},"batchSize":1}');
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tenantId" : { "$numberInt" : "1" }, "regionCode" : "A" }
+(1 row)
+
+ROLLBACK;
+-- Restore marker resolution without requiring another metadata-cache reset.
+SELECT documentdb_api_internal.bson_get_rewritten_sql('shard_key_marker',
+    '{"find":"by_tenant","filter":{"tenantId":1}}');
+                                                                                                                                        bson_get_rewritten_sql                                                                                                                                        
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  SELECT document                                                                                                                                                                                                                                                                                    +
+    FROM documentdb_data.documents_9930001 collection                                                                                                                                                                                                                                                +
+   WHERE ((document #= '{ "tenantId" : { "$numberInt" : "1" } }'::bsonquery) AND (shard_key_value = '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "tenantId" : "hashed" }'::bson, shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(document))
+(1 row)
+
+-- A plain SQL table keeps the explicit marker visible: its support function
+-- must preserve row count and cost without collection planner statistics.
+CREATE TEMP TABLE shard_key_marker_costs AS
+SELECT bson_build_document('tenantId'::text, i) AS document,
+       i::int8 AS shard_key_value
+FROM generate_series(1, 10) AS i;
+ANALYZE shard_key_marker_costs;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS ON)
+SELECT document FROM shard_key_marker_costs
+$cmd$);
+                              run_explain_and_trim                              
+--------------------------------------------------------------------------------
+ Seq Scan on pg_temp.shard_key_marker_costs  (cost=0.00..1.10 rows=10 width=20)
+   Output: document
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS ON)
+SELECT document FROM shard_key_marker_costs
+WHERE documentdb_api_internal.shard_key_qual(
+    document, '{"tenantId":"hashed"}', shard_key_value)
+$cmd$);
+                                                                     run_explain_and_trim                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on pg_temp.shard_key_marker_costs  (cost=0.00..1.10 rows=10 width=20)
+   Output: document
+   Filter: documentdb_api_internal.shard_key_qual(shard_key_marker_costs.document, '{ "tenantId" : "hashed" }'::bson, shard_key_marker_costs.shard_key_value)
+(3 rows)
+
+SELECT count(*) FROM shard_key_marker_costs
+WHERE documentdb_api_internal.shard_key_qual(
+    document, '{"tenantId":"hashed"}', shard_key_value);
+ count 
+-------
+    10
+(1 row)
+
+-- An explicit null-test index condition on nullable SQL data must remain.
+INSERT INTO shard_key_marker_costs VALUES ('{"tenantId":null}', NULL);
+CREATE INDEX shard_key_marker_null_test ON shard_key_marker_costs (shard_key_value);
+SET enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF)
+SELECT shard_key_value FROM shard_key_marker_costs
+WHERE shard_key_value IS NOT NULL
+$cmd$);
+                                run_explain_and_trim                                
+------------------------------------------------------------------------------------
+ Index Only Scan using shard_key_marker_null_test on pg_temp.shard_key_marker_costs
+   Output: shard_key_value
+   Index Cond: (shard_key_marker_costs.shard_key_value IS NOT NULL)
+(3 rows)
+
+SELECT count(*) FROM shard_key_marker_costs WHERE shard_key_value IS NOT NULL;
+ count 
+-------
+    10
+(1 row)
+
+RESET enable_seqscan;
+DROP TABLE shard_key_marker_costs;
+SELECT documentdb_api.drop_collection('shard_key_marker', 'by_tenant');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('shard_key_marker', 'by_tuple');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('shard_key_marker', 'unsharded');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+RESET documentdb.enable_sharded_qual_planner_optimization;
+RESET documentdb_core.enableCollation;
+RESET search_path;

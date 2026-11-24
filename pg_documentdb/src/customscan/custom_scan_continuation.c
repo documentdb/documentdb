@@ -777,6 +777,13 @@ GetPrimaryKeyContinuationIndexPath(PlannerInfo *root, RelOptInfo *rel,
 	Assert(inputPath != NULL);
 	Assert(list_length(inputPath->indexclauses) > 0);
 
+	/*
+	 * create_index_paths invokes shard_key_qual support again for the temporary
+	 * IndexOptInfo. Remove its marker-derived scan key before validating the
+	 * real shard equality and continuation clauses.
+	 */
+	TrimShardKeyQualIndexClauses(inputPath);
+
 	/* Assert we have at least one index clause and it is the row compare clause */
 	IndexClause *firstClause = linitial_node(IndexClause,
 											 inputPath->indexclauses);
@@ -858,6 +865,7 @@ AddRowCompareToExistingPrimaryKeyPath(PlannerInfo *root, RelOptInfo *rel,
 	/* Copy the IndexPath and its IndexOptInfo so we don't modify the original */
 	IndexPath *pathCopy = palloc(sizeof(IndexPath));
 	memcpy(pathCopy, existingPath, sizeof(IndexPath));
+	TrimShardKeyQualIndexClauses(pathCopy);
 
 	IndexOptInfo *indexInfoCopy = palloc(sizeof(IndexOptInfo));
 	memcpy(indexInfoCopy, existingPath->indexinfo, sizeof(IndexOptInfo));
@@ -895,7 +903,7 @@ AddRowCompareToExistingPrimaryKeyPath(PlannerInfo *root, RelOptInfo *rel,
 	List *newClauses = NIL;
 	bool insertedRowCompare = false;
 	ListCell *clauseCell;
-	foreach(clauseCell, existingPath->indexclauses)
+	foreach(clauseCell, pathCopy->indexclauses)
 	{
 		IndexClause *existing = lfirst(clauseCell);
 		if (!insertedRowCompare && existing->indexcol > rowCompareClause->indexcol)
