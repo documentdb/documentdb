@@ -239,7 +239,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('sampledb', '
                ->  Sort
                      Sort Key: (random())
                      ->  Seq Scan on documents_25711001 collection
-                           Filter: ((document @= '{ "product" : "p1" }'::bson) AND (shard_key_value = '1597515006297442624'::bigint))
+                           Filter: (document @= '{ "product" : "p1" }'::bson)
 (8 rows)
 
 -- $sample + $match on sharded collection (filter after sampling)

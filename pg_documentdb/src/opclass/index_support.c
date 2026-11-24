@@ -362,6 +362,7 @@ extern bool EnableFullScanCostAndSelectivity;
 extern bool EnableBtreeOrderByWithFilters;
 extern bool EnableCompositeRangeSelectivity;
 extern bool EnableNativePlannerIndexOnlyScan;
+extern bool EnableShardedQualPlannerOptimization;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -375,6 +376,7 @@ static Expr * TryRewriteObjectIndexRestrictionInfoFuncExpr(FuncExpr *funcExpr);
 static Path * ReplaceFunctionOperatorsInPlanPath(PlannerInfo *root, RelOptInfo *rel,
 												 Path *path, PlanParentType parentType,
 												 ReplaceExtensionFunctionContext *context);
+static void ReplaceExtensionFunctionOperatorsInPartialPath(Path *path);
 static Expr * ProcessRestrictionInfoAndRewriteFuncExpr(Expr *clause,
 													   ReplaceExtensionFunctionContext *
 													   context, bool trimClauses);
@@ -493,6 +495,8 @@ static bool TryUseAlternateIndexForExtendedIndex(PlannerInfo *root, RelOptInfo *
 static void ThrowNoExtendedIndexFound(void);
 static bool EnableExtendedIndexForceIndexPushdown(PlannerInfo *root,
 												  ReplaceExtensionFunctionContext *context);
+static Expr * HandleSupportRequestIndexConditionForShardKeyQual(
+	SupportRequestIndexCondition *req);
 
 static const ForceIndexSupportFuncs ForceIndexOperatorSupport[] =
 {
@@ -599,6 +603,7 @@ PG_FUNCTION_INFO_V1(dollar_support_object_id);
 PG_FUNCTION_INFO_V1(bson_dollar_lookup_filter_support);
 PG_FUNCTION_INFO_V1(bson_dollar_merge_filter_support);
 PG_FUNCTION_INFO_V1(bson_indexopt_scan_support);
+PG_FUNCTION_INFO_V1(shard_key_qual_support);
 
 
 bool
@@ -607,6 +612,44 @@ IsNativePlannerIndexOnlyScanEnabled(void)
 	return EnableNativePlannerIndexOnlyScan &&
 		   IsNativePlannerIndexOnlyScanSchemaSupported() &&
 		   OidIsValid(BsonIndexOptScanFunctionOid());
+}
+
+
+/*
+ * Cost the marker at zero with selectivity 1. Its derived indexquals retain
+ * the same RestrictInfo on B-tree and composite paths to avoid a redundant
+ * BitmapAnd. Prune synthetic IS NOT NULL/fullScan quals in set_rel_pathlist_hook.
+ */
+Datum
+shard_key_qual_support(PG_FUNCTION_ARGS)
+{
+	Node *supportRequest = (Node *) PG_GETARG_POINTER(0);
+	if (IsA(supportRequest, SupportRequestSelectivity))
+	{
+		SupportRequestSelectivity *req = (SupportRequestSelectivity *) supportRequest;
+		req->selectivity = 1.0;
+		PG_RETURN_POINTER(req);
+	}
+	else if (IsA(supportRequest, SupportRequestCost))
+	{
+		SupportRequestCost *req = (SupportRequestCost *) supportRequest;
+		req->startup = 0;
+		req->per_tuple = 0;
+		PG_RETURN_POINTER(req);
+	}
+	else if (IsA(supportRequest, SupportRequestIndexCondition))
+	{
+		SupportRequestIndexCondition *req =
+			(SupportRequestIndexCondition *) supportRequest;
+		req->lossy = false;
+		Expr *indexCondition = HandleSupportRequestIndexConditionForShardKeyQual(req);
+		if (indexCondition != NULL)
+		{
+			PG_RETURN_POINTER(list_make1(indexCondition));
+		}
+	}
+
+	PG_RETURN_POINTER(NULL);
 }
 
 
@@ -935,6 +978,11 @@ TryGetRangeParamsForRangeArgs(List *args, DollarRangeParams *params)
 	}
 
 	Const *queryConst = (Const *) queryVal;
+	if (queryConst->constisnull)
+	{
+		return false;
+	}
+
 	pgbson *queryBson = DatumGetPgBson(queryConst->constvalue);
 
 	pgbsonelement queryElement;
@@ -1114,6 +1162,46 @@ GetJoinFilterArgCollation(Node *matchArg)
 	pgbsonelement element = { 0 };
 	return PgbsonToSinglePgbsonElementWithCollation(
 		DatumGetPgBson(specConst->constvalue), &element);
+}
+
+
+/* Recognize constant shard-hash = ANY targeting, not ALL or a mixed OR tree. */
+static bool
+IsScalarArrayOpExprShardKeyEquality(Expr *expr)
+{
+	if (!IsA(expr, ScalarArrayOpExpr))
+	{
+		return false;
+	}
+
+	ScalarArrayOpExpr *scalarArrayOpExpr = (ScalarArrayOpExpr *) expr;
+	Expr *firstArg = linitial(scalarArrayOpExpr->args);
+	Expr *secondArg = lsecond(scalarArrayOpExpr->args);
+
+	if (!scalarArrayOpExpr->useOr ||
+		scalarArrayOpExpr->opno != BigintEqualOperatorId())
+	{
+		return false;
+	}
+
+	if (!IsA(firstArg, Var) || !IsA(secondArg, Const))
+	{
+		return false;
+	}
+
+	Var *firstArgVar = (Var *) firstArg;
+	Const *secondArgConst = (Const *) secondArg;
+	if (firstArgVar->varattno == DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER)
+	{
+		if (secondArgConst->constisnull)
+		{
+			return false;
+		}
+
+		return true;
+	}
+
+	return false;
 }
 
 
@@ -1326,6 +1414,11 @@ CheckRestrictionPathNodeForIndexOperation(Expr *currentExpr,
 			context->forceIndexQueryOpData.type = ForceIndexOpType_IndexHint;
 			context->forceIndexQueryOpData.path = NULL;
 			context->forceIndexQueryOpData.opExtraState = hintContext;
+		}
+		else if (IsClusterVersionAtleast(DocDB_V1, 4, 0) &&
+				 funcExpr->funcid == ShardKeyQualFunctionOid())
+		{
+			context->hasShardKeyQueryPlanQual = true;
 		}
 		else if (funcExpr->funcid == ApiBsonSearchParamFunctionId())
 		{
@@ -1982,6 +2075,26 @@ ReplaceExtensionFunctionOperatorsInPaths(PlannerInfo *root, RelOptInfo *rel,
 
 
 /*
+ * Apply TrimShardKeyQualIndexClauses to rel->partial_pathlist as well.
+ * Do not apply the serial path's lookup/custom-scan replacements here.
+ */
+void
+ReplaceExtensionFunctionOperatorsInPartialPaths(List *pathsList)
+{
+	if (!EnableShardedQualPlannerOptimization)
+	{
+		return;
+	}
+
+	ListCell *cell;
+	foreach(cell, pathsList)
+	{
+		ReplaceExtensionFunctionOperatorsInPartialPath((Path *) lfirst(cell));
+	}
+}
+
+
+/*
  * Returns true if the index is the primary key index for
  * the collections.
  */
@@ -2295,12 +2408,27 @@ IsFuncExprTrimmable(const FuncExpr *funcExpr)
 {
 	return funcExpr->funcid == BsonIndexHintFunctionOid() ||
 		   funcExpr->funcid == BsonFullScanFunctionOid() ||
+		   (IsClusterVersionAtleast(DocDB_V1, 4, 0) &&
+			funcExpr->funcid == ShardKeyQualFunctionOid()) ||
 		   (IsNativePlannerIndexOnlyScanSchemaSupported() &&
 			funcExpr->funcid == BsonIndexOptScanFunctionOid()) ||
 		   (IsClusterVersionAtleast(DocDB_V0, 112, 1) &&
 			funcExpr->funcid == ApiCursorTrackerFunctionId()) ||
 		   (IsClusterVersionAtleast(DocDB_V0, 114, 1) &&
 			funcExpr->funcid == BsonDollarDistinctExistsFunctionOid());
+}
+
+
+inline static bool
+IsShardKeyQualExpr(Expr *expr)
+{
+	if (IsA(expr, FuncExpr) && IsClusterVersionAtleast(DocDB_V1, 4, 0))
+	{
+		FuncExpr *funcExpr = (FuncExpr *) expr;
+		return funcExpr->funcid == ShardKeyQualFunctionOid();
+	}
+
+	return false;
 }
 
 
@@ -2561,7 +2689,7 @@ ConsiderObjectIdFuncForIndexOnlyScan(FuncExpr *funcExpr, bytea *indexOptions)
 
 static bool
 ExprIsValidForIndexOnlyScan(Expr *expr, bytea *indexOptions, bool *isShardKeyExpr,
-							int64 *shardKeyValue,
+							int64 *shardKeyValue, bool *hasShardKeyQual,
 							const IndexOnlyScanMultiKeyState *multiKeyState,
 							int32_t perPathMultiKeyQualsCount[INDEX_MAX_KEYS])
 {
@@ -2571,6 +2699,11 @@ ExprIsValidForIndexOnlyScan(Expr *expr, bytea *indexOptions, bool *isShardKeyExp
 	if (IsExprTrimmable(expr))
 	{
 		/* If the clause is something that we can trim off for index only scan, then it's valid for index only scan. */
+		if (hasShardKeyQual != NULL)
+		{
+			*hasShardKeyQual = *hasShardKeyQual || IsShardKeyQualExpr(expr);
+		}
+
 		return true;
 	}
 
@@ -2663,7 +2796,8 @@ ExprIsValidForIndexOnlyScan(Expr *expr, bytea *indexOptions, bool *isShardKeyExp
 			Expr *boolArg = (Expr *) lfirst(boolArgs);
 			bool isShardKeyExprInner = false;
 			if (!ExprIsValidForIndexOnlyScan(boolArg, indexOptions, &isShardKeyExprInner,
-											 shardKeyValue, multiKeyState,
+											 shardKeyValue, hasShardKeyQual,
+											 multiKeyState,
 											 perPathMultiKeyQualsCount))
 			{
 				return false;
@@ -2703,9 +2837,10 @@ IndexClauseIsValidForIndexOnlyScan(const IndexClause *clause, bytea *indexOption
 	/* We ignore if it is a shard key expression or not as for rum indexes a shard key value opExpr will never be valid to be pushed down. */
 	bool isShardKeyExpr = false;
 	int64_t *shardKeyValue = NULL;
+	bool hasShardKeyQual = false;
 	int32_t *perPathMultiKeyQualsCount = NULL;
 	return ExprIsValidForIndexOnlyScan(rinfo->clause, indexOptions, &isShardKeyExpr,
-									   shardKeyValue, multiKeyState,
+									   shardKeyValue, &hasShardKeyQual, multiKeyState,
 									   perPathMultiKeyQualsCount);
 }
 
@@ -2714,7 +2849,7 @@ static bool
 IndexRestrictInfoSupportIndexOnlyScan(const RestrictInfo *rinfo,
 									  bytea *indexOptions,
 									  const RestrictInfo **shardKeyRestrictInfo,
-									  int64 *shardKeyValue,
+									  int64 *shardKeyValue, bool *hasShardKeyQual,
 									  const IndexOnlyScanMultiKeyState *multiKeyState,
 									  int32_t perPathMultiKeyQualsCount[INDEX_MAX_KEYS])
 {
@@ -2727,6 +2862,7 @@ IndexRestrictInfoSupportIndexOnlyScan(const RestrictInfo *rinfo,
 	bool supportsIndexOnlyScan = ExprIsValidForIndexOnlyScan(rinfo->clause, indexOptions,
 															 &isShardKeyExpr,
 															 shardKeyValue,
+															 hasShardKeyQual,
 															 multiKeyState,
 															 perPathMultiKeyQualsCount);
 	if (isShardKeyExpr && shardKeyRestrictInfo != NULL)
@@ -2776,9 +2912,10 @@ IndexRestrictInfosSupportIndexOnlyScan(IndexPath *indexPath,
 		const RestrictInfo *shardKeyRestrictInfo = NULL;
 
 		/* at the planner layer these are trimmed out so we shouldn't see them for index only scan here. */
+		bool *hasShardKeyQualIgnore = NULL;
 		if (!IndexRestrictInfoSupportIndexOnlyScan(baseRestrictInfo, indexOptions,
 												   &shardKeyRestrictInfo, NULL,
-												   multiKeyState,
+												   hasShardKeyQualIgnore, multiKeyState,
 												   perPathMultiKeyQualsCount))
 		{
 			return false;
@@ -2833,9 +2970,10 @@ IndexClausesSupportIndexOnlyScan(IndexPath *indexPath,
 		const RestrictInfo *shardKeyRestrictInfo = NULL;
 
 		/* at the planner layer these are trimmed out so we shouldn't see them for index only scan here. */
+		bool *hasShardKeyQualIgnore = NULL;
 		if (!IndexRestrictInfoSupportIndexOnlyScan(baseRestrictInfo, indexOptions,
 												   &shardKeyRestrictInfo, NULL,
-												   multiKeyState,
+												   hasShardKeyQualIgnore, multiKeyState,
 												   perPathMultiKeyQualsCount))
 		{
 			return false;
@@ -3479,6 +3617,7 @@ EvaluateIndexForIndexOnlyScan(SupportRequestIndexCondition *req)
 	int32_t perPathMultiKeyQualsCount[INDEX_MAX_KEYS] = { 0 };
 	const RestrictInfo *shardKeyRestrictInfo = NULL;
 	int64 shardKeyValue = 0;
+	bool hasShardKeyQual = false;
 	List *newIndexRestrictInfo = NIL;
 	FuncExpr *indexHint = NULL;
 	foreach(cell, indexInfo->indrestrictinfo)
@@ -3487,7 +3626,7 @@ EvaluateIndexForIndexOnlyScan(SupportRequestIndexCondition *req)
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, cell);
 		if (!IndexRestrictInfoSupportIndexOnlyScan(rinfo, indexInfo->opclassoptions[0],
 												   &shardKeyRestrictInfo, &shardKeyValue,
-												   &multiKeyState,
+												   &hasShardKeyQual, &multiKeyState,
 												   perPathMultiKeyQualsCount))
 		{
 			return NULL;
@@ -3497,7 +3636,15 @@ EvaluateIndexForIndexOnlyScan(SupportRequestIndexCondition *req)
 		if (IsA(rinfo->clause, FuncExpr))
 		{
 			FuncExpr *funcExpr = (FuncExpr *) rinfo->clause;
-			if (funcExpr->funcid == BsonIndexHintFunctionOid())
+			if (IsShardKeyQualExpr(rinfo->clause))
+			{
+				/*
+				 * Exclude the marker from indrestrictinfo so its shard_key_value
+				 * Var does not block an otherwise covered IndexOnlyScan.
+				 */
+				continue;
+			}
+			else if (funcExpr->funcid == BsonIndexHintFunctionOid())
 			{
 				indexHint = funcExpr;
 			}
@@ -3518,7 +3665,17 @@ EvaluateIndexForIndexOnlyScan(SupportRequestIndexCondition *req)
 		newIndexRestrictInfo = lappend(newIndexRestrictInfo, rinfo);
 	}
 
-	if (shardKeyRestrictInfo != NULL)
+	if (hasShardKeyQual && shardKeyRestrictInfo != NULL)
+	{
+		/*
+		 * Covered BSON quals subsume this shard_key_value RestrictInfo.
+		 * Remove it from indrestrictinfo so the native IndexOnlyScan check
+		 * does not require the heap's shard_key_value column.
+		 */
+		newIndexRestrictInfo = list_delete_ptr(newIndexRestrictInfo,
+											   (void *) shardKeyRestrictInfo);
+	}
+	else if (shardKeyRestrictInfo != NULL)
 	{
 		Oid relationOid = planner_rt_fetch(indexInfo->rel->relid, req->root)->relid;
 		uint64 collectionId = 0;
@@ -3868,7 +4025,7 @@ ConsiderBtreeOrderByPushdown(PlannerInfo *root, IndexPath *indexPath)
 	 */
 	SortIndexInputDetails *sortDetailsInput = linitial(sortDetails);
 
-	/* The first clause is a shard key equality - can push order by */
+	/* The shard equality fixes the leading primary-key column. */
 	indexPath->path.pathkeys = list_make1(sortDetailsInput->sortPathKey);
 
 	/* If the sort is descending, we need to scan the index backwards */
@@ -4551,30 +4708,25 @@ IsValidIndexPathForIdOrderBy(IndexPath *indexPath, List *sortDetails)
 	/*
 	 * We can push down the _id sort to the primary key index
 	 * if and only if there's a shard_key equality.
+	 * Support clauses can precede that equality during cost estimation.
+	 * Index clauses are ordered by column, so only inspect the leading column.
 	 */
-	if (list_length(indexPath->indexclauses) < 1)
+	ListCell *cell;
+	foreach(cell, indexPath->indexclauses)
 	{
-		return false;
+		IndexClause *indexClause = lfirst(cell);
+		if (indexClause->indexcol != 0)
+		{
+			return false;
+		}
+
+		if (IsOpExprShardKeyEquality(indexClause->rinfo->clause, NULL))
+		{
+			return true;
+		}
 	}
 
-	IndexClause *indexClause = linitial(indexPath->indexclauses);
-	if (!IsA(indexClause->rinfo->clause, OpExpr))
-	{
-		return false;
-	}
-
-	OpExpr *opExpr = (OpExpr *) indexClause->rinfo->clause;
-	Expr *firstArg = linitial(opExpr->args);
-	Expr *secondArg = lsecond(opExpr->args);
-
-	if (opExpr->opno != BigintEqualOperatorId() ||
-		!IsA(firstArg, Var) || !IsA(secondArg, Const))
-	{
-		return false;
-	}
-
-	Var *firstVar = (Var *) firstArg;
-	return firstVar->varattno == DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER;
+	return false;
 }
 
 
@@ -4646,7 +4798,7 @@ ConsiderIndexOrderByPushdownForId(PlannerInfo *root, RelOptInfo *rel, RangeTblEn
 			continue;
 		}
 
-		/* The first clause is a shard key equality - can push order by */
+		/* The shard equality fixes the leading primary-key column. */
 		IndexPath *newPath = makeNode(IndexPath);
 		memcpy(newPath, indexPath, sizeof(IndexPath));
 		SortIndexInputDetails *sortDetailsInput = linitial(sortDetails);
@@ -8468,6 +8620,7 @@ TraverseIndexPathForCompositeIndex(struct IndexPath *indexPath, struct PlannerIn
 	{
 		const RestrictInfo *shardKeyExpr = NULL;
 		int64 shardKeyValue = 0;
+		bool *hasShardKeyQualIgnore = NULL;
 		int32_t perPathMultiKeyQualsCount[INDEX_MAX_KEYS] = { 0 };
 		ListCell *rinfoCell;
 		foreach(rinfoCell, indexPath->indexinfo->indrestrictinfo)
@@ -8476,7 +8629,7 @@ TraverseIndexPathForCompositeIndex(struct IndexPath *indexPath, struct PlannerIn
 
 			if (indexOnlyScanPossible && !IndexRestrictInfoSupportIndexOnlyScan(
 					baseRestrictInfo, indexOptions, &shardKeyExpr, &shardKeyValue,
-					&multiKeyState, perPathMultiKeyQualsCount))
+					hasShardKeyQualIgnore, &multiKeyState, perPathMultiKeyQualsCount))
 			{
 				indexOnlyScanPossible = false;
 				break;
@@ -9395,6 +9548,124 @@ TrimIndexRestrictInfoForBtreePath(PlannerInfo *root, IndexPath *indexPath,
 
 
 /*
+ * Prune marker-derived IS NOT NULL/fullScan IndexClauses in set_rel_pathlist_hook.
+ * Check IndexClause.rinfo for shard_key_qual provenance; retain real bounds
+ * and fullScan clauses carrying ordering, grouping, or projection metadata.
+ * IndexPath costs and pathkeys are not recomputed here.
+ */
+void
+TrimShardKeyQualIndexClauses(IndexPath *indexPath)
+{
+	bool isBtreeShardKeyIndex = indexPath->indexinfo->relam == BTREE_AM_OID &&
+								indexPath->indexinfo->indexkeys[0] ==
+								DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER;
+	bool isCompositeIndex = !isBtreeShardKeyIndex &&
+							IsCompositeOpFamilyOid(indexPath->indexinfo->relam,
+												   indexPath->indexinfo->opfamily[0]);
+	if (!isBtreeShardKeyIndex && !isCompositeIndex)
+	{
+		return;
+	}
+
+	List *filteredClauses = NIL;
+	bool removedClause = false;
+	ListCell *cell;
+	foreach(cell, indexPath->indexclauses)
+	{
+		IndexClause *clause = lfirst_node(IndexClause, cell);
+		bool syntheticClause = false;
+		if (clause->indexcol == 0 && clause->rinfo != NULL &&
+			IsShardKeyQualExpr(clause->rinfo->clause) &&
+			list_length(clause->indexquals) == 1)
+		{
+			RestrictInfo *indexQual = linitial_node(RestrictInfo, clause->indexquals);
+			FuncExpr *marker = (FuncExpr *) clause->rinfo->clause;
+			if (isBtreeShardKeyIndex && IsA(indexQual->clause, NullTest))
+			{
+				NullTest *nullTest = (NullTest *) indexQual->clause;
+				syntheticClause = nullTest->nulltesttype == IS_NOT_NULL &&
+								  !nullTest->argisrow &&
+								  equal(nullTest->arg, lthird(marker->args));
+			}
+			else if (isCompositeIndex && IsA(indexQual->clause, OpExpr))
+			{
+				OpExpr *rangeExpr = (OpExpr *) indexQual->clause;
+				DollarRangeParams params = { 0 };
+				if (rangeExpr->opno == BsonRangeMatchOperatorOid() &&
+					equal(linitial(rangeExpr->args), linitial(marker->args)) &&
+					TryGetRangeParamsForRangeArgs(rangeExpr->args, &params))
+				{
+					syntheticClause = params.isFullScan &&
+									  params.orderScanDirection == 0 &&
+									  params.numGroupKeyPaths == 0 &&
+									  !params.isMergeSortInPrefixMarker &&
+									  !params.isIndexProjectionMetadata;
+				}
+			}
+		}
+
+		if (syntheticClause)
+		{
+			if (!removedClause)
+			{
+				/* Sibling paths can share the list; preserve their original clauses. */
+				filteredClauses = list_copy_head(indexPath->indexclauses,
+												 foreach_current_index(cell));
+				removedClause = true;
+			}
+		}
+		else if (removedClause)
+		{
+			filteredClauses = lappend(filteredClauses, clause);
+		}
+	}
+
+	/*
+	 * Retain the original indexclauses if pruning would leave NIL, for both
+	 * index types. Ordered RUM scan initialization needs a scan key, so a
+	 * marker-only composite path must keep its fullScan clause.
+	 */
+	if (filteredClauses != NIL)
+	{
+		indexPath->indexclauses = filteredClauses;
+	}
+}
+
+
+static void
+ReplaceExtensionFunctionOperatorsInPartialPath(Path *path)
+{
+	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
+
+	if (IsA(path, IndexPath))
+	{
+		TrimShardKeyQualIndexClauses((IndexPath *) path);
+	}
+	else if (IsA(path, BitmapHeapPath))
+	{
+		ReplaceExtensionFunctionOperatorsInPartialPath(
+			((BitmapHeapPath *) path)->bitmapqual);
+	}
+	else if (IsA(path, BitmapAndPath))
+	{
+		ReplaceExtensionFunctionOperatorsInPartialPaths(
+			((BitmapAndPath *) path)->bitmapquals);
+	}
+	else if (IsA(path, BitmapOrPath))
+	{
+		ReplaceExtensionFunctionOperatorsInPartialPaths(
+			((BitmapOrPath *) path)->bitmapquals);
+	}
+	else if (IsA(path, CustomPath))
+	{
+		ReplaceExtensionFunctionOperatorsInPartialPaths(
+			((CustomPath *) path)->custom_paths);
+	}
+}
+
+
+/*
  * This function walks all the necessary qualifiers in a query Plan "Path"
  * Note that this currently replaces all the bson_dollar_<op> function calls
  * in the bitmapquals (which are used to display Recheck Conditions in EXPLAIN).
@@ -9427,6 +9698,13 @@ ReplaceFunctionOperatorsInPlanPath(PlannerInfo *root, RelOptInfo *rel, Path *pat
 	else if (IsA(path, BitmapHeapPath))
 	{
 		BitmapHeapPath *heapPath = (BitmapHeapPath *) path;
+
+		/*
+		 * TODO: Rebuild or recost this BitmapHeapPath when a BitmapAnd child is
+		 * removed. Replacing bitmapqual leaves its rows and costs based on the
+		 * original intersection, which can make the broader remaining bitmap
+		 * artificially cheap during path selection.
+		 */
 		heapPath->bitmapqual = ReplaceFunctionOperatorsInPlanPath(root, rel,
 																  heapPath->bitmapqual,
 																  PARENTTYPE_BITMAPHEAP,
@@ -9444,6 +9722,7 @@ ReplaceFunctionOperatorsInPlanPath(PlannerInfo *root, RelOptInfo *rel, Path *pat
 	else if (IsA(path, IndexPath))
 	{
 		IndexPath *indexPath = (IndexPath *) path;
+		TrimShardKeyQualIndexClauses(indexPath);
 
 		/* Ignore primary key lookup paths parented in a bitmap scan:
 		 * This can happen because a RUM index lookup can produce a 0 cost query as well
@@ -9594,6 +9873,10 @@ TryRewriteObjectIndexRestrictionInfoFuncExpr(FuncExpr *funcExpr)
 /* Given an expression object, rewrites the function as an equivalent
  * OpExpr. If it's a Bool Expr (AND, NOT, OR) evaluates the inner FuncExpr
  * and replaces them with the OpExpr equivalents.
+ *
+ * With trimming enabled, the shard-key marker permits removal of derived
+ * native hash checks. The original BSON shard-key predicates must still
+ * enforce exact matching: a hash alone is not collision-safe.
  */
 Expr *
 ProcessRestrictionInfoAndRewriteFuncExpr(Expr *clause,
@@ -9657,6 +9940,25 @@ ProcessRestrictionInfoAndRewriteFuncExpr(Expr *clause,
 				   GetOpExprClauseFromIndexOperator(operator, linitial(args), lsecond(
 														args),
 													NULL);
+		}
+		else if (IsA(clause, OpExpr))
+		{
+			OpExpr *opExpr = (OpExpr *) clause;
+			if (trimClauses && context->hasShardKeyQueryPlanQual &&
+				opExpr->opno == BigintEqualOperatorId())
+			{
+				Expr *firstArg = linitial(opExpr->args);
+				if (IsA(firstArg, Var))
+				{
+					Var *exprVar = (Var *) firstArg;
+					if (exprVar->varattno ==
+						DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER)
+					{
+						/* Exact BSON matching makes this derived hash check redundant. */
+						return NULL;
+					}
+				}
+			}
 		}
 		else if (IsA(clause, FuncExpr))
 		{
@@ -9763,7 +10065,14 @@ ProcessRestrictionInfoAndRewriteFuncExpr(Expr *clause,
 	{
 		if (context->inputData.isShardQuery && trimClauses)
 		{
-			if (IsScalarArrayOpExprTrimmable((ScalarArrayOpExpr *) clause))
+			ScalarArrayOpExpr *scalarArrayOpExpr = (ScalarArrayOpExpr *) clause;
+			if (context->hasShardKeyQueryPlanQual &&
+				IsScalarArrayOpExprShardKeyEquality(clause))
+			{
+				return NULL;
+			}
+
+			if (IsScalarArrayOpExprTrimmable(scalarArrayOpExpr))
 			{
 				return NULL;
 			}
@@ -9892,8 +10201,20 @@ GetOpExprClauseFromIndexOperator(const MongoIndexOperatorInfo *operator,
 }
 
 
+/*
+ * Remove bitmap branches whose sole index clause repeats a derived shard hash.
+ * Unsharded collections use the collection-ID equality; sharded collections
+ * require the marker recording accepted targeting. Keep branches that also
+ * constrain object_id, and preserve the original BSON predicates.
+ *
+ * This prunes existing paths without re-costing alternatives or adding order.
+ * A smaller bitmap plan can still require a Sort that an ordered index scan
+ * would avoid; pruning alone does not establish the cheapest plan.
+ */
 Path *
-OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath, uint64_t collectionId)
+OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath,
+									   bool hasShardedShardPathClause,
+									   uint64_t collectionId)
 {
 	ListCell *cell;
 	foreach(cell, andPath->bitmapquals)
@@ -9912,7 +10233,20 @@ OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath, uint64_t collecti
 				continue;
 			}
 
+			/*
+			 * Inspect the original restriction, not derived indexquals. An OR
+			 * restriction stays ineligible even if its indexquals use = ANY.
+			 */
 			IndexClause *clause = linitial(indexPath->indexclauses);
+			int64_t shardKeyValueIgnore = 0;
+			if (clause->indexcol == 0 && hasShardedShardPathClause &&
+				(IsOpExprShardKeyEquality(clause->rinfo->clause, &shardKeyValueIgnore) ||
+				 IsScalarArrayOpExprShardKeyEquality(clause->rinfo->clause)))
+			{
+				andPath->bitmapquals = foreach_delete_current(andPath->bitmapquals, cell);
+				continue;
+			}
+
 			if (clause->indexcol == 0 &&
 				IsOpExprShardKeyForUnshardedCollections(clause->rinfo->clause,
 														collectionId))
@@ -9936,22 +10270,22 @@ OptimizeAndTrimBitmapQualsForBitmapAnd(BitmapAndPath *andPath, uint64_t collecti
 
 
 /*
- * In the scenario where we have a BitmapAnd of [ A AND B ]
- * if any of the nested IndexPaths are for shard_key_value = 'collid'
- * if this is true, then it's for an unsharded collection so we should remove
- * this qual.
+ * Restrict pruning to shard-table plans. Unsharded queries have a known
+ * collection ID; targeted sharded queries carry their rewrite provenance in
+ * the marker even when that ID is unavailable in this planning phase.
  */
 static Path *
 OptimizeBitmapQualsForBitmapAnd(BitmapAndPath *andPath,
 								ReplaceExtensionFunctionContext *context)
 {
 	if (!context->inputData.isShardQuery ||
-		context->inputData.collectionId == 0)
+		(context->inputData.collectionId == 0 && !context->hasShardKeyQueryPlanQual))
 	{
 		return (Path *) andPath;
 	}
 
 	return OptimizeAndTrimBitmapQualsForBitmapAnd(andPath,
+												  context->hasShardKeyQueryPlanQual,
 												  context->inputData.collectionId);
 }
 
@@ -11856,4 +12190,123 @@ HandleSupportRequestForRegularObjectIdCondition(SupportRequestIndexCondition *re
 												  (Expr *) documentVar,
 												  (Expr *) filterConst, options);
 	return finalExpression;
+}
+
+
+/* Derive the marker's IS NOT NULL condition for the shard-hash B-tree key. */
+static Expr *
+HandleShardKeyQualSupportRequestForBtreeIndex(SupportRequestIndexCondition *req)
+{
+	FuncExpr *inputExpr = (FuncExpr *) req->node;
+	Expr *arg = list_nth(inputExpr->args, req->indexarg);
+	NullTest *nullTest = makeNode(NullTest);
+	nullTest->nulltesttype = IS_NOT_NULL;
+	nullTest->arg = arg;
+	nullTest->argisrow = false;
+	return (Expr *) nullTest;
+}
+
+
+/*
+ * Derive a fullScan condition only when the index covers every shard-key path
+ * and starts with one of them. NULL declines the marker's index condition when
+ * that coverage cannot be established; ordinary BSON-path bounds remain usable.
+ */
+static Expr *
+HandleShardKeyQualSupportRequestForCompositeIndex(SupportRequestIndexCondition *req)
+{
+	FuncExpr *funcExpr = (FuncExpr *) req->node;
+	Expr *firstArg = linitial(funcExpr->args);
+	Expr *secondArg = lsecond(funcExpr->args);
+	if (!IsA(secondArg, Const))
+	{
+		return NULL;
+	}
+
+	Const *secondConst = (Const *) secondArg;
+	if (secondConst->constisnull)
+	{
+		return NULL;
+	}
+
+	pgbson *shardKeyBson = DatumGetPgBson(secondConst->constvalue);
+	bson_iter_t shardKeyIter;
+	PgbsonInitIterator(shardKeyBson, &shardKeyIter);
+	bool pathMatchesShardKey = true;
+	bool hasKey = false;
+	const char *firstPath = NULL;
+	while (bson_iter_next(&shardKeyIter))
+	{
+		/* Process each element in the shard key BSON */
+		const char *key = bson_iter_key(&shardKeyIter);
+
+		int8_t sortDirectionIgnore = 0;
+		int32_t columnNumber =
+			GetCompositeOpClassColumnNumber(key, req->index->opclassoptions[0],
+											&sortDirectionIgnore);
+		if (columnNumber < 0)
+		{
+			/* found a path that does not match the shard key */
+			pathMatchesShardKey = false;
+			break;
+		}
+
+		if (columnNumber == 0)
+		{
+			firstPath = key;
+		}
+
+		hasKey = true;
+	}
+
+	if (!hasKey || !pathMatchesShardKey || firstPath == NULL)
+	{
+		return NULL;
+	}
+
+	/* We have at least 1 key, and all paths match the shard key */
+	int32_t sortDirectionIgnore = 0;
+	return (Expr *) CreateFullScanOpExpr(firstArg, firstPath, strlen(firstPath),
+										 sortDirectionIgnore);
+}
+
+
+static Expr *
+HandleSupportRequestIndexConditionForShardKeyQual(SupportRequestIndexCondition *req)
+{
+	if (!IsClusterVersionAtleast(DocDB_V1, 4, 0) ||
+		req->funcid != ShardKeyQualFunctionOid() ||
+		!IsA(req->node, FuncExpr))
+	{
+		return NULL;
+	}
+
+	/*
+	 * B-tree quals use shard_key_value = <hash> or IN (<hashes>); composite RUM
+	 * quals use shardOriginalPath: <value> or { "$in": [ <values> ] }.
+	 * PostgreSQL cannot infer this correlation and may build a redundant
+	 * BitmapAnd combining the native shard-hash and original shard-path scans.
+	 *
+	 * Return IS NOT NULL/fullScan indexquals with the same shard_key_qual
+	 * RestrictInfo so bitmap planning recognizes that overlap. Marker emission
+	 * requires accepted shard-hash quals for ALL shard-key paths. Composite
+	 * support also requires every shard-key path in the index, with a shard-key
+	 * path as the leading key; partial shard-key coverage is not supported.
+	 * NULL propagates through shard_key_qual_support as no derived indexqual,
+	 * not rejection of the index or its ordinary shard-key bounds.
+	 */
+	if (req->index->relam == BTREE_AM_OID &&
+		req->index->nkeycolumns == 2 &&
+		req->indexcol == 0 && req->indexarg == 2)
+	{
+		/* We matched the shard_key_value qual */
+		return HandleShardKeyQualSupportRequestForBtreeIndex(req);
+	}
+	else if (IsCompositeOpFamilyOid(req->index->relam, req->index->opfamily[0]))
+	{
+		/* We matched the document on a composite index */
+		return HandleShardKeyQualSupportRequestForCompositeIndex(req);
+	}
+
+	return NULL;
 }

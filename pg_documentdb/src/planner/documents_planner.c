@@ -732,11 +732,12 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 															&indexContext);
 
 	/*
-	 * Replace all function operators that haven't been transformed in indexed
-	 * paths into OpExpr clauses.
+	 * In set_rel_pathlist_hook, rewrite rel->pathlist and trim marker-derived
+	 * IndexClauses in rel->partial_pathlist before orderby/index-only checks.
 	 */
 	ReplaceExtensionFunctionOperatorsInPaths(root, rel, rel->pathlist, PARENTTYPE_NONE,
 											 &indexContext);
+	ReplaceExtensionFunctionOperatorsInPartialPaths(rel->partial_pathlist);
 
 	ConsiderIndexOrderByPushdownForId(root, rel, rte, rti, &indexContext);
 

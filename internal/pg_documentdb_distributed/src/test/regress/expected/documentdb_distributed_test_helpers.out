@@ -141,6 +141,9 @@ BEGIN
   LOOP
     IF v_explain_row ~ '^\s+Disabled: true\s*$' THEN
       CONTINUE;
+    ELSIF v_explain_row ~ '^\s+Replaces: Scan on collection\s*$' THEN
+      -- Omit the generic replacement label, not physical scans or their quals.
+      CONTINUE;
     ELSIF v_explain_row ~ '^\s+Index Searches: [0-9]+\s*$' THEN
       CONTINUE;
     ELSIF v_explain_row ~ '^\s+Storage: \S+  Maximum Storage: [0-9]+kB\s*$' THEN

@@ -861,7 +861,7 @@ SELECT document FROM bson_aggregation_distinct(
   'coll_q_idx_dist_explain_db',
   '{ "distinct": "coll_distinct_d", "key": "a", "collation": { "locale": "en", "strength": 1 } }')
 $cmd$);
-                                                                                                                                                                                                                                  run_explain_and_trim                                                                                                                                                                                                                                   
+                                                                                                                                                                                                                                                               run_explain_and_trim                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -919,7 +919,7 @@ SELECT document FROM bson_aggregation_distinct(
   'coll_q_idx_dist_explain_db',
   '{ "distinct": "coll_distinct_d", "key": "a", "collation": { "locale": "en", "strength": 2 } }')
 $cmd$);
-                                                                                                                                                                                                                                  run_explain_and_trim                                                                                                                                                                                                                                   
+                                                                                                                                                                                                                                                               run_explain_and_trim                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -1041,7 +1041,7 @@ SELECT document FROM bson_aggregation_update(
   'coll_q_idx_dist_explain_db',
   '{ "update": "coll_update_route_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "selected": "many" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                                                                            run_explain_and_trim
+                                                                                                                                                                                                                                                                                                                                                            run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                             
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -1250,14 +1250,14 @@ SELECT document FROM bson_aggregation_update(
   'coll_q_idx_dist_explain_db',
   '{ "update": "coll_update_route_d", "updates": [ { "q": { "name": "cat" }, "u": { "$set": { "selected": "simple-one" } }, "multi": false, "collation": { "locale": "simple" } } ] }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                                                                      run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                       
+                                                                                                                                                                                                                                                                                                                                                                                                                                 run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                 
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: WITH base AS (SELECT documents_95810.ctid, documents_95810.object_id, documents_95810.document, documents_95810.tableoid FROM documentdb_data.documents_95810_95800096 documents_95810 WHERE (((documents_95810.document OPERATOR(documentdb_api_catalog.#=) '{ "name" : "cat" }'::documentdb_core.bsonquery) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) LIMIT 1 FOR UPDATE OF documents_95810) SELECT documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, (0)::bigint, 'ok'::text, (1)::double precision) AS document FROM base WHERE true
+         Query: WITH base AS (SELECT documents_95810.ctid, documents_95810.object_id, documents_95810.document, documents_95810.tableoid FROM documentdb_data.documents_95810_95800096 documents_95810 WHERE (((documents_95810.document OPERATOR(documentdb_api_catalog.#=) '{ "name" : "cat" }'::documentdb_core.bsonquery) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint) AND documentdb_api_internal.shard_key_qual(documents_95810.document, '{ "name" : "hashed" }'::documentdb_core.bson, documents_95810.shard_key_value)) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) LIMIT 1 FOR UPDATE OF documents_95810) SELECT documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, (0)::bigint, 'ok'::text, (1)::double precision) AS document FROM base WHERE true
          Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
@@ -1275,10 +1275,9 @@ $cmd$);
                                    ->  Index Scan using idx_update_route_name_binary on documentdb_data.documents_95810_95800096 documents_95810
                                          Output: documents_95810.ctid, documents_95810.object_id, documents_95810.document, documents_95810.tableoid
                                          Index Cond: (documents_95810.document OPERATOR(documentdb_api_catalog.@=) '{ "name" : "cat" }'::documentdb_core.bson)
-                                         Filter: (documents_95810.shard_key_value = '6072023973012017567'::bigint)
                ->  CTE Scan on base
                      Output: base.ctid, base.object_id, base.document, base.tableoid
-(26 rows)
+(25 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON)
@@ -1286,14 +1285,14 @@ SELECT document FROM bson_aggregation_update(
   'coll_q_idx_dist_explain_db',
   '{ "update": "coll_update_route_d", "updates": [ { "q": { "name": "cat" }, "u": { "$set": { "selected": "simple-many" } }, "multi": true, "collation": { "locale": "simple" } } ] }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          run_explain_and_trim
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: WITH u AS (UPDATE documentdb_data.documents_95810_95800096 documents_95810 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_95810.document, ('\x3100000003002a0000000324736574001f0000000273656c6563746564000c00000073696d706c652d6d616e7900000000'::bytea)::documentdb_core.bson, '{ "name" : "cat" }'::documentdb_core.bson, (NULL::bytea)::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, ''::text), documents_95810.document) WHERE (((documents_95810.document OPERATOR(documentdb_api_catalog.#=) '{ "name" : "cat" }'::documentdb_core.bsonquery) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_95810.shard_key_value) AS updated) SELECT documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, sum(updated), 'ok'::text, (1)::double precision) AS document FROM u WHERE true
+         Query: WITH u AS (UPDATE documentdb_data.documents_95810_95800096 documents_95810 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_95810.document, ('\x3100000003002a0000000324736574001f0000000273656c6563746564000c00000073696d706c652d6d616e7900000000'::bytea)::documentdb_core.bson, '{ "name" : "cat" }'::documentdb_core.bson, (NULL::bytea)::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, ''::text), documents_95810.document) WHERE (((documents_95810.document OPERATOR(documentdb_api_catalog.#=) '{ "name" : "cat" }'::documentdb_core.bsonquery) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint) AND documentdb_api_internal.shard_key_qual(documents_95810.document, '{ "name" : "hashed" }'::documentdb_core.bson, documents_95810.shard_key_value)) AND (documents_95810.shard_key_value OPERATOR(pg_catalog.=) '6072023973012017567'::bigint)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_95810.shard_key_value) AS updated) SELECT documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, sum(updated), 'ok'::text, (1)::double precision) AS document FROM u WHERE true
          Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_core.bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
@@ -1309,10 +1308,9 @@ $cmd$);
                              ->  Index Scan using idx_update_route_name_binary on documentdb_data.documents_95810_95800096 documents_95810
                                    Output: documents_95810.document, documents_95810.ctid
                                    Index Cond: (documents_95810.document OPERATOR(documentdb_api_catalog.@=) '{ "name" : "cat" }'::documentdb_core.bson)
-                                   Filter: (documents_95810.shard_key_value = '6072023973012017567'::bigint)
                ->  CTE Scan on u
                      Output: u.updated
-(24 rows)
+(23 rows)
 
 END;
 -- An exact _id lookup without a sort uses the physical index. The deterministic

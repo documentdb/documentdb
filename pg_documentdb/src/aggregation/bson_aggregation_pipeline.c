@@ -5430,6 +5430,12 @@ GenerateMultiExpressionRepathExpression(List *repathArgs, bool overrideArrayInPr
 }
 
 
+/*
+ * Derive shard_key_value/object_id quals only for a level-zero document Var
+ * referencing the collection's RTE_RELATION, not a transformed pipeline target.
+ * Call AddShardKeyQual after accepting shard targeting so find and aggregate
+ * share the version check and (bson, bson, int8) marker arguments.
+ */
 static List *
 AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 						AggregationPipelineBuildContext *context,
@@ -5476,6 +5482,9 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 			{
 				hasShardKeyFilters = true;
 				existingQuals = lappend(existingQuals, shardKeyFilters);
+				existingQuals = AddShardKeyQual(existingQuals, entry->expr,
+												context->mongoCollection->shardKey,
+												var->varno);
 
 				/* Track whether shard key targeting is equality or $in */
 				bool isInFilter = IsA(shardKeyFilters, BoolExpr) &&

@@ -141,6 +141,9 @@ BEGIN
   LOOP
     IF v_explain_row ~ '^\s+Disabled: true\s*$' THEN
       CONTINUE;
+    ELSIF v_explain_row ~ '^\s+Replaces: Scan on collection\s*$' THEN
+      -- Omit the generic replacement label, not physical scans or their quals.
+      CONTINUE;
     ELSIF v_explain_row ~ '^\s+Index Searches: [0-9]+\s*$' THEN
       CONTINUE;
     ELSIF v_explain_row ~ '^\s+Storage: \S+  Maximum Storage: [0-9]+kB\s*$' THEN
@@ -375,7 +378,7 @@ SELECT application_name FROM pg_stat_activity WHERE application_name = 'document
 -- create a single table in the 'db' database so that existing tests don't change behavior (yet)
 set documentdb.enableNativeColocation to off;
 SELECT documentdb_api.create_collection('db', 'firstCollection');
-psql:sql/documentdb_distributed_test_helpers.sql:385: NOTICE:  creating collection
+psql:sql/documentdb_distributed_test_helpers.sql:388: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -383,7 +386,7 @@ psql:sql/documentdb_distributed_test_helpers.sql:385: NOTICE:  creating collecti
 
 set documentdb.enableNativeColocation to on;
 SELECT documentdb_api.create_collection('db', 'secondCollection');
-psql:sql/documentdb_distributed_test_helpers.sql:387: NOTICE:  creating collection
+psql:sql/documentdb_distributed_test_helpers.sql:390: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t

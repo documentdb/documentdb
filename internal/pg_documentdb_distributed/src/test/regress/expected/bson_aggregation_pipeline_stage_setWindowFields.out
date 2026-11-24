@@ -344,7 +344,7 @@ SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
     '{ "aggregate": "setWindowFields_sharded", "pipeline":  [{"$setWindowFields": { "partitionBy": "$cost", "output": {"total": { "$sum": 1}}}}]}'); -- different partitionby, not pushed to shards
-                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                   
+                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                       
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -384,7 +384,7 @@ SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
     '{ "aggregate": "setWindowFields_sharded", "pipeline":  [{"$setWindowFields": { "partitionBy": "$a", "output": {"total": { "$sum": 1}}}}]}'); -- same partitioBy as shardkey, pushed to shards
-                                                                                                                                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                       
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -410,14 +410,14 @@ SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
     '{ "aggregate": "setWindowFields_sharded", "pipeline":  [{"$match": {"a": "def"}}, {"$setWindowFields": { "output": {"total": { "$sum": 1}}}}]}'); -- target a single shard with $match, pushed to shard
-                                                                                                                                                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(document, documentdb_core.bson_repath_and_build('total'::text, total), false) AS document FROM (SELECT collection.document, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total FROM documentdb_data.documents_4552_455051 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : "def" }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '8022442720571987527'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
+         Query: SELECT documentdb_api_internal.bson_dollar_merge_documents(document, documentdb_core.bson_repath_and_build('total'::text, total), false) AS document FROM (SELECT collection.document, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total FROM documentdb_data.documents_4552_455051 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : "def" }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '8022442720571987527'::bigint) AND documentdb_api_internal.shard_key_qual(collection.document, '{ "a" : "hashed" }'::documentdb_core.bson, collection.shard_key_value) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_1
                Output: documentdb_api_internal.bson_dollar_merge_documents(agg_stage_1.document, documentdb_core.bson_repath_and_build('total'::text, agg_stage_1.total), false)
@@ -425,7 +425,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM documentdb_api_catalog.bson
                      Output: collection.document, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text) OVER (?)
                      ->  Seq Scan on documentdb_data.documents_4552_455051 collection
                            Output: collection.document
-                           Filter: ((collection.document OPERATOR(documentdb_api_catalog.@=) '{ "a" : "def" }'::documentdb_core.bson) AND (collection.shard_key_value = '8022442720571987527'::bigint))
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@=) '{ "a" : "def" }'::documentdb_core.bson)
 (14 rows)
 
 -- Push to shard doesn't work when there is multi key shard key
@@ -437,7 +437,7 @@ SELECT documentdb_api.shard_collection('db', 'setWindowFields_sharded', '{"a": "
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('db',
     '{ "aggregate": "setWindowFields_sharded", "pipeline":  [{"$setWindowFields": { "partitionBy": "$a", "output": {"total": { "$sum": 1}}}}]}'); -- same partitioBy as first key in shardkey, not pushed to shards
-                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                   
+                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                     
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document

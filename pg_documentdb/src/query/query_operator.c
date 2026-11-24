@@ -147,6 +147,7 @@ typedef struct MatchNamespaceFiltersContext
 
 extern bool EnableSupportFunctionIdPushdown;
 extern bool EnableBsonTypeArgumentValidation;
+extern bool EnableShardedQualPlannerOptimization;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -293,6 +294,7 @@ ThrowInvalidRegexOptions(char c)
 /* --------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(bson_query_match);
 PG_FUNCTION_INFO_V1(bson_true_match);
+PG_FUNCTION_INFO_V1(shard_key_qual);
 PG_FUNCTION_INFO_V1(query_match_support);
 
 
@@ -393,6 +395,18 @@ bson_query_match(PG_FUNCTION_ARGS)
  */
 Datum
 bson_true_match(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(true);
+}
+
+
+/*
+ * The marker's RestrictInfo is shared by shard_key_value and composite index
+ * paths to avoid a redundant BitmapAnd. Runtime evaluation returns true;
+ * the BSON query quals still enforce matching.
+ */
+Datum
+shard_key_qual(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_BOOL(true);
 }
@@ -578,6 +592,8 @@ CreateQualsForBsonQuery(pgbson *queryDocument, BsonQueryOperatorContext *context
 		{
 			hasShardKeyFilters = true;
 			quals = lappend(quals, shardKeyFilters);
+			quals = AddShardKeyQual(quals, context->documentExpr, collection->shardKey,
+									collectionVarno);
 		}
 	}
 	else
@@ -3792,6 +3808,43 @@ CreateExprForDollarAll(const char *path,
 	return CreateFuncExprForSimpleQueryOperator(operatorDocIterator,
 												context, operator,
 												path);
+}
+
+
+/*
+ * Call after CreateShardKeyFiltersForQuery supplies collation-safe shard quals.
+ * Query expansion and pipeline $match rewriting use the same builder.
+ * Pass document, the shard-key BSON definition, and the shard_key_value Var,
+ * not a hash Const, so support can match indexarg 0 (document) and 2 (shard value).
+ * Require cluster schema 1.4 and the feature flag; otherwise retain existing
+ * quals. Once enabled on that schema, the marker function must exist.
+ */
+List *
+AddShardKeyQual(List *quals, Expr *documentExpr, pgbson *shardKeyBson,
+				Index collectionVarno)
+{
+	if (shardKeyBson == NULL || !EnableShardedQualPlannerOptimization ||
+		!IsClusterVersionAtleast(DocDB_V1, 4, 0))
+	{
+		return quals;
+	}
+
+	Oid shardKeyQualFunctionOid = ShardKeyQualFunctionOid();
+	if (!OidIsValid(shardKeyQualFunctionOid))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("shard_key_qual function is unavailable")));
+	}
+
+	Var *shardKeyValueVar = makeVar(collectionVarno,
+									DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER,
+									INT8OID, -1, InvalidOid, 0);
+	FuncExpr *shardKeyQual = makeFuncExpr(shardKeyQualFunctionOid, BOOLOID,
+										  list_make3(documentExpr,
+													 MakeBsonConst(shardKeyBson),
+													 shardKeyValueVar),
+										  InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	return lappend(quals, shardKeyQual);
 }
 
 

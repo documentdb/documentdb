@@ -178,6 +178,11 @@ bool DefaultUseCompositeOpClass = DEFAULT_USE_NEW_COMPOSITE_INDEX_OPCLASS;
 #define DEFAULT_ENABLE_COMPOSITE_INDEX_PLANNER false
 bool EnableCompositeIndexPlanner = DEFAULT_ENABLE_COMPOSITE_INDEX_PLANNER;
 
+/* Added on v1.4, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_ENABLE_SHARDED_QUAL_PLANNER_OPTIMIZATION true
+bool EnableShardedQualPlannerOptimization =
+	DEFAULT_ENABLE_SHARDED_QUAL_PLANNER_OPTIMIZATION;
+
 /* Added in v0.109, Pending stabilization, enable in v1.7 */
 #define DEFAULT_ENABLE_ORDER_BY_ID_ON_COST false
 bool EnableOrderByIdOnCostFunction = DEFAULT_ENABLE_ORDER_BY_ID_ON_COST;
@@ -1186,6 +1191,15 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		gettext_noop(
 			"Whether to enable the new ordered index opclass planner improvements"),
 		NULL, &EnableCompositeIndexPlanner, DEFAULT_ENABLE_COMPOSITE_INDEX_PLANNER,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	/* Gate AddShardKeyQual and partial-path marker pruning, not shard routing. */
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_sharded_qual_planner_optimization", newGucPrefix),
+		gettext_noop(
+			"Whether to enable planner optimizations for shard-key qualifications."),
+		NULL, &EnableShardedQualPlannerOptimization,
+		DEFAULT_ENABLE_SHARDED_QUAL_PLANNER_OPTIMIZATION,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(

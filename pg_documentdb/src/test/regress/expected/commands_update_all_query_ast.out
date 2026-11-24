@@ -481,8 +481,17 @@ BEGIN
 END;
 $$;
 -- Validated updates match through a SELECT, which supports indexed near queries.
+-- Build the index before HOT updates; concurrent snapshots can otherwise keep
+-- indcheckxmin from allowing an index built on the reused strict fixture.
 BEGIN;
-SELECT documentdb_api_internal.create_indexes_non_concurrently('update_all_ast', '{"createIndexes":"strict","indexes":[{"key":{"location":"2dsphere"},"name":"schema_geo"}]}', true);
+SELECT documentdb_api.create_collection_view('update_all_ast', '{"create":"strict_geo","validator":{"$jsonSchema":{"properties":{"value":{"bsonType":"int"}}}},"validationLevel":"strict","validationAction":"error"}');
+NOTICE:  creating collection
+         create_collection_view         
+----------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('update_all_ast', '{"createIndexes":"strict_geo","indexes":[{"key":{"location":"2dsphere"},"name":"schema_geo"}]}', true);
                                                                                                    create_indexes_non_concurrently                                                                                                    
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -498,23 +507,23 @@ DECLARE
 BEGIN
     FOREACH near_operator IN ARRAY ARRAY['$near', '$nearSphere'] LOOP
         FOREACH native IN ARRAY ARRAY[false, true] LOOP
-            PERFORM documentdb_api.delete('update_all_ast', '{"delete":"strict","deletes":[{"q":{},"limit":0}]}');
-            PERFORM documentdb_api.insert('update_all_ast', '{"insert":"strict","documents":[
+            PERFORM documentdb_api.delete('update_all_ast', '{"delete":"strict_geo","deletes":[{"q":{},"limit":0}]}');
+            PERFORM documentdb_api.insert('update_all_ast', '{"insert":"strict_geo","documents":[
                 {"_id":1,"value":10,"location":{"type":"Point","coordinates":[0,0]}},
                 {"_id":2,"value":20,"location":{"type":"Point","coordinates":[1,1]}},
                 {"_id":3,"value":30,"location":{"type":"Point","coordinates":[40,40]}}]}');
             PERFORM set_config('documentdb.enable_update_query_ast', native::text, true);
             SELECT p_result, p_success INTO response, succeeded
             FROM documentdb_api.update('update_all_ast', format(
-                '{"update":"strict","updates":[{"q":{"location":{"%s":{"$geometry":{"type":"Point","coordinates":[0,0]},"$maxDistance":200000}}},"u":{"$inc":{"value":1}},"multi":true}]}',
+                '{"update":"strict_geo","updates":[{"q":{"location":{"%s":{"$geometry":{"type":"Point","coordinates":[0,0]},"$maxDistance":200000}}},"u":{"$inc":{"value":1}},"multi":true}]}',
                 near_operator)::bson);
             SELECT count(*) INTO correct_documents
-            FROM documentdb_api.collection('update_all_ast', 'strict')
+            FROM documentdb_api.collection('update_all_ast', 'strict_geo')
             WHERE document @@ '{"$or":[{"_id":1,"value":11},{"_id":2,"value":21},{"_id":3,"value":30}]}';
             IF succeeded IS DISTINCT FROM true OR
                (response @@ '{"n":2,"nModified":2,"writeErrors":{"$exists":false}}'::bson) IS NOT TRUE OR
                correct_documents <> 3 THEN
-                RAISE EXCEPTION 'Unexpected validated % outcome (native %): %', near_operator, native, response;
+               RAISE EXCEPTION 'Unexpected validated % outcome (native %): %', near_operator, native, response;
             END IF;
         END LOOP;
     END LOOP;

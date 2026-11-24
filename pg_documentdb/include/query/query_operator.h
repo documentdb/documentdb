@@ -159,6 +159,8 @@ Expr * CreateNonShardedShardKeyValueFilter(int collectionVarNo, const
 Expr * CreateShardKeyFiltersForQuery(const bson_value_t *queryDocument, pgbson *shardKey,
 									 uint64_t collectionId, Index collectionVarno,
 									 bool *isShardKeyCollationAware);
+List * AddShardKeyQual(List *quals, Expr *documentExpr, pgbson *shardKeyBson,
+					   Index collectionVarno);
 Expr * CreateIdFilterForQuery(List *existingQuals,
 							  Index collectionVarno, bool *isCollationAware,
 							  bool *isPointRead, bool *hasObjectIdFuncExprs);

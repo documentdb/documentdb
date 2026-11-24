@@ -507,6 +507,7 @@ typedef struct DocumentDBApiOidCacheData
 	/* Oid of the bson_full_scan function */
 	Oid BsonFullScanFunctionId;
 	Oid BsonIndexOptScanFunctionId;
+	Oid ShardKeyQualFunctionId;
 
 	/* Oid of the bson_dollar_distinct_exists function */
 	Oid BsonDistinctExistsFunctionId;
@@ -2244,6 +2245,24 @@ BsonIndexOptScanFunctionOid(void)
 	return GetSchemaFunctionIdWithNargs(&Cache.BsonIndexOptScanFunctionId,
 										ApiInternalSchemaNameV2,
 										"bson_indexopt_scan", nargs, argTypes,
+										missingOk);
+}
+
+
+/*
+ * Optional (bson, bson, int8) lookup; callers still gate on cluster schema 1.4.
+ * Return InvalidOid if absent; AddShardKeyQual reports an inconsistent schema
+ * once its version and feature checks pass.
+ */
+Oid
+ShardKeyQualFunctionOid(void)
+{
+	int nargs = 3;
+	Oid argTypes[3] = { BsonTypeId(), BsonTypeId(), INT8OID };
+	bool missingOk = true;
+	return GetSchemaFunctionIdWithNargs(&Cache.ShardKeyQualFunctionId,
+										ApiInternalSchemaNameV2,
+										"shard_key_qual", nargs, argTypes,
 										missingOk);
 }
 

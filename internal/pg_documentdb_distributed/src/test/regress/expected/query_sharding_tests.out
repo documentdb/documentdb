@@ -78,7 +78,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 -- single shard with and
@@ -106,7 +106,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "aggregate": "comp_shard", "pipeline": [ { "$match": { "$and": [ { "e": 1, "a": 4 }, { "b": 2, "c": 6 } ] } } ] }');
@@ -118,7 +118,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 -- all components speciied but not equals, cross-shard
@@ -171,7 +171,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "aggregate": "comp_shard", "pipeline": [ { "$match": { "b": 2, "$or": [ { "e": 1, "a": 4, "c": 6 } ] } } ] }');
@@ -183,7 +183,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 -- top level $or - N shard query but not all branches have shard key: cross-shard
@@ -239,7 +239,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND ((shard_key_value = '4112493706261607605'::bigint) OR (shard_key_value = '-6685363114159754435'::bigint)) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson)) OR ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "9" } }'::documentdb_core.bson))))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson)) OR ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "9" } }'::documentdb_core.bson))))
 (7 rows)
 
 -- $and  and $or with $and having shard key and $or having shard key - single shard
@@ -252,7 +252,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7391_739013 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "15" } }'::documentdb_core.bson) AND (shard_key_value = '8792588867541173546'::bigint) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bson)) OR (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson)))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "15" } }'::documentdb_core.bson) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bson)) OR (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson)))
 (7 rows)
 
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "aggregate": "comp_shard", "pipeline": [ { "$match": { "$and": [ { "a": 15, "b": 3, "c": 7, "g": 5 }, { "$or": [ { "e": 1, "a": 4, "b": 2, "c": 6 }, { "a": 4, "b": 5, "c": 9 } ] } ] } } ] }');
@@ -298,7 +298,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "g" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND ((shard_key_value = '4112493706261607605'::bigint) OR (shard_key_value = '-6685363114159754435'::bigint)) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson)) OR ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "9" } }'::documentdb_core.bson))))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "g" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (((document OPERATOR(documentdb_api_catalog.@=) '{ "e" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson)) OR ((document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "5" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "9" } }'::documentdb_core.bson))))
 (7 rows)
 
 -- $and and $or with $or not having shard key - cross-shard
@@ -352,7 +352,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson) AND (shard_key_value = '4112493706261607605'::bigint))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "c" : { "$numberInt" : "6" } }'::documentdb_core.bson))
 (7 rows)
 
 -- $in with multiple branches - cross shard but limited subset of shards
@@ -383,7 +383,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('qst', '{ "ag
    ->  Task
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documents_7392_739014 collection
-               Filter: ((document OPERATOR(documentdb_api_catalog.@*=) '{ "a" : [ { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@*=) '{ "b" : [ { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@*=) '{ "c" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }'::documentdb_core.bson) AND ((shard_key_value = '4112493706261607605'::bigint) OR (shard_key_value = '7192756992769259220'::bigint) OR (shard_key_value = '7379984039362792367'::bigint) OR (shard_key_value = '6204020176564357320'::bigint) OR (shard_key_value = '7901297655174785112'::bigint) OR (shard_key_value = '8549209525301393538'::bigint) OR (shard_key_value = '-3894726655378290049'::bigint) OR (shard_key_value = '-4310157402589750110'::bigint)))
+               Filter: ((document OPERATOR(documentdb_api_catalog.@*=) '{ "a" : [ { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@*=) '{ "b" : [ { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson) AND (document OPERATOR(documentdb_api_catalog.@*=) '{ "c" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }'::documentdb_core.bson))
 (7 rows)
 
 -- $in with mixed equality $in
