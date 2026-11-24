@@ -67,8 +67,9 @@ impl ReadConcern {
 ///
 /// - `level`: non-string (non-null) → `TypeMismatch`; empty/unknown/wrong-case →
 ///   `BadValue`.
-/// - `afterClusterTime`: non-Timestamp (incl. null) → `TypeMismatch`; the zero
-///   timestamp → `InvalidOptions`; any valid non-zero timestamp is accepted.
+/// - `afterClusterTime`: a non-Timestamp (including null) is a `TypeMismatch`;
+///   the zero timestamp yields `InvalidOptions`; a valid nonzero timestamp on a
+///   command that does not allow it yields `IllegalOperation`.
 /// - `atClusterTime`: non-Timestamp (incl. null) → `TypeMismatch`; any valid
 ///   timestamp → `InvalidOptions`.
 /// - `provenance`: non-string (non-null) → `TypeMismatch`; unknown value →
@@ -76,12 +77,16 @@ impl ReadConcern {
 /// - any other sub-field → `UnknownBsonField`.
 ///
 /// A `null` value for `level` or `provenance` is accepted and treated as unset.
+/// Valid nonzero `afterClusterTime` values require `allow_after_cluster_time`.
 /// Timestamp validation does not enforce causal visibility.
 ///
 /// # Errors
 /// Returns a [`DocumentDBError`] with the appropriate error code when any
 /// sub-field violates the rules above.
-pub fn validate_and_extract_level(doc_bytes: &[u8]) -> Result<ReadConcern> {
+pub fn validate_and_extract_level(
+    doc_bytes: &[u8],
+    allow_after_cluster_time: bool,
+) -> Result<ReadConcern> {
     let mut level = ReadConcern::Unspecified;
 
     bson_scanner::scan_document(doc_bytes, |field| {
@@ -103,10 +108,10 @@ pub fn validate_and_extract_level(doc_bytes: &[u8]) -> Result<ReadConcern> {
                 })?;
             }
             b"afterClusterTime" => {
-                validate_cluster_time(&field, false)?;
+                validate_cluster_time(&field, false, allow_after_cluster_time)?;
             }
             b"atClusterTime" => {
-                validate_cluster_time(&field, true)?;
+                validate_cluster_time(&field, true, allow_after_cluster_time)?;
             }
             b"provenance" => {
                 if field.element_type() == element_type::NULL {
@@ -145,8 +150,12 @@ pub fn validate_and_extract_level(doc_bytes: &[u8]) -> Result<ReadConcern> {
 ///
 /// `is_at_cluster_time` selects the `atClusterTime` rules (any valid timestamp is
 /// rejected with `InvalidOptions`) versus the `afterClusterTime` rules (the zero
-/// timestamp yields `InvalidOptions`, any other valid timestamp is accepted).
-fn validate_cluster_time(field: &RawField<'_>, is_at_cluster_time: bool) -> Result<()> {
+/// timestamp yields `InvalidOptions`, other valid timestamps require command support).
+fn validate_cluster_time(
+    field: &RawField<'_>,
+    is_at_cluster_time: bool,
+    allow_after_cluster_time: bool,
+) -> Result<()> {
     if field.element_type() != element_type::TIMESTAMP {
         let field_name = String::from_utf8_lossy(field.name());
         return Err(DocumentDBError::type_mismatch(format!(
@@ -157,10 +166,16 @@ fn validate_cluster_time(field: &RawField<'_>, is_at_cluster_time: bool) -> Resu
 
     let is_zero = field.value().iter().all(|&b| b == 0);
 
-    if is_at_cluster_time || is_zero {
+    let invalid_options = is_at_cluster_time || is_zero;
+    if invalid_options || !allow_after_cluster_time {
         let field_name = String::from_utf8_lossy(field.name());
+        let error_code = if invalid_options {
+            ErrorCode::InvalidOptions
+        } else {
+            ErrorCode::IllegalOperation
+        };
         Err(DocumentDBError::documentdb_error(
-            ErrorCode::InvalidOptions,
+            error_code,
             format!("readConcern.{field_name} is not supported"),
         ))
     } else {
@@ -175,7 +190,7 @@ mod tests {
     use super::*;
 
     fn validate(doc: &bson::RawDocumentBuf) -> Result<ReadConcern> {
-        validate_and_extract_level(doc.as_bytes())
+        validate_and_extract_level(doc.as_bytes(), true)
     }
 
     fn expect_code(doc: &bson::RawDocumentBuf, code: ErrorCode) {
@@ -259,6 +274,28 @@ mod tests {
             validate(&rawdoc! { "afterClusterTime": Timestamp { time: 1, increment: 1 } }).unwrap(),
             ReadConcern::Unspecified
         );
+    }
+
+    #[test]
+    fn command_restrictions_preserve_timestamp_validation_errors() {
+        for (document, expected) in [
+            (
+                rawdoc! { "afterClusterTime": Timestamp { time: 0, increment: 0 } },
+                ErrorCode::InvalidOptions,
+            ),
+            (
+                rawdoc! { "atClusterTime": Timestamp { time: 1, increment: 1 } },
+                ErrorCode::InvalidOptions,
+            ),
+            (
+                rawdoc! { "afterClusterTime": "invalid" },
+                ErrorCode::TypeMismatch,
+            ),
+        ] {
+            let error = validate_and_extract_level(document.as_bytes(), false)
+                .expect_err("timestamp validation must precede command restrictions");
+            assert_eq!(error.error_code(), expected);
+        }
     }
 
     #[test]

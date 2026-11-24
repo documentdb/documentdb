@@ -1,10 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/processor/constant.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 use std::{
     sync::Arc,
@@ -64,7 +59,7 @@ pub fn process_get_rw_concern(request_context: &RequestContext<'_>) -> Result<Re
     let request = request_context.request();
 
     request.extract_fields(|k, _| match k {
-        "getDefaultRWConcern" | "inMemory" | "comment" | "lsid" | "$db" => Ok(()),
+        "getDefaultRWConcern" | "inMemory" | "comment" | "lsid" | "$db" | "readConcern" => Ok(()),
         other => Err(DocumentDBError::documentdb_error(
             ErrorCode::UnknownBsonField,
             format!("Not a valid value for getDefaultRWConcern: {other}"),
@@ -155,4 +150,93 @@ pub fn process_whats_my_uri() -> Response {
     Response::Raw(RawResponse::new(rawdoc! {
         "ok": OK_SUCCEEDED,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::{rawdoc, RawDocumentBuf};
+
+    use crate::{
+        context::RequestContext,
+        error::{ErrorCode, Result},
+        processor::constant,
+        protocol::reader,
+        requests::request_tracker::RequestTracker,
+        responses::Response,
+    };
+
+    fn execute_get_default_rw_concern(
+        document: &RawDocumentBuf,
+        read_concern_validation: bool,
+    ) -> Result<Response> {
+        let request = reader::parse_cmd(document, None, read_concern_validation, true)?;
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("default-concern-test", &request, &tracker);
+        constant::process_get_rw_concern(&context)
+    }
+
+    #[test]
+    fn get_default_rw_concern_honors_read_concern_validation_flag() {
+        for enabled in [true, false] {
+            for level in ["local", "invalid"] {
+                let command = rawdoc! {
+                    "getDefaultRWConcern": 1,
+                    "$db": "admin",
+                    "readConcern": { "level": level },
+                };
+                let result = execute_get_default_rw_concern(&command, enabled);
+                if enabled && level == "invalid" {
+                    assert_eq!(
+                        result.expect_err("invalid readConcern").error_code(),
+                        ErrorCode::BadValue
+                    );
+                } else {
+                    result.expect("readConcern should be accepted");
+                }
+            }
+
+            let command = rawdoc! {
+                "getDefaultRWConcern": 1,
+                "$db": "admin",
+                "readConcern": null,
+            };
+            execute_get_default_rw_concern(&command, enabled)
+                .expect("null readConcern should be accepted");
+        }
+    }
+
+    #[test]
+    fn get_default_rw_concern_rejects_unknown_fields() {
+        let command = rawdoc! {
+            "getDefaultRWConcern": 1,
+            "$db": "admin",
+            "readConcern": { "level": "local" },
+            "unknownOption": 1,
+        };
+        for enabled in [true, false] {
+            assert_eq!(
+                execute_get_default_rw_concern(&command, enabled)
+                    .expect_err("unknown command field")
+                    .error_code(),
+                ErrorCode::UnknownBsonField
+            );
+        }
+    }
+
+    #[test]
+    fn get_default_rw_concern_requires_admin_database() {
+        let command = rawdoc! {
+            "getDefaultRWConcern": 1,
+            "$db": "app",
+            "readConcern": { "level": "local" },
+        };
+        for enabled in [true, false] {
+            assert_eq!(
+                execute_get_default_rw_concern(&command, enabled)
+                    .expect_err("non-admin database")
+                    .error_code(),
+                ErrorCode::Unauthorized
+            );
+        }
+    }
 }

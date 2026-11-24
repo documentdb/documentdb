@@ -232,7 +232,12 @@ impl<'a> RequestInfoBuilder<'a> {
         self
     }
 
+    /// Keeps derived transaction isolation in sync when duplicate fields replace the read concern.
     pub(super) const fn read_concern(&mut self, read_concern: ReadConcern) -> &mut Self {
+        self.transaction.isolation_level(match read_concern {
+            ReadConcern::Snapshot => Some(IsolationLevel::RepeatableRead),
+            _ => None,
+        });
         self.read_concern = read_concern;
         self
     }
@@ -244,11 +249,6 @@ impl<'a> RequestInfoBuilder<'a> {
 
     pub(super) fn comment(&mut self, comment: &'a str) -> &mut Self {
         self.comment = Some(Cow::Borrowed(comment));
-        self
-    }
-
-    pub(super) const fn isolation_level(&mut self, isolation_level: IsolationLevel) -> &mut Self {
-        self.transaction.isolation_level(isolation_level);
         self
     }
 
@@ -310,8 +310,8 @@ impl RequestTransactionInfoBuilder {
         self
     }
 
-    const fn isolation_level(&mut self, isolation_level: IsolationLevel) -> &mut Self {
-        self.isolation_level = Some(isolation_level);
+    const fn isolation_level(&mut self, isolation_level: Option<IsolationLevel>) -> &mut Self {
+        self.isolation_level = isolation_level;
         self
     }
 
