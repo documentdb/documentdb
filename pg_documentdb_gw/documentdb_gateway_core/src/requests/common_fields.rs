@@ -4,7 +4,6 @@
 use std::str::FromStr;
 
 use bson::RawDocument;
-use tokio_postgres::IsolationLevel;
 
 use crate::{
     error::{DocumentDBError, ErrorCode, Result},
@@ -87,6 +86,7 @@ pub fn extract_info_from_document(
             key,
             &field,
             collection_field,
+            request_type,
             read_concern_validation,
             write_concern_validation,
         )
@@ -127,6 +127,7 @@ pub fn extract_request_type_and_info_from_document(
             key,
             &field,
             collection_fields_for(current_request_type),
+            current_request_type,
             read_concern_validation,
             write_concern_validation,
         )
@@ -144,6 +145,7 @@ fn extract_common_field<'a>(
     key: &'a str,
     field: &RawField<'a>,
     collection_field: &[&str],
+    request_type: RequestType,
     read_concern_validation: bool,
     write_concern_validation: bool,
 ) -> Result<()> {
@@ -234,45 +236,8 @@ fn extract_common_field<'a>(
             request_info.start_transaction(start_transaction);
         }
         "readConcern" => {
-            const BSON_NULL: u8 = 0x0A;
-            if field.element_type() == BSON_NULL {
-                request_info.read_concern(ReadConcern::Unspecified);
-            } else if read_concern_validation {
-                let doc_bytes = field.as_embedded_document_bytes().ok_or_else(|| {
-                    DocumentDBError::type_mismatch(format!(
-                        "Expected readConcern to be a document but got element type 0x{:02X}",
-                        field.element_type()
-                    ))
-                })?;
-
-                let parsed = read_concern::validate_and_extract_level(doc_bytes)?;
-                if parsed == ReadConcern::Snapshot {
-                    request_info.isolation_level(IsolationLevel::RepeatableRead);
-                }
-                request_info.read_concern(parsed);
-            } else {
-                // Legacy permissive parse, used when readConcern validation is disabled.
-                let doc_bytes = field.as_embedded_document_bytes().ok_or_else(|| {
-                    DocumentDBError::bad_value(format!(
-                        "Expected readConcern to be a document but got element type 0x{:02X}",
-                        field.element_type()
-                    ))
-                })?;
-
-                let mut level_str = "";
-                bson_scanner::scan_document(doc_bytes, |inner_field| {
-                    if inner_field.name() == b"level" {
-                        level_str = inner_field.as_str().unwrap_or("");
-                    }
-                    Ok(())
-                })?;
-
-                let read_concern = read_concern_from_level_legacy(level_str);
-                if read_concern == ReadConcern::Snapshot {
-                    request_info.isolation_level(IsolationLevel::RepeatableRead);
-                }
-                request_info.read_concern(read_concern);
-            }
+            let read_concern = extract_read_concern(field, read_concern_validation, request_type)?;
+            request_info.read_concern(read_concern);
         }
         "writeConcern" => {
             if write_concern_validation {
@@ -317,9 +282,60 @@ fn extract_common_field<'a>(
     Ok(())
 }
 
+fn extract_read_concern(
+    field: &RawField<'_>,
+    read_concern_validation: bool,
+    request_type: RequestType,
+) -> Result<ReadConcern> {
+    // A null readConcern is accepted and treated as unspecified (default).
+    const BSON_NULL: u8 = 0x0A;
+    if field.element_type() == BSON_NULL {
+        return Ok(ReadConcern::Unspecified);
+    }
+
+    let doc_bytes = field.as_embedded_document_bytes().ok_or_else(|| {
+        // Preserve the legacy error code when validation is disabled.
+        let error_code = if read_concern_validation {
+            ErrorCode::TypeMismatch
+        } else {
+            ErrorCode::BadValue
+        };
+        DocumentDBError::documentdb_error(
+            error_code,
+            format!(
+                "Expected readConcern to be a document but got element type 0x{:02X}",
+                field.element_type()
+            ),
+        )
+    })?;
+
+    if read_concern_validation {
+        let allow_after_cluster_time = !matches!(
+            request_type,
+            RequestType::KillCursors
+                | RequestType::KillSessions
+                | RequestType::KillAllSessions
+                | RequestType::RenameCollection
+        );
+        return read_concern::validate_and_extract_level(doc_bytes, allow_after_cluster_time);
+    }
+
+    // Legacy permissive parse, used when readConcern validation is disabled.
+    let mut level_str = "";
+    bson_scanner::scan_document(doc_bytes, |inner_field| {
+        if inner_field.name() == b"level" {
+            level_str = inner_field.as_str().unwrap_or("");
+        }
+        Ok(())
+    })?;
+
+    Ok(read_concern_from_level_legacy(level_str))
+}
+
 #[cfg(test)]
 mod tests {
     use bson::{doc, rawdoc, RawDocumentBuf};
+    use tokio_postgres::IsolationLevel;
 
     use super::*;
     use crate::requests::{info::StrictRequestInfo, Request};
@@ -520,6 +536,149 @@ mod tests {
 
         extract_request_type_and_info_from_document(&doc, true, true)
             .expect_err("empty command document should be rejected");
+    }
+
+    #[test]
+    fn read_concern_null_is_unspecified_but_other_scalars_are_rejected() {
+        let null_concern = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "readConcern": null,
+        };
+        let scalar_concern = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "readConcern": 1,
+        };
+
+        for enabled in [true, false] {
+            let (_, info) =
+                extract_request_type_and_info_from_document(&null_concern, enabled, true)
+                    .expect("null readConcern should parse");
+            let info = StrictRequestInfo::try_from_info(info).expect("database should be present");
+            assert_eq!(info.read_concern(), &ReadConcern::Unspecified);
+
+            let error = extract_request_type_and_info_from_document(&scalar_concern, enabled, true)
+                .expect_err("non-null scalar readConcern should be rejected");
+            assert_eq!(
+                error.error_code(),
+                if enabled {
+                    ErrorCode::TypeMismatch
+                } else {
+                    ErrorCode::BadValue
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn after_cluster_time_respects_command_support_and_validation_flag() {
+        for (request_type, command, supported) in [
+            (
+                RequestType::KillCursors,
+                rawdoc! { "killCursors": "c" },
+                false,
+            ),
+            (
+                RequestType::KillSessions,
+                rawdoc! { "killSessions": [] },
+                false,
+            ),
+            (
+                RequestType::KillAllSessions,
+                rawdoc! { "killAllSessions": [] },
+                false,
+            ),
+            (
+                RequestType::RenameCollection,
+                rawdoc! { "renameCollection": "app.c", "to": "app.d" },
+                false,
+            ),
+            (RequestType::Find, rawdoc! { "find": "c" }, true),
+            (RequestType::Aggregate, rawdoc! { "aggregate": "c" }, true),
+        ] {
+            for duplicate_first in [None, Some(true), Some(false)] {
+                let mut document = command.clone();
+                document.append("$db", "admin");
+                if duplicate_first == Some(true) {
+                    document.append("readConcern", rawdoc! {});
+                }
+                document.append(
+                    "readConcern",
+                    rawdoc! { "afterClusterTime": bson::Timestamp { time: 1, increment: 1 } },
+                );
+                if duplicate_first == Some(false) {
+                    document.append("readConcern", rawdoc! {});
+                }
+
+                for enabled in [true, false] {
+                    let scanned =
+                        extract_request_type_and_info_from_document(&document, enabled, true)
+                            .map(|(_, info)| info);
+                    let typed = extract_info_from_document(&document, request_type, enabled, true);
+                    for result in [scanned, typed] {
+                        if enabled && !supported {
+                            assert_eq!(
+                                result.expect_err("unsupported timestamp").error_code(),
+                                ErrorCode::IllegalOperation,
+                                "command={request_type:?}, duplicate={duplicate_first:?}"
+                            );
+                        } else {
+                            result.expect("supported or disabled timestamp validation");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_read_concern_keeps_transaction_isolation_in_sync() {
+        for enabled in [false, true] {
+            for (first, second, expected_concern, expected_snapshot) in [
+                (Some("snapshot"), None, ReadConcern::Unspecified, false),
+                (Some("snapshot"), Some("local"), ReadConcern::Local, false),
+                (None, Some("snapshot"), ReadConcern::Snapshot, true),
+            ] {
+                let mut command = rawdoc! {
+                    "find": "orders",
+                    "$db": "testdb",
+                    "lsid": {
+                        "id": bson::Binary {
+                            subtype: bson::spec::BinarySubtype::Uuid,
+                            bytes: vec![1; 16],
+                        },
+                    },
+                    "txnNumber": 1_i64,
+                    "autocommit": false,
+                    "startTransaction": true,
+                };
+                for level in [first, second] {
+                    if let Some(level) = level {
+                        command.append("readConcern", rawdoc! { "level": level });
+                    } else {
+                        command.append("readConcern", bson::RawBson::Null);
+                    }
+                }
+
+                let (_, info) =
+                    extract_request_type_and_info_from_document(&command, enabled, true)
+                        .expect("duplicate readConcern fields should parse");
+                let info =
+                    StrictRequestInfo::try_from_info(info).expect("database should be present");
+                assert_eq!(info.read_concern(), &expected_concern);
+                let transaction = info
+                    .transaction_info()
+                    .expect("transaction metadata should be present");
+                assert!(
+                    matches!(
+                        (transaction.isolation_level.as_ref(), expected_snapshot),
+                        (None, false) | (Some(IsolationLevel::RepeatableRead), true)
+                    ),
+                    "validation={enabled}, fields={first:?}/{second:?}"
+                );
+            }
+        }
     }
 
     #[test]
