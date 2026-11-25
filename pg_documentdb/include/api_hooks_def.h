@@ -22,6 +22,7 @@
 
 #include "metadata/collection.h"
 #include "update/update_hooks.h"
+#include "utils/string_view.h"
 
 
 /* Section: General Extension points */
@@ -68,6 +69,14 @@ typedef DistributedRunCommandResult (*RunCommandOnMetadataCoordinator_HookType)(
 																				char *
 																				query);
 extern RunCommandOnMetadataCoordinator_HookType run_command_on_metadata_coordinator_hook;
+
+typedef pgbson *(*ExecuteTransactionalCommandOnMetadataCoordinator_HookType)(Oid
+																			 nodeFunction,
+																			 pgbson *
+																			 argument,
+																			 bool readOnly);
+extern ExecuteTransactionalCommandOnMetadataCoordinator_HookType
+	execute_transactional_command_on_metadata_coordinator_hook;
 
 typedef void (*ExecuteAdminWriteCommandOnAllNodes_HookType)(Oid nodeFunction,
 															pgbson *argument);
@@ -196,6 +205,10 @@ typedef bool (*IsShardTableForDocumentDbTable_HookType)(const char *relName, con
 
 extern IsShardTableForDocumentDbTable_HookType is_shard_table_for_documentdb_table_hook;
 
+typedef bool (*IsShardTableForRelation_HookType)(const StringView *relName,
+												 size_t logicalNameLength);
+extern IsShardTableForRelation_HookType is_shard_table_for_relation_hook;
+
 typedef void (*HandleColocation_HookType)(MongoCollection *collection,
 										  const bson_value_t *colocationOptions);
 
@@ -258,6 +271,9 @@ extern TryCustomParseAndValidateVectorQuerySpec_HookType
 
 extern bool DefaultInlineWriteOperations;
 extern bool ShouldUpgradeDataTables;
+
+/* Supplied by the distribution provider; NULL when routing is unavailable. */
+extern PGDLLIMPORT const char *CoordinatorRoutingTableName;
 
 typedef char *(*TryGetExtendedVersionRefreshQuery_HookType)(void);
 extern TryGetExtendedVersionRefreshQuery_HookType

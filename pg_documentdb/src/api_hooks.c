@@ -39,6 +39,9 @@ NotifyCollectionMetadataInvalidated_HookType
 NotifyCollectionRelationInvalidated_HookType
 	notify_collection_relation_invalidated_hook = NULL;
 RunCommandOnMetadataCoordinator_HookType run_command_on_metadata_coordinator_hook = NULL;
+ExecuteTransactionalCommandOnMetadataCoordinator_HookType
+	execute_transactional_command_on_metadata_coordinator_hook = NULL;
+const char *CoordinatorRoutingTableName = NULL;
 ExecuteAdminWriteCommandOnAllNodes_HookType
 	execute_admin_write_command_on_all_nodes_hook = NULL;
 RunQueryWithCommutativeWrites_HookType run_query_with_commutative_writes_hook = NULL;
@@ -54,6 +57,7 @@ RunQueryWithNestedDistribution_HookType run_query_with_nested_distribution_hook 
 AllowNestedDistributionInCurrentTransaction_HookType
 	allow_nested_distribution_in_current_transaction_hook = NULL;
 IsShardTableForDocumentDbTable_HookType is_shard_table_for_documentdb_table_hook = NULL;
+IsShardTableForRelation_HookType is_shard_table_for_relation_hook = NULL;
 HandleColocation_HookType handle_colocation_hook = NULL;
 RewriteListCollectionsQueryForDistribution_HookType rewrite_list_collections_query_hook =
 	NULL;
@@ -211,6 +215,24 @@ RunCommandOnMetadataCoordinator(const char *query)
 }
 
 
+pgbson *
+ExecuteTransactionalCommandOnMetadataCoordinator(Oid nodeFunction, pgbson *argument, bool
+												 readOnly)
+{
+	if (execute_transactional_command_on_metadata_coordinator_hook != NULL)
+	{
+		return execute_transactional_command_on_metadata_coordinator_hook(nodeFunction,
+																		  argument,
+																		  readOnly);
+	}
+
+	ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+					errmsg(
+						"Unexpected. Should not call ExecuteTransactionalCommandOnMetadataCoordinator"
+						"When the node is a MetadataCoordinator")));
+}
+
+
 void
 ExecuteAdminWriteCommandOnAllNodes(Oid nodeFunction, pgbson *argument)
 {
@@ -360,7 +382,7 @@ RunQueryWithSequentialModification(const char *query, int expectedSPIOK, bool *i
 /*
  * Whether or not the the base tables have sharding with distribution (true if DistributePostgresTable
  * is run).
- * the documents table name and the substring where the collectionId was found is provided as an input.
+ * The relation name and the end of its logical-table name prefix are provided.
  */
 bool
 IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer)
@@ -371,6 +393,18 @@ IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer)
 	}
 
 	/* Without distribution all documents_ tables are shard tables */
+	return true;
+}
+
+
+bool
+IsShardTableForRelation(const StringView *relName, size_t logicalNameLength)
+{
+	if (is_shard_table_for_relation_hook != NULL)
+	{
+		return is_shard_table_for_relation_hook(relName, logicalNameLength);
+	}
+
 	return true;
 }
 

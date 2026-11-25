@@ -18,6 +18,7 @@
 
 #include "api_hooks_common.h"
 #include "metadata/collection.h"
+#include "utils/string_view.h"
 
 
 /* Section: General Extension points */
@@ -59,6 +60,11 @@ void NotifyCollectionRelationInvalidated(Oid relationId);
  * If failed, then this contains the error string from the failure.
  */
 DistributedRunCommandResult RunCommandOnMetadataCoordinator(const char *query);
+
+/* Invoke a BSON function on the metadata coordinator in the caller's transaction. */
+pgbson * ExecuteTransactionalCommandOnMetadataCoordinator(Oid nodeFunction,
+														  pgbson *argument,
+														  bool readOnly);
 
 /* Invoke an admin-write BSON worker once per server within the caller's transaction. */
 void ExecuteAdminWriteCommandOnAllNodes(Oid nodeFunction, pgbson *argument);
@@ -115,9 +121,15 @@ Datum RunQueryWithSequentialModification(const char *query, int expectedSPIOK,
 /*
  * Whether or not the the base tables have sharding with distribution (true if DistributePostgresTable
  * is run).
- * the documents table name and the substring where the collectionId was found is provided as an input.
+ * The relation name and the end of its logical-table name prefix are provided.
  */
 bool IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer);
+
+/* Checks the relation's shard suffix at logicalNameLength after its logical name
+ * has matched.
+ * Without a provider, no shard suffix is required.
+ */
+bool IsShardTableForRelation(const StringView *relName, size_t logicalNameLength);
 
 
 /* Whether or not non-blocking unique index build is supported */

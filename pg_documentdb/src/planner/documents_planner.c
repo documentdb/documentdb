@@ -57,8 +57,10 @@
 #include "utils/query_utils.h"
 #include "utils/guc_utils.h"
 #include "utils/docdb_make_funcs.h"
+#include "utils/string_view.h"
 #include "collation/collation.h"
 #include "api_hooks.h"
+#include "api_hooks_def.h"
 #include "query/bson_compare.h"
 #include "planner/documents_custom_planner.h"
 #include "index_am/index_am_utils.h"
@@ -129,8 +131,9 @@ static bool HasUnresolvedExternParamsWalker(Node *expression, ParamListInfo boun
 static bool IsRTEShardForDocumentDbCollection(RangeTblEntry *rte,
 											  bool *isDocumentDbDataNamespace,
 											  uint64 *collectionId);
-static bool ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
-										RangeTblEntry *rte);
+static bool ProcessWorkerDispatchQuery(PlannerInfo *root, RelOptInfo *rel, Index rti,
+									   RangeTblEntry *rte, bool
+									   isShardQuery);
 static Query * ExpandAggregationFunction(Query *node, ParamListInfo boundParams,
 										 PlannedStmt **plan, int *cursorOptions,
 										 int *queryFlags);
@@ -655,16 +658,11 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 
 	if (!isDocumentDbDataNamespace)
 	{
-		/* Skip looking for queries not pertaining to documentdb data tables */
 		return;
 	}
 
-	if (!isShardQuery)
-	{
-		return;
-	}
-
-	if (ProcessWorkerWriteQueryPath(root, rel, rti, rte))
+	if (ProcessWorkerDispatchQuery(root, rel, rti, rte, isShardQuery) ||
+		!isShardQuery)
 	{
 		return;
 	}
@@ -1859,8 +1857,8 @@ HasUnresolvedExternParamsWalker(Node *expression, ParamListInfo boundParams)
 
 
 /*
- * Returns true if the relation of RTE pointed to
- * is a DocumentDB table base collection. e.g.
+ * Returns true for collection shards eligible for the relation hook.
+ * Data relations must follow the collection naming convention, e.g.
  * for ApiDataSchemaName.documents_1 -> false (if sharding is enabled)
  * but
  * ApiDataSchemaName.documents_1_1034 -> true
@@ -1900,6 +1898,7 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
 		bool validateShardTableName = true;
 		bool isValid = CheckRelNameValidity(relNameStr, collectionId,
 											validateShardTableName);
+
 		ReleaseSysCache(tp);
 		return isValid;
 	}
@@ -1909,7 +1908,7 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
 
 
 /*
- * For Insert/Update/Delete queries, we can't use create_distributed_function
+ * For worker dispatch queries, we can't use create_distributed_function
  * directly since that needs a single colocation group. Consequently, we use
  * a special query - where we write the query as
  *
@@ -1937,8 +1936,8 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
  * exactly once even when the shard is empty (so count returns 0).
  */
 static bool
-ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
-							RangeTblEntry *rte)
+ProcessWorkerDispatchQuery(PlannerInfo *root, RelOptInfo *rel, Index rti,
+						   RangeTblEntry *rte, bool isShardQuery)
 {
 	if (list_length(root->processed_tlist) != 1)
 	{
@@ -1959,6 +1958,31 @@ ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	{
 		return false;
 	}
+
+	if (!isShardQuery)
+	{
+		if (CoordinatorRoutingTableName == NULL ||
+			funcExpr->funcid != CommandNodeWorkerFunctionOid())
+		{
+			return false;
+		}
+
+		/* The routing anchor is a data relation, but not a collection. */
+		const char *relationName = get_rel_name(rte->relid);
+		size_t routingNameLength = strlen(CoordinatorRoutingTableName);
+		if (strncmp(relationName, CoordinatorRoutingTableName,
+					routingNameLength) != 0)
+		{
+			return false;
+		}
+
+		StringView relationNameView = CreateStringViewFromString(relationName);
+		if (!IsShardTableForRelation(&relationNameView, routingNameLength))
+		{
+			return false;
+		}
+	}
+
 	if (node_worker_stmt_rewrite_hook &&
 		node_worker_stmt_rewrite_hook(root, rel, rti, rte, entry))
 	{
@@ -2312,7 +2336,7 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 															  &isDocumentDbDataNamespace,
 															  &collectionId);
 
-		if (!isShardQuery)
+		if (!isShardQuery || !isDocumentDbDataNamespace)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
 							errmsg(
