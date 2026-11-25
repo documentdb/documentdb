@@ -1,0 +1,107 @@
+# Machine-readable stewardship metadata for the local DocumentDB gateway
+# Nacelle fork. Keep this file in sync with FORK.md.
+
+fork_epoch = "documentdb-nacelle-fork-1"
+fork_owner = "DocumentDB gateway maintainers"
+support_boundary = "Local path dependency for DocumentDB gateway workspaces only"
+publication_policy = "Do not publish retained crates under upstream package names"
+upstream_repository = "https://github.com/microsoft/nacelle"
+upstream_commit = "d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+workspace_manifest = "crates/Cargo.toml"
+source_policy = "Pinned upstream workspace under crates/ with no crate source or manifest changes"
+excluded_upstream_paths = [".vscode/settings.json"]
+license = "MIT"
+
+[validation]
+scope = "Changes to retained crate source, manifests, or dependency wiring"
+# Relative to the directory containing this metadata file.
+working_directory = "../../.."
+commands = [
+  "cargo make --cwd pg_documentdb_gw build",
+  "cargo make --cwd pg_documentdb_gw test",
+  "cargo make --cwd pg_documentdb_gw lint",
+  "cargo make --cwd pg_documentdb_gw_host dev",
+]
+
+[[retained_crates]]
+name = "nacelle"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle"
+
+[[retained_crates]]
+name = "nacelle-codec"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-codec"
+
+[[retained_crates]]
+name = "nacelle-core"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-core"
+
+[[retained_crates]]
+name = "nacelle-http"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-http"
+
+[[retained_crates]]
+name = "nacelle-openssl"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-openssl"
+
+[[retained_crates]]
+name = "nacelle-rustls"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-rustls"
+
+[[retained_crates]]
+name = "nacelle-tcp"
+upstream_version = "0.3.3"
+local_path = "crates/nacelle-tcp"
+
+[[retained_crates]]
+name = "nacelle-examples"
+upstream_version = "0.0.0"
+local_path = "crates/examples/nacelle-examples"
+
+[[retained_crates]]
+name = "nacelle-reference-protocol"
+upstream_version = "0.0.0"
+local_path = "crates/examples/nacelle-reference-protocol"
+
+[[retained_crates]]
+name = "nacelle-proxy"
+upstream_version = "0.0.0"
+local_path = "crates/examples/nacelle-proxy"
+
+[[retained_crates]]
+name = "nacelle-stress-common"
+upstream_version = "0.3.3"
+local_path = "crates/examples/nacelle-stress-common"
+
+[[retained_crates]]
+name = "nacelle-stress-test"
+upstream_version = "0.3.3"
+local_path = "crates/examples/nacelle-stress-test"
+
+[[retained_crates]]
+name = "nacelle-stress-server"
+upstream_version = "0.3.3"
+local_path = "crates/examples/nacelle-stress-server"
+
+[divergence_policy]
+classification_required = true
+classes = ["upstream-first", "upstream-candidate", "local-only"]
+ledger_location = "FORK.md#divergence-ledger"
+
+[security]
+advisory_identities = [
+  "nacelle",
+  "nacelle-codec",
+  "nacelle-core",
+  "nacelle-http",
+  "nacelle-openssl",
+  "nacelle-rustls",
+  "nacelle-tcp",
+]
+monitor_upstream_releases = true
+coordinate_shared_vulnerabilities_with_upstream = true

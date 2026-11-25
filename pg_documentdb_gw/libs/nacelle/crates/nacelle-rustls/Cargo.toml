@@ -1,0 +1,27 @@
+[package]
+name = "nacelle-rustls"
+version = "0.3.3"
+edition = "2024"
+rust-version.workspace = true
+description = "Rustls configuration and metadata integration for Nacelle."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../README.md"
+keywords = ["rustls", "tls", "networking", "async"]
+categories = ["asynchronous", "network-programming", "cryptography"]
+
+[features]
+default = []
+self-signed = ["dep:rcgen"]
+
+[dependencies]
+nacelle-core = { workspace = true, features = ["rustls"] }
+pem = { workspace = true }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true }
+# Keep downstream lockfiles from retaining the vulnerable certificate verifier.
+rustls-webpki = { workspace = true }
+
+[lints]
+workspace = true
