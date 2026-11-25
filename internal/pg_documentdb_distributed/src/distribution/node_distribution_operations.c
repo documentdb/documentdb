@@ -25,16 +25,60 @@
 #include "utils/documentdb_errors.h"
 #include "utils/documentdb_pg_compatibility.h"
 #include "utils/error_utils.h"
+#include "utils/version_utils.h"
 #include "io/bson_core.h"
 #include "metadata/metadata_cache.h"
 #include "node_distributed_operations.h"
 #include "api_hooks.h"
+#include "api_hooks_def.h"
 #include "utils/hashset_utils.h"
 #include "utils/string_view.h"
 
 extern char *ApiDistributedSchemaNameV2;
 
+static List * ExecutePerNodeCommandCore(Oid nodeFunction, pgbson *nodeFunctionArg,
+										bool readOnly, const char *distributedTableName);
+
 PG_FUNCTION_INFO_V1(command_dispatch_trigger);
+
+
+/*
+ * Prefer this route for coordinator commands that must join the caller's
+ * transaction. Targets take and return BSON; procedures and target-managed
+ * transaction control are outside this function-dispatch contract.
+ */
+pgbson *
+ExecuteTransactionalCommandOnMetadataCoordinatorCore(Oid nodeFunction, pgbson *argument,
+													 bool readOnly)
+{
+	if (argument == NULL)
+	{
+		ereport(ERROR, (errmsg("Coordinator command requires an argument")));
+	}
+
+	if (!IsClusterVersionAtleast(DocDB_V1, 3, 0))
+	{
+		ereport(ERROR, (errmsg(
+							"Cluster version must be at least 2.3 to use coordinator dispatch via routing table.")));
+	}
+
+	/*
+	 * The routing table's single placement selects the coordinator. The shard
+	 * planner replaces its scan with a function scan, invoking the command
+	 * once without reading routing rows.
+	 */
+	List *responses = ExecutePerNodeCommandCore(nodeFunction, argument, readOnly,
+												quote_qualified_identifier(
+													ApiDataSchemaName,
+													CoordinatorRoutingTableName));
+	if (list_length(responses) != 1)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("Coordinator command must return exactly one response")));
+	}
+
+	return linitial(responses);
+}
 
 
 void
@@ -228,19 +272,19 @@ ExecutePerNodeCommandCore(Oid nodeFunction, pgbson *nodeFunctionArg, bool readOn
 		ereport(ERROR, (errmsg("could not connect to SPI manager")));
 	}
 
-	/* We build the query similar to update_worker and such where we have
-	 * SELECT node_distributed_function(nodeFunction, nodeFunctionArg, 0, chosenShards, fullyQualified) FROM distributedTableName;
-	 * Citus will apply distributed routing and send it to every shard. In the shard planner relpathlisthook, we'll rewrite
-	 * the query to be
-	 * SELECT node_distributed_function(nodeFunction, nodeFunctionArg, shardOid, chosenShards, fullyQualified);
+	/*
+	 * Citus routes a plain SELECT with command_node_worker as its sole target
+	 * to each shard. ProcessWorkerDispatchQuery replaces the shard scan with a
+	 * FunctionScan and fills the third argument with the destination-local
+	 * shard OID. The command therefore runs even when that shard is empty.
 	 *
-	 * Then each shard will validate if it matches one of the chosenShards - if it does, then it runs nodeFunction,
-	 * otherwise it noops.
-	 * This ensures transactional processing of the command across all nodes that are hosting the shards, but each node runs
-	 * the logic exactly once.
+	 * Only the designated shard on each node executes the target; other shards
+	 * return NULL. This keeps execution once per selected node in the caller's
+	 * transaction, independent of how many rows the routing table contains.
 	 *
-	 * We don't create an aggregate here so that we avoid any distributed planning overhead of aggregates.
-	 * Allociate this string in the SPI context so it's freed on SPI_Finish().
+	 * Do not add GROUP BY () to force one result on an empty table: the shard
+	 * rewrite, not aggregation, owns the command's execution cardinality.
+	 * Allocate this string in the SPI context so SPI_finish frees it.
 	 */
 	StringInfoData s;
 	initStringInfo(&s);
@@ -248,11 +292,14 @@ ExecutePerNodeCommandCore(Oid nodeFunction, pgbson *nodeFunctionArg, bool readOn
 					 "SELECT %s.command_node_worker($1::oid, $2::%s.bson, 0, $3::text[], TRUE, $4::text) FROM %s",
 					 ApiInternalSchemaNameV2, CoreSchemaNameV2, distributedTableName);
 
-	/* Function OIDs are node-local; send a qualified signature for worker lookup. */
+	/*
+	 * The worker resolves the qualified signature, not the sender-local OID.
+	 * InvalidOid leaves the legacy OID slot unused without changing the SQL API.
+	 */
 	int nargs = 4;
 	Oid argTypes[4] = { OIDOID, BsonTypeId(), TEXTARRAYOID, TEXTOID };
 	Datum argValues[4] = {
-		ObjectIdGetDatum(nodeFunction),
+		ObjectIdGetDatum(InvalidOid),
 		PointerGetDatum(nodeFunctionArg),
 		PointerGetDatum(chosenShards),
 		CStringGetTextDatum(format_procedure_qualified(nodeFunction))

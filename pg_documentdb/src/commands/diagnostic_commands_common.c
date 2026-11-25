@@ -9,13 +9,16 @@
  */
 #include <math.h>
 #include <postgres.h>
+#include <miscadmin.h>
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <utils/builtins.h>
 #include <nodes/makefuncs.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_proc.h>
 #include <access/xact.h>
+#include <utils/acl.h>
 #include <utils/lsyscache.h>
 
 #include "metadata/collection.h"
@@ -30,6 +33,9 @@
 #include "commands/diagnostic_commands_common.h"
 #include "utils/error_utils.h"
 #include "utils/documentdb_errors.h"
+#include "utils/documentdb_pg_compatibility.h"
+#include "utils/guc_utils.h"
+#include "api_hooks.h"
 
 
 extern bool ForceRunDiagnosticCommandInline;
@@ -111,9 +117,25 @@ command_node_worker(PG_FUNCTION_ARGS)
 																	functionSignature)));
 	}
 
-	/* On a designated table */
+	/* Direct C invocation bypasses SQL EXECUTE checks, so authorize the resolved target. */
+	AclResult aclResult = PgProcAclCheckCompat(localFunctionOid, GetUserId(),
+											   ACL_EXECUTE);
+	if (aclResult != ACLCHECK_OK)
+	{
+		aclcheck_error(aclResult, OBJECT_FUNCTION, get_func_name(localFunctionOid));
+	}
+
+	/*
+	 * DDL commands commonly dispatch further work from this worker, so nesting
+	 * is part of the node-command contract, not a per-command option. Restore
+	 * prior GUC state on normal return; transaction abort handles errors.
+	 */
+	int gucLevel = NewGUCNestLevel();
+	AllowNestedDistributionInCurrentTransaction();
+
 	Datum result = OidFunctionCall1(localFunctionOid,
 									PointerGetDatum(localFunctionArg));
+	RollbackGUCChange(gucLevel);
 	PG_RETURN_DATUM(result);
 }
 

@@ -35,6 +35,7 @@
 #include "utils/version_utils_private.h"
 #include "utils/data_table_utils.h"
 #include "api_hooks.h"
+#include "api_hooks_def.h"
 #include "distributed_schema_operations.h"
 
 extern char *ApiExtensionName;
@@ -73,6 +74,7 @@ static bool VersionEquals(ExtensionVersion versionA, ExtensionVersion versionB);
 static void GetInstalledVersion(ExtensionVersion *installedVersion);
 static void ParseVersionString(ExtensionVersion *extensionVersion, char *versionString);
 static bool SetupCluster(bool isInitialize);
+static void CreateCoordinatorRoutingTable(ExtensionVersion installedVersion);
 static void CreateNodeCommandDispatcher(ExtensionVersion installedVersion);
 static void SetPermissionsForReadOnlyRole(void);
 static void SetPermissionsForReadWriteRole(void);
@@ -216,6 +218,53 @@ SetupCluster(bool isInitialize)
 	}
 
 	return RunUpgradeActions(installedVersion, lastUpgradeVersion);
+}
+
+
+static void
+CreateCoordinatorRoutingTable(ExtensionVersion installedVersion)
+{
+	if (!IsExtensionVersionAtleast(installedVersion, DocDB_V1, 2, 0))
+	{
+		return;
+	}
+
+	if (OidIsValid(get_relname_relid(CoordinatorRoutingTableName,
+									 ApiDataNamespaceOid())))
+	{
+		return;
+	}
+
+	const char *tableName = quote_qualified_identifier(ApiDataSchemaName,
+													   CoordinatorRoutingTableName);
+	bool readOnly = false;
+	bool isNull = false;
+	StringInfoData command;
+	initStringInfo(&command);
+	appendStringInfo(&command,
+					 "CREATE TABLE %s (id bigint, CONSTRAINT disallow_writes_check CHECK (false))",
+					 tableName);
+	ExtensionExecuteQueryViaSPI(command.data, readOnly, SPI_OK_UTILITY, &isNull);
+
+	resetStringInfo(&command);
+	appendStringInfo(&command, "ALTER TABLE %s OWNER TO %s",
+					 tableName, quote_identifier(ApiAdminRole));
+	ExtensionExecuteQueryViaSPI(command.data, readOnly, SPI_OK_UTILITY, &isNull);
+
+	resetStringInfo(&command);
+	appendStringInfo(&command, "GRANT SELECT ON TABLE %s TO PUBLIC", tableName);
+	ExtensionExecuteQueryViaSPI(command.data, readOnly, SPI_OK_UTILITY, &isNull);
+	pfree(command.data);
+
+	/* Keep a single coordinator placement; this is not a reference table. */
+	Oid argTypes[1] = { REGCLASSOID };
+	Datum argValues[1] = {
+		ObjectIdGetDatum(get_relname_relid(CoordinatorRoutingTableName,
+										   ApiDataNamespaceOid()))
+	};
+	ExtensionExecuteQueryWithArgsViaSPI(
+		"SELECT pg_catalog.citus_add_local_table_to_metadata($1)",
+		1, argTypes, argValues, NULL, readOnly, SPI_OK_SELECT, &isNull);
 }
 
 
@@ -435,6 +484,7 @@ RunUpgradeActions(ExtensionVersion installedVersion, ExtensionVersion lastUpgrad
 			readOnly, SPI_OK_UTILITY, &isNull);
 	}
 
+	CreateCoordinatorRoutingTable(installedVersion);
 	CreateNodeCommandDispatcher(installedVersion);
 
 	/* we call the post setup cluster hook to allow the extension to do any additional setup */

@@ -7,6 +7,7 @@
  *-------------------------------------------------------------------------
  */
 #include <postgres.h>
+#include <ctype.h>
 #include <miscadmin.h>
 #include <utils/builtins.h>
 #include <utils/timestamp.h>
@@ -28,6 +29,7 @@
 #include "metadata/collection.h"
 #include "metadata/distributed_oid_cache.h"
 #include "api_hooks_def.h"
+#include "api_hooks.h"
 
 #include "shard_colocation.h"
 #include "distributed_hooks.h"
@@ -228,10 +230,7 @@ RunQueryWithSequentialModificationCore(const char *query, int expectedSPIOK, boo
 static bool
 IsShardTableForDocumentDbTableCore(const char *relName, const char *numEndPointer)
 {
-	/* It's definitely a documents query - it's a shard query if there's a documents_<num>_<num>
-	 * So treat it as such if there's 2 '_'.
-	 * This is a hack but need to find a better way to recognize
-	 * a worker query.
+	/* The caller validates the relation name and locates its shard suffix.
 	 * Note that this logic is a simpler form of the RelationIsAKnownShard
 	 * function in Citus. However, that function does extract the shard_id
 	 * and does a Scan on the pg_dist table as well to determine if it's really
@@ -243,6 +242,29 @@ IsShardTableForDocumentDbTableCore(const char *relName, const char *numEndPointe
 	 * the inverse lookup if it's not in the cache is not easily done in the query path.
 	 */
 	return numEndPointer != NULL && *numEndPointer == '_';
+}
+
+
+static bool
+IsShardTableForRelationCore(const StringView *relName, size_t logicalNameLength)
+{
+	if (logicalNameLength > relName->length ||
+		relName->length - logicalNameLength < 2 ||
+		relName->string[logicalNameLength] != '_')
+	{
+		return false;
+	}
+
+	for (size_t digitIndex = logicalNameLength + 1;
+		 digitIndex < relName->length; digitIndex++)
+	{
+		if (!isdigit((unsigned char) relName->string[digitIndex]))
+		{
+			return false;
+		}
+	}
+
+	return true;
 }
 
 
@@ -971,6 +993,8 @@ InitializeDocumentDBDistributedHooks(void)
 	is_cluster_initialized_hook = IsClusterInitializedCore;
 	get_empty_merge_source_collection_hook = GetEmptyMergeSourceCollectionCore;
 	run_command_on_metadata_coordinator_hook = RunCommandOnMetadataCoordinatorCore;
+	execute_transactional_command_on_metadata_coordinator_hook =
+		ExecuteTransactionalCommandOnMetadataCoordinatorCore;
 	execute_admin_write_command_on_all_nodes_hook =
 		ExecuteAdminWriteCommandOnAllNodesCore;
 	run_query_with_commutative_writes_hook = RunQueryWithCommutativeWritesCore;
@@ -986,6 +1010,7 @@ InitializeDocumentDBDistributedHooks(void)
 	allow_nested_distribution_in_current_transaction_hook =
 		AllowNestedDistributionInCurrentTransactionCore;
 	is_shard_table_for_documentdb_table_hook = IsShardTableForDocumentDbTableCore;
+	is_shard_table_for_relation_hook = IsShardTableForRelationCore;
 	try_get_shard_name_for_unsharded_collection_hook =
 		TryGetShardNameForUnshardedCollectionCore;
 	get_distributed_application_name_hook = GetDistributedApplicationNameCore;
@@ -993,6 +1018,7 @@ InitializeDocumentDBDistributedHooks(void)
 	DefaultInlineWriteOperations = false;
 	ShouldUpgradeDataTables = false;
 	ShouldSetupIndexQueueInUdf = false;
+	CoordinatorRoutingTableName = "coordinator_routing";
 
 	UpdateColocationHooks();
 
