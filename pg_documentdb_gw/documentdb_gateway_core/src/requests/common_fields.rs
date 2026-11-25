@@ -32,17 +32,22 @@ const fn collection_fields_for(request_type: RequestType) -> &'static [&'static 
         RequestType::Delete => &["delete"],
         RequestType::Distinct => &["distinct"],
         RequestType::Drop => &["drop"],
-        RequestType::DropIndexes => &["dropIndexes"],
+        RequestType::DropIndexes => &[
+            "dropIndexes",
+            "dropindexes",
+            "deleteIndexes",
+            "deleteindexes",
+        ],
         RequestType::Find => &["find"],
         RequestType::FindAndModify => &["findAndModify"],
         RequestType::GetMore => &["collection"],
         RequestType::Insert => &["insert"],
-        RequestType::ListIndexes => &["listIndexes"],
+        RequestType::ListIndexes => &["listIndexes", "listindexes"],
         RequestType::ReIndex => &["reIndex", "reindex"],
         RequestType::RenameCollection => &["renameCollection"],
-        RequestType::ReshardCollection => &["reshardCollection"],
-        RequestType::ShardCollection => &["shardCollection"],
-        RequestType::UnshardCollection => &["unshardCollection"],
+        RequestType::ReshardCollection => &["reshardCollection", "reshardcollection"],
+        RequestType::ShardCollection => &["shardCollection", "shardcollection"],
+        RequestType::UnshardCollection => &["unshardCollection", "unshardcollection"],
         RequestType::Update => &["update"],
         _ => &[],
     }
@@ -507,6 +512,35 @@ mod tests {
             info.collection().expect("collection should be present"),
             "orders"
         );
+    }
+
+    #[test]
+    fn lowercase_command_keys_identify_the_collection() {
+        for command_name in [
+            "listindexes",
+            "dropindexes",
+            "deleteIndexes",
+            "deleteindexes",
+            "shardcollection",
+            "reshardcollection",
+            "unshardcollection",
+        ] {
+            let mut doc = RawDocumentBuf::new();
+            doc.append(command_name, "orders");
+            doc.append("$db", "testdb");
+
+            let (_, info) = extract_request_type_and_info_from_document(&doc, true, true)
+                .expect("request metadata should parse");
+
+            assert_eq!(info.collection().unwrap(), "orders", "{command_name}");
+        }
+
+        // Only the canonical key names the collection for these commands.
+        let doc = rawdoc! { "collstats": "orders", "$db": "testdb" };
+        let (_, info) = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect("request metadata should parse");
+        info.collection()
+            .expect_err("collstats does not name the collection");
     }
 
     #[test]
