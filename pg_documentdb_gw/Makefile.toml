@@ -1,7 +1,7 @@
 [config]
 default_to_workspace = false
 
-# `--all` and the formatting options live in the `gwfmt`/`gwfmt-check` cargo
+# Workspace-scoped formatting options live in the `gwfmt`/`gwfmt-check` cargo
 # aliases in `.cargo/config.toml`, so editors, CI, and `cargo make` stay in sync.
 [tasks.format-check]
 command = "cargo"

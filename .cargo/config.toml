@@ -3,3 +3,4 @@ tokio-postgres = { path = "pg_documentdb_gw/libs/tokio-postgres/crates/tokio-pos
 deadpool = { path = "pg_documentdb_gw/libs/deadpool/crates/deadpool" }
 deadpool-postgres = { path = "pg_documentdb_gw/libs/deadpool/crates/deadpool-postgres" }
 deadpool-runtime = { path = "pg_documentdb_gw/libs/deadpool/crates/deadpool-runtime" }
+nacelle = { path = "pg_documentdb_gw/libs/nacelle/crates/nacelle" }

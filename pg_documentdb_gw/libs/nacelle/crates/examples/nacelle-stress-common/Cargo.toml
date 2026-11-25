@@ -1,0 +1,16 @@
+[package]
+name = "nacelle-stress-common"
+version = "0.3.3"
+edition = "2024"
+rust-version.workspace = true
+description = "Shared utilities for Nacelle stress examples."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[dependencies]
+bytes = { workspace = true }
+nacelle = { workspace = true }
+nacelle-reference-protocol = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net"] }
