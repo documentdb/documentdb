@@ -733,11 +733,11 @@ RESET client_min_messages;
 
 SELECT documentdb_api.insert('db', '{"insert":"subtransupdate", "documents":[{"_id":3, "b":4}]}');
 
--- as this is native colocation off, single update with transaction id should use subtransactional path as usage update_worker
+-- as this is native colocation off, it will use update_worker
 SET  client_min_messages TO 'DEBUG1';
 CALL documentdb_api.update_txn_proc('db', '{"update":"subtransupdate", "updates":[{"q":{"_id":3},"u":{"$inc":{"b":1}},"multi":false}]}', NULL, 'subtxn-test');
 
--- as this is native colocation off, single update without transaction id should use subtransactional path as usage update_worker
+-- as this is native colocation off, it will use update_worker
 CALL documentdb_api.update_txn_proc('db', '{"update":"subtransupdate", "updates":[{"q":{"_id":3},"u":{"$inc":{"b":1}},"multi":false}]}');
 
 -- Run inside transaction should fail

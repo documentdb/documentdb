@@ -621,34 +621,34 @@ bool EnableWriteErrorCodeConversion = DEFAULT_ENABLE_WRITE_ERROR_CODE_CONVERSION
 #define DEFAULT_ENABLE_UPDATE_QUERY_AST false
 bool EnableUpdateQueryAst = DEFAULT_ENABLE_UPDATE_QUERY_AST;
 
-/* Added in v0.116, Pending stabilization, enable in v1.3 */
+/* Added in v0.116, Pending stabilization, enable in v1.6 */
 #define DEFAULT_ENABLE_UPDATE_MANY_WORKER_PUSHDOWN false
 bool EnableUpdateManyWorkerPushdown = DEFAULT_ENABLE_UPDATE_MANY_WORKER_PUSHDOWN;
 
 /* Improves updateMany performance but can lead to deadlocks when concurrent writes update the same document */
 /* To enable this default we need to handle deadlock scenarios gracefully */
 
-/* Added in v0.114, Pending stabilization, enable in v1.3 */
+/* Added in v0.114, Pending stabilization, enable in v1.5 */
 #define DEFAULT_ENABLE_COMMUTATIVE_UPDATE_MANY false
 bool EnableCommutativeUpdateMany =
 	DEFAULT_ENABLE_COMMUTATIVE_UPDATE_MANY;
 
-/* Added in v0.115, Pending stabilization, enable in v1.3 */
+/* Added in v0.115, Pending stabilization, enable in v1.5 */
 #define DEFAULT_ENABLE_COMMUTATIVE_DELETE_MANY false
 bool EnableCommutativeDeleteMany =
 	DEFAULT_ENABLE_COMMUTATIVE_DELETE_MANY;
 
-/* Added on v1.2, pending stabilization, enable on v1.5 */
+/* Added on v1.2, pending stabilization, enable on v1.6 */
 #define DEFAULT_ENABLE_DELETE_MANY_WORKER_PUSHDOWN false
 bool EnableDeleteManyWorkerPushdown = DEFAULT_ENABLE_DELETE_MANY_WORKER_PUSHDOWN;
 
-/* Added in v1.2, pending stabilization, enable in v1.3 */
-#define DEFAULT_ENABLE_UPDATE_WORKER_PLAN_CACHE false
+/* Added in v1.2, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_ENABLE_UPDATE_WORKER_PLAN_CACHE true
 bool EnableUpdateWorkerPlanCache =
 	DEFAULT_ENABLE_UPDATE_WORKER_PLAN_CACHE;
 
-/* Added in v1.2, pending stabilization, enable in v1.3 */
-#define DEFAULT_ENABLE_UPDATE_WORKER_SINGLE_WRITE_NO_SUB_TRANSACTION false
+/* Added in v1.2, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_ENABLE_UPDATE_WORKER_SINGLE_WRITE_NO_SUB_TRANSACTION true
 bool EnableUpdateWorkerSingleWriteNoSubTransaction =
 	DEFAULT_ENABLE_UPDATE_WORKER_SINGLE_WRITE_NO_SUB_TRANSACTION;
 
@@ -657,7 +657,7 @@ bool EnableUpdateWorkerSingleWriteNoSubTransaction =
 bool EnableArrayBsonStatsWithPlannerStatistics =
 	DEFAULT_ENABLE_ARRAY_BSON_STATS_WITH_PLANNER_STATISTICS;
 
-/* Added on v1.3, pending stabilization, enable on v1.4 */
+/* Added on v1.3, pending stabilization, enable on v1.5 */
 #define DEFAULT_ENABLE_INSERT_WORKER_PUSHDOWN false
 bool EnableInsertWorkerPushdown = DEFAULT_ENABLE_INSERT_WORKER_PUSHDOWN;
 
