@@ -19,7 +19,7 @@
     reason = "Test helper functions - unwrap failures indicate test failures"
 )]
 
-use bson::{doc, Document};
+use bson::{doc, Bson, Document};
 use mongodb::{
     error::{Error, WriteFailure},
     Database, IndexModel,
@@ -91,6 +91,27 @@ pub async fn validate_create_list_drop_index(db: &Database) -> Result<(), Error>
         .await?;
 
     db.collection::<Document>("test").drop_indexes().await?;
+
+    coll.drop().await?;
+    Ok(())
+}
+
+pub async fn validate_delete_indexes_drops_index(db: &Database) -> Result<(), Error> {
+    let coll = db.collection::<Document>("test");
+    coll.create_index(IndexModel::builder().keys(doc! {"a":1}).build())
+        .await?;
+
+    let result = db
+        .run_command(doc! {"deleteIndexes": "test", "index": "a_1"})
+        .await?;
+    assert!(
+        matches!(
+            result.get("nIndexesWas"),
+            Some(Bson::Int32(2) | Bson::Int64(2))
+        ),
+        "unexpected deleteIndexes response: {result:?}"
+    );
+    assert_eq!(coll.list_index_names().await?, vec!["_id_".to_owned()]);
 
     coll.drop().await?;
     Ok(())

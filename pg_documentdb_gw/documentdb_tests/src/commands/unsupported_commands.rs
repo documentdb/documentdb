@@ -68,7 +68,6 @@ const UNSUPPORTED_COMMANDS: &[&str] = &[
     "currentOpCtx",
     "dataSize",
     "dbHash",
-    "deleteIndexes",
     "diagLogging",
     "driverOIDTest",
     "dropAllRolesFromDatabase",

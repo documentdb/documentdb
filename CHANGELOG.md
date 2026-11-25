@@ -19,6 +19,9 @@
 * Reclaim dead postings during index insertion to avoid posting-list promotion and entry-page splits, controlled by the default-off `documentdb_rum.enable_insert_time_posting_list_reclaim` and `documentdb_rum.enable_insert_time_deletion` settings. *[Perf]*
 * Report a node that cannot accept a connection during `collStats`, `count` without a query, `dbStats`, `$indexStats`, and `currentOp` as a connection failure (SQLSTATE `08006`) instead of an internal error. *[Bugfix]*
 * Fix `getMore` failing with an internal error when an aggregation pipeline has `$match` after `$project` and dynamic cursors are enabled, but the query falls back to a streaming cursor (for example, on a sharded collection). *[Bugfix]*
+* Fix the gateway rejecting legacy `OP_QUERY` commands wrapped in `$query` with `CommandNotFound`. The gateway now runs the wrapped command, validates and preserves an outer `$readPreference`, and rejects ambiguous wrapper fields. *[Bugfix]*
+* Recognize the all-lowercase spelling of mixed-case command names, such as `getlasterror`, as legacy clients send them. Unsupported commands report `CommandNotSupported` instead of `CommandNotFound` for those spellings, and `listindexes`, `dropindexes`, `shardcollection`, `reshardcollection`, and `unshardcollection` name their collection. `collstats` reports that the `collStats` field is missing. *[Bugfix]*
+* Support the legacy `deleteIndexes` command as an alias for `dropIndexes` in the gateway. *[Feature]*
 
 ### documentdb v1.3-0 (Unreleased) ###
 * Accept nonzero `readConcern.afterClusterTime` timestamp values for request-shape compatibility without enforcing causal visibility, while retaining read-concern validation enabled by default, and treat a null `readConcern` as omitted with validation on or off. *[Bugfix]*

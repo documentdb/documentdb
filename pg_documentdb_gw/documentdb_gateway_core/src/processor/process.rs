@@ -478,7 +478,7 @@ mod tests {
         auth::UserAuthState,
         context::{Cursor, CursorId},
         postgres::DocumentDBDataClient,
-        protocol::reader,
+        protocol::{op_query, reader},
         requests::request_tracker::RequestTracker,
         security::principal::Principal,
         testing::{test_connection_context, TestDynamicConfiguration},
@@ -761,5 +761,99 @@ mod tests {
                 .expect_err("authorization unavailable");
             assert!(connection.get_cursor_ref(2, &other).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn get_last_error_is_not_supported_for_each_wire_spelling_and_opcode() {
+        let config = Arc::new(TestDynamicConfiguration::default());
+        let mut connection = connection(config).await;
+        let client = DocumentDBDataClient::new_unauthorized(&connection.service_context)
+            .expect("test client should be created");
+
+        for name in ["getLastError", "getlasterror"] {
+            let mut op_msg_command = RawDocumentBuf::new();
+            op_msg_command.append(name, 1);
+            op_msg_command.append("$db", "admin");
+            let op_msg_request = reader::parse_cmd(&op_msg_command, None, true, true)
+                .expect("OP_MSG command should parse");
+
+            let mut op_query_command = RawDocumentBuf::new();
+            op_query_command.append(name, 1);
+            let mut op_query_message = Vec::new();
+            op_query_message.extend_from_slice(&0_u32.to_le_bytes());
+            op_query_message.extend_from_slice(b"admin.$cmd\0");
+            op_query_message.extend_from_slice(&0_i32.to_le_bytes());
+            op_query_message.extend_from_slice(&(-1_i32).to_le_bytes());
+            op_query_message.extend_from_slice(op_query_command.as_bytes());
+            let op_query_request = op_query::parse_query(&op_query_message, true, true)
+                .expect("OP_QUERY command should parse");
+
+            for request in [&op_msg_request, &op_query_request] {
+                assert_eq!(request.request_type(), RequestType::GetLastError);
+                let tracker = RequestTracker::new();
+                let context = RequestContext::new("get-last-error-test", request, &tracker);
+                let error = process_request(&context, &mut connection, &client)
+                    .await
+                    .expect_err("getLastError is not supported");
+                assert_eq!(error.error_code(), ErrorCode::CommandNotSupported, "{name}");
+                assert_eq!(
+                    error.error_message_user(),
+                    "Command 'getLastError' not supported.",
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coll_stats_requires_the_canonical_collection_field() {
+        let config = Arc::new(TestDynamicConfiguration::default());
+        let mut connection = connection(config).await;
+
+        let error = execute(
+            &mut connection,
+            &rawdoc! { "collstats": "orders", "$db": "testdb" },
+        )
+        .await
+        .expect_err("lowercase spelling has no collection field");
+        assert_eq!(error.error_code(), ErrorCode::BadValue);
+        assert_eq!(
+            error.error_message_user(),
+            "Required element collStats missing."
+        );
+
+        let error = execute(
+            &mut connection,
+            &rawdoc! { "collstats": "orders", "scale": "large", "$db": "testdb" },
+        )
+        .await
+        .expect_err("invalid scale");
+        assert_ne!(
+            error.error_message_user(),
+            "Required element collStats missing.",
+            "scale is validated before the collection field"
+        );
+
+        let error = execute(
+            &mut connection,
+            &rawdoc! { "collStats": 1, "$db": "testdb" },
+        )
+        .await
+        .expect_err("non-string collection name");
+        assert_eq!(error.error_code(), ErrorCode::InvalidNamespace);
+
+        let error = execute(
+            &mut connection,
+            &rawdoc! { "collStats": "orders", "$db": "testdb" },
+        )
+        .await
+        .expect_err("the test client has no authorized connection");
+        assert!(
+            error
+                .error_message_internal()
+                .unwrap_or_default()
+                .contains("unauthorized data client"),
+            "canonical collStats must reach the data client: {error:?}"
+        );
     }
 }

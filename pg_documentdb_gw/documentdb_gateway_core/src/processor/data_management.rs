@@ -205,6 +205,17 @@ pub async fn process_coll_stats(
         1.0
     };
 
+    // Only the canonical `collStats` field names the collection, so other spellings of the
+    // command lack it. A present field with an invalid value still fails as a namespace error.
+    if !matches!(
+        request_context.request().document().get("collStats"),
+        Ok(Some(_))
+    ) {
+        return Err(DocumentDBError::bad_value(
+            "Required element collStats missing.".to_owned(),
+        ));
+    }
+
     pg_data_client
         .execute_coll_stats(request_context, scale, connection_context)
         .await
