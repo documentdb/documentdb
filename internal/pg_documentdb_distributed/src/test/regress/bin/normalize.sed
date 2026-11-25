@@ -28,6 +28,8 @@ s/\"sn\" : \{ \"\$date\" : \{ \"\$numberLong\" : \"[0-9]*\" \} \}/\"sn\" : NOW_S
 # Same as above but for BSON embedded in composite/record literals, where quotes are doubled
 s/""now"" : \{ ""\$date"" : \{ ""\$numberLong"" : ""[0-9]*"" \} \}/""now"" : NOW_SYS_VARIABLE/g
 s/""sn"" : \{ ""\$date"" : \{ ""\$numberLong"" : ""[0-9]*"" \} \}/""sn"" : NOW_SYS_VARIABLE/g
+# Normalize only the BSON-encoded $$NOW date in update-worker dispatch notices.
+/^NOTICE:  executing the command locally: SELECT .*\.update_worker\(/ s/(037661726961626c655370656300[0-9a-f]{8}096e6f7700)[0-9a-f]{16}/\10000000000000000/g
 s/documentdb_api_catalog.shard_key_and_document/shard_key_and_document/g
 s/documentdb_api_internal.generate_unique_shard_document/generate_unique_shard_document/g
 s/documentdb_core.bson/bson/g

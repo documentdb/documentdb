@@ -552,7 +552,7 @@ CALL documentdb_api.update_txn_proc('procTxnDB', '{"update":"updateme", "updates
 -- update 1 with shard key filters is supported for sharded collections
 set citus.log_remote_commands to on;
 CALL documentdb_api.update_txn_proc('procTxnDB', '{"update":"updateme", "updates":[{"q":{"a":{"$eq":5}},"u":{"$set":{"b":0}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_9901_990010 documents_9901 WHERE (shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('9901'::bigint, '1786987034919379147'::bigint, '-'::regclass, ('\xd3000000037570646174654f6e6500c300000003717565727900160000000361000e00000010246571000500000000000373686172644b657942736f6e001300000002610007000000686173686564000003757064617465001e0000000300170000000324736574000c00000010620000000000000000086973557073657274000008627970617373446f63756d656e7456616c69646174696f6e00011072657475726e446f63756d656e740000000000037661726961626c65537065630012000000096e6f7700e9738906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_9901_990010 documents_9901 WHERE (shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "0" }, "n" : { "$numberInt" : "1" } } | t
@@ -843,7 +843,7 @@ select count(*) from documentdb_api.collection('procTxnDB', 'updateme') where do
 
 set citus.log_remote_commands to on;
 CALL documentdb_api.update_txn_proc('procTxnDB', '{"update":"updateme", "updates":[{"q":{"_id":33, "a": 10 },"u":{"$set":{"b":4}},"multi":false,"upsert":true}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_9901_990011 documents_9901 WHERE (shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('9901'::bigint, '5243071450131145979'::bigint, '-'::regclass, ('\xd2000000037570646174654f6e6500c20000000371756572790015000000105f696400210000001061000a000000000373686172644b657942736f6e001300000002610007000000686173686564000003757064617465001e0000000300170000000324736574000c00000010620004000000000000086973557073657274000108627970617373446f63756d656e7456616c69646174696f6e00011072657475726e446f63756d656e740000000000037661726961626c65537065630012000000096e6f7700d5748906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_9901_990011 documents_9901 WHERE (shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint)
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "1" } } | t
@@ -1784,21 +1784,21 @@ SELECT document FROM documentdb_api.collection('update_txn_proc', 'test_update_b
 set documentdb.useLocalExecutionShardQueries to off;
 -- These should all have 4 commit message (1 for each batchsize of 3, and 1 for the last one)
 CALL documentdb_api.update_txn_proc('update_txn_proc', :'update_query');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = 9909" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = $2" via cached SPI plan
                                                    p_result                                                   | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "10" }, "n" : { "$numberInt" : "10" } } | t
 (1 row)
 
 CALL documentdb_api.update_txn_proc('update_txn_proc', :'update_query2');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = 9909" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = $2" via cached SPI plan
                                                                                                                                                                          p_result                                                                                                                                                                          | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "5" }, "n" : { "$numberInt" : "5" }, "writeErrors" : [ { "index" : { "$numberInt" : "5" }, "code" : { "$numberInt" : "16777245" }, "errmsg" : "unknown top level operator: $a. If you have a field name that starts with a '$' symbol, consider using $getField or $setField." } ] } | f
 (1 row)
 
 CALL documentdb_api.update_txn_proc('update_txn_proc', :'update_query3');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = 9909" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9909 WHERE shard_key_value = $2" via cached SPI plan
                                                                                                                                                                           p_result                                                                                                                                                                           | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "10" }, "n" : { "$numberInt" : "10" }, "writeErrors" : [ { "index" : { "$numberInt" : "5" }, "code" : { "$numberInt" : "16777245" }, "errmsg" : "unknown top level operator: $a. If you have a field name that starts with a '$' symbol, consider using $getField or $setField." } ] } | f
@@ -1823,20 +1823,19 @@ NOTICE:  creating collection
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
--- as this is native colocation off, single update with transaction id should use subtransactional path as usage update_worker
+-- as this is native colocation off, it will use update_worker
 SET  client_min_messages TO 'DEBUG1';
 CALL documentdb_api.update_txn_proc('db', '{"update":"subtransupdate", "updates":[{"q":{"_id":3},"u":{"$inc":{"b":1}},"multi":false}]}', NULL, 'subtxn-test');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9910 WHERE shard_key_value = 9910" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9910 WHERE shard_key_value = $2" via cached SPI plan
 DEBUG:  Using single update with subtransaction
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "1" } } | t
 (1 row)
 
--- as this is native colocation off, single update without transaction id should use subtransactional path as usage update_worker
+-- as this is native colocation off, it will use update_worker
 CALL documentdb_api.update_txn_proc('db', '{"update":"subtransupdate", "updates":[{"q":{"_id":3},"u":{"$inc":{"b":1}},"multi":false}]}');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9910 WHERE shard_key_value = 9910" via SPI
-DEBUG:  Using single update with subtransaction
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9910 WHERE shard_key_value = $2" via cached SPI plan
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "1" } } | t
@@ -1914,7 +1913,7 @@ SET client_min_messages TO 'DEBUG1';
 -- Single update without a transaction id: the worker runs it without a
 -- sub-transaction, so no "Using single update with subtransaction" is reported.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxn", "updates":[{"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false}]}');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = 9913" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = $2" via cached SPI plan
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "1" } } | t
@@ -1923,7 +1922,7 @@ DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4:
 -- A transaction id still requires the retryable write path, so the worker keeps
 -- using a sub-transaction.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxn", "updates":[{"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false}]}', NULL, 'nosubtxn-test');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = 9913" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = $2" via cached SPI plan
 DEBUG:  Using single update with subtransaction
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
@@ -1932,7 +1931,7 @@ DEBUG:  Using single update with subtransaction
 
 -- More than one update is not eligible, so the worker keeps handling errors itself.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxn", "updates":[{"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false},{"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false}]}');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = 9913" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9913 WHERE shard_key_value = $2" via cached SPI plan
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "2" }, "n" : { "$numberInt" : "2" } } | t
@@ -1997,7 +1996,7 @@ SET client_min_messages TO 'DEBUG1';
 -- A sequence holding exactly one update is eligible, so no sub-transaction is
 -- reported.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxnseq"}', '{ "": [ {"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false} ] }'::documentdb_core.bsonsequence);
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = 9914" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = $2" via cached SPI plan
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "1" } } | t
@@ -2006,7 +2005,7 @@ DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4:
 -- A sequence holding two updates is not eligible, so the worker keeps handling
 -- errors itself.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxnseq"}', '{ "": [ {"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false},{"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false} ] }'::documentdb_core.bsonsequence);
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = 9914" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = $2" via cached SPI plan
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------
  { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "2" }, "n" : { "$numberInt" : "2" } } | t
@@ -2015,7 +2014,7 @@ DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4:
 -- A single update sequence with a transaction id still takes the retryable write
 -- path, so the worker keeps using a sub-transaction.
 CALL documentdb_api.update_txn_proc('db', '{"update":"nosubtxnseq"}', '{ "": [ {"q":{"_id":1},"u":{"$inc":{"b":1}},"multi":false} ] }'::documentdb_core.bsonsequence, 'nosubtxnseq-test');
-DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = 9914" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_9914 WHERE shard_key_value = $2" via cached SPI plan
 DEBUG:  Using single update with subtransaction
                                                   p_result                                                  | p_success 
 ---------------------------------------------------------------------

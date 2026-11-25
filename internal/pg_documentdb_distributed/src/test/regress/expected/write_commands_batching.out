@@ -241,7 +241,7 @@ BEGIN;
 -- do a large number (fail)
 SELECT bulk_write.do_bulk_update(25001, false);
 ERROR:  Batch sizes should always fall between 1 and 25000. Got 25001 operations.
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6620 WHERE shard_key_value = 6620"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6620 WHERE shard_key_value = $2"
 SQL statement "SELECT p_result                   FROM documentdb_api.update('db', v_updateSpec)"
 PL/pgSQL function bulk_write.do_bulk_update(integer,boolean) line 11 at SQL statement
 ROLLBACK;
@@ -249,7 +249,7 @@ BEGIN;
 -- do a large number (fail)
 SELECT bulk_write.do_bulk_update(25001, true);
 ERROR:  Batch sizes should always fall between 1 and 25000. Got 25001 operations.
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6620 WHERE shard_key_value = 6620"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6620 WHERE shard_key_value = $2"
 SQL statement "SELECT p_result                   FROM documentdb_api.update('db', v_updateSpec)"
 PL/pgSQL function bulk_write.do_bulk_update(integer,boolean) line 11 at SQL statement
 ROLLBACK;
