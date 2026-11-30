@@ -17,6 +17,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::admission::{HttpAdmitted, HttpRequestHead, HttpService, LocalHttpService};
 use crate::encoder::{HttpBody, incoming_to_body, response_to_http};
 use crate::limits::NacelleHttpLimits;
 use crate::policy::validate_http_policy;
@@ -26,10 +27,14 @@ use nacelle_core::error::{NacelleError, NacelleResourceLimitReason, NacelleTimeo
 use nacelle_core::lifecycle::{NacelleDrainDeadline, NacelleShutdownToken};
 use nacelle_core::limits::NacelleRuntimeState;
 use nacelle_core::pipeline::{ConnectionContext, ConnectionInfo, RequiredResponder};
-use nacelle_core::request::NacelleConnectionMeta;
+use nacelle_core::request::{NacelleConnectionAccounting, NacelleConnectionMeta};
 use nacelle_core::telemetry::{
-    NacelleTelemetry, NacelleTelemetryEventKind, NacelleTelemetryObserver, NacelleTransport,
-    NoopObserver,
+    NacelleMetricsContext, NacelleTelemetry, NacelleTelemetryEventKind, NacelleTelemetryObserver,
+    NacelleTransport, NoopObserver,
+};
+use nacelle_core::tracking::{NacelleConnectionActivity, NacelleConnectionRegistration};
+use nacelle_core::{
+    AdmissionConfig, AdmissionContext, AdmissionRejection, NacelleConnectionCapabilities,
 };
 #[cfg(feature = "peer-limits")]
 use nacelle_core::{NacellePeerRateLimitResult, NacellePeerRateLimiter};
@@ -37,17 +42,26 @@ use nacelle_core::{NacellePeerRateLimitResult, NacellePeerRateLimiter};
 use nacelle_rustls::NacelleTlsConfig;
 
 use crate::pipeline::{
-    HttpConnectionStateFactory, HttpHandler, HttpHandlerCompletion, HttpRequest,
-    HttpRequestContext, HttpResponder, HttpResponse, LocalHttpAppStateHandler,
-    LocalHttpConnectionStateFactory, LocalHttpHandler, LocalHttpRequestContext,
-    NoHttpConnectionState, SharedHttpAppStateHandler,
+    HttpConnectionStateFactory, HttpHandlerCompletion, HttpRequest, HttpRequestContext,
+    HttpResponder, HttpResponse, LocalHttpAppStateHandler, LocalHttpConnectionStateFactory,
+    LocalHttpRequestContext, NoHttpConnectionState, SharedHttpAppStateHandler,
 };
+
+#[cfg(test)]
+mod baseline;
 
 trait HttpDispatch<State, Observer>
 where
     Observer: NacelleTelemetryObserver,
 {
+    type Permit;
+
     fn connection_info(&self) -> &ConnectionInfo;
+
+    fn admit<'a>(
+        &'a mut self,
+        head: &'a mut HttpRequestHead,
+    ) -> impl Future<Output = Result<Option<Self::Permit>, NacelleError>> + 'a;
 
     fn call(
         &self,
@@ -72,11 +86,30 @@ impl<H, State> Clone for SharedHttpDispatch<H, State> {
 impl<H, State, Observer> HttpDispatch<State, Observer> for SharedHttpDispatch<H, State>
 where
     State: Send + Sync + 'static,
-    H: HttpHandler<State>,
+    H: HttpService<State>,
     Observer: NacelleTelemetryObserver,
 {
+    type Permit = H::Permit;
+
     fn connection_info(&self) -> &ConnectionInfo {
         &self.connection.info
+    }
+
+    async fn admit<'a>(
+        &'a mut self,
+        head: &'a mut HttpRequestHead,
+    ) -> Result<Option<Self::Permit>, NacelleError> {
+        let Some(state) = self.handler.admission_state() else {
+            return Ok(None);
+        };
+        let _waiter = state.acquire()?;
+        crate::admission::wait(
+            self.handler
+                .admit(AdmissionContext::new(head, &mut self.connection, &())),
+            state.config().timeout(),
+        )
+        .await
+        .map(Some)
     }
 
     fn call(
@@ -88,7 +121,7 @@ where
             RequiredResponder::new(HttpResponder),
             self.connection.clone(),
         );
-        nacelle_core::pipeline::Handler::call(self.handler.as_ref(), context)
+        HttpService::call(self.handler.as_ref(), context)
     }
 }
 
@@ -110,11 +143,30 @@ impl<H, State> Clone for LocalHttpDispatch<H, State> {
 impl<H, State, Observer> HttpDispatch<State, Observer> for LocalHttpDispatch<H, State>
 where
     State: 'static,
-    H: LocalHttpHandler<State>,
+    H: LocalHttpService<State>,
     Observer: NacelleTelemetryObserver,
 {
+    type Permit = H::Permit;
+
     fn connection_info(&self) -> &ConnectionInfo {
         &self.connection.info
+    }
+
+    async fn admit<'a>(
+        &'a mut self,
+        head: &'a mut HttpRequestHead,
+    ) -> Result<Option<Self::Permit>, NacelleError> {
+        let Some(state) = self.handler.admission_state() else {
+            return Ok(None);
+        };
+        let _waiter = state.acquire()?;
+        crate::admission::wait(
+            self.handler
+                .admit(AdmissionContext::new(head, &mut self.connection, &())),
+            state.config().timeout(),
+        )
+        .await
+        .map(Some)
     }
 
     fn call(
@@ -126,7 +178,7 @@ where
             RequiredResponder::new(HttpResponder),
             self.connection.clone(),
         );
-        nacelle_core::pipeline::LocalHandler::call(self.handler.as_ref(), context)
+        LocalHttpService::call(self.handler.as_ref(), context)
     }
 }
 
@@ -144,6 +196,17 @@ where
 /// timeouts and edge policy come from [`NacelleHttpLimits`] and
 /// [`NacelleHttpPolicy`]. HTTP serving requires the facade's `http` feature;
 /// TLS methods additionally require `rustls`.
+///
+/// Opt-in [`nacelle_core::NacelleConnectionTracking`] registers each accepted
+/// connection before setup, including TLS handshake. The installed
+/// [`nacelle_core::NacelleRuntimeControl`] supports forced close and
+/// [`retire_connection`](nacelle_core::NacelleRuntimeControl::retire_connection). Retirement
+/// disables Hyper keep-alive and polls through delivery under a deadline from
+/// selection; expiry cancels remaining work. Selection never confirms remote
+/// receipt. HTTP idle reclaim is unsupported: Hyper does not expose a live
+/// parser/output-idleness query, so established snapshots remain conservatively
+/// active. Tracking-off uses the same serving path without registry operations
+/// or administrative waiters.
 ///
 /// # Errors
 ///
@@ -178,6 +241,7 @@ struct HttpRuntime<Observer> {
     http_policy: NacelleHttpPolicy,
     access_log_enabled: bool,
     listener: Arc<str>,
+    connection_accounting: NacelleConnectionAccounting,
     #[cfg(feature = "peer-limits")]
     peer_rate_limiter: Option<Arc<NacellePeerRateLimiter>>,
 }
@@ -200,23 +264,9 @@ where
             http_policy: NacelleHttpPolicy::default(),
             access_log_enabled: false,
             listener: Arc::from("direct"),
+            connection_accounting: NacelleConnectionAccounting::Metered,
             #[cfg(feature = "peer-limits")]
             peer_rate_limiter: None,
-        }
-    }
-
-    fn acquire_connection(
-        &self,
-        _peer_addr: SocketAddr,
-    ) -> Result<nacelle_core::limits::TrackedPermit, NacelleError> {
-        #[cfg(feature = "peer-limits")]
-        {
-            self.runtime_state
-                .acquire_connection_for_peer(_peer_addr.ip())
-        }
-        #[cfg(not(feature = "peer-limits"))]
-        {
-            self.runtime_state.acquire_connection()
         }
     }
 }
@@ -230,6 +280,8 @@ where
 /// [`HyperServer`] contract. Worker-local execution requires the facade's
 /// `experimental-thread-per-core` feature and is outside the supported `0.3`
 /// contract.
+/// Administrative control signals contain no worker-local handler, body, or
+/// application permit; retirement and cancellation execute on the owning worker.
 pub struct LocalHyperServer<H, F = NoHttpConnectionState, Observer = NoopObserver> {
     handler: Rc<H>,
     connection_state_factory: Rc<F>,
@@ -239,8 +291,8 @@ pub struct LocalHyperServer<H, F = NoHttpConnectionState, Observer = NoopObserve
 /// Process-wide HTTP edge state shared by worker-local listeners.
 ///
 /// With `peer-limits`, clones share per-peer request-rate windows so
-/// thread-per-core execution preserves one shared listener's policy semantics.
-/// Without that feature, this type carries no state or allocation.
+/// thread-per-core execution preserves one process-wide request-rate policy.
+/// Without that feature, this type holds no tracking state.
 #[derive(Clone, Default)]
 pub struct LocalHttpSharedState {
     #[cfg(feature = "peer-limits")]
@@ -283,6 +335,19 @@ impl<H> LocalHyperServer<H, NoHttpConnectionState, NoopObserver> {
 }
 
 impl<H, F, Observer> LocalHyperServer<H, F, Observer> {
+    /// Install one worker-local policy before body polling or channel allocation.
+    pub fn with_admission<A>(
+        self,
+        policy: A,
+        config: AdmissionConfig,
+    ) -> LocalHyperServer<HttpAdmitted<Rc<H>, A>, F, Observer> {
+        LocalHyperServer {
+            handler: Rc::new(HttpAdmitted::new(self.handler, policy, config)),
+            connection_state_factory: self.connection_state_factory,
+            runtime: self.runtime,
+        }
+    }
+
     /// Replace the worker-local connection state factory.
     pub fn with_connection_state_factory<F2>(self, factory: F2) -> LocalHyperServer<H, F2, Observer>
     where
@@ -303,7 +368,7 @@ impl<H, F, Observer> LocalHyperServer<H, F, Observer> {
     ) -> LocalHyperServer<LocalHttpAppStateHandler<H, AppState>, F, Observer>
     where
         F: LocalHttpConnectionStateFactory,
-        H: LocalHttpHandler<F::State, AppState>,
+        H: LocalHttpService<F::State, AppState>,
         AppState: 'static,
     {
         LocalHyperServer {
@@ -317,7 +382,6 @@ impl<H, F, Observer> LocalHyperServer<H, F, Observer> {
 impl<H, F, Observer> LocalHyperServer<H, F, Observer>
 where
     F: LocalHttpConnectionStateFactory,
-    H: LocalHttpHandler<F::State> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     /// Set telemetry for this worker.
@@ -339,6 +403,7 @@ where
                 http_policy: self.runtime.http_policy,
                 access_log_enabled: self.runtime.access_log_enabled,
                 listener: self.runtime.listener,
+                connection_accounting: self.runtime.connection_accounting,
                 #[cfg(feature = "peer-limits")]
                 peer_rate_limiter: self.runtime.peer_rate_limiter,
             },
@@ -346,32 +411,41 @@ where
     }
 
     /// Install final worker telemetry and runtime state atomically.
+    ///
+    /// Rejects replacement while the previous state has live handles or clones.
     pub fn with_runtime_context<Next>(
-        self,
+        mut self,
         telemetry: NacelleTelemetry<Next>,
         runtime_state: NacelleRuntimeState,
         _shared_state: LocalHttpSharedState,
-    ) -> LocalHyperServer<H, F, Next>
+    ) -> Result<LocalHyperServer<H, F, Next>, NacelleError>
     where
         Next: NacelleTelemetryObserver,
     {
-        telemetry.register_runtime_state(runtime_state.clone());
+        self.runtime.runtime_state.replace(runtime_state)?;
+        telemetry.register_runtime_state(self.runtime.runtime_state.clone());
         #[cfg(feature = "peer-limits")]
         let peer_rate_limiter = _shared_state.peer_rate_limiter(&self.runtime.http_policy);
-        LocalHyperServer {
+        Ok(LocalHyperServer {
             handler: self.handler,
             connection_state_factory: self.connection_state_factory,
             runtime: HttpRuntime {
                 telemetry,
-                runtime_state,
+                runtime_state: self.runtime.runtime_state,
                 http_limits: self.runtime.http_limits,
                 http_policy: self.runtime.http_policy,
                 access_log_enabled: self.runtime.access_log_enabled,
                 listener: self.runtime.listener,
+                connection_accounting: self.runtime.connection_accounting,
                 #[cfg(feature = "peer-limits")]
                 peer_rate_limiter,
             },
-        }
+        })
+    }
+
+    /// Control this worker server's installed state.
+    pub fn runtime_control(&self) -> nacelle_core::NacelleRuntimeControl {
+        self.runtime.runtime_state.control()
     }
 
     /// Set worker-local HTTP edge limits.
@@ -402,6 +476,22 @@ where
         self
     }
 
+    /// Select whether accepted connections consume runtime connection capacity.
+    ///
+    /// Exemption is intended for dedicated internal listeners. Request and
+    /// application-admission limits remain active.
+    pub fn with_connection_accounting(mut self, accounting: NacelleConnectionAccounting) -> Self {
+        self.runtime.connection_accounting = accounting;
+        self
+    }
+}
+
+impl<H, F, Observer> LocalHyperServer<H, F, Observer>
+where
+    F: LocalHttpConnectionStateFactory,
+    H: LocalHttpService<F::State>,
+    Observer: NacelleTelemetryObserver,
+{
     /// Serve one worker-local HTTP listener until shared shutdown.
     pub async fn serve_listener(
         self,
@@ -424,7 +514,10 @@ where
                 _ = shutdown.changed() => break,
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = accepted?;
-                    let connection_permit = match server.runtime.acquire_connection(peer_addr)
+                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
+                        .with_listener(server.runtime.listener.clone())
+                        .with_accounting(server.runtime.connection_accounting);
+                    let registration = match register_http_connection(&server.runtime.runtime_state, &connection)
                     {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -435,13 +528,14 @@ where
                             continue;
                         }
                     };
-                    server.runtime.telemetry.connection_opened(NacelleTransport::new("http"));
-                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
-                        .with_listener(server.runtime.listener.clone());
+                    let metrics_context = http_connection_metrics_context(
+                        &connection, "none", &server.runtime.telemetry,
+                    );
                     let server = server.clone();
-                    connections.spawn_local(async move {
-                        run_local_http_connection(server, stream, connection, connection_permit).await
-                    });
+                    connections.spawn_local(run_local_http_connection(
+                        server, std::future::ready(Ok((stream, connection))), registration,
+                        metrics_context,
+                    ));
                 }
                 joined = connections.join_next(), if !connections.is_empty() => {
                     log_http_connection_result(joined);
@@ -486,7 +580,10 @@ where
                 _ = shutdown.changed() => break,
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = accepted?;
-                    let connection_permit = match server.runtime.acquire_connection(peer_addr)
+                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
+                        .with_listener(server.runtime.listener.clone())
+                        .with_accounting(server.runtime.connection_accounting);
+                    let registration = match register_http_connection(&server.runtime.runtime_state, &connection)
                     {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -497,35 +594,17 @@ where
                             continue;
                         }
                     };
-                    server.runtime.telemetry.connection_opened(NacelleTransport::new("http"));
-                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
-                        .with_listener(server.runtime.listener.clone());
+                    let metrics_context = http_connection_metrics_context(
+                        &connection, "rustls", &server.runtime.telemetry,
+                    );
                     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.server_config());
                     let server = server.clone();
-                    connections.spawn_local(async move {
-                        let stream = match tokio::time::timeout(
-                            handshake_timeout,
-                            acceptor.accept(stream),
-                        )
-                        .await
-                        {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(error)) => return Err(NacelleError::protocol(error)),
-                            Err(_) => {
-                                server.runtime.telemetry.timeout(
-                                    NacelleTransport::new("http"),
-                                    "tls_handshake",
-                                );
-                                return Err(NacelleError::Timeout(
-                                    NacelleTimeoutReason::TlsHandshake,
-                                ));
-                            }
-                        };
-                        let connection =
-                            connection.with_tls(nacelle_rustls::connection_tls_meta(stream.get_ref().1));
-                        run_local_http_connection(server, stream, connection, connection_permit)
-                            .await
-                    });
+                    let setup = accept_http_tls(
+                        stream, connection, acceptor, handshake_timeout, server.runtime.telemetry.clone(),
+                    );
+                    connections.spawn_local(run_local_http_connection(
+                        server, setup, registration, metrics_context,
+                    ));
                 }
                 joined = connections.join_next(), if !connections.is_empty() => {
                     log_http_connection_result(joined);
@@ -573,6 +652,23 @@ impl<H> HyperServer<H, NoHttpConnectionState, NoopObserver> {
 }
 
 impl<H, F, Observer> HyperServer<H, F, Observer> {
+    /// Install one typed policy before the request body bridge is created.
+    ///
+    /// A pending policy retains its original future under a finite deadline.
+    /// Rejection with an unread body closes HTTP/1 without dispatch or draining.
+    /// The concrete permit follows response production, not socket flush.
+    pub fn with_admission<A>(
+        self,
+        policy: A,
+        config: AdmissionConfig,
+    ) -> HyperServer<HttpAdmitted<Arc<H>, A>, F, Observer> {
+        HyperServer {
+            handler: Arc::new(HttpAdmitted::new(self.handler, policy, config)),
+            connection_state_factory: self.connection_state_factory,
+            runtime: self.runtime,
+        }
+    }
+
     pub fn with_connection_state_factory<F2>(self, factory: F2) -> HyperServer<H, F2, Observer>
     where
         F2: HttpConnectionStateFactory,
@@ -592,7 +688,7 @@ impl<H, F, Observer> HyperServer<H, F, Observer> {
     ) -> HyperServer<SharedHttpAppStateHandler<H, AppState>, F, Observer>
     where
         F: HttpConnectionStateFactory,
-        H: HttpHandler<F::State, AppState>,
+        H: HttpService<F::State, AppState>,
         AppState: Send + Sync + 'static,
     {
         HyperServer {
@@ -606,7 +702,6 @@ impl<H, F, Observer> HyperServer<H, F, Observer> {
 impl<H, F, Observer> HyperServer<H, F, Observer>
 where
     F: HttpConnectionStateFactory,
-    H: HttpHandler<F::State>,
     Observer: NacelleTelemetryObserver,
 {
     pub fn with_telemetry<Next>(self, telemetry: NacelleTelemetry<Next>) -> HyperServer<H, F, Next>
@@ -624,44 +719,59 @@ where
                 http_policy: self.runtime.http_policy,
                 access_log_enabled: self.runtime.access_log_enabled,
                 listener: self.runtime.listener,
+                connection_accounting: self.runtime.connection_accounting,
                 #[cfg(feature = "peer-limits")]
                 peer_rate_limiter: self.runtime.peer_rate_limiter,
             },
         }
     }
 
-    pub fn with_runtime_state(mut self, runtime_state: NacelleRuntimeState) -> Self {
+    /// Install startup state before exporting controls or sharing the server.
+    ///
+    /// Reinstalling the same state is allowed; replacing shared state is a
+    /// configuration error.
+    pub fn with_runtime_state(
+        mut self,
+        runtime_state: NacelleRuntimeState,
+    ) -> Result<Self, NacelleError> {
+        self.runtime.runtime_state.replace(runtime_state)?;
         self.runtime
             .telemetry
-            .register_runtime_state(runtime_state.clone());
-        self.runtime.runtime_state = runtime_state;
-        self
+            .register_runtime_state(self.runtime.runtime_state.clone());
+        Ok(self)
+    }
+
+    /// Control the state used by this server's listeners and direct connections.
+    pub fn runtime_control(&self) -> nacelle_core::NacelleRuntimeControl {
+        self.runtime.runtime_state.control()
     }
 
     #[doc(hidden)]
     pub fn with_runtime_context<Next>(
-        self,
+        mut self,
         telemetry: NacelleTelemetry<Next>,
         runtime_state: NacelleRuntimeState,
-    ) -> HyperServer<H, F, Next>
+    ) -> Result<HyperServer<H, F, Next>, NacelleError>
     where
         Next: NacelleTelemetryObserver,
     {
-        telemetry.register_runtime_state(runtime_state.clone());
-        HyperServer {
+        self.runtime.runtime_state.replace(runtime_state)?;
+        telemetry.register_runtime_state(self.runtime.runtime_state.clone());
+        Ok(HyperServer {
             handler: self.handler,
             connection_state_factory: self.connection_state_factory,
             runtime: HttpRuntime {
                 telemetry,
-                runtime_state,
+                runtime_state: self.runtime.runtime_state,
                 http_limits: self.runtime.http_limits,
                 http_policy: self.runtime.http_policy,
                 access_log_enabled: self.runtime.access_log_enabled,
                 listener: self.runtime.listener,
+                connection_accounting: self.runtime.connection_accounting,
                 #[cfg(feature = "peer-limits")]
                 peer_rate_limiter: self.runtime.peer_rate_limiter,
             },
-        }
+        })
     }
 
     pub fn with_http_limits(mut self, http_limits: NacelleHttpLimits) -> Self {
@@ -692,6 +802,22 @@ where
         self
     }
 
+    /// Select whether accepted connections consume runtime connection capacity.
+    ///
+    /// Exemption is intended for dedicated internal listeners. Request and
+    /// application-admission limits remain active.
+    pub fn with_connection_accounting(mut self, accounting: NacelleConnectionAccounting) -> Self {
+        self.runtime.connection_accounting = accounting;
+        self
+    }
+}
+
+impl<H, F, Observer> HyperServer<H, F, Observer>
+where
+    F: HttpConnectionStateFactory,
+    H: HttpService<F::State>,
+    Observer: NacelleTelemetryObserver,
+{
     /// Bind `addr` and serve HTTP/1 connections until failure or cancellation.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), NacelleError> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -788,7 +914,10 @@ where
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = accepted?;
                     let server = server.clone();
-                    let connection_permit = match server.runtime.acquire_connection(peer_addr)
+                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
+                        .with_listener(server.runtime.listener.clone())
+                        .with_accounting(server.runtime.connection_accounting);
+                    let registration = match register_http_connection(&server.runtime.runtime_state, &connection)
                     {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -798,17 +927,14 @@ where
                             continue;
                         }
                     };
-                    server.runtime.telemetry.connection_opened(NacelleTransport::new("http"));
-                    let connection = NacelleConnectionMeta::http_socket(
-                        Some(peer_addr),
-                        local_addr,
-                    )
-                    .with_listener(server.runtime.listener.clone());
+                    let metrics_context = http_connection_metrics_context(
+                        &connection, "none", &server.runtime.telemetry,
+                    );
                     connections.spawn(run_http_connection(
                         server,
-                        stream,
-                        connection,
-                        connection_permit,
+                        std::future::ready(Ok((stream, connection))),
+                        registration,
+                        metrics_context,
                     ));
                 }
                 joined = connections.join_next(), if !connections.is_empty() => {
@@ -926,7 +1052,10 @@ where
                 accepted = listener.accept() => {
                     let (stream, peer_addr) = accepted?;
                     let server = server.clone();
-                    let connection_permit = match server.runtime.acquire_connection(peer_addr)
+                    let connection = NacelleConnectionMeta::http_socket(Some(peer_addr), local_addr)
+                        .with_listener(server.runtime.listener.clone())
+                        .with_accounting(server.runtime.connection_accounting);
+                    let registration = match register_http_connection(&server.runtime.runtime_state, &connection)
                     {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -936,40 +1065,16 @@ where
                             continue;
                         }
                     };
-                    server.runtime.telemetry.connection_opened(NacelleTransport::new("http"));
-                    let connection = NacelleConnectionMeta::http_socket(
-                        Some(peer_addr),
-                        local_addr,
-                    )
-                    .with_listener(server.runtime.listener.clone());
+                    let metrics_context = http_connection_metrics_context(
+                        &connection, "rustls", &server.runtime.telemetry,
+                    );
                     let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.server_config());
-                    connections.spawn(async move {
-                        let tls_stream = match tokio::time::timeout(
-                            handshake_timeout,
-                            acceptor.accept(stream),
-                        )
-                        .await
-                        {
-                            Ok(Ok(stream)) => stream,
-                            Ok(Err(error)) => return Err(NacelleError::protocol(error)),
-                            Err(_) => {
-                                server
-                                    .runtime.telemetry
-                                    .timeout(NacelleTransport::new("http"), "tls_handshake");
-                                return Err(NacelleError::Timeout(
-                                    NacelleTimeoutReason::TlsHandshake,
-                                ));
-                            }
-                        };
-                        let connection = connection.with_tls(nacelle_rustls::connection_tls_meta(tls_stream.get_ref().1));
-                        run_http_connection(
-                            server,
-                            tls_stream,
-                            connection,
-                            connection_permit,
-                        )
-                        .await
-                    });
+                    let setup = accept_http_tls(
+                        stream, connection, acceptor, handshake_timeout, server.runtime.telemetry.clone(),
+                    );
+                    connections.spawn(run_http_connection(
+                        server, setup, registration, metrics_context,
+                    ));
                 }
                 joined = connections.join_next(), if !connections.is_empty() => {
                     log_http_connection_result(joined);
@@ -993,11 +1098,11 @@ where
         &self,
         request: Request<Incoming>,
         connection: &ConnectionContext<Arc<F::State>>,
-    ) -> Result<Response<HttpBody<Observer>>, NacelleError> {
+    ) -> Result<Response<HttpBody<Observer, H::Permit>>, NacelleError> {
         self.runtime
             .handle_with_dispatch(
                 request,
-                &SharedHttpDispatch {
+                &mut SharedHttpDispatch {
                     handler: self.handler.clone(),
                     connection: connection.clone(),
                 },
@@ -1013,14 +1118,15 @@ where
     async fn handle_with_dispatch<State, D>(
         &self,
         request: Request<Incoming>,
-        dispatch: &D,
-    ) -> Result<Response<HttpBody<Observer>>, NacelleError>
+        dispatch: &mut D,
+    ) -> Result<Response<HttpBody<Observer, D::Permit>>, NacelleError>
     where
         D: HttpDispatch<State, Observer>,
     {
         let request_started = self.request_timing_enabled().then(Instant::now);
         let method = request.method().clone();
         let uri = request.uri().clone();
+        let unread_body = !request.body().is_end_stream();
         let (effective_peer_ip, peer_resolution_reason) =
             self.effective_peer_ip(dispatch.connection_info().peer_ip, &request);
         if let Some(rejection) = validate_http_policy(&self.http_policy, &request) {
@@ -1036,11 +1142,10 @@ where
                 reason: Some(rejection.reason),
                 peer_resolution_reason,
             });
-            return response_to_http(
+            return self.response(
                 HttpResponse::bytes(rejection.status, rejection.reason),
-                self.runtime_state.clone(),
-                self.telemetry.clone(),
-                &self.http_policy,
+                None,
+                unread_body,
             );
         }
         #[cfg(feature = "peer-limits")]
@@ -1060,11 +1165,10 @@ where
                     reason: Some(reason),
                     peer_resolution_reason,
                 });
-                return response_to_http(
+                return self.response(
                     HttpResponse::bytes(StatusCode::TOO_MANY_REQUESTS, reason),
-                    self.runtime_state.clone(),
-                    self.telemetry.clone(),
-                    &self.http_policy,
+                    None,
+                    unread_body,
                 );
             }
         }
@@ -1074,7 +1178,7 @@ where
             .upper()
             .and_then(|bytes| usize::try_from(bytes).ok());
         if body_len_hint
-            .is_some_and(|bytes| bytes > self.runtime_state.limits().max_request_body_bytes)
+            .is_some_and(|bytes| bytes > self.runtime_state.startup_limits().max_request_body_bytes)
         {
             let error = NacelleError::ResourceLimit(NacelleResourceLimitReason::RequestBodyBytes);
             self.telemetry.request_failed(
@@ -1092,14 +1196,13 @@ where
                 reason: Some(NacelleResourceLimitReason::RequestBodyBytes.as_str()),
                 peer_resolution_reason,
             });
-            return response_to_http(
+            return self.response(
                 HttpResponse::bytes(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
-                self.runtime_state.clone(),
-                self.telemetry.clone(),
-                &self.http_policy,
+                None,
+                unread_body,
             );
         }
-        let _request_permit = match self.runtime_state.acquire_request_tracked() {
+        let _request_permit = match self.runtime_state.acquire_request_borrowed() {
             Ok(permit) => permit,
             Err(error) => {
                 self.telemetry.request_failed(
@@ -1117,12 +1220,42 @@ where
                     reason: Some("in_flight_requests"),
                     peer_resolution_reason,
                 });
-                return response_to_http(
+                return self.response(
                     HttpResponse::bytes(StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
-                    self.runtime_state.clone(),
-                    self.telemetry.clone(),
-                    &self.http_policy,
+                    None,
+                    unread_body,
                 );
+            }
+        };
+        let mut head = HttpRequestHead {
+            method: parts.method,
+            uri: parts.uri,
+            headers: parts.headers,
+            version: parts.version,
+            peer_ip: effective_peer_ip,
+        };
+        let application_permit = match dispatch.admit(&mut head).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                let (status, reason) = admission_rejection(&error);
+                self.telemetry
+                    .request_rejected(NacelleTransport::new("http"), reason);
+                self.telemetry.request_failed(
+                    NacelleTransport::new("http"),
+                    elapsed_since(request_started),
+                    &error,
+                );
+                self.access_log(HttpAccessLog {
+                    method: &method,
+                    uri: &uri,
+                    peer_ip: effective_peer_ip,
+                    status,
+                    request_bytes: 0,
+                    elapsed: elapsed_since(request_started),
+                    reason: Some(reason),
+                    peer_resolution_reason,
+                });
+                return self.response(HttpResponse::bytes(status, reason), None, unread_body);
             }
         };
         let request_body_bytes = AtomicUsize::new(0);
@@ -1130,43 +1263,38 @@ where
             body,
             body_len_hint,
             &request_body_bytes,
-            self.runtime_state.clone(),
+            &self.runtime_state,
             self.http_limits,
-            self.telemetry.clone(),
+            &self.telemetry,
         );
-        let request = HttpRequest::new(
-            parts.method,
-            parts.uri,
-            parts.headers,
-            effective_peer_ip,
-            body,
-        );
+        let request =
+            HttpRequest::new(head.method, head.uri, head.headers, effective_peer_ip, body);
         let handler_future = dispatch.call(request);
         let handler_with_body = async {
             tokio::pin!(handler_future);
             tokio::pin!(body_pump);
             tokio::select! {
                 result = &mut handler_future => result,
-                () = &mut body_pump => handler_future.await,
+                result = &mut body_pump => {
+                    result?;
+                    handler_future.await
+                },
             }
         };
-        let handler_result = if let Some(timeout) = self.runtime_state.limits().handler_timeout {
-            tokio::time::timeout(timeout, handler_with_body)
-                .await
-                .map_err(|_| NacelleError::Timeout(NacelleTimeoutReason::Handler))?
-        } else {
-            handler_with_body.await
-        };
+        let handler_result =
+            if let Some(timeout) = self.runtime_state.startup_limits().handler_timeout {
+                nacelle_core::runtime::timeout(timeout, handler_with_body)
+                    .await
+                    .map_err(|_| NacelleError::Timeout(NacelleTimeoutReason::Handler))?
+            } else {
+                handler_with_body.await
+            };
 
         match handler_result {
             Ok(completion) => {
                 let request_bytes = request_body_bytes.load(Ordering::Relaxed);
-                let response = response_to_http(
-                    completion.into_inner().response,
-                    self.runtime_state.clone(),
-                    self.telemetry.clone(),
-                    &self.http_policy,
-                );
+                let response =
+                    self.response(completion.into_inner().response, application_permit, false);
                 if let Ok(response) = &response {
                     self.access_log(HttpAccessLog {
                         method: &method,
@@ -1188,18 +1316,24 @@ where
                 response
             }
             Err(error) => {
+                drop(application_permit);
                 self.telemetry.request_failed(
                     NacelleTransport::new("http"),
                     elapsed_since(request_started),
                     &error,
                 );
                 let request_bytes = request_body_bytes.load(Ordering::Relaxed);
-                let response = response_to_http(
-                    HttpResponse::bytes(StatusCode::INTERNAL_SERVER_ERROR, "internal server error"),
-                    self.runtime_state.clone(),
-                    self.telemetry.clone(),
-                    &self.http_policy,
-                );
+                let reason = request_failure_reason(&error);
+                let (status, message) = if matches!(
+                    &error,
+                    NacelleError::ResourceLimit(NacelleResourceLimitReason::RequestBodyBytes)
+                ) {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                };
+                let response =
+                    self.response(HttpResponse::bytes(status, message), None, unread_body);
                 if let Ok(response) = &response {
                     self.access_log(HttpAccessLog {
                         method: &method,
@@ -1208,7 +1342,7 @@ where
                         status: response.status(),
                         request_bytes,
                         elapsed: elapsed_since(request_started),
-                        reason: Some("handler"),
+                        reason: Some(reason),
                         peer_resolution_reason,
                     });
                 }
@@ -1221,6 +1355,28 @@ where
                 response
             }
         }
+    }
+
+    fn response<Permit>(
+        &self,
+        response: HttpResponse,
+        permit: Option<Permit>,
+        close: bool,
+    ) -> Result<Response<HttpBody<Observer, Permit>>, NacelleError> {
+        let mut response = response_to_http(
+            response,
+            self.runtime_state.startup_limits().max_response_body_bytes,
+            self.telemetry.clone(),
+            &self.http_policy,
+        )?
+        .map(|body| HttpBody::new(body, permit));
+        if close {
+            response.headers_mut().insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
+        Ok(response)
     }
 
     fn request_timing_enabled(&self) -> bool {
@@ -1293,6 +1449,31 @@ fn peer_rate_rejection_reason(result: NacellePeerRateLimitResult) -> &'static st
     }
 }
 
+fn admission_rejection(error: &NacelleError) -> (StatusCode, &'static str) {
+    let status = match error {
+        NacelleError::AdmissionRejected(AdmissionRejection::Forbidden) => StatusCode::FORBIDDEN,
+        NacelleError::AdmissionRejected(AdmissionRejection::RateLimited) => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let reason = match error {
+        NacelleError::AdmissionRejected(reason) => reason.as_str(),
+        NacelleError::ResourceLimit(reason) => reason.as_str(),
+        NacelleError::Timeout(reason) => reason.as_str(),
+        _ => "admission_unavailable",
+    };
+    (status, reason)
+}
+
+fn request_failure_reason(error: &NacelleError) -> &'static str {
+    match error {
+        NacelleError::ResourceLimit(reason) => reason.as_str(),
+        NacelleError::Timeout(reason) => reason.as_str(),
+        _ => "handler",
+    }
+}
+
 struct HttpAccessLog<'a> {
     method: &'a Method,
     uri: &'a http::Uri,
@@ -1315,119 +1496,324 @@ fn connection_rejection_reason(error: &NacelleError) -> &'static str {
     }
 }
 
-async fn run_http_connection<H, F, Observer, I>(
-    server: Arc<HyperServer<H, F, Observer>>,
-    stream: I,
-    connection: NacelleConnectionMeta,
-    _connection_permit: nacelle_core::limits::TrackedPermit,
-) -> Result<(), NacelleError>
-where
-    F: HttpConnectionStateFactory,
-    H: HttpHandler<F::State>,
-    Observer: NacelleTelemetryObserver,
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let connection_info = ConnectionInfo::from(&connection);
-    let connection_state = Arc::new(server.connection_state_factory.create(&connection_info));
-    let connection = ConnectionContext::new(connection_info, connection_state);
-    let write_timeout = server.runtime.http_limits.response_write_timeout;
-    let io = TimeoutIo::new(TokioIo::new(stream), write_timeout);
-    let service_server = server.clone();
-    let service = service_fn(move |request| {
-        let server = service_server.clone();
-        let connection = connection.clone();
-        async move { server.handle(request, &connection).await }
-    });
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(server.runtime.http_limits.header_read_timeout)
-        .keep_alive(server.runtime.http_limits.keep_alive);
-    let connection = builder.serve_connection(io, service);
-    let result = if let Some(max_age) = server.runtime.http_limits.max_connection_age {
-        match tokio::time::timeout(max_age, connection).await {
-            Ok(result) => result.map_err(NacelleError::protocol),
-            Err(_) => {
-                server
-                    .runtime
-                    .telemetry
-                    .timeout(NacelleTransport::new("http"), "http_max_connection_age");
-                Err(NacelleError::Timeout(
-                    NacelleTimeoutReason::HttpMaxConnectionAge,
-                ))
-            }
-        }
-    } else {
-        connection.await.map_err(NacelleError::protocol)
-    };
-    server.runtime.telemetry.connection_closed(
-        NacelleTransport::new("http"),
-        None,
-        http_close_reason(&result),
-    );
-    result
+fn register_http_connection(
+    state: &NacelleRuntimeState,
+    connection: &NacelleConnectionMeta,
+) -> Result<NacelleConnectionRegistration, NacelleError> {
+    state.register_connection_with_capabilities(
+        connection,
+        NacelleConnectionCapabilities {
+            idle_reclaim: false,
+            graceful_retirement: true,
+        },
+    )
 }
 
-async fn run_local_http_connection<H, F, Observer, I>(
-    server: Rc<LocalHyperServer<H, F, Observer>>,
-    stream: I,
+#[cfg(feature = "rustls")]
+async fn accept_http_tls<Observer: NacelleTelemetryObserver>(
+    stream: tokio::net::TcpStream,
     connection: NacelleConnectionMeta,
-    _connection_permit: nacelle_core::limits::TrackedPermit,
-) -> Result<(), NacelleError>
+    acceptor: tokio_rustls::TlsAcceptor,
+    timeout: Duration,
+    telemetry: NacelleTelemetry<Observer>,
+) -> Result<
+    (
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        NacelleConnectionMeta,
+    ),
+    NacelleError,
+> {
+    let stream = match tokio::time::timeout(timeout, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(NacelleError::protocol(error)),
+        Err(_) => {
+            telemetry.timeout(NacelleTransport::new("http"), "tls_handshake");
+            return Err(NacelleError::Timeout(NacelleTimeoutReason::TlsHandshake));
+        }
+    };
+    let connection = connection.with_tls(nacelle_rustls::connection_tls_meta(stream.get_ref().1));
+    Ok((stream, connection))
+}
+
+struct HttpCloseGuard<Observer: NacelleTelemetryObserver> {
+    telemetry: NacelleTelemetry<Observer>,
+    metrics_context: Option<NacelleMetricsContext>,
+    activity: Option<NacelleConnectionActivity>,
+    completed: bool,
+}
+
+impl<Observer: NacelleTelemetryObserver> HttpCloseGuard<Observer> {
+    fn complete(&mut self, result: &Result<(), NacelleError>) {
+        let reason = self
+            .activity
+            .as_ref()
+            .and_then(NacelleConnectionActivity::close_reason);
+        let label = reason.map_or_else(
+            || {
+                if result.is_ok()
+                    && self
+                        .activity
+                        .as_ref()
+                        .and_then(NacelleConnectionActivity::retirement_deadline)
+                        .is_some()
+                {
+                    "administrative_retire"
+                } else {
+                    http_close_reason(result)
+                }
+            },
+            nacelle_core::NacelleConnectionCloseReason::as_str,
+        );
+        self.completed = true;
+        self.telemetry.connection_closed(
+            NacelleTransport::new("http"),
+            self.metrics_context.as_ref(),
+            label,
+        );
+    }
+}
+
+impl<Observer: NacelleTelemetryObserver> Drop for HttpCloseGuard<Observer> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let reason = self
+                .activity
+                .as_ref()
+                .and_then(NacelleConnectionActivity::close_reason);
+            if reason == Some(nacelle_core::NacelleConnectionCloseReason::RetirementDeadline) {
+                self.telemetry
+                    .timeout(NacelleTransport::new("http"), "administrative_retire");
+            }
+            self.telemetry.connection_closed(
+                NacelleTransport::new("http"),
+                self.metrics_context.as_ref(),
+                reason.map_or(
+                    "cancelled",
+                    nacelle_core::NacelleConnectionCloseReason::as_str,
+                ),
+            );
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    struct ObservedHttpConnection<F, Observer: NacelleTelemetryObserver> {
+        #[pin]
+        work: F,
+        close: HttpCloseGuard<Observer>,
+    }
+}
+
+impl<F, Observer> Future for ObservedHttpConnection<F, Observer>
+where
+    F: Future<Output = Result<(), NacelleError>>,
+    Observer: NacelleTelemetryObserver,
+{
+    type Output = Result<(), NacelleError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let result = this.work.poll(cx);
+        if let Poll::Ready(result) = &result {
+            this.close.complete(result);
+        }
+        result
+    }
+}
+
+fn observe_http_connection<F, Observer>(
+    registration: NacelleConnectionRegistration,
+    telemetry: NacelleTelemetry<Observer>,
+    metrics_context: Option<NacelleMetricsContext>,
+    work: F,
+) -> impl Future<Output = Result<(), NacelleError>>
+where
+    F: Future<Output = Result<(), NacelleError>>,
+    Observer: NacelleTelemetryObserver,
+{
+    let activity = registration.activity();
+    if let Some(context) = &metrics_context {
+        telemetry.connection_accepted(context);
+    }
+    telemetry.connection_opened(NacelleTransport::new("http"));
+    registration.run(ObservedHttpConnection {
+        work,
+        close: HttpCloseGuard {
+            telemetry,
+            metrics_context,
+            activity,
+            completed: false,
+        },
+    })
+}
+
+fn run_http_connection<H, F, Observer, I, Setup>(
+    server: Arc<HyperServer<H, F, Observer>>,
+    setup: Setup,
+    registration: NacelleConnectionRegistration,
+    metrics_context: Option<NacelleMetricsContext>,
+) -> impl Future<Output = Result<(), NacelleError>>
+where
+    F: HttpConnectionStateFactory,
+    H: HttpService<F::State>,
+    Observer: NacelleTelemetryObserver,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    Setup: Future<Output = Result<(I, NacelleConnectionMeta), NacelleError>> + Send + 'static,
+{
+    let activity = registration.activity();
+    observe_http_connection(
+        registration,
+        server.runtime.telemetry.clone(),
+        metrics_context,
+        async move {
+            let (stream, metadata) = setup.await?;
+            if let Some(activity) = &activity {
+                activity.established(&metadata);
+            }
+            let connection = metadata;
+            let connection_info = ConnectionInfo::from(&connection);
+            let connection_state =
+                Arc::new(server.connection_state_factory.create(&connection_info));
+            let connection = ConnectionContext::new(connection_info, connection_state);
+            let service_server = server.clone();
+            let service = service_fn(move |request| {
+                let server = service_server.clone();
+                let connection = connection.clone();
+                async move { server.handle(request, &connection).await }
+            });
+            drive_http_connection(
+                stream,
+                service,
+                server.runtime.http_limits,
+                &server.runtime.telemetry,
+                activity.as_ref(),
+            )
+            .await
+        },
+    )
+}
+
+fn run_local_http_connection<H, F, Observer, I, Setup>(
+    server: Rc<LocalHyperServer<H, F, Observer>>,
+    setup: Setup,
+    registration: NacelleConnectionRegistration,
+    metrics_context: Option<NacelleMetricsContext>,
+) -> impl Future<Output = Result<(), NacelleError>>
 where
     F: LocalHttpConnectionStateFactory,
-    H: LocalHttpHandler<F::State>,
+    H: LocalHttpService<F::State>,
     Observer: NacelleTelemetryObserver,
     I: AsyncRead + AsyncWrite + Unpin + 'static,
+    Setup: Future<Output = Result<(I, NacelleConnectionMeta), NacelleError>> + 'static,
 {
-    let connection_info = ConnectionInfo::from(&connection);
-    let connection_state = Rc::new(server.connection_state_factory.create(&connection_info));
-    let dispatch = LocalHttpDispatch {
-        handler: server.handler.clone(),
-        connection: ConnectionContext::new(connection_info, connection_state),
-    };
-    let write_timeout = server.runtime.http_limits.response_write_timeout;
-    let io = TimeoutIo::new(TokioIo::new(stream), write_timeout);
-    let service_server = server.clone();
-    let service_dispatch = dispatch.clone();
-    let service = service_fn(move |request| {
-        let server = service_server.clone();
-        let dispatch = service_dispatch.clone();
+    let activity = registration.activity();
+    observe_http_connection(
+        registration,
+        server.runtime.telemetry.clone(),
+        metrics_context,
         async move {
-            server
-                .runtime
-                .handle_with_dispatch(request, &dispatch)
-                .await
-        }
-    });
+            let (stream, metadata) = setup.await?;
+            if let Some(activity) = &activity {
+                activity.established(&metadata);
+            }
+            let connection = metadata;
+            let connection_info = ConnectionInfo::from(&connection);
+            let connection_state =
+                Rc::new(server.connection_state_factory.create(&connection_info));
+            let dispatch = LocalHttpDispatch {
+                handler: server.handler.clone(),
+                connection: ConnectionContext::new(connection_info, connection_state),
+            };
+            let service_server = server.clone();
+            let service_dispatch = dispatch.clone();
+            let service = service_fn(move |request| {
+                let server = service_server.clone();
+                let mut dispatch = service_dispatch.clone();
+                async move {
+                    server
+                        .runtime
+                        .handle_with_dispatch(request, &mut dispatch)
+                        .await
+                }
+            });
+            drive_http_connection(
+                stream,
+                service,
+                server.runtime.http_limits,
+                &server.runtime.telemetry,
+                activity.as_ref(),
+            )
+            .await
+        },
+    )
+}
+
+fn http_connection_metrics_context<Observer: NacelleTelemetryObserver>(
+    connection: &NacelleConnectionMeta,
+    tls: &'static str,
+    telemetry: &NacelleTelemetry<Observer>,
+) -> Option<NacelleMetricsContext> {
+    telemetry.connection_metrics_enabled().then(|| {
+        NacelleMetricsContext::new_with_accounting(
+            connection.transport,
+            connection.listener.clone(),
+            "http1",
+            tls,
+            connection.accounting,
+        )
+    })
+}
+
+async fn drive_http_connection<I, S, B, Observer>(
+    stream: I,
+    service: S,
+    limits: NacelleHttpLimits,
+    telemetry: &NacelleTelemetry<Observer>,
+    activity: Option<&NacelleConnectionActivity>,
+) -> Result<(), NacelleError>
+where
+    I: AsyncRead + AsyncWrite + Unpin,
+    S: hyper::service::Service<Request<Incoming>, Response = Response<B>, Error = NacelleError>,
+    B: Body<Data = bytes::Bytes, Error = NacelleError> + 'static,
+    Observer: NacelleTelemetryObserver,
+{
+    let io = TimeoutIo::new(TokioIo::new(stream), limits.response_write_timeout);
     let mut builder = http1::Builder::new();
+    limits.parser.apply(&mut builder);
     builder
         .timer(TokioTimer::new())
-        .header_read_timeout(server.runtime.http_limits.header_read_timeout)
-        .keep_alive(server.runtime.http_limits.keep_alive);
+        .header_read_timeout(limits.header_read_timeout)
+        .keep_alive(limits.keep_alive);
     let connection = builder.serve_connection(io, service);
-    let result = if let Some(max_age) = server.runtime.http_limits.max_connection_age {
-        match tokio::time::timeout(max_age, connection).await {
-            Ok(result) => result.map_err(NacelleError::protocol),
+    tokio::pin!(connection);
+    let serving = async {
+        if let Some(activity) = activity {
+            tokio::select! {
+                biased;
+                _ = activity.retirement_requested() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+                result = &mut connection => result,
+            }
+        } else {
+            connection.await
+        }
+        .map_err(NacelleError::protocol)
+    };
+    if let Some(max_age) = limits.max_connection_age {
+        match tokio::time::timeout(max_age, serving).await {
+            Ok(result) => result,
             Err(_) => {
-                server
-                    .runtime
-                    .telemetry
-                    .timeout(NacelleTransport::new("http"), "http_max_connection_age");
+                telemetry.timeout(NacelleTransport::new("http"), "http_max_connection_age");
                 Err(NacelleError::Timeout(
                     NacelleTimeoutReason::HttpMaxConnectionAge,
                 ))
             }
         }
     } else {
-        connection.await.map_err(NacelleError::protocol)
-    };
-    server.runtime.telemetry.connection_closed(
-        NacelleTransport::new("http"),
-        None,
-        http_close_reason(&result),
-    );
-    result
+        serving.await
+    }
 }
 
 /// Low-cardinality close reason for an HTTP connection, mirroring the TCP
@@ -1439,6 +1825,8 @@ fn http_close_reason(result: &Result<(), NacelleError>) -> &'static str {
         Err(NacelleError::UnexpectedEof) => "unexpected_eof",
         Err(NacelleError::ConnectionClosed) => "connection_closed",
         Err(NacelleError::ResourceLimit(_)) => "resource_limit",
+        Err(NacelleError::AdmissionRejected(_)) => "admission",
+        Err(NacelleError::ConnectionTerminated(reason)) => reason.as_str(),
         Err(NacelleError::Io(_)) => "io",
         Err(NacelleError::Protocol(_)) => "protocol",
         Err(NacelleError::Handler(_)) => "handler",
@@ -1447,6 +1835,7 @@ fn http_close_reason(result: &Result<(), NacelleError>) -> &'static str {
             "invalid_frame"
         }
         Err(NacelleError::MissingProtocol) => "missing_protocol",
+        Err(NacelleError::Configuration(_)) => "configuration",
     }
 }
 
@@ -1650,13 +2039,141 @@ async fn drain_http_connection_tasks<Observer>(
 mod tests {
     use bytes::Bytes;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use nacelle_core::pipeline::handler_fn;
     use nacelle_core::request::NacelleBody;
 
     use super::*;
+
+    #[test]
+    fn request_failure_reason_preserves_framework_categories() {
+        assert_eq!(
+            request_failure_reason(&NacelleError::ResourceLimit(
+                NacelleResourceLimitReason::RequestBodyBytes,
+            )),
+            "request_body_bytes"
+        );
+        assert_eq!(
+            request_failure_reason(&NacelleError::Timeout(NacelleTimeoutReason::HttpBodyRead,)),
+            "http_body_read"
+        );
+        assert_eq!(
+            request_failure_reason(&NacelleError::handler("test handler failure")),
+            "handler"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_control_pauses_and_resumes_the_installed_http_listener() {
+        for global_rate in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let addr = listener.local_addr().expect("address");
+            let observer = nacelle_core::NacelleInMemoryObserver::new();
+            let server =
+                HyperServer::new(handler_fn(|context: HttpRequestContext<()>| async move {
+                    context
+                        .respond(HttpResponse::bytes(StatusCode::OK, "resumed"))
+                        .await
+                }))
+                .with_telemetry(NacelleTelemetry::default().with_observer(observer.clone()));
+            let control = server.runtime_control();
+            if global_rate {
+                control
+                    .set_global_connection_open_rate(Some(0))
+                    .expect("pause global rate");
+            } else {
+                control.set_max_connections(Some(0)).expect("pause");
+            }
+            let shutdown = nacelle_core::NacelleShutdown::new();
+            let token = shutdown.token();
+            let task =
+                tokio::spawn(
+                    async move { server.serve_listener_with_shutdown(listener, token).await },
+                );
+            let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let mut byte = [0];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+                    .await
+                    .expect("rejection")
+                    .expect("EOF"),
+                0
+            );
+            assert!(observer.events().iter().any(|event| {
+                event.kind == NacelleTelemetryEventKind::ConnectionRejected
+                    && event.reason
+                        == Some(if global_rate {
+                            "connection_rate"
+                        } else {
+                            "connections"
+                        })
+            }));
+            if global_rate {
+                control
+                    .set_global_connection_open_rate(None)
+                    .expect("disable global rate");
+            } else {
+                control.set_max_connections(None).expect("resume");
+            }
+            let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("request");
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+                .await
+                .expect("response deadline")
+                .expect("response");
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(
+                response
+                    .windows(b"resumed".len())
+                    .any(|chunk| chunk == b"resumed")
+            );
+            shutdown.shutdown();
+            task.await.expect("task").expect("shutdown");
+        }
+    }
+
+    #[cfg(feature = "tls-self-signed")]
+    fn test_certificate(pem: &[u8]) -> rustls::pki_types::CertificateDer<'static> {
+        let parsed = nacelle_rustls::parse_pem_certificates(pem);
+        let certificates = match parsed {
+            Ok(certificates) => certificates,
+            Err(_) => panic!("test certificate should parse"),
+        };
+        match certificates.into_iter().next() {
+            Some(certificate) => certificate,
+            None => panic!("test certificate should be present"),
+        }
+    }
+
+    #[cfg(all(feature = "tls-self-signed", panic = "unwind"))]
+    #[test]
+    fn test_certificate_failure_does_not_include_parser_details() {
+        for pem in [
+            b"".as_slice(),
+            b"-----BEGIN CERTIFICATE-----\nSENSITIVE_TEST_INPUT!\n-----END CERTIFICATE-----",
+        ] {
+            let outcome = std::panic::catch_unwind(|| test_certificate(pem));
+            let payload = match outcome {
+                Err(payload) => payload,
+                Ok(_) => panic!("invalid test certificate should fail"),
+            };
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert!(
+                message == Some("test certificate should parse"),
+                "certificate failure must contain only the fixed diagnostic"
+            );
+        }
+    }
 
     #[cfg(feature = "tls-self-signed")]
     #[tokio::test(flavor = "current_thread")]
@@ -1669,10 +2186,7 @@ mod tests {
                     .expect("listener");
                 let addr = listener.local_addr().expect("address");
                 let generated = NacelleTlsConfig::self_signed(["localhost"]).expect("TLS config");
-                let certificate =
-                    nacelle_rustls::parse_pem_certificates(generated.certificate_pem.as_bytes())
-                        .expect("certificate")
-                        .remove(0);
+                let certificate = test_certificate(generated.certificate_pem.as_bytes());
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(certificate).expect("root");
                 let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
@@ -1681,20 +2195,50 @@ mod tests {
                         .with_no_client_auth(),
                 ));
                 let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
+                let state = NacelleRuntimeState::new(
+                    nacelle_core::NacelleLimits::default().with_connection_tracking(
+                        nacelle_core::NacelleConnectionTracking::new(4).unwrap(),
+                    ),
+                );
+                let control = state.control();
                 let handler = nacelle_core::pipeline::local_handler_fn(
-                    |context: crate::LocalHttpRequestContext<()>| async move {
-                        context
-                            .respond(HttpResponse::bytes(StatusCode::OK, "local tls"))
-                            .await
+                    move |context: crate::LocalHttpRequestContext<()>| {
+                        let control = control.clone();
+                        async move {
+                            let nacelle_core::NacelleConnectionLookup::Found(snapshot) =
+                                control.connection(context.connection().info.connection_id)
+                            else {
+                                panic!("HTTPS registration");
+                            };
+                            assert_eq!(
+                                snapshot.connection.tls.as_ref().unwrap().provider,
+                                "rustls"
+                            );
+                            context
+                                .respond(HttpResponse::bytes(StatusCode::OK, "local tls"))
+                                .await
+                        }
                     },
                 );
-                let task =
-                    tokio::task::spawn_local(LocalHyperServer::new(handler).serve_tls_listener(
-                        listener,
-                        generated.tls_config,
-                        token,
-                        NacelleDrainDeadline::default(),
-                    ));
+                let task = tokio::task::spawn_local(
+                    LocalHyperServer::new(handler)
+                        .with_admission(
+                            nacelle_core::AllowAll,
+                            AdmissionConfig::new(Duration::from_secs(1), 8).unwrap(),
+                        )
+                        .with_runtime_context(
+                            NacelleTelemetry::default(),
+                            state.clone(),
+                            LocalHttpSharedState::default(),
+                        )
+                        .unwrap()
+                        .serve_tls_listener(
+                            listener,
+                            generated.tls_config,
+                            token,
+                            NacelleDrainDeadline::default(),
+                        ),
+                );
                 let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
                 let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
                 let mut client = connector.connect(name, stream).await.expect("handshake");
@@ -1709,6 +2253,8 @@ mod tests {
                 assert!(response.contains("local tls"));
                 shutdown.shutdown();
                 task.await.expect("join").expect("server");
+                assert_eq!(state.active_connections(), 0);
+                assert!(state.control().connections(4).unwrap().is_empty());
             })
             .await;
     }
@@ -1720,7 +2266,7 @@ mod tests {
         let policy = NacelleHttpPolicy::new().with_max_requests_per_peer_per_second(1);
         let first = LocalHyperServer::new(nacelle_core::pipeline::local_handler_fn(
             |_context: crate::LocalHttpRequestContext<()>| async move {
-                Err(NacelleError::ResourceLimit(
+                Err::<HttpHandlerCompletion, _>(NacelleError::ResourceLimit(
                     NacelleResourceLimitReason::Other("unused_test_handler"),
                 ))
             },
@@ -1730,10 +2276,11 @@ mod tests {
             NacelleTelemetry::default(),
             NacelleRuntimeState::default(),
             shared_state.clone(),
-        );
+        )
+        .expect("runtime configuration");
         let second = LocalHyperServer::new(nacelle_core::pipeline::local_handler_fn(
             |_context: crate::LocalHttpRequestContext<()>| async move {
-                Err(NacelleError::ResourceLimit(
+                Err::<HttpHandlerCompletion, _>(NacelleError::ResourceLimit(
                     NacelleResourceLimitReason::Other("unused_test_handler"),
                 ))
             },
@@ -1743,7 +2290,8 @@ mod tests {
             NacelleTelemetry::default(),
             NacelleRuntimeState::default(),
             shared_state,
-        );
+        )
+        .expect("runtime configuration");
         let peer = "127.0.0.1".parse().expect("valid peer ip");
 
         assert_eq!(
@@ -1761,7 +2309,7 @@ mod tests {
     fn http_peer_rate_table_rejects_new_peers_when_full() {
         let server = HyperServer::new(nacelle_core::pipeline::handler_fn(
             |_context: crate::HttpRequestContext<()>| async move {
-                Err(NacelleError::ResourceLimit(
+                Err::<HttpHandlerCompletion, _>(NacelleError::ResourceLimit(
                     NacelleResourceLimitReason::Other("unused_test_handler"),
                 ))
             },
@@ -1964,6 +2512,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exempt_http_listener_bypasses_connection_capacity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let addr = listener.local_addr().expect("listener should have addr");
+        let runtime_state = NacelleRuntimeState::default();
+        runtime_state
+            .control()
+            .set_max_connections(Some(0))
+            .expect("zero connection capacity");
+        runtime_state
+            .control()
+            .set_global_connection_open_rate(Some(0))
+            .expect("zero global rate");
+        let server = HyperServer::new(handler_fn(|context: HttpRequestContext<()>| async move {
+            context
+                .respond(HttpResponse::bytes(StatusCode::OK, "healthy"))
+                .await
+        }))
+        .with_runtime_state(runtime_state.clone())
+        .expect("runtime state")
+        .with_connection_accounting(NacelleConnectionAccounting::Exempt);
+        let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
+
+        let mut client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("client should connect");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("request should write");
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("response should read");
+
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(runtime_state.active_connections(), 0);
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn http_response_body_bytes_are_recorded() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2096,7 +2687,8 @@ mod tests {
                         .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
                         .await
                 }))
-                .with_runtime_state(runtime_state.clone());
+                .with_runtime_state(runtime_state.clone())
+                .expect("runtime configuration");
             let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
             let server_task = tokio::spawn(async move {
                 server
@@ -2158,6 +2750,7 @@ mod tests {
             }
         }))
         .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration")
         .with_telemetry(NacelleTelemetry::new().with_observer(observer.clone()));
         let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
         let server_task = tokio::spawn(async move {
@@ -2257,7 +2850,8 @@ mod tests {
                 .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
                 .await
         }))
-        .with_runtime_state(runtime_state.clone());
+        .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration");
         let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
         let server_task = tokio::spawn(async move {
             server
@@ -2299,6 +2893,7 @@ mod tests {
                 .await
         }))
         .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration")
         .with_http_limits(http_limits);
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
@@ -2340,7 +2935,8 @@ mod tests {
                 }
             }
         }))
-        .with_runtime_state(runtime_state.clone());
+        .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration");
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
         let mut client = tokio::net::TcpStream::connect(addr)
@@ -2380,36 +2976,18 @@ mod tests {
         let runtime_state = nacelle_core::limits::NacelleRuntimeState::new(
             nacelle_core::limits::NacelleLimits::default().with_max_request_body_bytes(4),
         );
-        let saw_limit = Arc::new(AtomicBool::new(false));
-        let server = HyperServer::new(handler_fn({
-            let saw_limit = saw_limit.clone();
-            move |mut context: HttpRequestContext<()>| {
-                let saw_limit = saw_limit.clone();
-                async move {
-                    while let Some(chunk) = context.request_mut().next_body_chunk().await {
-                        match chunk {
-                            Ok(_) => {}
-                            Err(NacelleError::ResourceLimit(
-                                NacelleResourceLimitReason::RequestBodyBytes,
-                            )) => {
-                                saw_limit.store(true, Ordering::SeqCst);
-                                return context
-                                    .respond(HttpResponse::bytes(
-                                        StatusCode::PAYLOAD_TOO_LARGE,
-                                        "too large",
-                                    ))
-                                    .await;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    context
-                        .respond(HttpResponse::bytes(StatusCode::OK, "unexpected"))
-                        .await
+        let server = HyperServer::new(handler_fn(
+            |mut context: HttpRequestContext<()>| async move {
+                while let Some(chunk) = context.request_mut().next_body_chunk().await {
+                    let _ = chunk?;
                 }
-            }
-        }))
-        .with_runtime_state(runtime_state.clone());
+                context
+                    .respond(HttpResponse::bytes(StatusCode::OK, "unexpected"))
+                    .await
+            },
+        ))
+        .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration");
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
         let mut client = tokio::net::TcpStream::connect(addr)
@@ -2435,176 +3013,8 @@ mod tests {
             .await
             .expect("response should read");
         assert!(response.starts_with(b"HTTP/1.1 413 Payload Too Large"));
-        assert!(saw_limit.load(Ordering::SeqCst));
         assert_eq!(runtime_state.active_requests(), 0);
         assert_eq!(runtime_state.active_streaming_tasks(), 0);
-        server_task.abort();
-    }
-
-    #[cfg(feature = "experimental-memory")]
-    #[tokio::test]
-    async fn http_body_memory_limit_applies_to_chunked_and_declared_bodies() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let runtime_state = nacelle_core::NacelleRuntimeState::new(
-            nacelle_core::NacelleLimits::default().with_max_memory_bytes(1),
-        );
-        let server = HyperServer::new(handler_fn(
-            |mut context: HttpRequestContext<()>| async move {
-                while let Some(chunk) = context.request_mut().next_body_chunk().await {
-                    match chunk {
-                        Err(NacelleError::ResourceLimit(
-                            NacelleResourceLimitReason::MemoryBytes,
-                        )) => {
-                            return context
-                                .respond(HttpResponse::empty(StatusCode::SERVICE_UNAVAILABLE))
-                                .await;
-                        }
-                        other => {
-                            let _ = other?;
-                        }
-                    }
-                }
-                context.respond(HttpResponse::empty(StatusCode::OK)).await
-            },
-        ))
-        .with_runtime_state(runtime_state.clone());
-        let task = tokio::spawn(async move { server.serve_listener(listener).await });
-        for wire in [
-            &b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh"[..],
-            &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\nabcdefgh\r\n0\r\n\r\n"[..],
-        ] {
-            let response = tokio::time::timeout(Duration::from_secs(1), one_shot_http(addr, wire)).await.expect("response deadline");
-            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-            assert_eq!(runtime_state.memory_used_bytes(), 0);
-            assert_eq!(runtime_state.active_streaming_tasks(), 0);
-        }
-        task.abort();
-    }
-
-    #[cfg(feature = "experimental-memory")]
-    #[tokio::test]
-    async fn http_chunked_body_clones_retain_memory_after_request_completion() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let runtime_state = nacelle_core::NacelleRuntimeState::new(
-            nacelle_core::NacelleLimits::default().with_max_memory_bytes(4),
-        );
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let server = HyperServer::new(handler_fn(move |mut context: HttpRequestContext<()>| {
-            let sender = sender.clone();
-            async move {
-                while let Some(chunk) = context.request_mut().next_body_chunk().await {
-                    sender.send(chunk?).await.expect("retain chunk");
-                }
-                context.respond(HttpResponse::empty(StatusCode::OK)).await
-            }
-        }))
-        .with_runtime_state(runtime_state.clone());
-        let task = tokio::spawn(async move { server.serve_listener(listener).await });
-        let response = one_shot_http(addr, b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n").await;
-        assert!(response.starts_with("HTTP/1.1 200"));
-        let retained = receiver.recv().await.expect("retained chunk");
-        let cloned = retained.clone();
-        assert_eq!(runtime_state.memory_used_bytes(), 4);
-        assert!(runtime_state.allocate_memory(1).is_err());
-        drop(retained);
-        assert_eq!(runtime_state.memory_used_bytes(), 4);
-        drop(cloned);
-        assert_eq!(runtime_state.memory_used_bytes(), 0);
-        assert!(runtime_state.allocate_memory(4).is_ok());
-        task.abort();
-    }
-
-    #[cfg(feature = "experimental-memory")]
-    #[tokio::test]
-    async fn http_chunked_body_memory_wait_times_out_without_leaking() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let runtime_state = nacelle_core::NacelleRuntimeState::new(
-            nacelle_core::NacelleLimits::default()
-                .with_max_memory_bytes(4)
-                .with_memory_allocation_timeout(Duration::from_millis(10)),
-        );
-        let server = HyperServer::new(handler_fn(
-            |mut context: HttpRequestContext<()>| async move {
-                let mut retained = Vec::new();
-                while let Some(chunk) = context.request_mut().next_body_chunk().await {
-                    match chunk {
-                        Ok(chunk) => retained.push(chunk),
-                        Err(NacelleError::Timeout(NacelleTimeoutReason::MemoryAllocation)) => {
-                            assert_eq!(retained.iter().map(Bytes::len).sum::<usize>(), 4);
-                            return context
-                                .respond(HttpResponse::empty(StatusCode::SERVICE_UNAVAILABLE))
-                                .await;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                context.respond(HttpResponse::empty(StatusCode::OK)).await
-            },
-        ))
-        .with_runtime_state(runtime_state.clone());
-        let task = tokio::spawn(async move { server.serve_listener(listener).await });
-        let response = tokio::time::timeout(Duration::from_secs(1), one_shot_http(addr,
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n",
-        )).await.expect("response deadline");
-        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-        assert_eq!(runtime_state.memory_used_bytes(), 0);
-        assert_eq!(runtime_state.active_streaming_tasks(), 0);
-        assert!(runtime_state.allocate_memory(4).is_ok());
-        task.abort();
-    }
-
-    #[cfg(feature = "experimental-memory")]
-    #[tokio::test]
-    async fn http_content_length_body_reserves_memory_until_consumed() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let addr = listener.local_addr().expect("listener should have addr");
-        let runtime_state = nacelle_core::limits::NacelleRuntimeState::new(
-            nacelle_core::limits::NacelleLimits::default().with_max_memory_bytes(1024 * 1024),
-        );
-        let server = HyperServer::new(handler_fn(
-            move |mut context: HttpRequestContext<()>| async move {
-                while let Some(chunk) = context.request_mut().next_body_chunk().await {
-                    let _ = chunk?;
-                }
-                context
-                    .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
-                    .await
-            },
-        ))
-        .with_runtime_state(runtime_state.clone());
-        let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
-
-        let mut client = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("client should connect");
-        client
-            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\n")
-            .await
-            .expect("headers should write");
-        wait_for_memory(&runtime_state, 11).await;
-        client
-            .write_all(b"hello world")
-            .await
-            .expect("body should write");
-
-        let mut response = Vec::new();
-        client
-            .read_to_end(&mut response)
-            .await
-            .expect("response should read");
-
-        wait_for_memory(&runtime_state, 0).await;
         server_task.abort();
     }
 
@@ -2614,30 +3024,15 @@ mod tests {
             .await
             .expect("listener should bind");
         let addr = listener.local_addr().expect("listener should have addr");
-        #[cfg(feature = "experimental-memory")]
-        let runtime_state = nacelle_core::limits::NacelleRuntimeState::new(
-            nacelle_core::limits::NacelleLimits::default().with_max_memory_bytes(1024),
-        );
-        #[cfg(not(feature = "experimental-memory"))]
         let runtime_state = nacelle_core::limits::NacelleRuntimeState::default();
-        #[cfg(feature = "experimental-memory")]
-        let handler_state = runtime_state.clone();
-        let server = HyperServer::new(handler_fn(move |context: HttpRequestContext<()>| {
-            #[cfg(feature = "experimental-memory")]
-            let handler_state = handler_state.clone();
-            async move {
-                #[cfg(feature = "experimental-memory")]
-                while handler_state.memory_used_bytes() != 11 {
-                    tokio::task::yield_now().await;
-                }
-                #[cfg(not(feature = "experimental-memory"))]
-                tokio::task::yield_now().await;
-                context
-                    .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
-                    .await
-            }
+        let server = HyperServer::new(handler_fn(|context: HttpRequestContext<()>| async move {
+            tokio::task::yield_now().await;
+            context
+                .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
+                .await
         }))
-        .with_runtime_state(runtime_state.clone());
+        .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration");
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
         let mut client = tokio::net::TcpStream::connect(addr)
@@ -2664,65 +3059,9 @@ mod tests {
         .expect("response should read");
 
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
-        #[cfg(feature = "experimental-memory")]
-        wait_for_memory(&runtime_state, 0).await;
         assert_eq!(runtime_state.active_streaming_tasks(), 0);
         assert_eq!(runtime_state.active_requests(), 0);
         server_task.abort();
-    }
-
-    #[cfg(feature = "experimental-memory")]
-    #[tokio::test]
-    async fn http_early_response_cancels_memory_waiter_without_leaking_budget() {
-        for wire in [
-            &b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"[..],
-            &b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\nhello world\r\n0\r\n\r\n"[..],
-        ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let addr = listener.local_addr().expect("listener should have addr");
-        let runtime_state = nacelle_core::limits::NacelleRuntimeState::new(
-            nacelle_core::limits::NacelleLimits::default().with_max_memory_bytes(11),
-        );
-        let held = runtime_state
-            .allocate_memory(11)
-            .expect("test should fill the memory budget");
-        let server = HyperServer::new(handler_fn(|context: HttpRequestContext<()>| async move {
-            tokio::task::yield_now().await;
-            context
-                .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
-                .await
-        }))
-        .with_runtime_state(runtime_state.clone());
-        let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
-
-        let mut client = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("client should connect");
-        client
-            .write_all(wire)
-            .await
-            .expect("headers should write");
-        let mut response = Vec::new();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.read_to_end(&mut response),
-        )
-        .await
-        .expect("early response should complete before timeout")
-        .expect("response should read");
-        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
-
-        drop(held);
-        wait_for_memory(&runtime_state, 0).await;
-        let recovered = runtime_state
-            .allocate_memory(11)
-            .expect("cancelled body waiter should leave the budget reusable");
-        drop(recovered);
-        assert_eq!(runtime_state.memory_used_bytes(), 0);
-        server_task.abort();
-        }
     }
 
     #[tokio::test]
@@ -2803,6 +3142,7 @@ mod tests {
                 .await
         }))
         .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration")
         .with_http_limits(http_limits);
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
@@ -2870,10 +3210,7 @@ mod tests {
         let addr = listener.local_addr().expect("listener should have addr");
         let generated =
             nacelle_rustls::NacelleTlsConfig::self_signed(["localhost"]).expect("self-signed tls");
-        let certificate =
-            nacelle_rustls::parse_pem_certificates(generated.certificate_pem.as_bytes())
-                .expect("certificate should parse")
-                .remove(0);
+        let certificate = test_certificate(generated.certificate_pem.as_bytes());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).expect("root cert should add");
         let client_config = rustls::ClientConfig::builder()
@@ -2881,11 +3218,23 @@ mod tests {
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
         let observed = Arc::new(Mutex::new(None));
+        let state = NacelleRuntimeState::new(
+            nacelle_core::NacelleLimits::default()
+                .with_connection_tracking(nacelle_core::NacelleConnectionTracking::new(4).unwrap()),
+        );
+        let control = state.control();
         let server = HyperServer::new(handler_fn({
             let observed = observed.clone();
             move |context: HttpRequestContext<()>| {
                 let observed = observed.clone();
+                let control = control.clone();
                 async move {
+                    let nacelle_core::NacelleConnectionLookup::Found(snapshot) =
+                        control.connection(context.connection().info.connection_id)
+                    else {
+                        panic!("HTTPS registration");
+                    };
+                    assert_eq!(snapshot.connection.tls.as_ref().unwrap().provider, "rustls");
                     *observed.lock().expect("observed metadata lock poisoned") =
                         Some(context.connection().info.clone());
                     context
@@ -2893,10 +3242,13 @@ mod tests {
                         .await
                 }
             }
-        }));
+        }))
+        .with_runtime_state(state.clone())
+        .unwrap();
+        let (shutdown, token) = nacelle_core::NacelleShutdown::pair();
         let server_task = tokio::spawn(async move {
             server
-                .serve_tls_listener(listener, generated.tls_config)
+                .serve_tls_listener_with_shutdown(listener, generated.tls_config, token)
                 .await
         });
 
@@ -2922,16 +3274,21 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("tls ok"));
-        let observed = observed.lock().expect("observed metadata lock poisoned");
-        let tls = observed
-            .as_ref()
-            .and_then(|connection| connection.tls.as_ref())
-            .expect("TLS metadata should reach the handler context");
-        assert_eq!(tls.provider, "rustls");
-        assert!(tls.protocol.is_some());
-        assert!(tls.cipher_suite.is_some());
-        assert_eq!(tls.server_name.as_deref(), Some("localhost"));
-        server_task.abort();
+        {
+            let observed = observed.lock().expect("observed metadata lock poisoned");
+            let tls = observed
+                .as_ref()
+                .and_then(|connection| connection.tls.as_ref())
+                .expect("TLS metadata should reach the handler context");
+            assert_eq!(tls.provider, "rustls");
+            assert!(tls.protocol.is_some());
+            assert!(tls.cipher_suite.is_some());
+            assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+        }
+        shutdown.shutdown();
+        server_task.await.unwrap().unwrap();
+        assert_eq!(state.active_connections(), 0);
+        assert!(state.control().connections(4).unwrap().is_empty());
     }
 
     #[cfg(feature = "tls-self-signed")]
@@ -2949,10 +3306,7 @@ mod tests {
             ["localhost"],
         )
         .expect("SNI allowlist config should build");
-        let certificate =
-            nacelle_rustls::parse_pem_certificates(generated.certificate_pem.as_bytes())
-                .expect("certificate should parse")
-                .remove(0);
+        let certificate = test_certificate(generated.certificate_pem.as_bytes());
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate).expect("root cert should add");
         let client_config = rustls::ClientConfig::builder()
@@ -3231,6 +3585,7 @@ mod tests {
                 .await
         }))
         .with_runtime_state(runtime_state.clone())
+        .expect("runtime configuration")
         .with_telemetry(telemetry);
         let server_task = tokio::spawn(async move { server.serve_listener(listener).await });
 
@@ -3259,59 +3614,6 @@ mod tests {
         server_task.abort();
     }
 
-    #[tokio::test]
-    async fn global_connection_rate_is_shared_across_http_listeners() {
-        let state = NacelleRuntimeState::new(
-            nacelle_core::NacelleLimits::default().with_max_connections_per_second(1),
-        );
-        let observer = Arc::new(nacelle_core::NacelleInMemoryObserver::new());
-        let mut tasks = Vec::new();
-        let mut addresses = Vec::new();
-        for _ in 0..2 {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("listener");
-            addresses.push(listener.local_addr().expect("address"));
-            let server =
-                HyperServer::new(handler_fn(|context: HttpRequestContext<()>| async move {
-                    context
-                        .respond(HttpResponse::bytes(StatusCode::OK, "ok"))
-                        .await
-                }))
-                .with_runtime_state(state.clone())
-                .with_telemetry(NacelleTelemetry::new().with_observer(observer.clone()));
-            tasks.push(tokio::spawn(server.serve_listener(listener)));
-        }
-        let response = one_shot_http(
-            addresses[0],
-            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        wait_for_active_connections(&state, 0).await;
-
-        let mut rejected = tokio::net::TcpStream::connect(addresses[1])
-            .await
-            .expect("second listener");
-        let mut byte = [0];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut byte))
-                .await
-                .expect("rejection deadline")
-                .expect("closed socket"),
-            0,
-        );
-        assert_eq!(state.active_connections(), 0);
-        assert!(observer.events().iter().any(|event| {
-            event.kind == NacelleTelemetryEventKind::ConnectionRejected
-                && event.reason == Some("connection_rate")
-        }));
-        for task in tasks {
-            task.abort();
-            assert!(task.await.expect_err("aborted server").is_cancelled());
-        }
-    }
-
     async fn wait_for_active_connections(
         runtime_state: &nacelle_core::limits::NacelleRuntimeState,
         expected: usize,
@@ -3328,30 +3630,13 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "experimental-memory")]
-    async fn wait_for_memory(
-        runtime_state: &nacelle_core::limits::NacelleRuntimeState,
-        expected: usize,
-    ) {
-        for _ in 0..100 {
-            if runtime_state.memory_used_bytes() == expected {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        panic!(
-            "memory did not reach {expected}; observed {}",
-            runtime_state.memory_used_bytes()
-        );
-    }
-
     async fn http_policy_response<H>(
         policy: NacelleHttpPolicy,
         handler: H,
         request: &[u8],
     ) -> (String, Vec<nacelle_core::NacelleTelemetryEvent>)
     where
-        H: HttpHandler<()>,
+        H: HttpService<()>,
     {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -3384,6 +3669,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "peer-limits")]
     async fn one_shot_http(addr: SocketAddr, request: &[u8]) -> String {
         let mut client = tokio::net::TcpStream::connect(addr)
             .await

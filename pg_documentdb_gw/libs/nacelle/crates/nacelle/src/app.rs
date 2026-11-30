@@ -10,7 +10,7 @@ use nacelle_core::error::NacelleError;
 #[cfg(all(test, feature = "http"))]
 use nacelle_core::error::NacelleResourceLimitReason;
 use nacelle_core::lifecycle::NacelleShutdown;
-use nacelle_core::limits::{NacelleLimits, NacelleRuntimeState};
+use nacelle_core::limits::NacelleRuntimeState;
 use nacelle_core::telemetry::{NacelleTelemetry, NacelleTelemetryObserver, NoopObserver};
 
 use crate::host::NacelleHost;
@@ -26,8 +26,9 @@ use nacelle_tcp::NacelleUnixSocketOptions;
 #[cfg(feature = "tcp")]
 use nacelle_tcp::{NacelleTcpBindOptions, NacelleTcpOptions};
 
-type ListenerInstaller<Observer, AppState> =
-    Box<dyn FnOnce(&mut NacelleHost<Observer, AppState>) + Send + 'static>;
+type ListenerInstaller<Observer, AppState> = Box<
+    dyn FnOnce(&mut NacelleHost<Observer, AppState>) -> Result<(), NacelleError> + Send + 'static,
+>;
 
 /// Canonical application composition root.
 ///
@@ -48,8 +49,8 @@ type ListenerInstaller<Observer, AppState> =
 ///   listeners stop accepting, drain active connections for the configured
 ///   timeout, and then abort remaining connection tasks. Dropping the `run`
 ///   future cancels supervision without guaranteeing that drain sequence.
-/// - Process-wide connection, per-peer, request, streaming-task, body-size,
-///   and optional memory limits come from [`NacelleRuntimeState`]. Concrete TCP
+/// - Process-wide connection, per-peer, request, streaming-task, and body-size
+///   limits come from [`NacelleRuntimeState`]. Concrete TCP
 ///   and HTTP servers retain their transport limits and policy.
 /// - Plain TCP and Unix listeners require `tcp`; HTTP/1 requires `http`;
 ///   Rustls listeners require `rustls`; and OpenSSL listeners require
@@ -163,16 +164,20 @@ where
         }
     }
 
-    /// Set process-wide limits used by every registered listener.
-    pub fn with_limits(mut self, limits: NacelleLimits) -> Self {
-        self.runtime_state = NacelleRuntimeState::new(limits);
-        self
+    /// Set the process-wide runtime state used by every registered listener.
+    ///
+    /// Returns a configuration error if the previous state has been shared.
+    pub fn with_runtime_state(
+        mut self,
+        runtime_state: NacelleRuntimeState,
+    ) -> Result<Self, NacelleError> {
+        self.runtime_state.replace(runtime_state)?;
+        Ok(self)
     }
 
-    /// Set the process-wide runtime state used by every registered listener.
-    pub fn with_runtime_state(mut self, runtime_state: NacelleRuntimeState) -> Self {
-        self.runtime_state = runtime_state;
-        self
+    /// Obtain a handle for the state installed by [`Self::run`].
+    pub fn runtime_control(&self) -> nacelle_core::NacelleRuntimeControl {
+        self.runtime_state.control()
     }
 
     /// Set the shared application shutdown source.
@@ -201,16 +206,15 @@ where
 
     #[cfg(feature = "tcp")]
     /// Register a typed TCP listener.
-    pub fn tcp<P, H, OH, ServerObserver>(
+    pub fn tcp<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.tcp_with_bind_options(name, addr, NacelleTcpBindOptions::default(), server)
@@ -218,17 +222,16 @@ where
 
     #[cfg(feature = "tcp")]
     /// Register a serial TCP listener with exclusive mutable connection state.
-    pub fn serial_tcp<P, H, OH, ServerObserver>(
+    pub fn serial_tcp<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.serial_tcp_with_bind_options(name, addr, NacelleTcpBindOptions::default(), server)
@@ -236,40 +239,39 @@ where
 
     #[cfg(feature = "tcp")]
     /// Register a serial TCP listener with explicit bind options.
-    pub fn serial_tcp_with_bind_options<P, H, OH, ServerObserver>(
+    pub fn serial_tcp_with_bind_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_serial_tcp_with_bind_options(name, addr, bind_options, server);
+            host.enable_serial_tcp_with_bind_options(name, addr, bind_options, server)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(feature = "tcp")]
     /// Register a typed TCP listener with socket options.
-    pub fn tcp_with_options<P, H, OH, ServerObserver>(
+    pub fn tcp_with_options<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
         options: NacelleTcpOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.tcp_with_bind_options(name, addr, NacelleTcpBindOptions::from(options), server)
@@ -277,38 +279,37 @@ where
 
     #[cfg(feature = "tcp")]
     /// Register a typed TCP listener with bind options.
-    pub fn tcp_with_bind_options<P, H, OH, ServerObserver>(
+    pub fn tcp_with_bind_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_tcp_with_bind_options(name, addr, bind_options, server);
+            host.enable_tcp_with_bind_options(name, addr, bind_options, server)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(feature = "tcp")]
     /// Register IPv4 and IPv6 TCP listeners for one typed server.
-    pub fn tcp_dual_stack<P, H, OH, ServerObserver>(
+    pub fn tcp_dual_stack<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         port: u16,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
-    ) -> Self
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
+    ) -> Result<Self, NacelleError>
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.tcp_dual_stack_with_options(name, port, NacelleTcpOptions::default(), server)
@@ -316,39 +317,42 @@ where
 
     #[cfg(feature = "tcp")]
     /// Register IPv4 and IPv6 TCP listeners with socket options.
-    pub fn tcp_dual_stack_with_options<P, H, OH, ServerObserver>(
+    ///
+    /// Installs app state before cloning the server. Configure startup state
+    /// first; conflicting exported server handles return a configuration error.
+    pub fn tcp_dual_stack_with_options<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         port: u16,
         options: NacelleTcpOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
-    ) -> Self
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
+    ) -> Result<Self, NacelleError>
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         let ipv4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let ipv6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
         let ipv6_options = NacelleTcpBindOptions::from(options.clone()).with_ipv6_only(true);
-        self.tcp_with_options(format!("{name}-ipv4"), ipv4_addr, options, server.clone())
-            .tcp_with_bind_options(format!("{name}-ipv6"), ipv6_addr, ipv6_options, server)
+        let server = server.with_runtime_state(self.runtime_state.clone())?;
+        Ok(self
+            .tcp_with_options(format!("{name}-ipv4"), ipv4_addr, options, server.clone())
+            .tcp_with_bind_options(format!("{name}-ipv6"), ipv6_addr, ipv6_options, server))
     }
 
     #[cfg(all(feature = "tcp", unix))]
     /// Register a typed Unix-domain socket listener.
-    pub fn unix_socket<P, H, OH, ServerObserver>(
+    pub fn unix_socket<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         path: impl AsRef<Path>,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.unix_socket_with_options(name, path, NacelleUnixSocketOptions::default(), server)
@@ -356,40 +360,39 @@ where
 
     #[cfg(all(feature = "tcp", unix))]
     /// Register a typed Unix-domain socket listener with socket options.
-    pub fn unix_socket_with_options<P, H, OH, ServerObserver>(
+    pub fn unix_socket_with_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         path: impl AsRef<Path>,
         options: NacelleUnixSocketOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         let path = path.as_ref().to_path_buf();
         self.listeners.push(Box::new(move |host| {
-            host.enable_unix_socket_with_options(name, path, options, server);
+            host.enable_unix_socket_with_options(name, path, options, server)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(all(feature = "tcp", unix))]
     /// Register a serial Unix-domain socket listener.
-    pub fn serial_unix_socket<P, H, OH, ServerObserver>(
+    pub fn serial_unix_socket<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         path: impl AsRef<Path>,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.serial_unix_socket_with_options(
@@ -402,63 +405,62 @@ where
 
     #[cfg(all(feature = "tcp", unix))]
     /// Register a serial Unix-domain socket listener with socket options.
-    pub fn serial_unix_socket_with_options<P, H, OH, ServerObserver>(
+    pub fn serial_unix_socket_with_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         path: impl AsRef<Path>,
         options: NacelleUnixSocketOptions,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         let path = path.as_ref().to_path_buf();
         self.listeners.push(Box::new(move |host| {
-            host.enable_serial_unix_socket_with_options(name, path, options, server);
+            host.enable_serial_unix_socket_with_options(name, path, options, server)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(all(feature = "tcp", feature = "rustls"))]
     /// Register a typed Rustls TCP listener.
-    pub fn tcp_tls<P, H, OH, ServerObserver>(
+    pub fn tcp_tls<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleTlsConfig,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_tcp_tls(name, addr, server, tls_config);
+            host.enable_tcp_tls(name, addr, server, tls_config)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(all(feature = "tcp", feature = "openssl"))]
     /// Register a typed OpenSSL TCP listener.
-    pub fn tcp_openssl<P, H, OH, ServerObserver>(
+    pub fn tcp_openssl<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.tcp_openssl_with_bind_options(
@@ -472,41 +474,40 @@ where
 
     #[cfg(all(feature = "tcp", feature = "openssl"))]
     /// Register a typed OpenSSL TCP listener with bind options.
-    pub fn tcp_openssl_with_bind_options<P, H, OH, ServerObserver>(
+    pub fn tcp_openssl_with_bind_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_tcp_openssl_with_bind_options(name, addr, server, tls_config, bind_options);
+            host.enable_tcp_openssl_with_bind_options(name, addr, server, tls_config, bind_options)
+                .map(|_| ())
         }));
         self
     }
 
     #[cfg(all(feature = "tcp", feature = "openssl"))]
     /// Register a serial OpenSSL TCP listener.
-    pub fn serial_tcp_openssl<P, H, OH, ServerObserver>(
+    pub fn serial_tcp_openssl<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.serial_tcp_openssl_with_bind_options(
@@ -520,19 +521,18 @@ where
 
     #[cfg(all(feature = "tcp", feature = "openssl"))]
     /// Register a serial OpenSSL TCP listener with bind options.
-    pub fn serial_tcp_openssl_with_bind_options<P, H, OH, ServerObserver>(
+    pub fn serial_tcp_openssl_with_bind_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
@@ -543,57 +543,61 @@ where
                 server,
                 tls_config,
                 bind_options,
-            );
+            )
+            .map(|_| ())
         }));
         self
     }
 
     #[cfg(all(feature = "tcp", feature = "openssl"))]
     /// Register IPv4 and IPv6 OpenSSL TCP listeners.
-    pub fn tcp_openssl_dual_stack<P, H, OH, ServerObserver>(
+    ///
+    /// Configure startup state first. State installation errors are returned
+    /// before the server is cloned for the two listeners.
+    pub fn tcp_openssl_dual_stack<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         port: u16,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
-    ) -> Self
+    ) -> Result<Self, NacelleError>
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         let ipv4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let ipv6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-        self.tcp_openssl(
-            format!("{name}-ipv4"),
-            ipv4_addr,
-            server.clone(),
-            tls_config.clone(),
-        )
-        .tcp_openssl_with_bind_options(
-            format!("{name}-ipv6"),
-            ipv6_addr,
-            NacelleTcpBindOptions::default().with_ipv6_only(true),
-            server,
-            tls_config,
-        )
+        let server = server.with_runtime_state(self.runtime_state.clone())?;
+        Ok(self
+            .tcp_openssl(
+                format!("{name}-ipv4"),
+                ipv4_addr,
+                server.clone(),
+                tls_config.clone(),
+            )
+            .tcp_openssl_with_bind_options(
+                format!("{name}-ipv6"),
+                ipv6_addr,
+                NacelleTcpBindOptions::default().with_ipv6_only(true),
+                server,
+                tls_config,
+            ))
     }
 
     #[cfg(feature = "experimental-openssl-detection")]
     /// Register a listener that accepts typed plain or OpenSSL TCP connections.
-    pub fn tcp_optional_openssl<P, H, OH, ServerObserver>(
+    pub fn tcp_optional_openssl<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.tcp_optional_openssl_with_options(
@@ -609,19 +613,18 @@ where
     #[cfg(feature = "experimental-openssl-detection")]
     /// Register a plain-or-OpenSSL TCP listener with explicit edge options.
     #[allow(clippy::too_many_arguments)]
-    pub fn tcp_optional_openssl_with_options<P, H, OH, ServerObserver>(
+    pub fn tcp_optional_openssl_with_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
         detection_options: NacelleTlsDetectionOptions,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
@@ -633,25 +636,25 @@ where
                 tls_config,
                 bind_options,
                 detection_options,
-            );
+            )
+            .map(|_| ())
         }));
         self
     }
 
     #[cfg(feature = "experimental-openssl-detection")]
     /// Register a serial listener that accepts plaintext or OpenSSL TCP connections.
-    pub fn serial_tcp_optional_openssl<P, H, OH, ServerObserver>(
+    pub fn serial_tcp_optional_openssl<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         addr: SocketAddr,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         self.serial_tcp_optional_openssl_with_options(
@@ -667,20 +670,19 @@ where
     #[cfg(feature = "experimental-openssl-detection")]
     /// Register a serial plaintext-or-OpenSSL TCP listener with edge options.
     #[allow(clippy::too_many_arguments)]
-    pub fn serial_tcp_optional_openssl_with_options<P, H, OH, ServerObserver>(
+    pub fn serial_tcp_optional_openssl_with_options<P, H, ServerObserver>(
         mut self,
         name: impl Into<String>,
         addr: SocketAddr,
         bind_options: NacelleTcpBindOptions,
         detection_options: NacelleTlsDetectionOptions,
-        server: nacelle_tcp::SerialTcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::SerialTcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
     ) -> Self
     where
         P: nacelle_tcp::Protocol,
         P::ConnectionState: Send,
-        H: nacelle_tcp::SerialTcpHandler<P, AppState>,
-        OH: nacelle_tcp::SerialTcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::SerialTcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
@@ -692,46 +694,51 @@ where
                 tls_config,
                 bind_options,
                 detection_options,
-            );
+            )
+            .map(|_| ())
         }));
         self
     }
 
     #[cfg(feature = "experimental-openssl-detection")]
     /// Register IPv4 and IPv6 plain-or-OpenSSL TCP listeners.
-    pub fn tcp_optional_openssl_dual_stack<P, H, OH, ServerObserver>(
+    ///
+    /// Configure startup state first. State installation errors are returned
+    /// before the server is cloned for the two listeners.
+    pub fn tcp_optional_openssl_dual_stack<P, H, ServerObserver>(
         self,
         name: impl Into<String>,
         port: u16,
-        server: nacelle_tcp::TcpServer<P, H, OH, ServerObserver>,
+        server: nacelle_tcp::TcpServer<P, H, ServerObserver>,
         tls_config: NacelleOpenSslConfig,
         detection_options: NacelleTlsDetectionOptions,
-    ) -> Self
+    ) -> Result<Self, NacelleError>
     where
         P: nacelle_tcp::SharedProtocol,
-        H: nacelle_tcp::TcpHandler<P, AppState>,
-        OH: nacelle_tcp::TcpOneWayHandler<P, AppState>,
+        H: nacelle_tcp::TcpService<P, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         let ipv4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
         let ipv6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
-        self.tcp_optional_openssl_with_options(
-            format!("{name}-ipv4"),
-            ipv4_addr,
-            NacelleTcpBindOptions::default(),
-            detection_options.clone(),
-            server.clone(),
-            tls_config.clone(),
-        )
-        .tcp_optional_openssl_with_options(
-            format!("{name}-ipv6"),
-            ipv6_addr,
-            NacelleTcpBindOptions::default().with_ipv6_only(true),
-            detection_options,
-            server,
-            tls_config,
-        )
+        let server = server.with_runtime_state(self.runtime_state.clone())?;
+        Ok(self
+            .tcp_optional_openssl_with_options(
+                format!("{name}-ipv4"),
+                ipv4_addr,
+                NacelleTcpBindOptions::default(),
+                detection_options.clone(),
+                server.clone(),
+                tls_config.clone(),
+            )
+            .tcp_optional_openssl_with_options(
+                format!("{name}-ipv6"),
+                ipv6_addr,
+                NacelleTcpBindOptions::default().with_ipv6_only(true),
+                detection_options,
+                server,
+                tls_config,
+            ))
     }
 
     #[cfg(feature = "http")]
@@ -744,12 +751,12 @@ where
     ) -> Self
     where
         F: nacelle_http::HttpConnectionStateFactory,
-        H: nacelle_http::HttpHandler<F::State, AppState>,
+        H: nacelle_http::HttpService<F::State, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_http(name, addr, server);
+            host.enable_http(name, addr, server).map(|_| ())
         }));
         self
     }
@@ -765,12 +772,13 @@ where
     ) -> Self
     where
         F: nacelle_http::HttpConnectionStateFactory,
-        H: nacelle_http::HttpHandler<F::State, AppState>,
+        H: nacelle_http::HttpService<F::State, AppState>,
         ServerObserver: NacelleTelemetryObserver,
     {
         let name = name.into();
         self.listeners.push(Box::new(move |host| {
-            host.enable_http_tls(name, addr, server, tls_config);
+            host.enable_http_tls(name, addr, server, tls_config)
+                .map(|_| ())
         }));
         self
     }
@@ -782,22 +790,30 @@ where
     /// # Errors
     ///
     /// Returns the first listener or supervised-task error after requesting
-    /// shutdown from the remaining listeners.
+    /// shutdown from the remaining listeners. If listener installation fails,
+    /// drains already-installed listeners using the configured timeout before
+    /// returning the original installation error.
     ///
     /// # Panics
     ///
     /// Tokio may panic if this future is polled outside an entered runtime.
     pub async fn run(self) -> Result<(), NacelleError> {
-        let ctrl_c_task = self
-            .ctrl_c_shutdown
-            .then(|| spawn_ctrl_c_shutdown(self.shutdown.clone()));
+        let shutdown = self.shutdown.clone();
         let mut host = NacelleHost::with_shared_state_and_telemetry(self.app_state, self.telemetry)
-            .with_runtime_state(self.runtime_state)
+            .with_runtime_state(self.runtime_state)?
             .with_shutdown(self.shutdown)
             .with_shutdown_drain_timeout(self.drain_timeout);
         for install in self.listeners {
-            install(&mut host);
+            if let Err(error) = install(&mut host) {
+                host.shutdown();
+                // Preserve the installation error even if draining also fails.
+                let _ = host.wait().await;
+                return Err(error);
+            }
         }
+        let ctrl_c_task = self
+            .ctrl_c_shutdown
+            .then(|| spawn_ctrl_c_shutdown(shutdown));
         let result = host.wait().await;
         if let Some(task) = ctrl_c_task {
             task.abort();
@@ -821,8 +837,6 @@ fn spawn_ctrl_c_shutdown(shutdown: NacelleShutdown) -> tokio::task::JoinHandle<(
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "tcp")]
-    use std::convert::Infallible;
-    #[cfg(feature = "tcp")]
     use std::sync::Arc;
 
     #[cfg(feature = "tcp")]
@@ -835,7 +849,7 @@ mod tests {
     use nacelle_core::telemetry::{NacelleInMemoryObserver, NacelleTelemetryEventKind};
     #[cfg(feature = "tcp")]
     use nacelle_tcp::{
-        DecodedMessage, FrameBuffer, Protocol, SerialTcpHandler, SerialTcpRequestContext,
+        DecodedRequest, FrameBuffer, Protocol, SerialTcpHandler, SerialTcpRequestContext,
         SerialTcpServer, TcpRequestContext, TcpResponse, TcpServer,
     };
 
@@ -853,13 +867,68 @@ mod tests {
         assert!(app.ctrl_c_shutdown);
     }
 
+    #[test]
+    fn app_rejects_replacing_state_with_an_exported_control() {
+        let app = NacelleApp::new();
+        let control = app.runtime_control();
+        assert!(matches!(
+            app.with_runtime_state(NacelleRuntimeState::default()),
+            Err(NacelleError::Configuration(
+                nacelle_core::NacelleConfigurationError::RuntimeStateInUse
+            ))
+        ));
+        assert_eq!(control.scope(), nacelle_core::NacelleControlScope::Shared);
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn installation_failure_shuts_down_and_drains_installed_listeners() {
+        let listener_state = std::sync::Arc::new(());
+        let handler_state = listener_state.clone();
+        let server = nacelle_http::HyperServer::new(handler_fn(
+            move |_context: nacelle_http::HttpRequestContext<()>| {
+                let _ = &handler_state;
+                async { Err(NacelleError::ConnectionClosed) }
+            },
+        ));
+        let invalid_server = nacelle_http::HyperServer::new(handler_fn(
+            |_context: nacelle_http::HttpRequestContext<()>| async {
+                Err(NacelleError::ConnectionClosed)
+            },
+        ));
+        let _server_control = invalid_server.runtime_control();
+        let shutdown = NacelleShutdown::new();
+        let shutdown_token = shutdown.token();
+        let addr = "127.0.0.1:0".parse().expect("valid socket address");
+        let app = NacelleApp::new()
+            .with_shutdown(shutdown)
+            .http("installed", addr, server)
+            .http("invalid", addr, invalid_server);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), app.run())
+            .await
+            .expect("installation failure should finish draining")
+            .expect_err("exported server control should prevent installation");
+
+        assert!(matches!(
+            error,
+            NacelleError::Configuration(nacelle_core::NacelleConfigurationError::RuntimeStateInUse)
+        ));
+        assert!(shutdown_token.is_shutdown());
+        assert_eq!(
+            std::sync::Arc::strong_count(&listener_state),
+            1,
+            "installed listener must release its handler before run returns"
+        );
+    }
+
     #[cfg(feature = "tcp")]
     #[test]
     fn app_registers_concrete_tcp_listener() {
         struct Decoder;
 
         impl MessageDecoder for Decoder {
-            type Message = DecodedMessage<(), Infallible>;
+            type Message = DecodedRequest<()>;
             type Error = NacelleError;
 
             fn decode(
@@ -875,7 +944,6 @@ mod tests {
 
         impl Protocol for TestProtocol {
             type Request = ();
-            type OneWayRequest = Infallible;
             type Response = TcpResponse;
             type ConnectionState = ();
             type Decoder = Decoder;
@@ -890,10 +958,6 @@ mod tests {
 
             fn request_wire_bytes(&self, _request: &Self::Request, body_len: usize) -> usize {
                 body_len
-            }
-
-            fn one_way_wire_bytes(&self, request: &Self::OneWayRequest, _body_len: usize) -> usize {
-                match *request {}
             }
 
             fn response_context(&self, _request: &Self::Request) -> Self::ResponseContext {}
@@ -940,15 +1004,6 @@ mod tests {
             ) -> Result<(), NacelleError> {
                 Ok(())
             }
-
-            fn encode_error(
-                &self,
-                _context: Option<&Self::ErrorContext>,
-                _error: &NacelleError,
-                _dst: &mut FrameBuffer<'_>,
-            ) -> Result<(), NacelleError> {
-                Ok(())
-            }
         }
 
         let handler = handler_fn(|context: TcpRequestContext<TestProtocol>| async move {
@@ -966,6 +1021,37 @@ mod tests {
         );
 
         assert_eq!(app.listener_count(), 1);
+
+        let dual_server = TcpServer::<TestProtocol>::builder()
+            .protocol(TestProtocol)
+            .handler(handler_fn(
+                |context: TcpRequestContext<TestProtocol>| async move {
+                    context.respond(TcpResponse::empty()).await
+                },
+            ))
+            .build()
+            .expect("dual server");
+        let dual_app = NacelleApp::new();
+        let control = dual_app.runtime_control();
+        let dual_app = dual_app
+            .tcp_dual_stack("dual", 0, dual_server)
+            .expect("dual registration");
+        assert_eq!(dual_app.listener_count(), 2);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let mut host = NacelleHost::new()
+            .with_runtime_state(dual_app.runtime_state.clone())
+            .expect("app state");
+        for install in dual_app.listeners {
+            install(&mut host).expect("both cloned servers retain the installed state");
+        }
+        control
+            .set_max_connections(Some(0))
+            .expect("shared control");
+        assert_eq!(host.runtime_control().snapshot().max_connections, Some(0));
+        drop(host);
 
         let state_handler = handler_fn(
             |context: TcpRequestContext<TestProtocol, String>| async move {
@@ -1016,11 +1102,11 @@ mod tests {
 
     #[cfg(feature = "tcp")]
     #[tokio::test]
-    async fn app_with_concrete_sink_observer_propagates_connection_events() {
+    async fn app_control_and_observer_reach_installed_tcp_listener() {
         struct Decoder;
 
         impl MessageDecoder for Decoder {
-            type Message = DecodedMessage<(), Infallible>;
+            type Message = DecodedRequest<()>;
             type Error = NacelleError;
 
             fn decode(
@@ -1036,7 +1122,6 @@ mod tests {
 
         impl Protocol for TestProtocol {
             type Request = ();
-            type OneWayRequest = Infallible;
             type Response = TcpResponse;
             type ConnectionState = ();
             type Decoder = Decoder;
@@ -1051,10 +1136,6 @@ mod tests {
 
             fn request_wire_bytes(&self, _request: &Self::Request, body_len: usize) -> usize {
                 body_len
-            }
-
-            fn one_way_wire_bytes(&self, request: &Self::OneWayRequest, _body_len: usize) -> usize {
-                match *request {}
             }
 
             fn response_context(&self, _request: &Self::Request) -> Self::ResponseContext {}
@@ -1101,15 +1182,6 @@ mod tests {
             ) -> Result<(), NacelleError> {
                 Ok(())
             }
-
-            fn encode_error(
-                &self,
-                _context: Option<&Self::ErrorContext>,
-                _error: &NacelleError,
-                _dst: &mut FrameBuffer<'_>,
-            ) -> Result<(), NacelleError> {
-                Ok(())
-            }
         }
 
         let handler = handler_fn(|context: TcpRequestContext<TestProtocol>| async move {
@@ -1136,8 +1208,12 @@ mod tests {
 
         assert_eq!(app.listener_count(), 1);
 
+        let control = app.runtime_control();
+        control
+            .set_max_connections(Some(0))
+            .expect("pause before run");
         let app_task = tokio::spawn(app.run());
-        let client = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let mut client = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {
                 match tokio::net::TcpStream::connect(addr).await {
                     Ok(client) => break client,
@@ -1147,6 +1223,30 @@ mod tests {
         })
         .await
         .expect("application should start accepting connections");
+
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                tokio::io::AsyncReadExt::read(&mut client, &mut byte),
+            )
+            .await
+            .expect("rejected connection closes")
+            .expect("read EOF"),
+            0
+        );
+        assert!(
+            !sink
+                .events()
+                .iter()
+                .any(|event| event.kind == NacelleTelemetryEventKind::ConnectionOpened)
+        );
+        control
+            .set_max_connections(Some(1))
+            .expect("resume live listener");
+        let client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("resumed listener");
 
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {

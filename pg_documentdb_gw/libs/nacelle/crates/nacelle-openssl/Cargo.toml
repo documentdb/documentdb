@@ -1,6 +1,6 @@
 [package]
 name = "nacelle-openssl"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "OpenSSL configuration and metadata integration for Nacelle."

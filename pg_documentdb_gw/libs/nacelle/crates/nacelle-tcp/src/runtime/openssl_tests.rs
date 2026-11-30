@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,13 +11,23 @@ use nacelle_core::pipeline::{ConnectionInfo, handler_fn};
 use nacelle_openssl::NacelleOpenSslConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::connection::tests::{registered, tracked_runtime};
 use crate::protocol::{
-    DecodedMessage, DecodedRequest, FrameBuffer, LocalSerialTcpHandler, Protocol, SerialTcpHandler,
+    DecodedRequest, FrameBuffer, LocalSerialTcpHandler, Protocol, SerialTcpHandler,
     SerialTcpRequestContext, TcpHandlerCompletion, TcpRequestContext, TcpResponse,
 };
 use crate::serial_server::{LocalSerialTcpServer, SerialTcpServer};
 use crate::server::LocalTcpServer;
 use crate::server::TcpServer;
+
+fn admission_tcp_config() -> crate::NacelleTcpConfig {
+    crate::NacelleTcpConfig::default()
+        .with_head_read_limits(crate::TcpHeadReadLimits::new(1024, 1024).unwrap())
+}
+
+fn admission_config() -> nacelle_core::AdmissionConfig {
+    nacelle_core::AdmissionConfig::new(Duration::from_secs(1), 8).unwrap()
+}
 
 #[cfg(feature = "experimental-openssl-detection")]
 use super::local::serve_local_serial_tcp_optional_openssl_listener;
@@ -43,7 +52,7 @@ struct PlainProtocol;
 struct PlainDecoder;
 
 impl MessageDecoder for PlainDecoder {
-    type Message = DecodedMessage<PlainRequest, Infallible>;
+    type Message = DecodedRequest<PlainRequest>;
     type Error = NacelleError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Message>, Self::Error> {
@@ -52,16 +61,15 @@ impl MessageDecoder for PlainDecoder {
         }
         let head_len = src.len();
         src.clear();
-        Ok(Some(DecodedMessage::Request(DecodedRequest {
+        Ok(Some(DecodedRequest {
             request: PlainRequest { head_len },
             body_len: 0,
-        })))
+        }))
     }
 }
 
 impl Protocol for PlainProtocol {
     type Request = PlainRequest;
-    type OneWayRequest = Infallible;
     type Response = TcpResponse;
     type ConnectionState = ();
     type Decoder = PlainDecoder;
@@ -76,10 +84,6 @@ impl Protocol for PlainProtocol {
 
     fn request_wire_bytes(&self, request: &Self::Request, body_len: usize) -> usize {
         request.head_len + body_len
-    }
-
-    fn one_way_wire_bytes(&self, request: &Self::OneWayRequest, _body_len: usize) -> usize {
-        match *request {}
     }
 
     fn response_context(&self, _req: &PlainRequest) -> Self::ResponseContext {}
@@ -122,15 +126,6 @@ impl Protocol for PlainProtocol {
     ) -> Result<(), NacelleError> {
         Ok(())
     }
-
-    fn encode_error(
-        &self,
-        _context: Option<&Self::ErrorContext>,
-        _error: &NacelleError,
-        _dst: &mut FrameBuffer<'_>,
-    ) -> Result<(), NacelleError> {
-        Ok(())
-    }
 }
 
 #[test]
@@ -151,6 +146,7 @@ fn tls_detection_rejects_plain_protocol_prefix() {
 
 #[tokio::test]
 async fn required_openssl_rejects_plaintext_before_handler() {
+    let runtime = tracked_runtime(1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -159,6 +155,9 @@ async fn required_openssl_rejects_plaintext_before_handler() {
     let handler_called = Arc::new(AtomicBool::new(false));
     let server = TcpServer::<PlainProtocol>::builder()
         .protocol(PlainProtocol)
+        .runtime_state(runtime.clone())
+        .unwrap()
+        .tcp_config(admission_tcp_config())
         .handler(handler_fn({
             let handler_called = handler_called.clone();
             move |context: TcpRequestContext<PlainProtocol>| {
@@ -166,6 +165,8 @@ async fn required_openssl_rejects_plaintext_before_handler() {
                 async move { context.respond(TcpResponse::empty()).await }
             }
         }))
+        .admission(nacelle_core::AllowAll, admission_config())
+        .unwrap()
         .build()
         .expect("server should build");
     let server_task = tokio::spawn(serve_tcp_openssl_listener_with_shutdown_deadline(
@@ -194,6 +195,8 @@ async fn required_openssl_rejects_plaintext_before_handler() {
         .expect("server should stop")
         .expect("server task should join")
         .expect("server should exit");
+    assert_eq!(runtime.active_connections(), 0);
+    assert!(runtime.control().connections(1).unwrap().is_empty());
 }
 
 struct SerialHandler;
@@ -209,6 +212,7 @@ impl SerialTcpHandler<PlainProtocol> for SerialHandler {
 
 #[tokio::test]
 async fn serial_required_openssl_accepts_tls_request() {
+    let runtime = tracked_runtime(1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -219,7 +223,14 @@ async fn serial_required_openssl_accepts_tls_request() {
     connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
     let connector = connector.build();
     let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-    let server = Arc::new(SerialTcpServer::new(PlainProtocol, SerialHandler));
+    let server = Arc::new(
+        SerialTcpServer::new(PlainProtocol, SerialHandler)
+            .with_runtime_state(runtime.clone())
+            .unwrap()
+            .with_tcp_config(admission_tcp_config())
+            .with_admission(nacelle_core::AllowAll, admission_config())
+            .unwrap(),
+    );
     let server_task = tokio::spawn(
         serve_serial_tcp_openssl_listener_with_options_and_shutdown_deadline(
             server,
@@ -252,6 +263,7 @@ async fn serial_required_openssl_accepts_tls_request() {
         .await
         .expect("response should read");
     assert_eq!(&response, b"ok");
+    assert!(registered(&runtime).await.connection.tls.is_some());
 
     client.shutdown().await.expect("client shutdown");
     shutdown.shutdown();
@@ -259,17 +271,26 @@ async fn serial_required_openssl_accepts_tls_request() {
         .await
         .expect("server task should join")
         .expect("server should stop");
+    assert!(runtime.control().connections(1).unwrap().is_empty());
 }
 
 #[tokio::test]
 #[cfg(feature = "experimental-openssl-detection")]
 async fn serial_optional_openssl_preserves_plaintext_request() {
+    let runtime = tracked_runtime(1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
     let addr = listener.local_addr().expect("listener should have addr");
     let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-    let server = Arc::new(SerialTcpServer::new(PlainProtocol, SerialHandler));
+    let server = Arc::new(
+        SerialTcpServer::new(PlainProtocol, SerialHandler)
+            .with_runtime_state(runtime.clone())
+            .unwrap()
+            .with_tcp_config(admission_tcp_config())
+            .with_admission(nacelle_core::AllowAll, admission_config())
+            .unwrap(),
+    );
     let server_task = tokio::spawn(
         serve_serial_tcp_optional_openssl_listener_with_options_and_shutdown_deadline(
             server,
@@ -292,6 +313,7 @@ async fn serial_optional_openssl_preserves_plaintext_request() {
         .await
         .expect("response should read");
     assert_eq!(&response, b"ok");
+    assert!(registered(&runtime).await.connection.tls.is_none());
 
     client.shutdown().await.expect("client shutdown");
     shutdown.shutdown();
@@ -299,11 +321,13 @@ async fn serial_optional_openssl_preserves_plaintext_request() {
         .await
         .expect("server task should join")
         .expect("server should stop");
+    assert!(runtime.control().connections(1).unwrap().is_empty());
 }
 
 #[tokio::test]
 #[cfg(feature = "experimental-openssl-detection")]
 async fn serial_optional_openssl_accepts_tls_request() {
+    let runtime = tracked_runtime(1);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener should bind");
@@ -314,7 +338,14 @@ async fn serial_optional_openssl_accepts_tls_request() {
     connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
     let connector = connector.build();
     let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-    let server = Arc::new(SerialTcpServer::new(PlainProtocol, SerialHandler));
+    let server = Arc::new(
+        SerialTcpServer::new(PlainProtocol, SerialHandler)
+            .with_runtime_state(runtime.clone())
+            .unwrap()
+            .with_tcp_config(admission_tcp_config())
+            .with_admission(nacelle_core::AllowAll, admission_config())
+            .unwrap(),
+    );
     let server_task = tokio::spawn(
         serve_serial_tcp_optional_openssl_listener_with_options_and_shutdown_deadline(
             server,
@@ -326,6 +357,36 @@ async fn serial_optional_openssl_accepts_tls_request() {
             NacelleDrainDeadline::new(Duration::from_secs(1)),
         ),
     );
+
+    let mut pending_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let snapshot = registered(&runtime).await;
+    assert_eq!(
+        snapshot.activity,
+        nacelle_core::NacelleConnectionActivityState::Setup
+    );
+    runtime.control().set_max_connections(Some(0)).unwrap();
+    assert!(matches!(
+        runtime.control().reclaim_idle(1),
+        nacelle_core::NacelleReclaimOutcome::Observed {
+            selected: 0,
+            unfilled: 1,
+            ..
+        }
+    ));
+    assert_eq!(
+        runtime
+            .control()
+            .close_connection(snapshot.connection.connection_id),
+        nacelle_core::NacelleCloseOutcome::Selected
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), pending_client.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    runtime.control().set_max_connections(Some(1)).unwrap();
 
     let stream = tokio::net::TcpStream::connect(addr)
         .await
@@ -348,6 +409,7 @@ async fn serial_optional_openssl_accepts_tls_request() {
         .await
         .expect("response should read");
     assert_eq!(&response, b"ok");
+    assert!(registered(&runtime).await.connection.tls.is_some());
 
     client.shutdown().await.expect("client shutdown");
     shutdown.shutdown();
@@ -355,10 +417,12 @@ async fn serial_optional_openssl_accepts_tls_request() {
         .await
         .expect("server task should join")
         .expect("server should stop");
+    assert!(runtime.control().connections(1).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn local_required_openssl_accepts_tls_request() {
+    let runtime = tracked_runtime(1);
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -372,12 +436,19 @@ async fn local_required_openssl_accepts_tls_request() {
             connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
             let connector = connector.build();
             let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-            let server = std::rc::Rc::new(LocalTcpServer::new(
-                PlainProtocol,
-                local_handler_fn(|context: TcpRequestContext<PlainProtocol>| async move {
-                    context.respond(TcpResponse::bytes("ok")).await
-                }),
-            ));
+            let server = std::rc::Rc::new(
+                LocalTcpServer::new(
+                    PlainProtocol,
+                    local_handler_fn(|context: TcpRequestContext<PlainProtocol>| async move {
+                        context.respond(TcpResponse::bytes("ok")).await
+                    }),
+                )
+                .with_runtime_state(runtime.clone())
+                .unwrap()
+                .with_tcp_config(admission_tcp_config())
+                .with_admission(nacelle_core::AllowAll, admission_config())
+                .unwrap(),
+            );
             let server_task = tokio::task::spawn_local(serve_local_tcp_openssl_listener(
                 server,
                 listener,
@@ -408,12 +479,14 @@ async fn local_required_openssl_accepts_tls_request() {
                 .await
                 .expect("response should read");
             assert_eq!(&response, b"ok");
+            assert!(registered(&runtime).await.connection.tls.is_some());
             client.shutdown().await.expect("client shutdown");
             shutdown.shutdown();
             server_task
                 .await
                 .expect("server task should join")
                 .expect("server should stop");
+            assert!(runtime.control().connections(1).unwrap().is_empty());
         })
         .await;
 }
@@ -431,6 +504,7 @@ impl LocalSerialTcpHandler<PlainProtocol> for LocalSerialHandler {
 
 #[tokio::test(flavor = "current_thread")]
 async fn local_serial_required_openssl_accepts_tls_request() {
+    let runtime = tracked_runtime(1);
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -444,8 +518,14 @@ async fn local_serial_required_openssl_accepts_tls_request() {
             connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
             let connector = connector.build();
             let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-            let server =
-                std::rc::Rc::new(LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler));
+            let server = std::rc::Rc::new(
+                LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler)
+                    .with_runtime_state(runtime.clone())
+                    .unwrap()
+                    .with_tcp_config(admission_tcp_config())
+                    .with_admission(nacelle_core::AllowAll, admission_config())
+                    .unwrap(),
+            );
             let server_task = tokio::task::spawn_local(serve_local_serial_tcp_openssl_listener(
                 server,
                 listener,
@@ -476,6 +556,7 @@ async fn local_serial_required_openssl_accepts_tls_request() {
                 .await
                 .expect("response should read");
             assert_eq!(&response, b"ok");
+            assert!(registered(&runtime).await.connection.tls.is_some());
 
             client.shutdown().await.expect("client shutdown");
             shutdown.shutdown();
@@ -483,6 +564,7 @@ async fn local_serial_required_openssl_accepts_tls_request() {
                 .await
                 .expect("server task should join")
                 .expect("server should stop");
+            assert!(runtime.control().connections(1).unwrap().is_empty());
         })
         .await;
 }
@@ -490,6 +572,7 @@ async fn local_serial_required_openssl_accepts_tls_request() {
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "experimental-openssl-detection")]
 async fn local_serial_optional_openssl_preserves_plaintext_request() {
+    let runtime = tracked_runtime(1);
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -498,8 +581,14 @@ async fn local_serial_optional_openssl_preserves_plaintext_request() {
                 .expect("listener should bind");
             let addr = listener.local_addr().expect("listener should have addr");
             let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-            let server =
-                std::rc::Rc::new(LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler));
+            let server = std::rc::Rc::new(
+                LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler)
+                    .with_runtime_state(runtime.clone())
+                    .unwrap()
+                    .with_tcp_config(admission_tcp_config())
+                    .with_admission(nacelle_core::AllowAll, admission_config())
+                    .unwrap(),
+            );
             let server_task =
                 tokio::task::spawn_local(serve_local_serial_tcp_optional_openssl_listener(
                     server,
@@ -521,6 +610,7 @@ async fn local_serial_optional_openssl_preserves_plaintext_request() {
                 .await
                 .expect("response should read");
             assert_eq!(&response, b"ok");
+            assert!(registered(&runtime).await.connection.tls.is_none());
 
             client.shutdown().await.expect("client shutdown");
             shutdown.shutdown();
@@ -528,6 +618,7 @@ async fn local_serial_optional_openssl_preserves_plaintext_request() {
                 .await
                 .expect("server task should join")
                 .expect("server should stop");
+            assert!(runtime.control().connections(1).unwrap().is_empty());
         })
         .await;
 }
@@ -535,6 +626,7 @@ async fn local_serial_optional_openssl_preserves_plaintext_request() {
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "experimental-openssl-detection")]
 async fn local_serial_optional_openssl_accepts_tls_request() {
+    let runtime = tracked_runtime(1);
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -547,8 +639,14 @@ async fn local_serial_optional_openssl_accepts_tls_request() {
             connector.set_verify(openssl::ssl::SslVerifyMode::NONE);
             let connector = connector.build();
             let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-            let server =
-                std::rc::Rc::new(LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler));
+            let server = std::rc::Rc::new(
+                LocalSerialTcpServer::new(PlainProtocol, LocalSerialHandler)
+                    .with_runtime_state(runtime.clone())
+                    .unwrap()
+                    .with_tcp_config(admission_tcp_config())
+                    .with_admission(nacelle_core::AllowAll, admission_config())
+                    .unwrap(),
+            );
             let server_task =
                 tokio::task::spawn_local(serve_local_serial_tcp_optional_openssl_listener(
                     server,
@@ -581,6 +679,7 @@ async fn local_serial_optional_openssl_accepts_tls_request() {
                 .await
                 .expect("response should read");
             assert_eq!(&response, b"ok");
+            assert!(registered(&runtime).await.connection.tls.is_some());
 
             client.shutdown().await.expect("client shutdown");
             shutdown.shutdown();
@@ -588,6 +687,7 @@ async fn local_serial_optional_openssl_accepts_tls_request() {
                 .await
                 .expect("server task should join")
                 .expect("server should stop");
+            assert!(runtime.control().connections(1).unwrap().is_empty());
         })
         .await;
 }

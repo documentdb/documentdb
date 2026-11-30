@@ -14,6 +14,7 @@ function Invoke-Step {
 }
 
 Invoke-Step "cargo fmt" { cargo fmt --all -- --check }
+Invoke-Step "fixture rustfmt" { rustfmt --edition 2024 --check .github/fixtures/peer-limit-unification.rs }
 Invoke-Step "Rustls workspace clippy" { cargo clippy --workspace --exclude nacelle-openssl --all-targets -- -D warnings }
 Invoke-Step "nacelle-core OpenSSL clippy" { cargo clippy -p nacelle-core --features "openssl" --all-targets -- -D warnings }
 Invoke-Step "nacelle-rustls full clippy" { cargo clippy -p nacelle-rustls --all-features --all-targets -- -D warnings }
@@ -22,7 +23,9 @@ Invoke-Step "nacelle-tcp clippy" { cargo clippy -p nacelle-tcp --all-targets -- 
 Invoke-Step "nacelle-tcp tls clippy" { cargo clippy -p nacelle-tcp --features tls-self-signed --all-targets -- -D warnings }
 Invoke-Step "nacelle-http full clippy" { cargo clippy -p nacelle-http --features tls-self-signed --all-targets -- -D warnings }
 Invoke-Step "reference protocol clippy" { cargo clippy -p nacelle-reference-protocol --all-targets -- -D warnings }
-Invoke-Step "examples clippy" { cargo clippy -p nacelle-examples --all-features --all-targets -- -D warnings }
+# tls-self-signed selects Rustls, which cannot be combined with OpenSSL.
+Invoke-Step "examples Rustls clippy" { cargo clippy -p nacelle-examples --no-default-features --features "bench,http,tcp,tls-self-signed" --all-targets -- -D warnings }
+Invoke-Step "examples OpenSSL clippy" { cargo clippy -p nacelle-examples --no-default-features --features "bench,http,openssl,tcp" --all-targets -- -D warnings }
 Invoke-Step "examples HTTP-only clippy" { cargo clippy -p nacelle-examples --no-default-features --features http --all-targets -- -D warnings }
 Invoke-Step "nacelle full clippy" { cargo clippy -p nacelle --features "http" --all-targets -- -D warnings }
 Invoke-Step "nacelle tcp-only clippy" { cargo clippy -p nacelle --no-default-features --features tcp --all-targets -- -D warnings }

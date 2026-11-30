@@ -12,16 +12,17 @@ remain in this directory. Machine-readable provenance lives in
 ## Source Baseline
 
 The retained workspace was copied from upstream commit
-[`d3430cfb3ca76cc8304c0d606db3689636fc45d9`](https://github.com/microsoft/nacelle/commit/d3430cfb3ca76cc8304c0d606db3689636fc45d9)
-from the `release/v0.3.x` branch, which declares Nacelle `0.3.3`.
-Compared with the previously selected dependency revision
-`e25c5f2e39ce1d22f6ee43b04a7f349177fdc9c2`, only
-`scripts/validate-all.ps1` changed upstream; library source and manifests are
-unchanged. This relocation does not upgrade the gateway runtime.
+[`1a0486d408c8fab6ec9542f4ff1f46b55cb14a6f`](https://github.com/microsoft/nacelle/commit/1a0486d408c8fab6ec9542f4ff1f46b55cb14a6f),
+which declares Nacelle `0.4.0-rc.2`. This commit includes fallible allocation for
+incomplete buffered request bodies and reads bounded by the declared body length.
 
 Retained files match that upstream snapshot without content changes. The only
 omitted upstream tracked file is `.vscode/settings.json`. There are no local
 crate source or manifest patches.
+
+Gateway consumers remain pinned to the previous `0.3.3` source revision,
+`d3430cfb3ca76cc8304c0d606db3689636fc45d9`, until their runtime adapters support
+the `0.4.0-rc.2` API. The retained workspace is not yet selected by consumers.
 
 This is a selected source snapshot, not a tracking checkout. Package versions
 do not replace the pinned commit as the source identity. Provenance is recorded
@@ -38,13 +39,13 @@ The seven library packages are:
 
 | Retained crate | Package version | Package manifest |
 | --- | --- | --- |
-| nacelle | 0.3.3 | [Cargo.toml](crates/nacelle/Cargo.toml) |
-| nacelle-codec | 0.3.3 | [Cargo.toml](crates/nacelle-codec/Cargo.toml) |
-| nacelle-core | 0.3.3 | [Cargo.toml](crates/nacelle-core/Cargo.toml) |
-| nacelle-http | 0.3.3 | [Cargo.toml](crates/nacelle-http/Cargo.toml) |
-| nacelle-openssl | 0.3.3 | [Cargo.toml](crates/nacelle-openssl/Cargo.toml) |
-| nacelle-rustls | 0.3.3 | [Cargo.toml](crates/nacelle-rustls/Cargo.toml) |
-| nacelle-tcp | 0.3.3 | [Cargo.toml](crates/nacelle-tcp/Cargo.toml) |
+| nacelle | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle/Cargo.toml) |
+| nacelle-codec | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-codec/Cargo.toml) |
+| nacelle-core | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-core/Cargo.toml) |
+| nacelle-http | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-http/Cargo.toml) |
+| nacelle-openssl | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-openssl/Cargo.toml) |
+| nacelle-rustls | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-rustls/Cargo.toml) |
+| nacelle-tcp | 0.4.0-rc.2 | [Cargo.toml](crates/nacelle-tcp/Cargo.toml) |
 
 The six supporting packages have `publish = false` in their upstream manifests:
 
@@ -53,9 +54,9 @@ The six supporting packages have `publish = false` in their upstream manifests:
 | nacelle-examples | 0.0.0 | [Cargo.toml](crates/examples/nacelle-examples/Cargo.toml) |
 | nacelle-reference-protocol | 0.0.0 | [Cargo.toml](crates/examples/nacelle-reference-protocol/Cargo.toml) |
 | nacelle-proxy | 0.0.0 | [Cargo.toml](crates/examples/nacelle-proxy/Cargo.toml) |
-| nacelle-stress-common | 0.3.3 | [Cargo.toml](crates/examples/nacelle-stress-common/Cargo.toml) |
-| nacelle-stress-test | 0.3.3 | [Cargo.toml](crates/examples/nacelle-stress-test/Cargo.toml) |
-| nacelle-stress-server | 0.3.3 | [Cargo.toml](crates/examples/nacelle-stress-server/Cargo.toml) |
+| nacelle-stress-common | 0.4.0-rc.2 | [Cargo.toml](crates/examples/nacelle-stress-common/Cargo.toml) |
+| nacelle-stress-test | 0.4.0-rc.2 | [Cargo.toml](crates/examples/nacelle-stress-test/Cargo.toml) |
+| nacelle-stress-server | 0.4.0-rc.2 | [Cargo.toml](crates/examples/nacelle-stress-server/Cargo.toml) |
 
 `crates/Cargo.toml` is the virtual workspace manifest. A path dependency on the
 `nacelle` facade must point to the package directory [crates/nacelle](crates/nacelle),

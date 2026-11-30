@@ -1,6 +1,6 @@
 [package]
 name = "nacelle-core"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "Shared pipeline, body, limits, lifecycle, telemetry, and TLS primitives for Nacelle."
@@ -14,26 +14,27 @@ categories = ["asynchronous", "network-programming"]
 [features]
 default = []
 error-hints = []
-experimental-memory = []
 openssl = []
+peer-limits = []
 phase-timing = []
 rustls = []
-peer-limits = []
 
 [dependencies]
 bytes = { workspace = true }
 futures-core = { workspace = true }
 metrics = { workspace = true }
+pin-project-lite = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 metrics-util = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rust_analyzer)"] }
 
 [package.metadata.docs.rs]
 all-features = false
-features = ["error-hints", "experimental-memory", "peer-limits", "phase-timing", "rustls"]
+features = ["error-hints", "peer-limits", "phase-timing", "rustls"]

@@ -11,7 +11,7 @@ DISABLE_TIMEOUTS="false"
 DISABLE_HANDLER_TIMEOUT="false"
 DISABLE_TCP_TIMEOUTS="false"
 RESPONSE_WRITE_MODE="immediate"
-BYTE_METRICS="false"
+REQUEST_METRICS="counters"
 LOW_MEMORY="false"
 TLS_INSECURE="false"
 CONNECTIONS="256"
@@ -41,7 +41,7 @@ Options:
   --disable-handler-timeout
   --disable-tcp-timeouts
   --response-write-mode immediate|coalesce-buffered
-  --byte-metrics
+  --request-metrics off|counters|counters-and-bytes
   --low-memory
   --tls-insecure
   --connections N
@@ -71,7 +71,7 @@ while [[ $# -gt 0 ]]; do
         --disable-handler-timeout) DISABLE_HANDLER_TIMEOUT="true"; shift ;;
         --disable-tcp-timeouts) DISABLE_TCP_TIMEOUTS="true"; shift ;;
         --response-write-mode) RESPONSE_WRITE_MODE="$2"; shift 2 ;;
-        --byte-metrics) BYTE_METRICS="true"; shift ;;
+        --request-metrics) REQUEST_METRICS="$2"; shift 2 ;;
         --low-memory) LOW_MEMORY="true"; shift ;;
         --tls-insecure) TLS_INSECURE="true"; shift ;;
         --connections) CONNECTIONS="$2"; shift 2 ;;
@@ -148,6 +148,7 @@ if [[ -n "$SERVER_CPUS" || -n "$CLIENT_CPUS" ]]; then
     command -v taskset >/dev/null || { echo "taskset is required for CPU pinning" >&2; exit 1; }
 fi
 command -v ss >/dev/null || { echo "ss is required" >&2; exit 1; }
+CLOCK_TICKS="$(getconf CLK_TCK)"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -206,7 +207,7 @@ fi
     echo "disable_handler_timeout=$EFFECTIVE_DISABLE_HANDLER_TIMEOUT"
     echo "disable_tcp_timeouts=$EFFECTIVE_DISABLE_TCP_TIMEOUTS"
     echo "response_write_mode=$RESPONSE_WRITE_MODE"
-    echo "byte_metrics=$BYTE_METRICS"
+    echo "request_metrics=$REQUEST_METRICS"
     echo "low_memory=$LOW_MEMORY"
     echo "tls_insecure=$TLS_INSECURE"
     echo "connections=$CONNECTIONS"
@@ -218,6 +219,7 @@ fi
     echo "runs=$RUNS"
     echo "server_cpus=${SERVER_CPUS:-unbound}"
     echo "client_cpus=${CLIENT_CPUS:-unbound}"
+    echo "clock_ticks_per_second=$CLOCK_TICKS"
     lscpu
 } > "$OUTPUT_DIRECTORY/metadata.txt"
 
@@ -236,11 +238,7 @@ SERVER_ARGS=(
     --handler-mode "$HANDLER_MODE"
     --response-write-mode "$RESPONSE_WRITE_MODE"
 )
-if [[ "$BYTE_METRICS" == "true" ]]; then
-    SERVER_ARGS+=(--byte-metrics)
-else
-    SERVER_ARGS+=(--no-byte-metrics)
-fi
+SERVER_ARGS+=(--request-metrics "$REQUEST_METRICS")
 if [[ "$LOW_MEMORY" == "true" ]]; then
     SERVER_ARGS+=(--low-memory)
 fi
@@ -308,6 +306,7 @@ start_server() {
 run_client() {
     local duration="$1"
     local output="$2"
+    local cpu_before cpu_after
     local command=(
         "$CLIENT_BINARY"
         --addr "$BIND"
@@ -325,7 +324,24 @@ run_client() {
     if [[ -n "$CLIENT_CPUS" ]]; then
         command=(taskset -c "$CLIENT_CPUS" "${command[@]}")
     fi
+    cpu_before="$(awk '{ sub(/^.*\) /, ""); print $12, $13 }' "/proc/$SERVER_PID/stat")"
     "${command[@]}" | tee "$output"
+    cpu_after="$(awk '{ sub(/^.*\) /, ""); print $12, $13 }' "/proc/$SERVER_PID/stat")"
+    awk -v before="$cpu_before" -v after="$cpu_after" -v hz="$CLOCK_TICKS" '
+        /^completed_requests / { requests = $2 }
+        /^effective_rps / { rps = $2 }
+        END {
+            split(before, b); split(after, a)
+            user = (a[1] - b[1]) / hz
+            system_cpu = (a[2] - b[2]) / hz
+            printf "server_user_cpu_seconds   %.6f\n", user
+            printf "server_system_cpu_seconds %.6f\n", system_cpu
+            if (requests > 0) {
+                printf "server_cpu_us_per_request %.6f\n", (user + system_cpu) * 1000000 / requests
+                printf "server_average_cores      %.3f\n", (user + system_cpu) * rps / requests
+            }
+        }
+    ' "$output" | tee -a "$output"
 }
 
 run_warmup() {

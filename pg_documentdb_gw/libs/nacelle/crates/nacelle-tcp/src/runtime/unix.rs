@@ -5,10 +5,7 @@ use std::time::Duration;
 use tokio::net::UnixListener;
 
 use crate::options::NacelleUnixSocketOptions;
-use crate::protocol::{
-    Protocol, SerialTcpHandler, SerialTcpOneWayHandler, SharedProtocol, TcpHandler,
-    TcpOneWayHandler,
-};
+use crate::protocol::{Protocol, SharedProtocol};
 use crate::runtime::common::reap_finished_connections;
 use crate::serial_server::SerialTcpServer;
 use crate::server::TcpServer;
@@ -28,14 +25,13 @@ use super::common::{
 ///
 /// The socket path is passed directly to Tokio. Existing socket files are not
 /// removed automatically.
-pub async fn serve_unix<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -43,15 +39,14 @@ where
 }
 
 /// Listen on a Unix domain socket until shutdown is requested.
-pub async fn serve_unix_with_shutdown<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_shutdown<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_unix_with_shutdown_timeout(server, path, shutdown, Duration::from_secs(30)).await
@@ -59,16 +54,15 @@ where
 
 /// Listen on a Unix domain socket until shutdown is requested, then drain or
 /// abort active connection tasks after `drain_timeout`.
-pub async fn serve_unix_with_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_shutdown_timeout<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
     drain_timeout: Duration,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_unix_with_shutdown_deadline(
@@ -81,15 +75,14 @@ where
 }
 
 /// Listen on a Unix domain socket with explicit socket-file lifecycle options.
-pub async fn serve_unix_with_options<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_options<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -98,16 +91,15 @@ where
 
 /// Listen on a Unix domain socket with explicit lifecycle options until
 /// shutdown is requested.
-pub async fn serve_unix_with_options_and_shutdown<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_options_and_shutdown<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_unix_with_options_and_shutdown_timeout(
@@ -122,8 +114,8 @@ where
 
 /// Listen on a Unix domain socket with explicit lifecycle options, then drain
 /// or abort active connection tasks after `drain_timeout`.
-pub async fn serve_unix_with_options_and_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_options_and_shutdown_timeout<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
@@ -131,8 +123,7 @@ pub async fn serve_unix_with_options_and_shutdown_timeout<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_unix_with_options_and_shutdown_deadline(
@@ -146,16 +137,15 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_unix_with_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_shutdown_deadline<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
     drain_deadline: NacelleDrainDeadline,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_unix_with_options_and_shutdown_deadline(
@@ -169,8 +159,8 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_unix_with_options_and_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_with_options_and_shutdown_deadline<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
@@ -178,8 +168,7 @@ pub async fn serve_unix_with_options_and_shutdown_deadline<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let path = path.as_ref();
@@ -197,8 +186,8 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_unix_listener_with_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_unix_listener_with_shutdown_deadline<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     listener: UnixListener,
     local_path: Option<PathBuf>,
     mut shutdown: NacelleShutdownToken,
@@ -206,8 +195,7 @@ pub async fn serve_unix_listener_with_shutdown_deadline<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let mut connections = tokio::task::JoinSet::new();
@@ -223,8 +211,9 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let connection = NacelleConnectionMeta::unix_socket(local_path.clone());
-                let connection_permit = match server.runtime_state().acquire_connection_tracked() {
+                let connection = NacelleConnectionMeta::unix_socket(local_path.clone())
+                    .with_listener(server.listener_label());
+                let registration = match server.runtime_state().register_connection(&connection) {
                     Ok(permit) => permit,
                     Err(error) => {
                         record_connection_rejection(
@@ -239,11 +228,11 @@ where
                         continue;
                     }
                 };
+                let activity = registration.activity();
                 let server = server.clone();
-                connections.spawn(async move {
-                    let _connection_permit = connection_permit;
-                    server.serve_io_without_connection_limit(stream, connection).await
-                });
+                connections.spawn(registration.run(async move {
+                    server.serve_io_admitted(stream, connection, activity).await
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_connection_result(joined, NacelleTransport::new("unix_socket"));
@@ -265,15 +254,14 @@ where
 }
 
 /// Listen on a Unix domain socket and serve serial mutable-state connections.
-pub async fn serve_serial_unix<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -281,16 +269,15 @@ where
 }
 
 /// Listen on a Unix domain socket for serial connections until shutdown.
-pub async fn serve_serial_unix_with_shutdown<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_shutdown<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_unix_with_options_and_shutdown_deadline(
@@ -304,8 +291,8 @@ where
 }
 
 /// Listen for serial Unix connections with a bounded shutdown drain.
-pub async fn serve_serial_unix_with_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_shutdown_timeout<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
     drain_timeout: Duration,
@@ -313,8 +300,7 @@ pub async fn serve_serial_unix_with_shutdown_timeout<P, H, OH, Observer>(
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_unix_with_shutdown_deadline(
@@ -327,16 +313,15 @@ where
 }
 
 /// Listen on a Unix domain socket for serial connections with explicit options.
-pub async fn serve_serial_unix_with_options<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_options<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -351,8 +336,8 @@ where
 }
 
 /// Listen with serial Unix socket options until shutdown is requested.
-pub async fn serve_serial_unix_with_options_and_shutdown<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_options_and_shutdown<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
@@ -360,8 +345,7 @@ pub async fn serve_serial_unix_with_options_and_shutdown<P, H, OH, Observer>(
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_unix_with_options_and_shutdown_timeout(
@@ -375,8 +359,8 @@ where
 }
 
 /// Listen with serial Unix options and a bounded shutdown drain.
-pub async fn serve_serial_unix_with_options_and_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_options_and_shutdown_timeout<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
@@ -385,8 +369,7 @@ pub async fn serve_serial_unix_with_options_and_shutdown_timeout<P, H, OH, Obser
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_unix_with_options_and_shutdown_deadline(
@@ -400,8 +383,8 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_serial_unix_with_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_shutdown_deadline<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     shutdown: NacelleShutdownToken,
     drain_deadline: NacelleDrainDeadline,
@@ -409,8 +392,7 @@ pub async fn serve_serial_unix_with_shutdown_deadline<P, H, OH, Observer>(
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_unix_with_options_and_shutdown_deadline(
@@ -424,8 +406,8 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_serial_unix_with_options_and_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_with_options_and_shutdown_deadline<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     path: impl AsRef<Path>,
     unix_options: NacelleUnixSocketOptions,
     shutdown: NacelleShutdownToken,
@@ -434,8 +416,7 @@ pub async fn serve_serial_unix_with_options_and_shutdown_deadline<P, H, OH, Obse
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let path = path.as_ref();
@@ -453,8 +434,8 @@ where
 }
 
 #[doc(hidden)]
-pub async fn serve_serial_unix_listener_with_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_unix_listener_with_shutdown_deadline<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     listener: UnixListener,
     local_path: Option<PathBuf>,
     mut shutdown: NacelleShutdownToken,
@@ -463,8 +444,7 @@ pub async fn serve_serial_unix_listener_with_shutdown_deadline<P, H, OH, Observe
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("unix_socket");
@@ -484,7 +464,7 @@ where
                 let (stream, _) = accepted?;
                 let connection = NacelleConnectionMeta::unix_socket(local_path.clone())
                     .with_listener(server.listener_label());
-                let connection_permit = match server.runtime_state().acquire_connection_tracked() {
+                let registration = match server.runtime_state().register_connection(&connection) {
                     Ok(permit) => permit,
                     Err(error) => {
                         let context = nacelle_core::telemetry::NacelleMetricsContext::new(
@@ -501,13 +481,13 @@ where
                         continue;
                     }
                 };
+                let activity = registration.activity();
                 let server = server.clone();
-                connections.spawn(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn(registration.run(async move {
                     server
-                        .serve_io_without_connection_limit(stream, connection)
+                        .serve_io_admitted(stream, connection, activity)
                         .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_connection_result(joined, transport);
@@ -531,7 +511,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::{Bytes, BytesMut};
@@ -540,8 +519,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        DecodedMessage, DecodedRequest, FrameBuffer, SerialTcpRequestContext, TcpHandlerCompletion,
-        TcpResponse,
+        DecodedRequest, FrameBuffer, SerialTcpRequestContext, TcpHandlerCompletion, TcpResponse,
     };
     use nacelle_core::pipeline::ConnectionInfo;
 
@@ -551,7 +529,7 @@ mod tests {
     struct TestDecoder;
 
     impl MessageDecoder for TestDecoder {
-        type Message = DecodedMessage<(), Infallible>;
+        type Message = DecodedRequest<()>;
         type Error = NacelleError;
 
         fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Message>, Self::Error> {
@@ -559,16 +537,15 @@ mod tests {
                 return Ok(None);
             }
             let _ = src.split_to(1);
-            Ok(Some(DecodedMessage::Request(DecodedRequest {
+            Ok(Some(DecodedRequest {
                 request: (),
                 body_len: 0,
-            })))
+            }))
         }
     }
 
     impl Protocol for TestProtocol {
         type Request = ();
-        type OneWayRequest = Infallible;
         type Response = TcpResponse;
         type ConnectionState = ();
         type Decoder = TestDecoder;
@@ -583,10 +560,6 @@ mod tests {
 
         fn request_wire_bytes(&self, _request: &(), _body_len: usize) -> usize {
             1
-        }
-
-        fn one_way_wire_bytes(&self, request: &Infallible, _body_len: usize) -> usize {
-            match *request {}
         }
 
         fn response_context(&self, _request: &()) {}
@@ -628,20 +601,110 @@ mod tests {
         ) -> Result<(), NacelleError> {
             Ok(())
         }
-
-        fn encode_error(
-            &self,
-            _context: Option<&()>,
-            _error: &NacelleError,
-            _dst: &mut FrameBuffer<'_>,
-        ) -> Result<(), NacelleError> {
-            Ok(())
-        }
     }
 
     struct TestHandler;
 
-    impl SerialTcpHandler<TestProtocol> for TestHandler {
+    #[tokio::test]
+    async fn global_connection_rate_is_shared_by_tcp_and_unix_listeners() {
+        let socket = std::env::temp_dir().join(format!(
+            "nacelle-global-rate-{}-{}.sock",
+            std::process::id(),
+            NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
+        ));
+        let unix_listener = UnixListener::bind(&socket).expect("Unix listener");
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("TCP listener");
+        let tcp_addr = tcp_listener.local_addr().expect("TCP address");
+        let state = nacelle_core::NacelleRuntimeState::default();
+        let control = state.control();
+        control
+            .set_global_connection_open_rate(Some(1))
+            .expect("global rate");
+        let observer = nacelle_core::NacelleInMemoryObserver::new();
+        let server = Arc::new(
+            TcpServer::<TestProtocol>::builder()
+                .protocol(TestProtocol)
+                .runtime_state(state.clone())
+                .expect("runtime state")
+                .handler(nacelle_core::pipeline::handler_fn(
+                    |context: crate::TcpRequestContext<TestProtocol>| async move {
+                        context.respond(TcpResponse::bytes("ok")).await
+                    },
+                ))
+                .build()
+                .expect("server")
+                .with_telemetry(
+                    nacelle_core::NacelleTelemetry::default().with_observer(observer.clone()),
+                ),
+        );
+        let shutdown = nacelle_core::NacelleShutdown::new();
+        let tcp_task = tokio::spawn(
+            super::super::tcp::serve_tcp_listener_with_shutdown_deadline(
+                server.clone(),
+                tcp_listener,
+                shutdown.token(),
+                NacelleDrainDeadline::new(Duration::from_secs(1)),
+            ),
+        );
+        let unix_task = tokio::spawn(serve_unix_listener_with_shutdown_deadline(
+            server,
+            unix_listener,
+            Some(socket.clone()),
+            shutdown.token(),
+            NacelleDrainDeadline::new(Duration::from_secs(1)),
+        ));
+        let mut tcp = tokio::net::TcpStream::connect(tcp_addr)
+            .await
+            .expect("TCP client");
+        tcp.write_all(b"x").await.expect("TCP request");
+        let mut response = [0; 2];
+        tokio::time::timeout(Duration::from_secs(1), tcp.read_exact(&mut response))
+            .await
+            .expect("TCP response deadline")
+            .expect("TCP response");
+        assert_eq!(&response, b"ok");
+
+        let mut rejected = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("Unix client");
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut byte))
+                .await
+                .expect("rejection deadline")
+                .expect("Unix EOF"),
+            0,
+        );
+        assert!(observer.events().iter().any(|event| {
+            event.kind == NacelleTelemetryEventKind::ConnectionRejected
+                && event.transport == Some(NacelleTransport::new("unix_socket"))
+                && event.reason == Some("connection_rate")
+        }));
+        assert_eq!(state.active_connections(), 1);
+        control
+            .set_global_connection_open_rate(None)
+            .expect("disable global rate");
+        let mut unix = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("Unix client");
+        unix.write_all(b"x").await.expect("Unix request");
+        tokio::time::timeout(Duration::from_secs(1), unix.read_exact(&mut response))
+            .await
+            .expect("Unix response deadline")
+            .expect("Unix response");
+        assert_eq!(&response, b"ok");
+
+        drop((tcp, unix, rejected));
+        shutdown.shutdown();
+        tcp_task.await.expect("TCP task").expect("TCP shutdown");
+        unix_task.await.expect("Unix task").expect("Unix shutdown");
+        assert_eq!(state.active_connections(), 0);
+        std::fs::remove_file(socket).expect("remove Unix socket");
+    }
+
+    impl crate::SerialTcpHandler<TestProtocol> for TestHandler {
         async fn call<'connection>(
             &'connection self,
             context: SerialTcpRequestContext<'connection, TestProtocol>,
@@ -659,7 +722,18 @@ mod tests {
         ));
         let listener = UnixListener::bind(&socket).expect("listener should bind");
         let (shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
-        let server = Arc::new(SerialTcpServer::new(TestProtocol, TestHandler));
+        let server = Arc::new(
+            SerialTcpServer::new(TestProtocol, TestHandler)
+                .with_tcp_config(
+                    crate::NacelleTcpConfig::default()
+                        .with_head_read_limits(crate::TcpHeadReadLimits::new(1, 16).unwrap()),
+                )
+                .with_admission(
+                    nacelle_core::AllowAll,
+                    nacelle_core::AdmissionConfig::new(Duration::from_secs(1), 8).unwrap(),
+                )
+                .unwrap(),
+        );
         let server_task = tokio::spawn(serve_serial_unix_listener_with_shutdown_deadline(
             server,
             listener,

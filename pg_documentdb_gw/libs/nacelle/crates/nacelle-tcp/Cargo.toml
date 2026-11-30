@@ -1,6 +1,6 @@
 [package]
 name = "nacelle-tcp"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "TCP transport and protocol runtime for Nacelle streaming handlers."
@@ -14,7 +14,7 @@ categories = ["asynchronous", "network-programming"]
 [features]
 default = []
 buffer-rotation = ["nacelle-codec/buffer-rotation"]
-experimental-memory = ["nacelle-core/experimental-memory"]
+compact-connections = []
 peer-limits = ["nacelle-core/peer-limits"]
 experimental-openssl-detection = ["openssl"]
 rustls = ["dep:nacelle-rustls", "dep:rustls", "dep:tokio-rustls"]
@@ -30,6 +30,7 @@ nacelle-core = { workspace = true }
 nacelle-openssl = { workspace = true, optional = true }
 nacelle-rustls = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
+pin-project-lite = { workspace = true }
 rustls = { workspace = true, optional = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
@@ -53,4 +54,4 @@ harness = false
 
 [package.metadata.docs.rs]
 all-features = false
-features = ["buffer-rotation", "experimental-memory", "peer-limits", "phase-timing", "rustls", "tls-self-signed"]
+features = ["buffer-rotation", "compact-connections", "peer-limits", "phase-timing", "rustls", "tls-self-signed"]

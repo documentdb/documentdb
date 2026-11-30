@@ -14,7 +14,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::request::{NacelleConnectionMeta, NacelleConnectionTlsMeta};
+use crate::request::{
+    NacelleConnectionAccounting, NacelleConnectionMeta, NacelleConnectionTlsMeta,
+};
 use crate::telemetry::NacelleTransport;
 
 /// Immutable transport metadata for one accepted connection.
@@ -25,6 +27,8 @@ pub struct ConnectionInfo {
     pub connection_id: u64,
     /// Transport that accepted the connection.
     pub transport: NacelleTransport,
+    /// Whether this connection consumes runtime connection capacity.
+    pub accounting: NacelleConnectionAccounting,
     /// Configured listener label.
     pub listener: Arc<str>,
     /// Remote socket address when available.
@@ -44,6 +48,7 @@ impl From<&NacelleConnectionMeta> for ConnectionInfo {
         Self {
             connection_id: metadata.connection_id,
             transport: metadata.transport,
+            accounting: metadata.accounting,
             listener: metadata.listener.clone(),
             peer_addr: metadata.peer_addr,
             peer_ip: metadata.peer_ip,
@@ -369,6 +374,15 @@ impl<ResponseCompletion> OptionalCompletion<ResponseCompletion> {
     pub fn into_response(self) -> Option<ResponseCompletion> {
         self.0
     }
+
+    /// Transform a response completion without changing silent completion.
+    #[must_use = "the transformed completion token must be returned to the runtime"]
+    pub fn map<F>(self, transform: F) -> Self
+    where
+        F: FnOnce(ResponseCompletion) -> ResponseCompletion,
+    {
+        Self(self.0.map(transform))
+    }
 }
 
 /// Optional response capability around a concrete transport responder.
@@ -638,6 +652,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn optional_completion_maps_only_responses() {
+        let context = RequestContext::new(
+            5,
+            OptionalResponder::new(TestResponder),
+            Arc::new(()),
+            connection(()),
+        );
+        let completion = context.respond(7).await.expect("infallible response");
+        assert_eq!(
+            completion.map(|response| response + 1).into_response(),
+            Some(8)
+        );
+
+        let context = RequestContext::new(
+            5,
+            OptionalResponder::new(TestResponder),
+            Arc::new(()),
+            connection(()),
+        );
+        assert_eq!(
+            context
+                .complete()
+                .map(|_| panic!("no response to map"))
+                .into_response(),
+            None,
+        );
+    }
+
+    #[tokio::test]
     async fn shared_handler_accepts_send_state() {
         let handler = handler_fn(
             |context: RequestContext<u64, RequiredResponder<TestResponder>, String>| async move {
@@ -733,6 +776,7 @@ mod tests {
             ConnectionInfo {
                 connection_id: metadata.connection_id,
                 transport: metadata.transport,
+                accounting: metadata.accounting,
                 listener: metadata.listener.clone(),
                 peer_addr: metadata.peer_addr,
                 peer_ip: metadata.peer_ip,

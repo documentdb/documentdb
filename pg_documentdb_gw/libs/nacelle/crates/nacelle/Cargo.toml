@@ -1,6 +1,6 @@
 [package]
 name = "nacelle"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "Convenience crate for Nacelle streaming handlers and transport APIs."
@@ -15,8 +15,8 @@ categories = ["asynchronous", "network-programming"]
 default = ["tcp"]
 tcp = ["dep:nacelle-tcp"]
 buffer-rotation = ["nacelle-tcp?/buffer-rotation"]
+compact-connections = ["nacelle-tcp?/compact-connections"]
 error-hints = ["nacelle-core/error-hints"]
-experimental-memory = ["nacelle-core/experimental-memory", "nacelle-http?/experimental-memory", "nacelle-tcp?/experimental-memory"]
 peer-limits = ["nacelle-core/peer-limits", "nacelle-http?/peer-limits", "nacelle-tcp?/peer-limits"]
 experimental-openssl-detection = ["tcp", "openssl", "nacelle-tcp/experimental-openssl-detection"]
 experimental-thread-per-core = ["dep:core_affinity", "dep:socket2"]
@@ -44,4 +44,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 [package.metadata.docs.rs]
 all-features = false
 no-default-features = true
-features = ["buffer-rotation", "error-hints", "experimental-memory", "experimental-thread-per-core", "http", "peer-limits", "phase-timing", "rustls", "tcp", "tls-self-signed"]
+features = ["buffer-rotation", "compact-connections", "error-hints", "experimental-thread-per-core", "http", "peer-limits", "phase-timing", "rustls", "tcp", "tls-self-signed"]
