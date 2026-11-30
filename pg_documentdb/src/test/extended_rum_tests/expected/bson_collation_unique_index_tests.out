@@ -31,7 +31,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'unique_collation_db',
     '{ "createIndexes": "gates", "indexes": [ { "key": { "v": 1 }, "name": "unique_v", "unique": true, "enableOrderedIndex": true, "collation": { "locale": "en", "strength": 2 } } ] }',
     true);
-ERROR:  collated unique indexes require a collection ID
+ERROR:  collated unique indexes require documentdb.enable_composite_unique_optional_key to be enabled
 SET documentdb.enable_composite_unique_optional_key TO on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'unique_collation_db',

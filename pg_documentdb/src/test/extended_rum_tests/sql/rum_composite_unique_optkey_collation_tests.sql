@@ -174,6 +174,7 @@ SET documentdb.enable_collated_unique_indexes TO on;
 SET documentdb.enable_composite_unique_optional_key TO off;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('optkeycolldb',
   '{ "createIndexes": "flag_matrix", "indexes": [ { "key": { "b": 1 }, "name": "fm_collated_only", "unique": true, "collation": { "locale": "en", "strength": 2 } }]}', TRUE);
+\echo :SQLSTATE
 
 -- 9c: only enable_composite_unique_optional_key ON (collated flag OFF) -> fails.
 SET documentdb.enable_collated_unique_indexes TO off;
