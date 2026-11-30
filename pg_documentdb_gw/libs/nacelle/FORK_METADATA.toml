@@ -6,11 +6,16 @@ fork_owner = "DocumentDB gateway maintainers"
 support_boundary = "Local path dependency for DocumentDB gateway workspaces only"
 publication_policy = "Do not publish retained crates under upstream package names"
 upstream_repository = "https://github.com/microsoft/nacelle"
-upstream_commit = "d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+upstream_commit = "1a0486d408c8fab6ec9542f4ff1f46b55cb14a6f"
 workspace_manifest = "crates/Cargo.toml"
 source_policy = "Pinned upstream workspace under crates/ with no crate source or manifest changes"
 excluded_upstream_paths = [".vscode/settings.json"]
 license = "MIT"
+
+[consumer_migration]
+upstream_commit = "d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.3.3"
+reason = "Retain the previous consumer API until runtime adapters support the retained workspace"
 
 [validation]
 scope = "Changes to retained crate source, manifests, or dependency wiring"
@@ -25,37 +30,37 @@ commands = [
 
 [[retained_crates]]
 name = "nacelle"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle"
 
 [[retained_crates]]
 name = "nacelle-codec"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-codec"
 
 [[retained_crates]]
 name = "nacelle-core"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-core"
 
 [[retained_crates]]
 name = "nacelle-http"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-http"
 
 [[retained_crates]]
 name = "nacelle-openssl"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-openssl"
 
 [[retained_crates]]
 name = "nacelle-rustls"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-rustls"
 
 [[retained_crates]]
 name = "nacelle-tcp"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/nacelle-tcp"
 
 [[retained_crates]]
@@ -75,17 +80,17 @@ local_path = "crates/examples/nacelle-proxy"
 
 [[retained_crates]]
 name = "nacelle-stress-common"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/examples/nacelle-stress-common"
 
 [[retained_crates]]
 name = "nacelle-stress-test"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/examples/nacelle-stress-test"
 
 [[retained_crates]]
 name = "nacelle-stress-server"
-upstream_version = "0.3.3"
+upstream_version = "0.4.0-rc.2"
 local_path = "crates/examples/nacelle-stress-server"
 
 [divergence_policy]

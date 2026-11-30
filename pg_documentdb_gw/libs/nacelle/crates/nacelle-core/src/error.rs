@@ -4,34 +4,80 @@ use std::io;
 
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
+/// Invalid administrative configuration, separate from peer admission failures.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NacelleConfigurationError {
+    /// Use `None`, not the reserved `usize::MAX`, for unlimited connections.
+    ConnectionLimit,
+    /// Rates must be below `usize::MAX`; per-peer rates must also fit `u32`.
+    ConnectionOpenRate,
+    /// Every enabled per-peer rate limiter needs nonzero reserved table capacity.
+    ConnectionRateTableCapacity,
+    /// Partition count must be nonzero and match the configured workers.
+    PartitionCount,
+    /// A builder cannot replace state already shared with handles or listeners.
+    RuntimeStateInUse,
+    /// Connection admission cannot be transferred to another runtime state.
+    ConnectionAdmissionRuntime,
+    /// Admission requires finite nonzero waiter capacity and a valid deadline.
+    AdmissionLimits,
+    /// Admission requires configured transport head-read bounds.
+    AdmissionReadBounds,
+    /// Tracking needs a positive, representable bounded capacity.
+    ConnectionTrackingCapacity,
+    /// A worker group must select tracking consistently at startup.
+    MixedConnectionTracking,
+}
+
+impl Display for NacelleConfigurationError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ConnectionLimit => "finite connection limit must be below usize::MAX; use None for unlimited",
+            Self::ConnectionOpenRate => "connection-open rate must be below usize::MAX; per-peer rates must also fit u32; use None to disable",
+            Self::ConnectionRateTableCapacity => "per-peer rate-table capacity must support every partition",
+            Self::PartitionCount => "runtime partition count must be nonzero and match configured workers",
+            Self::RuntimeStateInUse => "runtime state is already shared; configure it before exporting handles or installing listeners",
+            Self::ConnectionAdmissionRuntime => "connection admission belongs to a different runtime state",
+            Self::AdmissionLimits => "admission requires a positive finite timeout and waiter capacity",
+            Self::AdmissionReadBounds => "request admission requires bounded head reads",
+            Self::ConnectionTrackingCapacity => "connection tracking requires a positive finite capacity",
+            Self::MixedConnectionTracking => "all runtime partitions must select the same tracking mode",
+        })
+    }
+}
+
+impl StdError for NacelleConfigurationError {}
+
+impl From<NacelleConfigurationError> for NacelleError {
+    fn from(error: NacelleConfigurationError) -> Self {
+        Self::Configuration(error)
+    }
+}
+
 /// Structured reason for a bounded resource admission failure.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NacelleResourceLimitReason {
     /// Process-wide concurrent connection capacity.
     Connections,
-    /// Process-wide connection admission rate.
+    /// Global connection admission attempts per second.
     ConnectionRate,
-    /// Peer-rate table capacity is too small for worker partitioning.
-    #[cfg(feature = "peer-limits")]
-    ConnectionRateLimitTableCapacity,
+    /// Bounded connection registry capacity, including setup and closing.
+    ConnectionRegistry,
+    /// A caller supplied an ID already registered in this control scope.
+    DuplicateConnectionId,
     /// Concurrent in-flight request capacity.
     InFlightRequests,
-    /// Experimental process-wide memory budget.
-    MemoryBytes,
-    /// Partitioned runtime states disagree on the process memory limit.
-    MemoryLimitMismatch,
+    /// Concurrent application admission invocation capacity.
+    AdmissionWaiters,
     /// Per-peer connection-open rate.
-    #[cfg(feature = "peer-limits")]
     PeerConnectionRate,
     /// Peer-rate limiter state is unavailable.
-    #[cfg(feature = "peer-limits")]
     PeerConnectionRateTable,
     /// Peer-rate table has no capacity for another peer.
-    #[cfg(feature = "peer-limits")]
     PeerConnectionRateTableFull,
     /// Concurrent connections from one peer.
-    #[cfg(feature = "peer-limits")]
     PeerConnections,
     /// Request body size.
     RequestBodyBytes,
@@ -69,18 +115,13 @@ impl NacelleResourceLimitReason {
         match self {
             Self::Connections => "connections",
             Self::ConnectionRate => "connection_rate",
-            #[cfg(feature = "peer-limits")]
-            Self::ConnectionRateLimitTableCapacity => "connection_rate_limit_table_capacity",
+            Self::ConnectionRegistry => "connection_registry",
+            Self::DuplicateConnectionId => "duplicate_connection_id",
             Self::InFlightRequests => "in_flight_requests",
-            Self::MemoryBytes => "memory_bytes",
-            Self::MemoryLimitMismatch => "memory_limit_mismatch",
-            #[cfg(feature = "peer-limits")]
+            Self::AdmissionWaiters => "admission_waiters",
             Self::PeerConnectionRate => "peer_connection_rate",
-            #[cfg(feature = "peer-limits")]
             Self::PeerConnectionRateTable => "peer_connection_rate_table",
-            #[cfg(feature = "peer-limits")]
             Self::PeerConnectionRateTableFull => "peer_connection_rate_table_full",
-            #[cfg(feature = "peer-limits")]
             Self::PeerConnections => "peer_connections",
             Self::RequestBodyBytes => "request_body_bytes",
             Self::ResponseBodyBytes => "response_body_bytes",
@@ -112,6 +153,8 @@ impl Display for NacelleResourceLimitReason {
 pub enum NacelleTimeoutReason {
     /// Application handler execution.
     Handler,
+    /// Waiting for application admission, including pre-wait delivery.
+    Admission,
     /// HTTP request-body read.
     HttpBodyRead,
     /// HTTP response-body write.
@@ -122,8 +165,6 @@ pub enum NacelleTimeoutReason {
     HttpMaxConnectionAge,
     /// Idle connection activity.
     Idle,
-    /// Experimental memory-budget allocation wait.
-    MemoryAllocation,
     /// TCP request-body read.
     RequestBodyRead,
     /// Graceful shutdown drain.
@@ -151,12 +192,12 @@ impl NacelleTimeoutReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Handler => "handler",
+            Self::Admission => "admission",
             Self::HttpBodyRead => "http_body_read",
             Self::HttpBodyWrite => "http_body_write",
             Self::HttpHeaders => "http_headers",
             Self::HttpMaxConnectionAge => "http_max_connection_age",
             Self::Idle => "idle",
-            Self::MemoryAllocation => "memory_allocation",
             Self::RequestBodyRead => "request_body_read",
             Self::ShutdownDrain => "shutdown_drain",
             Self::TcpFinalWrite => "tcp_final_write",
@@ -179,6 +220,8 @@ impl Display for NacelleTimeoutReason {
 
 #[derive(Debug)]
 pub enum NacelleError {
+    Configuration(NacelleConfigurationError),
+    AdmissionRejected(crate::admission::AdmissionRejection),
     MissingProtocol,
     InvalidFrame(&'static str),
     FrameTooLarge { len: usize, max: usize },
@@ -190,6 +233,7 @@ pub enum NacelleError {
     Protocol(BoxError),
     Handler(BoxError),
     Join(crate::runtime::JoinError),
+    ConnectionTerminated(crate::tracking::NacelleConnectionCloseReason),
 }
 
 impl NacelleError {
@@ -205,6 +249,13 @@ impl NacelleError {
     /// Return optional operator guidance without changing this error's display text.
     pub fn hint(&self) -> Option<&'static str> {
         match self {
+            Self::Configuration(_) => Some(
+                "configure startup state before sharing it; use its control handle for live thresholds",
+            ),
+            Self::AdmissionRejected(_) => Some("check the application's request admission policy"),
+            Self::ConnectionTerminated(_) => {
+                Some("administrative selection cancels work; it does not confirm response delivery")
+            }
             Self::MissingProtocol => {
                 Some("call TcpServer::<YourProtocol>::builder().protocol(...) before build")
             }
@@ -220,22 +271,19 @@ impl NacelleError {
             Self::ConnectionClosed => {
                 Some("the peer closed the connection before the operation completed")
             }
-            Self::ResourceLimit(NacelleResourceLimitReason::Connections) => {
-                Some("raise NacelleLimits::max_connections or reduce concurrent clients")
-            }
-            Self::ResourceLimit(NacelleResourceLimitReason::ConnectionRate) => {
-                Some("raise NacelleLimits::max_connections_per_second or slow connection attempts")
-            }
-            #[cfg(feature = "peer-limits")]
-            Self::ResourceLimit(NacelleResourceLimitReason::PeerConnectionRate) => Some(
-                "raise NacelleLimits::max_connection_opens_per_peer_per_second or slow reconnect churn",
+            Self::ResourceLimit(NacelleResourceLimitReason::Connections) => Some(
+                "update NacelleRuntimeControl::set_max_connections or reduce concurrent clients",
             ),
-            #[cfg(feature = "peer-limits")]
+            Self::ResourceLimit(NacelleResourceLimitReason::ConnectionRate) => Some(
+                "update NacelleRuntimeControl::set_global_connection_open_rate or slow connection admission attempts",
+            ),
+            Self::ResourceLimit(NacelleResourceLimitReason::PeerConnectionRate) => Some(
+                "update NacelleRuntimeControl::set_peer_connection_open_rate or slow reconnect churn",
+            ),
             Self::ResourceLimit(NacelleResourceLimitReason::PeerConnectionRateTable)
             | Self::ResourceLimit(NacelleResourceLimitReason::PeerConnectionRateTableFull) => Some(
                 "raise NacelleLimits::connection_rate_limit_table_capacity or reduce active peer cardinality",
             ),
-            #[cfg(feature = "peer-limits")]
             Self::ResourceLimit(NacelleResourceLimitReason::PeerConnections) => Some(
                 "raise NacelleLimits::max_connections_per_peer or distribute clients across peers",
             ),
@@ -244,10 +292,6 @@ impl NacelleError {
             }
             Self::ResourceLimit(NacelleResourceLimitReason::StreamingTasks) => {
                 Some("raise NacelleLimits::max_streaming_tasks or use buffered request bodies")
-            }
-            #[cfg(feature = "experimental-memory")]
-            Self::ResourceLimit(NacelleResourceLimitReason::MemoryBytes) => {
-                Some("raise NacelleLimits::max_memory_bytes or lower buffer/body sizes")
             }
             Self::ResourceLimit(NacelleResourceLimitReason::RequestBodyBytes) => {
                 Some("raise NacelleLimits::max_request_body_bytes or lower client payload sizes")
@@ -291,6 +335,8 @@ impl NacelleError {
 impl Display for NacelleError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Configuration(error) => write!(f, "configuration error: {error}"),
+            Self::AdmissionRejected(reason) => write!(f, "request admission rejected: {reason}"),
             Self::MissingProtocol => f.write_str("protocol is required"),
             Self::InvalidFrame(message) => write!(f, "invalid frame: {message}"),
             Self::FrameTooLarge { len, max } => {
@@ -304,6 +350,9 @@ impl Display for NacelleError {
             Self::Protocol(error) => write!(f, "protocol error: {error}"),
             Self::Handler(error) => write!(f, "handler error: {error}"),
             Self::Join(error) => write!(f, "task join error: {error}"),
+            Self::ConnectionTerminated(reason) => {
+                write!(f, "connection cancelled: {}", reason.as_str())
+            }
         }
     }
 }
@@ -311,6 +360,7 @@ impl Display for NacelleError {
 impl StdError for NacelleError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
+            Self::Configuration(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Protocol(error) => Some(error.as_ref()),
             Self::Handler(error) => Some(error.as_ref()),
@@ -415,17 +465,6 @@ mod tests {
         for (reason, expected) in cases {
             assert_eq!(NacelleError::Timeout(reason).hint(), Some(expected));
         }
-    }
-
-    #[cfg(all(feature = "error-hints", feature = "experimental-memory"))]
-    #[test]
-    fn memory_limit_uses_allocator_resource_name_for_hint() {
-        let error = NacelleError::ResourceLimit(NacelleResourceLimitReason::MemoryBytes);
-
-        assert_eq!(
-            error.hint(),
-            Some("raise NacelleLimits::max_memory_bytes or lower buffer/body sizes")
-        );
     }
 
     #[cfg(feature = "error-hints")]

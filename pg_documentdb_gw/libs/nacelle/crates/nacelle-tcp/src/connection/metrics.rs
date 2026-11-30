@@ -12,7 +12,6 @@ pub(super) struct TcpTelemetryPlan {
     pub(super) request_metrics: bool,
     pub(super) request_duration: bool,
     pub(super) phase_duration: bool,
-    pub(super) observer: bool,
     pub(super) request_events: bool,
 }
 
@@ -25,7 +24,6 @@ impl TcpTelemetryPlan {
             request_metrics: telemetry.request_metrics_enabled(),
             request_duration: telemetry.request_duration_metrics_enabled(),
             phase_duration: telemetry.phase_duration_metrics_enabled(),
-            observer: telemetry.observer_enabled(),
             request_events: telemetry.request_events_enabled(),
         }
     }
@@ -38,11 +36,12 @@ pub(super) fn tcp_metrics_context<P>(
 where
     P: Protocol,
 {
-    NacelleMetricsContext::new(
+    NacelleMetricsContext::new_with_accounting(
         connection.transport,
         connection.listener.clone(),
         protocol.name(),
         connection.tls_label(),
+        connection.accounting,
     )
 }
 
@@ -131,7 +130,11 @@ pub(super) fn record_core_request_failed<Observer>(
         if emit_metrics {
             telemetry.request_failed(transport, elapsed_since(started), error);
         } else {
-            telemetry.request_failed_without_metrics(transport, elapsed_since(started), error);
+            telemetry.request_failed_without_request_metrics(
+                transport,
+                elapsed_since(started),
+                error,
+            );
         }
     }
 }
@@ -151,6 +154,9 @@ pub(super) fn tcp_close_reason(result: &Result<(), NacelleError>) -> &'static st
             "invalid_frame"
         }
         Err(NacelleError::MissingProtocol) => "missing_protocol",
+        Err(NacelleError::Configuration(_)) => "configuration",
+        Err(NacelleError::AdmissionRejected(_)) => "admission",
+        Err(NacelleError::ConnectionTerminated(reason)) => reason.as_str(),
     }
 }
 
@@ -225,7 +231,9 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use nacelle_core::telemetry::{NacelleInMemoryObserver, NoopObserver};
+    use nacelle_core::telemetry::{
+        NacelleInMemoryObserver, NacelleTelemetryDiagnostics, NoopObserver,
+    };
 
     use super::*;
 
@@ -237,7 +245,6 @@ mod tests {
         assert!(plan.request_metrics);
         assert!(!plan.request_duration);
         assert!(!plan.phase_duration);
-        assert!(!plan.observer);
         assert!(plan.request_events);
         const {
             assert!(!<Arc<NoopObserver> as NacelleTelemetryObserver>::ENABLED);
@@ -254,20 +261,23 @@ mod tests {
         assert!(!plan.request_metrics);
         assert!(!plan.request_duration);
         assert!(!plan.phase_duration);
-        assert!(plan.observer);
         assert!(plan.request_events);
         assert!(!telemetry.context_metrics_enabled());
     }
 
     #[test]
     fn phase_plan_requires_compile_time_and_runtime_opt_in() {
-        let configured = NacelleTelemetry::default().with_phase_duration_metrics(true);
+        let configured =
+            NacelleTelemetry::default().with_diagnostics(NacelleTelemetryDiagnostics {
+                tcp_phase_duration: true,
+                ..NacelleTelemetryDiagnostics::default()
+            });
         assert_eq!(
             TcpTelemetryPlan::new(&configured).phase_duration,
             cfg!(feature = "phase-timing")
         );
 
-        let runtime_disabled = configured.with_phase_duration_metrics(false);
+        let runtime_disabled = configured.with_diagnostics(NacelleTelemetryDiagnostics::default());
         assert!(!TcpTelemetryPlan::new(&runtime_disabled).phase_duration);
     }
 

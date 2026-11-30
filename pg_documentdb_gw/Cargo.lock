@@ -1523,6 +1523,7 @@ dependencies = [
 [[package]]
 name = "nacelle"
 version = "0.3.3"
+source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
 dependencies = [
  "bytes",
  "nacelle-codec",
@@ -1535,6 +1536,7 @@ dependencies = [
 [[package]]
 name = "nacelle-codec"
 version = "0.3.3"
+source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
 dependencies = [
  "bytes",
  "tokio",
@@ -1543,6 +1545,7 @@ dependencies = [
 [[package]]
 name = "nacelle-core"
 version = "0.3.3"
+source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
 dependencies = [
  "bytes",
  "futures-core",
@@ -1555,6 +1558,7 @@ dependencies = [
 [[package]]
 name = "nacelle-openssl"
 version = "0.3.3"
+source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
 dependencies = [
  "nacelle-core",
  "openssl",
@@ -1564,6 +1568,7 @@ dependencies = [
 [[package]]
 name = "nacelle-tcp"
 version = "0.3.3"
+source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
 dependencies = [
  "bytes",
  "nacelle-codec",

@@ -1,6 +1,6 @@
 [package]
 name = "nacelle-stress-server"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "Stress server binary for exercising Nacelle TCP throughput and runtime limits."
@@ -14,12 +14,12 @@ categories = ["asynchronous", "network-programming"]
 
 [features]
 default = ["tls-self-signed", "mimalloc-allocator"]
-experimental-memory = ["nacelle/experimental-memory"]
 peer-limits = ["nacelle/peer-limits"]
 rustls = ["nacelle/rustls", "dep:tokio-rustls"]
 tls-self-signed = ["rustls", "nacelle/tls-self-signed"]
 phase-timing = ["nacelle/phase-timing"]
 mimalloc-allocator = ["dep:mimalloc", "dep:libmimalloc-sys"]
+allocation-counting = ["nacelle-stress-common/allocation-counting"]
 
 [dependencies]
 nacelle = { workspace = true }
@@ -34,3 +34,6 @@ serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+core_affinity = { workspace = true }

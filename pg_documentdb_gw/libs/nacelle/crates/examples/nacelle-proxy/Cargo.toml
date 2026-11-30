@@ -11,7 +11,6 @@ publish = false
 
 [features]
 default = ["tls-self-signed"]
-experimental-memory = ["nacelle/experimental-memory"]
 peer-limits = ["nacelle/peer-limits"]
 rustls = ["nacelle/tcp", "nacelle/rustls"]
 tls-self-signed = [
@@ -24,7 +23,7 @@ tls-self-signed = [
 
 [dependencies]
 bytes = { workspace = true }
-nacelle = { path = "../../nacelle", version = "0.3.3", default-features = false }
+nacelle = { path = "../../nacelle", version = "0.4.0-rc.2", default-features = false }
 nacelle-reference-protocol = { workspace = true }
 pem = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

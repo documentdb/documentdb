@@ -2,17 +2,17 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::admission::{LocalTcpAdmitted, SharedTcpAdmitted, TcpAdmitted};
 use crate::config::NacelleTcpConfig;
 use crate::connection::{
-    serve_connection_with_connection_meta_and_tcp_state,
+    TcpConnectionAdmission, serve_connection_with_connection_meta_and_tcp_state,
+    serve_stream_admitted, serve_stream_with_admission,
     serve_stream_with_connection_meta_and_tcp_state,
-    serve_stream_without_connection_limit_with_connection_meta_and_tcp_state,
 };
 use crate::limits::NacelleTcpLimits;
-use crate::protocol::{LocalAppStateHandler, LocalTcpHandler, LocalTcpOneWayHandler};
-use crate::protocol::{
-    NoOneWayHandler, Protocol, SharedAppStateHandler, SharedProtocol, TcpHandler, TcpOneWayHandler,
-};
+use crate::protocol::LocalAppStateHandler;
+use crate::protocol::{Protocol, SharedAppStateHandler, SharedProtocol};
+use nacelle_core::AdmissionConfig;
 use nacelle_core::error::NacelleError;
 use nacelle_core::limits::NacelleRuntimeState;
 use nacelle_core::request::NacelleConnectionMeta;
@@ -27,15 +27,15 @@ pub struct Present;
 
 /// Shared-runtime framed TCP server.
 ///
-/// The server owns its protocol and handlers through [`Arc`], plus framing,
+/// The server owns its protocol and handler through [`Arc`], plus framing,
 /// timeout, runtime-limit, telemetry, and listener-label configuration. Its
 /// `serve_*` methods borrow the server and own the supplied I/O values for the
 /// lifetime of their futures. Cancelling those futures drops owned I/O without
 /// guaranteeing graceful socket shutdown.
 ///
-/// Each direct serving method acquires one connection permit, then enforces
-/// process-wide limits from [`NacelleRuntimeState`] and transport limits from
-/// [`NacelleTcpLimits`].
+/// Direct serving acquires connection admission automatically unless passed an
+/// owned [`TcpConnectionAdmission`]. Both paths enforce runtime limits from
+/// [`NacelleRuntimeState`] and transport limits from [`NacelleTcpLimits`].
 ///
 /// # Errors
 ///
@@ -52,10 +52,9 @@ pub struct Present;
 /// ```text
 /// cargo run -p nacelle-examples --bin direct_tcp
 /// ```
-pub struct TcpServer<P, H = (), OH = NoOneWayHandler<P>, Observer = NoopObserver> {
+pub struct TcpServer<P, H = (), Observer = NoopObserver> {
     protocol: Arc<P>,
     handler: Arc<H>,
-    one_way_handler: Arc<OH>,
     config: NacelleTcpConfig,
     telemetry: NacelleTelemetry<Observer>,
     runtime_state: NacelleRuntimeState,
@@ -68,10 +67,9 @@ pub struct TcpServer<P, H = (), OH = NoOneWayHandler<P>, Observer = NoopObserver
 /// Protocol and handler ownership uses [`Rc`] so application handlers may hold
 /// `!Send` worker-local state. Instances must be constructed and used on their
 /// owning worker.
-pub struct LocalTcpServer<P, H, OH = NoOneWayHandler<P>, Observer = NoopObserver> {
+pub struct LocalTcpServer<P, H, Observer = NoopObserver> {
     protocol: Rc<P>,
     handler: Rc<H>,
-    one_way_handler: Rc<OH>,
     config: NacelleTcpConfig,
     telemetry: NacelleTelemetry<Observer>,
     runtime_state: NacelleRuntimeState,
@@ -80,30 +78,52 @@ pub struct LocalTcpServer<P, H, OH = NoOneWayHandler<P>, Observer = NoopObserver
 }
 
 #[doc(hidden)]
-pub type LocalAppStateTcpServer<P, H, OH, Observer, AppState> = LocalTcpServer<
-    P,
-    LocalAppStateHandler<P, H, AppState>,
-    LocalAppStateHandler<P, OH, AppState>,
-    Observer,
->;
+pub type LocalAppStateTcpServer<P, H, Observer, AppState> =
+    LocalTcpServer<P, LocalAppStateHandler<P, H, AppState>, Observer>;
 
-impl<P, H, OH, Observer> LocalTcpServer<P, H, OH, Observer> {
+#[doc(hidden)]
+pub type AdmittedTcpServerBuilder<ProtocolState, P, H, A, Observer> =
+    TcpServerBuilder<ProtocolState, Present, P, SharedTcpAdmitted<H, A>, Observer>;
+
+impl<P, H, Observer> LocalTcpServer<P, H, Observer> {
+    /// Install one worker-local admission policy before body dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Configure [`NacelleTcpConfig::head_read_limits`] before enabling admission.
+    pub fn with_admission<A>(
+        self,
+        policy: A,
+        config: AdmissionConfig,
+    ) -> Result<LocalTcpServer<P, LocalTcpAdmitted<H, A>, Observer>, NacelleError> {
+        if self.config.head_read_limits.is_none() {
+            return Err(nacelle_core::NacelleConfigurationError::AdmissionReadBounds.into());
+        }
+        Ok(LocalTcpServer {
+            protocol: self.protocol,
+            handler: Rc::new(TcpAdmitted::new(self.handler, policy, config)),
+            config: self.config,
+            telemetry: self.telemetry,
+            runtime_state: self.runtime_state,
+            tcp_limits: self.tcp_limits,
+            listener: self.listener,
+        })
+    }
+
     /// Bind application state before worker-local request dispatch.
     #[doc(hidden)]
     pub fn with_app_state<AppState>(
         self,
         app_state: Arc<AppState>,
-    ) -> LocalAppStateTcpServer<P, H, OH, Observer, AppState>
+    ) -> LocalAppStateTcpServer<P, H, Observer, AppState>
     where
         P: Protocol,
-        H: LocalTcpHandler<P, AppState>,
-        OH: LocalTcpOneWayHandler<P, AppState>,
+        H: crate::admission::LocalTcpService<P, AppState>,
         AppState: 'static,
     {
         LocalTcpServer {
             protocol: self.protocol,
-            handler: Rc::new(LocalAppStateHandler::new(self.handler, app_state.clone())),
-            one_way_handler: Rc::new(LocalAppStateHandler::new(self.one_way_handler, app_state)),
+            handler: Rc::new(LocalAppStateHandler::new(self.handler, app_state)),
             config: self.config,
             telemetry: self.telemetry,
             runtime_state: self.runtime_state,
@@ -113,17 +133,12 @@ impl<P, H, OH, Observer> LocalTcpServer<P, H, OH, Observer> {
     }
 }
 
-impl<P, H> LocalTcpServer<P, H, NoOneWayHandler<P>, NoopObserver>
-where
-    P: Protocol<OneWayRequest = std::convert::Infallible>,
-    H: LocalTcpHandler<P>,
-{
-    /// Construct a worker-local server without one-way messages.
+impl<P, H> LocalTcpServer<P, H, NoopObserver> {
+    /// Construct a worker-local server with one handler for all requests.
     pub fn new(protocol: P, handler: H) -> Self {
         Self {
             protocol: Rc::new(protocol),
             handler: Rc::new(handler),
-            one_way_handler: Rc::new(NoOneWayHandler::new()),
             config: NacelleTcpConfig::default(),
             telemetry: NacelleTelemetry::default(),
             runtime_state: NacelleRuntimeState::default(),
@@ -133,33 +148,10 @@ where
     }
 }
 
-impl<P, H, OH, Observer> LocalTcpServer<P, H, OH, Observer>
+impl<P, H, Observer> LocalTcpServer<P, H, Observer>
 where
-    P: Protocol,
-    H: LocalTcpHandler<P>,
-    OH: LocalTcpOneWayHandler<P>,
     Observer: NacelleTelemetryObserver,
 {
-    /// Replace the worker-local one-way handler.
-    pub fn with_one_way_handler<OH2>(
-        self,
-        one_way_handler: OH2,
-    ) -> LocalTcpServer<P, H, OH2, Observer>
-    where
-        OH2: LocalTcpOneWayHandler<P>,
-    {
-        LocalTcpServer {
-            protocol: self.protocol,
-            handler: self.handler,
-            one_way_handler: Rc::new(one_way_handler),
-            config: self.config,
-            telemetry: self.telemetry,
-            runtime_state: self.runtime_state,
-            tcp_limits: self.tcp_limits,
-            listener: self.listener,
-        }
-    }
-
     /// Set worker-local TCP framing and buffering configuration.
     pub fn with_tcp_config(mut self, config: NacelleTcpConfig) -> Self {
         self.config = config;
@@ -173,17 +165,28 @@ where
     }
 
     /// Set runtime limits/accounting for this worker.
-    pub fn with_runtime_state(mut self, runtime_state: NacelleRuntimeState) -> Self {
-        self.telemetry.register_runtime_state(runtime_state.clone());
-        self.runtime_state = runtime_state;
-        self
+    ///
+    /// Rejects replacement while the previous state has live handles or clones.
+    pub fn with_runtime_state(
+        mut self,
+        runtime_state: NacelleRuntimeState,
+    ) -> Result<Self, NacelleError> {
+        self.runtime_state.replace(runtime_state)?;
+        self.telemetry
+            .register_runtime_state(self.runtime_state.clone());
+        Ok(self)
+    }
+
+    /// Control this server's installed state. Exported handles prevent replacement.
+    pub fn runtime_control(&self) -> nacelle_core::NacelleRuntimeControl {
+        self.runtime_state.control()
     }
 
     /// Set telemetry for this worker.
     pub fn with_telemetry<Next>(
         self,
         telemetry: NacelleTelemetry<Next>,
-    ) -> LocalTcpServer<P, H, OH, Next>
+    ) -> LocalTcpServer<P, H, Next>
     where
         Next: NacelleTelemetryObserver,
     {
@@ -191,7 +194,6 @@ where
         LocalTcpServer {
             protocol: self.protocol,
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry,
             runtime_state: self.runtime_state,
@@ -202,24 +204,24 @@ where
 
     #[doc(hidden)]
     pub fn with_runtime_context<Next>(
-        self,
+        mut self,
         telemetry: NacelleTelemetry<Next>,
         runtime_state: NacelleRuntimeState,
-    ) -> LocalTcpServer<P, H, OH, Next>
+    ) -> Result<LocalTcpServer<P, H, Next>, NacelleError>
     where
         Next: NacelleTelemetryObserver,
     {
-        telemetry.register_runtime_state(runtime_state.clone());
-        LocalTcpServer {
+        self.runtime_state.replace(runtime_state)?;
+        telemetry.register_runtime_state(self.runtime_state.clone());
+        Ok(LocalTcpServer {
             protocol: self.protocol,
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry,
-            runtime_state,
+            runtime_state: self.runtime_state,
             tcp_limits: self.tcp_limits,
             listener: self.listener,
-        }
+        })
     }
 
     /// Set the stable listener label recorded in connection metadata.
@@ -234,10 +236,6 @@ where
 
     pub(crate) fn handler(&self) -> Rc<H> {
         self.handler.clone()
-    }
-
-    pub(crate) fn one_way_handler(&self) -> Rc<OH> {
-        self.one_way_handler.clone()
     }
 
     pub(crate) fn config(&self) -> NacelleTcpConfig {
@@ -261,7 +259,7 @@ where
     }
 }
 
-impl<P, H, OH, Observer> Clone for TcpServer<P, H, OH, Observer>
+impl<P, H, Observer> Clone for TcpServer<P, H, Observer>
 where
     Observer: Clone,
 {
@@ -269,7 +267,6 @@ where
         Self {
             protocol: self.protocol.clone(),
             handler: self.handler.clone(),
-            one_way_handler: self.one_way_handler.clone(),
             config: self.config.clone(),
             telemetry: self.telemetry.clone(),
             runtime_state: self.runtime_state.clone(),
@@ -280,30 +277,46 @@ where
 }
 
 #[doc(hidden)]
-pub type AppStateTcpServer<P, H, OH, Observer, AppState> = TcpServer<
-    P,
-    SharedAppStateHandler<P, H, AppState>,
-    SharedAppStateHandler<P, OH, AppState>,
-    Observer,
->;
+pub type AppStateTcpServer<P, H, Observer, AppState> =
+    TcpServer<P, SharedAppStateHandler<P, H, AppState>, Observer>;
 
-impl<P, H, OH, Observer> TcpServer<P, H, OH, Observer> {
+impl<P, H, Observer> TcpServer<P, H, Observer> {
+    /// Install startup state before exporting controls or sharing the server.
+    ///
+    /// Reinstalling the same state is allowed; replacing shared state is a
+    /// configuration error.
+    pub fn with_runtime_state(
+        mut self,
+        runtime_state: NacelleRuntimeState,
+    ) -> Result<Self, NacelleError>
+    where
+        Observer: NacelleTelemetryObserver,
+    {
+        self.runtime_state.replace(runtime_state)?;
+        self.telemetry
+            .register_runtime_state(self.runtime_state.clone());
+        Ok(self)
+    }
+
+    /// Control this server's installed state. Exported handles prevent replacement.
+    pub fn runtime_control(&self) -> nacelle_core::NacelleRuntimeControl {
+        self.runtime_state.control()
+    }
+
     /// Bind application state before shared-runtime request dispatch.
     #[doc(hidden)]
     pub fn with_app_state<AppState>(
         self,
         app_state: Arc<AppState>,
-    ) -> AppStateTcpServer<P, H, OH, Observer, AppState>
+    ) -> AppStateTcpServer<P, H, Observer, AppState>
     where
         P: SharedProtocol,
-        H: TcpHandler<P, AppState>,
-        OH: TcpOneWayHandler<P, AppState>,
+        H: crate::admission::TcpService<P, AppState>,
         AppState: Send + Sync + 'static,
     {
         TcpServer {
             protocol: self.protocol,
-            handler: Arc::new(SharedAppStateHandler::new(self.handler, app_state.clone())),
-            one_way_handler: Arc::new(SharedAppStateHandler::new(self.one_way_handler, app_state)),
+            handler: Arc::new(SharedAppStateHandler::new(self.handler, app_state)),
             config: self.config,
             telemetry: self.telemetry,
             runtime_state: self.runtime_state,
@@ -313,13 +326,11 @@ impl<P, H, OH, Observer> TcpServer<P, H, OH, Observer> {
     }
 }
 
-impl<P> TcpServer<P, (), NoOneWayHandler<P>, NoopObserver> {
-    pub fn builder() -> TcpServerBuilder<Missing, Missing, P, (), NoOneWayHandler<P>, NoopObserver>
-    {
+impl<P> TcpServer<P, (), NoopObserver> {
+    pub fn builder() -> TcpServerBuilder<Missing, Missing, P, (), NoopObserver> {
         TcpServerBuilder {
             protocol: None,
             handler: None,
-            one_way_handler: NoOneWayHandler::new(),
             config: NacelleTcpConfig::default(),
             telemetry: NacelleTelemetry::default(),
             runtime_state: NacelleRuntimeState::default(),
@@ -331,11 +342,10 @@ impl<P> TcpServer<P, (), NoOneWayHandler<P>, NoopObserver> {
     }
 }
 
-impl<P, H, OH, Observer> TcpServer<P, H, OH, Observer>
+impl<P, H, Observer> TcpServer<P, H, Observer>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     pub fn tcp_config(&self) -> &NacelleTcpConfig {
@@ -367,21 +377,12 @@ where
         self
     }
 
-    pub fn with_runtime_state(mut self, runtime_state: NacelleRuntimeState) -> Self {
-        self.telemetry.register_runtime_state(runtime_state.clone());
-        self.runtime_state = runtime_state;
-        self
-    }
-
     pub fn with_tcp_limits(mut self, tcp_limits: NacelleTcpLimits) -> Self {
         self.tcp_limits = tcp_limits;
         self
     }
 
-    pub fn with_telemetry<Next>(
-        self,
-        telemetry: NacelleTelemetry<Next>,
-    ) -> TcpServer<P, H, OH, Next>
+    pub fn with_telemetry<Next>(self, telemetry: NacelleTelemetry<Next>) -> TcpServer<P, H, Next>
     where
         Next: NacelleTelemetryObserver,
     {
@@ -389,7 +390,6 @@ where
         TcpServer {
             protocol: self.protocol,
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry,
             runtime_state: self.runtime_state,
@@ -400,38 +400,62 @@ where
 
     #[doc(hidden)]
     pub fn with_runtime_context<Next>(
-        self,
+        mut self,
         telemetry: NacelleTelemetry<Next>,
         runtime_state: NacelleRuntimeState,
-    ) -> TcpServer<P, H, OH, Next>
+    ) -> Result<TcpServer<P, H, Next>, NacelleError>
     where
         Next: NacelleTelemetryObserver,
     {
-        telemetry.register_runtime_state(runtime_state.clone());
-        TcpServer {
+        self.runtime_state.replace(runtime_state)?;
+        telemetry.register_runtime_state(self.runtime_state.clone());
+        Ok(TcpServer {
             protocol: self.protocol,
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry,
-            runtime_state,
+            runtime_state: self.runtime_state,
             tcp_limits: self.tcp_limits,
             listener: self.listener,
-        }
+        })
     }
 
-    /// Serve one connection from independently owned read and write halves.
+    /// Serve one connection from owned or borrowed read and write halves.
+    ///
+    /// Dropping this future drops the supplied halves. Borrowed halves leave
+    /// their stream with its owner; discard or finalize that stream instead of
+    /// resuming the cancelled protocol. Connection capacity and tracking end
+    /// when this future completes or is dropped.
+    ///
+    /// Borrow a TCP stream's specialized halves without a generic I/O split:
+    ///
+    /// ```no_run
+    /// use nacelle_core::NacelleError;
+    /// use nacelle_tcp::{SharedProtocol, TcpHandler, TcpServer};
+    /// use tokio::net::TcpStream;
+    ///
+    /// async fn serve<P, H>(
+    ///     server: &TcpServer<P, H>,
+    ///     mut stream: TcpStream,
+    /// ) -> Result<(), NacelleError>
+    /// where
+    ///     P: SharedProtocol,
+    ///     H: TcpHandler<P>,
+    /// {
+    ///     let (reader, writer) = stream.split();
+    ///     server.serve_halves(reader, writer).await
+    /// }
+    /// ```
     pub async fn serve_halves<R, W>(&self, reader: R, writer: W) -> Result<(), NacelleError>
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
     {
         serve_connection_with_connection_meta_and_tcp_state(
             reader,
             writer,
             self.protocol.clone(),
             self.handler.clone(),
-            self.one_way_handler.clone(),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
@@ -442,6 +466,9 @@ where
     }
 
     /// Serve split I/O halves with caller-supplied connection metadata.
+    ///
+    /// Owned and borrowed halves follow the cancellation and capacity contract
+    /// described by [`Self::serve_halves`].
     pub async fn serve_halves_with_connection_meta<R, W>(
         &self,
         reader: R,
@@ -449,15 +476,14 @@ where
         connection: NacelleConnectionMeta,
     ) -> Result<(), NacelleError>
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
     {
         serve_connection_with_connection_meta_and_tcp_state(
             reader,
             writer,
             self.protocol.clone(),
             self.handler.clone(),
-            self.one_way_handler.clone(),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
@@ -476,7 +502,6 @@ where
             io,
             self.protocol.clone(),
             self.handler.clone(),
-            self.one_way_handler.clone(),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
@@ -499,7 +524,6 @@ where
             io,
             self.protocol.clone(),
             self.handler.clone(),
-            self.one_way_handler.clone(),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
@@ -509,33 +533,66 @@ where
         .await
     }
 
-    pub(crate) async fn serve_io_without_connection_limit<IO>(
+    /// Reserve connection admission before application-owned transport setup.
+    pub fn admit_connection(
+        &self,
+        connection: NacelleConnectionMeta,
+    ) -> Result<TcpConnectionAdmission, NacelleError> {
+        TcpConnectionAdmission::new(
+            &self.runtime_state,
+            &self.telemetry,
+            connection.with_listener(self.listener.clone()),
+        )
+    }
+
+    /// Transfer an admission into serving without another permit or rate charge.
+    pub fn serve_io_with_admission<IO>(
+        &self,
+        io: IO,
+        admission: TcpConnectionAdmission,
+    ) -> impl std::future::Future<Output = Result<(), NacelleError>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        serve_stream_with_admission(
+            io,
+            self.protocol.clone(),
+            self.handler.clone(),
+            self.config.clone(),
+            self.telemetry.clone(),
+            self.runtime_state.clone(),
+            self.tcp_limits,
+            admission,
+        )
+    }
+
+    pub(crate) async fn serve_io_admitted<IO>(
         &self,
         io: IO,
         connection: NacelleConnectionMeta,
+        activity: Option<nacelle_core::tracking::NacelleConnectionActivity>,
     ) -> Result<(), NacelleError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        serve_stream_without_connection_limit_with_connection_meta_and_tcp_state(
+        serve_stream_admitted(
             io,
             self.protocol.clone(),
             self.handler.clone(),
-            self.one_way_handler.clone(),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
             self.tcp_limits,
             connection.with_listener(self.listener.clone()),
+            activity,
         )
         .await
     }
 }
 
-pub struct TcpServerBuilder<ProtocolState, HandlerState, P, H, OH, Observer = NoopObserver> {
+pub struct TcpServerBuilder<ProtocolState, HandlerState, P, H, Observer = NoopObserver> {
     protocol: Option<Arc<P>>,
     handler: Option<H>,
-    one_way_handler: OH,
     config: NacelleTcpConfig,
     telemetry: NacelleTelemetry<Observer>,
     runtime_state: NacelleRuntimeState,
@@ -545,8 +602,8 @@ pub struct TcpServerBuilder<ProtocolState, HandlerState, P, H, OH, Observer = No
     _handler: PhantomData<HandlerState>,
 }
 
-impl<ProtocolState, HandlerState, P, H, OH, Observer>
-    TcpServerBuilder<ProtocolState, HandlerState, P, H, OH, Observer>
+impl<ProtocolState, HandlerState, P, H, Observer>
+    TcpServerBuilder<ProtocolState, HandlerState, P, H, Observer>
 {
     pub fn tcp_config(mut self, config: NacelleTcpConfig) -> Self {
         self.config = config;
@@ -556,14 +613,13 @@ impl<ProtocolState, HandlerState, P, H, OH, Observer>
     pub fn telemetry<Next>(
         self,
         telemetry: NacelleTelemetry<Next>,
-    ) -> TcpServerBuilder<ProtocolState, HandlerState, P, H, OH, Next>
+    ) -> TcpServerBuilder<ProtocolState, HandlerState, P, H, Next>
     where
         Next: NacelleTelemetryObserver,
     {
         TcpServerBuilder {
             protocol: self.protocol,
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry,
             runtime_state: self.runtime_state,
@@ -574,9 +630,13 @@ impl<ProtocolState, HandlerState, P, H, OH, Observer>
         }
     }
 
-    pub fn runtime_state(mut self, runtime_state: NacelleRuntimeState) -> Self {
-        self.runtime_state = runtime_state;
-        self
+    /// Install startup state, rejecting replacement of a state already shared.
+    pub fn runtime_state(
+        mut self,
+        runtime_state: NacelleRuntimeState,
+    ) -> Result<Self, NacelleError> {
+        self.runtime_state.replace(runtime_state)?;
+        Ok(self)
     }
 
     pub fn tcp_limits(mut self, tcp_limits: NacelleTcpLimits) -> Self {
@@ -590,15 +650,14 @@ impl<ProtocolState, HandlerState, P, H, OH, Observer>
     }
 }
 
-impl<HandlerState, P, H, OH, Observer> TcpServerBuilder<Missing, HandlerState, P, H, OH, Observer> {
+impl<HandlerState, P, H, Observer> TcpServerBuilder<Missing, HandlerState, P, H, Observer> {
     pub fn protocol<P2>(
         self,
         protocol: P2,
-    ) -> TcpServerBuilder<Present, HandlerState, P2, H, OH, Observer> {
+    ) -> TcpServerBuilder<Present, HandlerState, P2, H, Observer> {
         TcpServerBuilder {
             protocol: Some(Arc::new(protocol)),
             handler: self.handler,
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry: self.telemetry,
             runtime_state: self.runtime_state,
@@ -610,17 +669,14 @@ impl<HandlerState, P, H, OH, Observer> TcpServerBuilder<Missing, HandlerState, P
     }
 }
 
-impl<ProtocolState, P, H, OH, Observer>
-    TcpServerBuilder<ProtocolState, Missing, P, H, OH, Observer>
-{
+impl<ProtocolState, P, H, Observer> TcpServerBuilder<ProtocolState, Missing, P, H, Observer> {
     pub fn handler<H2>(
         self,
         handler: H2,
-    ) -> TcpServerBuilder<ProtocolState, Present, P, H2, OH, Observer> {
+    ) -> TcpServerBuilder<ProtocolState, Present, P, H2, Observer> {
         TcpServerBuilder {
             protocol: self.protocol,
             handler: Some(handler),
-            one_way_handler: self.one_way_handler,
             config: self.config,
             telemetry: self.telemetry,
             runtime_state: self.runtime_state,
@@ -632,34 +688,11 @@ impl<ProtocolState, P, H, OH, Observer>
     }
 }
 
-impl<ProtocolState, HandlerState, P, H, OH, Observer>
-    TcpServerBuilder<ProtocolState, HandlerState, P, H, OH, Observer>
-{
-    /// Install the concrete one-way handler for this protocol.
-    pub fn one_way_handler<OH2>(
-        self,
-        one_way_handler: OH2,
-    ) -> TcpServerBuilder<ProtocolState, HandlerState, P, H, OH2, Observer> {
-        TcpServerBuilder {
-            protocol: self.protocol,
-            handler: self.handler,
-            one_way_handler,
-            config: self.config,
-            telemetry: self.telemetry,
-            runtime_state: self.runtime_state,
-            tcp_limits: self.tcp_limits,
-            listener: self.listener,
-            _protocol: PhantomData,
-            _handler: PhantomData,
-        }
-    }
-}
-
-impl<P, H, OH, Observer> TcpServerBuilder<Present, Present, P, H, OH, Observer>
+impl<P, H, Observer> TcpServerBuilder<Present, Present, P, H, Observer>
 where
     Observer: NacelleTelemetryObserver,
 {
-    pub fn build(self) -> Result<TcpServer<P, H, OH, Observer>, NacelleError> {
+    pub fn build(self) -> Result<TcpServer<P, H, Observer>, NacelleError> {
         let protocol = self.protocol.ok_or(NacelleError::MissingProtocol)?;
         let handler = self.handler.expect("handler state guarantees a handler");
 
@@ -669,12 +702,45 @@ where
         Ok(TcpServer {
             protocol,
             handler: Arc::new(handler),
-            one_way_handler: Arc::new(self.one_way_handler),
             config: self.config,
             telemetry: self.telemetry,
             runtime_state: self.runtime_state,
             tcp_limits: self.tcp_limits,
             listener: self.listener,
+        })
+    }
+}
+
+impl<ProtocolState, P, H, Observer> TcpServerBuilder<ProtocolState, Present, P, H, Observer> {
+    /// Install one concrete admission policy and its finite waiting limits.
+    ///
+    /// The policy sees the typed head and state before body work. Ready policies
+    /// do not start a timer or force a flush; pending policies retain their
+    /// original future while prior output is flushed under the admission deadline.
+    ///
+    /// # Errors
+    ///
+    /// Configure [`NacelleTcpConfig::head_read_limits`] before this call.
+    pub fn admission<A>(
+        self,
+        policy: A,
+        config: AdmissionConfig,
+    ) -> Result<AdmittedTcpServerBuilder<ProtocolState, P, H, A, Observer>, NacelleError> {
+        if self.config.head_read_limits.is_none() {
+            return Err(nacelle_core::NacelleConfigurationError::AdmissionReadBounds.into());
+        }
+        Ok(TcpServerBuilder {
+            protocol: self.protocol,
+            handler: self
+                .handler
+                .map(|handler| TcpAdmitted::new(Arc::new(handler), policy, config)),
+            config: self.config,
+            telemetry: self.telemetry,
+            runtime_state: self.runtime_state,
+            tcp_limits: self.tcp_limits,
+            listener: self.listener,
+            _protocol: PhantomData,
+            _handler: PhantomData,
         })
     }
 }

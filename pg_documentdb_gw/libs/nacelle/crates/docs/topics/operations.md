@@ -50,13 +50,63 @@ Expected shutdown telemetry:
 - drain completed or timed out
 - active connections aborted
 
+## Administrative connection management
+
+Configure tracking at startup and retain the installed `runtime_control()`.
+Lowering a connection target only limits new admissions. Call `reclaim_idle`
+explicitly to retire idle connections; repeat only after observing teardown,
+not in a busy loop. Concurrent scans account for existing closing reservations,
+but cannot guarantee the target when connections remain active. HTTP/HTTPS
+report idle reclaim as unsupported rather than guessing from request counters.
+
+Forced `close_connection` is cancellation, not graceful drain. It may discard
+partial output and does not wait for TLS `close_notify`. Do not expose this
+capability to untrusted callers or put connection IDs into metric labels.
+The static forced-close reasons are `administrative_close` and `idle_reclaim`.
+TCP setup that fails before its open event does not manufacture a close event.
+After opening, TCP pairs that event with exactly one close outcome on normal
+completion, cancellation, or task abort, including exempt connections and
+connections with administrative tracking disabled.
+HTTP emits its open event before setup, and pairs it with exactly one close
+outcome through TLS failure, normal completion, cancellation, or task abort.
+
+For HTTP/HTTPS, `retire_connection(id, timeout)` disables keep-alive and keeps
+polling accepted work through response delivery. The deadline starts at selection,
+including any remaining TLS setup; expiry cancels outstanding work and I/O.
+Success reports `administrative_retire`; expiry reports
+`administrative_retire_timeout` and timeout operation `administrative_retire`.
+Neither result proves remote receipt. Repeating retirement does not extend its
+deadline; forced close can escalate it. Existing request and byte metric
+completion boundaries and metric labels are unchanged.
+
+The runnable example demonstrates explicit forced retirement on Ctrl-C:
+
+```bash
+cargo run -p nacelle-examples --bin tcp_connection_control -- 127.0.0.1:8080
+```
+
+The HTTP example requests bounded graceful retirement on Ctrl-C:
+
+```bash
+cargo run -p nacelle-examples --no-default-features --features http --bin http_connection_control -- 127.0.0.1:8080
+```
+
+Both examples install one typed semaphore admission policy with a one-second
+wait deadline and 64 framework-owned waiters, explicitly enable bounded
+connection tracking, and retain the runtime control before `run()`. Ctrl-C
+pauses new connections and then stops the listener. An admission already racing
+the pause can complete after the snapshot; the listener's drain deadline remains
+the final bound. Normal listener shutdown remains stop/drain/abort and does not
+automatically administratively retire each HTTP connection.
+See [tracking outcomes and ownership](runtime-limits.md#tracked-connections)
+for selection versus teardown, borrowed I/O, and worker scope.
+
 ## Metrics To Watch
 
 - `server.runtime.workers`
 - `server.connection.active`
 - `server.request.active`
 - `server.streaming_task.active`
-- `server.memory.usage`
 - `server.connection.accepted`
 - `server.connection.closed`
 - `server.request.started`
@@ -104,27 +154,34 @@ on the table.
 
 Nacelle emits metrics through the `metrics` facade according to
 `NacelleTelemetryConfig`. Connection, runtime, and error domains are on by
-default. Request metrics are grouped under `request_metrics`: `started`,
-`completed`, and `byte_counts` are on by default, while `in_flight` and
-`duration_ms` are opt-in. TCP phase histograms require the non-default
-`phase-timing` Cargo feature and explicit runtime activation.
+default. `NacelleRequestMetrics::CountersAndBytes` is the request default;
+`Counters` keeps lifecycle counters without byte histograms and `Off` suppresses
+both. Request duration, labelled request in-flight, and TCP phase timing are
+independent fields in `NacelleTelemetryDiagnostics` and are off by default.
 
 Use `NacelleTelemetry::default().with_metrics(false)` to suppress all Nacelle
 metric domains while retaining any application recorder. This global gate does
 not erase individual domain settings, and telemetry observers remain active.
 Use `with_connection_metrics`, `with_request_metrics`, `with_runtime_metrics`,
-`with_error_metrics`, and `with_phase_duration_metrics` for independent policy.
+`with_error_metrics`, and `with_diagnostics` for independent policy.
+HTTP listeners skip connection metric context allocation when connection metrics
+are disabled; connection observer events remain active.
 A shared `NacelleRuntimeState` has one runtime-metric policy; configure servers
 sharing that state consistently before serving traffic.
 
-The stress server installs a debugging recorder and prints a compact console
-snapshot every 5 seconds. Production applications should install their chosen
+The stress server prints a console snapshot every 5 seconds. Its recorder
+aggregates request/response body-size samples into constant-space byte totals
+across labels, using fixed cache-line-isolated shards and off-path draining;
+other metrics use the `metrics-util` debugging recorder. Snapshot window
+boundaries are approximate; successive drains conserve non-saturating totals.
+This stress-only aggregation does not change the library's histogram contract.
+Production applications should install their chosen
 recorder before constructing Nacelle runtime state, telemetry, or servers. If no
 recorder is installed, facade handles are no-ops.
 
-Request duration metrics remain opt-in through `NacelleTelemetryConfig`. With
-the default config, core/HTTP request paths avoid request timer work unless HTTP
-access logging is enabled.
+Request duration metrics remain opt-in through `NacelleTelemetryDiagnostics`.
+With the default config, core/HTTP request paths avoid request timer work unless
+HTTP access logging is enabled.
 
 Compile and activate TCP phase timing only for a diagnostic build:
 
@@ -134,8 +191,12 @@ nacelle = { version = "0.3.0", features = ["phase-timing"] }
 ```
 
 ```rust
-let telemetry = NacelleTelemetry::default()
-	.with_phase_duration_metrics(true);
+let telemetry = NacelleTelemetry::default().with_diagnostics(
+    NacelleTelemetryDiagnostics {
+        tcp_phase_duration: true,
+        ..NacelleTelemetryDiagnostics::default()
+    },
+);
 ```
 
 The `server.phase.duration_ms` histogram uses a low-cardinality `phase` label:
@@ -166,12 +227,11 @@ rather than embedded in the metric name:
 | Metric | Type | Notes |
 | --- | --- | --- |
 | `server.runtime.workers` | Gauge | Worker threads serving the process, reported once by the first listener to start. A value of `1` means throughput is capped to one core. Thread-per-core hosts report their declared process-wide worker count. |
-| `server.connection.active` | Gauge | Current active connections. Listener-labeled series provide transport-level detail; unlabeled series represent runtime permit usage. |
+| `server.connection.active` | Gauge | Current active connections. Listener-labeled series include `accounting="metered|exempt"`; unlabeled series represent metered runtime permit usage only. |
 | `server.request.active` | Gauge | Current active requests. Protocol-labeled series provide request-level detail; unlabeled series represent runtime permit usage. |
 | `server.streaming_task.active` | Gauge | Current runtime streaming body tasks. |
-| `server.memory.usage` | Gauge (`By`) | Current bytes allocated by runtime memory accounting; emitted only with `experimental-memory`. |
-| `server.connection.accepted` | Counter | Accepted connections, labeled by listener/transport/TLS where available. |
-| `server.connection.closed` | Counter | Closed connections, labeled with close reason where available. |
+| `server.connection.accepted` | Counter | Accepted connections, labeled by listener/transport/TLS and `accounting="metered|exempt"` where available. |
+| `server.connection.closed` | Counter | Closed connections, labeled with accounting and close reason where available. |
 | `server.connection.rejected` | Counter | Connections rejected before acceptance. |
 | `server.request.started` | Counter | Requests started. |
 | `server.request.completed` | Counter | Requests completed, labeled by status where available. |
@@ -186,5 +246,5 @@ rather than embedded in the metric name:
 Run microbenchmarks before and after hot-path changes:
 
 ```bash
-cargo bench -p nacelle-examples --features "bench tcp experimental-memory"
+cargo bench -p nacelle-examples --features "bench tcp"
 ```

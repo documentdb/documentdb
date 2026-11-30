@@ -2,6 +2,21 @@
     <img src="docs/assets/nacelle-mark.svg" width="144" alt="Nacelle logo">
 </p>
 
+<p align="center">
+    <img alt="GitHub License" src="https://img.shields.io/github/license/microsoft/nacelle">
+    <a href="https://crates.io/crates/nacelle">
+        <img alt="Crates.io Version" src="https://img.shields.io/crates/v/nacelle" />
+    </a>
+    <img alt="Crates.io Total Downloads" src="https://img.shields.io/crates/d/nacelle">
+    <img alt="GitHub Actions Workflow Status" src="https://img.shields.io/github/actions/workflow/status/microsoft/nacelle/ci.yml">
+    <a href="https://codecov.io/gh/microsoft/nacelle" >
+        <img src="https://codecov.io/gh/microsoft/nacelle/graph/badge.svg?token=3YEDQ6MR9H"/>
+    </a>
+    <a href="https://securityscorecards.dev/viewer/?uri=github.com/microsoft/nacelle">
+        <img src="https://api.securityscorecards.dev/projects/github.com/microsoft/nacelle/badge" alt="OpenSSF Scorecard" />
+    </a>
+</p>
+
 <h1 align="center">Nacelle</h1>
 
 Nacelle is an experimental Tokio-based Rust library for building typed streaming
@@ -16,6 +31,13 @@ a typed context with a streaming `NacelleBody`, connection metadata, and concret
 application and connection state, so services can process chunks without forcing
 full buffering.
 
+TCP handlers can also return `Ok(context.complete())` to finish without sending
+bytes. Both outcomes use one request pipeline. Protocols can implement
+`Protocol::error_response` to map framework or handler failures to a typed
+response that uses the normal encoder, including for requests normally completed
+silently. See [error handling](docs/reference/protocol.md#error-handling) for
+delivery boundaries and migration details.
+
 ## Status
 
 Nacelle is currently `0.3.x`. It is ready for experiments and prototype
@@ -24,8 +46,8 @@ integrations, but the public API is still allowed to change before `1.0`.
 The typed pipeline contracts, runtime limits, host/app builders, and telemetry
 observer contract are the most stable parts of the API. Transport metadata and
 listener options are retained as non-exhaustive APIs. Stress-tool configuration,
-experimental OpenSSL detection, experimental memory accounting, and
-experimental thread-per-core execution are still moving.
+experimental OpenSSL detection, and experimental thread-per-core execution are
+still moving.
 
 Authentication and compression are not implemented in Nacelle. Keep those in
 your application, protocol layer, or edge proxy.
@@ -99,12 +121,6 @@ cargo run -p nacelle-examples --bin app_core -- 127.0.0.1:8080 127.0.0.1:8081
 # HTTP echo
 cargo run -p nacelle-examples --no-default-features --features http --bin http_echo -- 127.0.0.1:8080
 
-# HTTP memory budget guard demo
-cargo run -p nacelle-examples --no-default-features --features http,experimental-memory --bin memory_guard
-
-# TCP memory budget guard demo with the reference protocol
-cargo run -p nacelle-examples --features experimental-memory --bin tcp_memory_guard
-
 # HTTPS echo with an ephemeral self-signed certificate
 cargo run -p nacelle-examples --no-default-features --features http,tls-self-signed --bin tls_http_echo -- 127.0.0.1:8443
 
@@ -113,7 +129,20 @@ cargo run -p nacelle-examples --features tls-self-signed --bin tls_echo -- 127.0
 
 # TCP and HTTP listeners sharing app state and one host
 cargo run -p nacelle-examples --features http --bin dual_echo -- 127.0.0.1:8080 127.0.0.1:8081
+
+# typed admission + tracked runtime control
+cargo run -p nacelle-examples --bin tcp_connection_control -- 127.0.0.1:8080
+cargo run -p nacelle-examples --no-default-features --features http --bin http_connection_control -- 127.0.0.1:8080
 ```
+
+The HTTPS echo example logs a certificate-generation status message, not the
+certificate PEM. For a local-only smoke test, use `curl --insecure` against its
+HTTPS address; do not disable certificate verification in production.
+
+The TCP `echo` example echoes opcode `1`, drains opcode `2` and completes
+silently, and returns a protocol-encoded error for unknown opcodes. This is
+example-specific application policy, not a rule imposed by the reference
+protocol.
 
 ## What Nacelle Provides
 
@@ -140,34 +169,31 @@ Choose the smallest feature set that matches the transports you actually run:
 
 ```toml
 # TCP with a custom protocol (enabled by default)
-nacelle = { version = "0.3.0" }
+nacelle = { version = "0.3" }
 
 # HTTP only
-nacelle = { version = "0.3.0", default-features = false, features = ["http"] }
+nacelle = { version = "0.3", default-features = false, features = ["http"] }
 
 # TCP + HTTP; backend-neutral metrics are always available
-nacelle = { version = "0.3.0", features = ["http"] }
+nacelle = { version = "0.3", features = ["http"] }
 
 # TCP diagnostic phase histograms; still requires runtime activation
-nacelle = { version = "0.3.0", features = ["phase-timing"] }
-
-# Experimental runtime memory accounting and admission
-nacelle = { version = "0.3.0", features = ["experimental-memory"] }
+nacelle = { version = "0.3", features = ["phase-timing"] }
 
 # Experimental Linux thread-per-core runtime with TCP
-nacelle = { version = "0.3.0", features = ["tcp", "experimental-thread-per-core"] }
+nacelle = { version = "0.3", features = ["tcp", "experimental-thread-per-core"] }
 
 # Experimental plaintext/OpenSSL detection; implies TCP and OpenSSL
-nacelle = { version = "0.3.0", default-features = false, features = ["experimental-openssl-detection"] }
+nacelle = { version = "0.3", default-features = false, features = ["experimental-openssl-detection"] }
 
 # Expose structured setup hints through NacelleError::hint()
-nacelle = { version = "0.3.0", features = ["error-hints"] }
+nacelle = { version = "0.3", features = ["error-hints"] }
 
 # Local self-signed TLS for tests
-nacelle = { version = "0.3.0", features = ["tls-self-signed"] }
+nacelle = { version = "0.3", features = ["tls-self-signed"] }
 
 # TCP with OpenSSL, without Rustls
-nacelle = { version = "0.3.0", default-features = false, features = ["tcp", "openssl"] }
+nacelle = { version = "0.3", default-features = false, features = ["tcp", "openssl"] }
 ```
 
 | Feature | Purpose |
@@ -175,13 +201,13 @@ nacelle = { version = "0.3.0", default-features = false, features = ["tcp", "ope
 | `tcp` | Custom TCP protocol transport over TCP and Unix sockets. Enabled by default. |
 | `error-hints` | Expose actionable operator guidance through `NacelleError::hint()` without changing `Display`. |
 | `http` | Hyper HTTP/1 server transport. |
-| `peer-limits` | Compile per-peer connection counts, connection-open rates, and HTTP request-rate limits. Disabled by default. |
+| `peer-limits` | Per-peer concurrent connections, connection-open rates, and HTTP request rates. Disabled by default; global limits remain available without it. |
 | `rustls` | Rustls-backed TLS for HTTP and TCP. |
 | `openssl` | OpenSSL-backed TLS for TCP. |
 | `openssl-vendored` | Build OpenSSL from source when native OpenSSL is unavailable. |
 | `tls-self-signed` | Generate ephemeral Rustls self-signed certificates for local tests. |
 | `phase-timing` | Compile TCP read, decode, handler, encode, and write phase timers. Disabled by default. |
-| `experimental-memory` | Compile runtime memory accounting, admission, ownership tracking, and related telemetry. Disabled by default. |
+| `compact-connections` | Allocate immediate TCP/Unix response buffers lazily and retain small buffers between requests. Disabled by default; limits and deadlines are unchanged. |
 | `experimental-thread-per-core` | Compile the explicit Linux thread-per-core runtime and worker-local listener APIs. Disabled by default. |
 | `experimental-openssl-detection` | Compile plaintext/OpenSSL detection and mixed-mode listener APIs. Implies `tcp` and `openssl`; disabled by default. |
 
@@ -212,7 +238,9 @@ runtime opt-ins because they add timers to request and transport paths.
 Applications can disable all Nacelle metric emission locally with
 `NacelleTelemetry::default().with_metrics(false)` without replacing the process
 recorder or disabling telemetry observers. Connection, request, runtime, error,
-and phase-duration domains also have independent configuration switches.
+and diagnostic costs remain independently configurable. `NacelleRequestMetrics`
+selects `Off`, `Counters`, or `CountersAndBytes`; `NacelleTelemetryDiagnostics`
+opts into request duration, labelled request in-flight, and TCP phase timing.
 
 OpenSSL builds need native OpenSSL development files unless you enable
 `openssl-vendored`. Vendored OpenSSL also needs Perl on Windows.
@@ -238,12 +266,7 @@ OpenSSL builds need native OpenSSL development files unless you enable
 ## Production Notes
 
 Use explicit `NacelleLimits` plus transport-specific `NacelleTcpLimits` or
-`NacelleHttpLimits` for production services. Global concurrent connections and
-connection-open rate are unlimited by default; configure `with_max_connections`
-and `with_max_connections_per_second` to bound them. Enable `peer-limits` to
-configure any per-peer caps; those APIs and their tracking state are absent
-without the feature. See the [migration guidance](docs/reference/api-stability.md#global-and-peer-limit-migration).
-For internet-facing deployments,
+`NacelleHttpLimits` for production services. For internet-facing deployments,
 the recommended shape is:
 
 ```text
@@ -255,14 +278,12 @@ external idle timeouts. Nacelle should own application limits, protocol handling
 body limits, telemetry, and graceful shutdown.
 
 For direct HTTP exposure, configure `NacelleHttpPolicy` deliberately: trusted
-proxy IPs, Host/method/URI/header limits, access logging, and `peer-limits` caps. For
+proxy IPs, Host/method/URI/header limits, access logging, and per-peer caps. For
 high connection counts, tune TCP read and response buffer capacities before
 raising `max_connections`.
 
-Nacelle does not compile runtime memory accounting by default. Enable the
-non-default `experimental-memory` feature and set
-`NacelleLimits::with_max_memory_bytes(...)` only for a measured deployment or
-test profile. Keep a process or container limit as the hard memory boundary.
+Use process or container limits as the hard memory boundary. Size connection
+buffers, body limits, and concurrency limits together for the deployment.
 
 Self-signed certificates are intended for local tests and auto-deploy flows, not
 as a public-edge certificate strategy.
@@ -341,7 +362,7 @@ mdbook build
 Generate Rust API docs:
 
 ```bash
-cargo doc -p nacelle --no-default-features --features buffer-rotation,error-hints,experimental-memory,experimental-thread-per-core,http,phase-timing,rustls,tcp,tls-self-signed --no-deps
+cargo doc -p nacelle --no-default-features --features buffer-rotation,error-hints,experimental-thread-per-core,http,peer-limits,phase-timing,rustls,tcp,tls-self-signed --no-deps
 cargo doc -p nacelle-openssl --all-features --no-deps
 ```
 
