@@ -1,6 +1,6 @@
 [package]
 name = "nacelle-rustls"
-version = "0.3.3"
+version = "0.4.0-rc.2"
 edition = "2024"
 rust-version.workspace = true
 description = "Rustls configuration and metadata integration for Nacelle."
@@ -20,8 +20,6 @@ nacelle-core = { workspace = true, features = ["rustls"] }
 pem = { workspace = true }
 rcgen = { workspace = true, optional = true }
 rustls = { workspace = true }
-# Keep downstream lockfiles from retaining the vulnerable certificate verifier.
-rustls-webpki = { workspace = true }
 
 [lints]
 workspace = true

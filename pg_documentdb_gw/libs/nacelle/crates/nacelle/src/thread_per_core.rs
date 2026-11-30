@@ -8,7 +8,7 @@ use std::thread;
 
 use nacelle_core::error::{NacelleError, NacelleResourceLimitReason};
 use nacelle_core::lifecycle::{NacelleShutdown, NacelleShutdownToken};
-use nacelle_core::limits::{NacelleLimits, NacelleRuntimeState};
+use nacelle_core::limits::{NacelleLimits, NacelleRuntimeControl, NacelleRuntimeState};
 #[cfg(any(feature = "tcp", feature = "http"))]
 use nacelle_core::telemetry::{NacelleTelemetry, NacelleTelemetryObserver, NoopObserver};
 #[cfg(all(feature = "openssl", feature = "tcp"))]
@@ -17,19 +17,17 @@ use nacelle_openssl::NacelleOpenSslConfig;
 use nacelle_rustls::NacelleTlsConfig;
 
 #[cfg(feature = "http")]
-use nacelle_http::{
-    LocalHttpConnectionStateFactory, LocalHttpHandler, LocalHttpSharedState, LocalHyperServer,
-};
+use nacelle_http::{LocalHttpConnectionStateFactory, LocalHttpSharedState, LocalHyperServer};
+#[cfg(feature = "tcp")]
+use nacelle_tcp::LocalSerialTcpServer;
 #[cfg(feature = "tcp")]
 use nacelle_tcp::options::NacelleTcpOptions;
 #[cfg(feature = "experimental-openssl-detection")]
 use nacelle_tcp::options::NacelleTlsDetectionOptions;
 #[cfg(feature = "tcp")]
-use nacelle_tcp::protocol::{LocalTcpHandler, LocalTcpOneWayHandler, Protocol};
+use nacelle_tcp::protocol::Protocol;
 #[cfg(feature = "tcp")]
 use nacelle_tcp::server::LocalTcpServer;
-#[cfg(feature = "tcp")]
-use nacelle_tcp::{LocalSerialTcpHandler, LocalSerialTcpOneWayHandler, LocalSerialTcpServer};
 
 /// Application runtime topology.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -142,51 +140,70 @@ pub struct ThreadPerCoreConfig {
 
 /// Resource accounting policy selected once for a thread-per-core runtime.
 #[derive(Debug, Clone)]
-pub enum ThreadPerCoreLimits {
-    /// Existing process-wide runtime state shared by workers.
+pub struct ThreadPerCoreLimits {
+    accounting: Accounting,
+}
+
+#[derive(Debug, Clone)]
+enum Accounting {
     Global(NacelleRuntimeState),
-    /// Worker-local counters and, when enabled, one shared memory ceiling.
-    Worker(Vec<NacelleRuntimeState>),
+    Worker {
+        states: Vec<NacelleRuntimeState>,
+        control: NacelleRuntimeControl,
+    },
 }
 
 impl ThreadPerCoreLimits {
     /// Use one existing process-wide runtime state on every worker.
     pub const fn global(state: NacelleRuntimeState) -> Self {
-        Self::Global(state)
+        Self {
+            accounting: Accounting::Global(state),
+        }
     }
 
     /// Partition capacity deterministically across worker-local runtime states.
     ///
-    /// Finite connection count/rate, request, streaming, and enabled per-peer
-    /// capacities are split by quotient and remainder in configured worker order. Body limits and
-    /// timeout policy remain identical on every worker. With the
-    /// `experimental-memory` feature, memory is not partitioned: all states
-    /// share one hard process-wide ceiling.
+    /// Finite connection, request, streaming, and per-peer capacities are split
+    /// by quotient and remainder in configured worker order. Body limits and
+    /// timeout policy remain identical on every worker.
     pub fn worker(limits: NacelleLimits, worker_count: usize) -> Result<Self, NacelleError> {
         if worker_count == 0 {
             return Err(NacelleError::ResourceLimit(
                 NacelleResourceLimitReason::WorkerCount,
             ));
         }
-        #[cfg(feature = "peer-limits")]
-        if limits.max_connection_opens_per_peer_per_second.is_some()
-            && limits.connection_rate_limit_table_capacity < worker_count
-        {
-            return Err(NacelleError::ResourceLimit(
-                NacelleResourceLimitReason::ConnectionRateLimitTableCapacity,
-            ));
+        let partitions = (0..worker_count)
+            .map(|worker| limits.partition(worker_count, worker))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (states, control) = NacelleRuntimeState::partitioned(partitions)?;
+        Ok(Self {
+            accounting: Accounting::Worker { states, control },
+        })
+    }
+
+    /// Control the process total, shared or divided across the configured workers.
+    pub fn control(&self) -> NacelleRuntimeControl {
+        match &self.accounting {
+            Accounting::Global(state) => state.control(),
+            Accounting::Worker { control, .. } => control.clone(),
         }
-        let partitions: Vec<_> = (0..worker_count)
-            .map(|worker| partition_limits(&limits, worker_count, worker))
-            .collect();
-        Ok(Self::Worker(NacelleRuntimeState::partitioned(partitions)?))
+    }
+
+    #[cfg(any(feature = "tcp", feature = "http"))]
+    fn validate_workers(&self, count: usize) -> Result<(), NacelleError> {
+        if let Accounting::Worker { states, .. } = &self.accounting
+            && states.len() != count
+        {
+            return Err(nacelle_core::NacelleConfigurationError::PartitionCount.into());
+        }
+        Ok(())
     }
 
     /// Resolve the runtime state for one configured worker.
     pub fn state_for(&self, worker: Worker) -> Result<NacelleRuntimeState, NacelleError> {
-        match self {
-            Self::Global(state) => Ok(state.clone()),
-            Self::Worker(states) => {
+        match &self.accounting {
+            Accounting::Global(state) => Ok(state.clone()),
+            Accounting::Worker { states, .. } => {
                 states
                     .get(worker.index)
                     .cloned()
@@ -196,38 +213,6 @@ impl ThreadPerCoreLimits {
             }
         }
     }
-}
-
-fn partition_limits(limits: &NacelleLimits, workers: usize, worker: usize) -> NacelleLimits {
-    let mut partition = limits.clone();
-    partition.max_connections = partition_capacity(limits.max_connections, workers, worker);
-    partition.max_connections_per_second =
-        partition_capacity(limits.max_connections_per_second, workers, worker);
-    partition.max_in_flight_requests =
-        partition_capacity(limits.max_in_flight_requests, workers, worker);
-    partition.max_streaming_tasks = partition_capacity(limits.max_streaming_tasks, workers, worker);
-    #[cfg(feature = "peer-limits")]
-    {
-        partition.max_connections_per_peer = limits
-            .max_connections_per_peer
-            .map(|limit| partition_capacity(limit, workers, worker));
-        partition.max_connection_opens_per_peer_per_second = limits
-            .max_connection_opens_per_peer_per_second
-            .map(|limit| partition_capacity(limit, workers, worker));
-        if limits.max_connection_opens_per_peer_per_second.is_some() {
-            partition.connection_rate_limit_table_capacity =
-                partition_capacity(limits.connection_rate_limit_table_capacity, workers, worker);
-        }
-    }
-    partition
-}
-
-fn partition_capacity(total: usize, workers: usize, worker: usize) -> usize {
-    if total == usize::MAX {
-        return usize::MAX;
-    }
-    let base = total / workers;
-    base + usize::from(worker < total % workers)
 }
 
 impl ThreadPerCoreConfig {
@@ -558,21 +543,25 @@ pub struct LocalHttpRuntimeConfig<Observer = NoopObserver, AppState = ()> {
 
 #[cfg(feature = "http")]
 impl LocalHttpRuntimeConfig<NoopObserver, ()> {
-    /// Construct local HTTP runtime configuration with global accounting.
+    /// Select global or partitioned accounting before exporting control handles.
+    ///
+    /// Returns a configuration error if partition count differs from the
+    /// effective worker count after applying the runtime's thread cap.
     pub fn new(
         runtime: ThreadPerCoreConfig,
         addr: SocketAddr,
-        runtime_state: NacelleRuntimeState,
-    ) -> Self {
-        Self {
+        limits: ThreadPerCoreLimits,
+    ) -> Result<Self, NacelleError> {
+        limits.validate_workers(runtime.workers().len())?;
+        Ok(Self {
             runtime,
             shutdown: NacelleShutdown::new(),
-            limits: ThreadPerCoreLimits::global(runtime_state),
+            limits,
             telemetry: NacelleTelemetry::default(),
             app_state: Arc::new(()),
             addr,
             drain_timeout: std::time::Duration::from_secs(30),
-        }
+        })
     }
 }
 
@@ -600,10 +589,9 @@ where
         self
     }
 
-    /// Select global or partitioned worker resource accounting.
-    pub fn with_limits(mut self, limits: ThreadPerCoreLimits) -> Self {
-        self.limits = limits;
-        self
+    /// Control the exact states selected before worker creation.
+    pub fn runtime_control(&self) -> NacelleRuntimeControl {
+        self.limits.control()
     }
 
     /// Set telemetry shared by all workers.
@@ -634,22 +622,26 @@ where
 
 #[cfg(feature = "tcp")]
 impl LocalTcpRuntimeConfig<NoopObserver, ()> {
-    /// Construct local TCP runtime configuration with global accounting.
+    /// Select global or partitioned accounting before exporting control handles.
+    ///
+    /// Returns a configuration error if partition count differs from the
+    /// effective worker count after applying the runtime's thread cap.
     pub fn new(
         runtime: ThreadPerCoreConfig,
         addr: SocketAddr,
-        runtime_state: NacelleRuntimeState,
-    ) -> Self {
-        Self {
+        limits: ThreadPerCoreLimits,
+    ) -> Result<Self, NacelleError> {
+        limits.validate_workers(runtime.workers().len())?;
+        Ok(Self {
             runtime,
             shutdown: NacelleShutdown::new(),
-            limits: ThreadPerCoreLimits::global(runtime_state),
+            limits,
             telemetry: NacelleTelemetry::default(),
             app_state: Arc::new(()),
             addr,
             tcp_options: NacelleTcpOptions::default(),
             drain_timeout: std::time::Duration::from_secs(30),
-        }
+        })
     }
 }
 
@@ -678,10 +670,9 @@ where
         self
     }
 
-    /// Select global or partitioned worker resource accounting.
-    pub fn with_limits(mut self, limits: ThreadPerCoreLimits) -> Self {
-        self.limits = limits;
-        self
+    /// Control the exact states selected before worker creation.
+    pub fn runtime_control(&self) -> NacelleRuntimeControl {
+        self.limits.control()
     }
 
     /// Set telemetry shared by all workers.
@@ -724,18 +715,17 @@ where
 /// its protocol and `!Send` handlers, and processes accepted connections only
 /// through `spawn_local` on that worker.
 #[cfg(feature = "tcp")]
-pub fn run_local_tcp_thread_per_core<P, H, OH, Observer, ServerObserver, Factory, AppState>(
+pub fn run_local_tcp_thread_per_core<P, H, Observer, ServerObserver, Factory, AppState>(
     config: LocalTcpRuntimeConfig<Observer, AppState>,
     server_factory: Factory,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P, AppState> + 'static,
-    OH: LocalTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -758,7 +748,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         Ok(async move {
@@ -776,18 +766,17 @@ where
 
 /// Run one worker-local serial TCP listener stack per configured worker.
 #[cfg(feature = "tcp")]
-pub fn run_local_serial_tcp_thread_per_core<P, H, OH, Observer, ServerObserver, Factory, AppState>(
+pub fn run_local_serial_tcp_thread_per_core<P, H, Observer, ServerObserver, Factory, AppState>(
     config: LocalTcpRuntimeConfig<Observer, AppState>,
     server_factory: Factory,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P, AppState> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalSerialTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -810,7 +799,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         Ok(async move {
@@ -828,19 +817,18 @@ where
 
 /// Run one worker-local Rustls TCP listener stack per configured worker.
 #[cfg(all(feature = "tcp", feature = "rustls"))]
-pub fn run_local_tcp_tls_thread_per_core<P, H, OH, Observer, ServerObserver, Factory, AppState>(
+pub fn run_local_tcp_tls_thread_per_core<P, H, Observer, ServerObserver, Factory, AppState>(
     config: LocalTcpRuntimeConfig<Observer, AppState>,
     tls_config: NacelleTlsConfig,
     server_factory: Factory,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P, AppState> + 'static,
-    OH: LocalTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -863,7 +851,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         let tls_config = tls_config.clone();
@@ -883,27 +871,18 @@ where
 
 /// Run one worker-local required-OpenSSL TCP listener stack per configured worker.
 #[cfg(all(feature = "tcp", feature = "openssl"))]
-pub fn run_local_tcp_openssl_thread_per_core<
-    P,
-    H,
-    OH,
-    Observer,
-    ServerObserver,
-    Factory,
-    AppState,
->(
+pub fn run_local_tcp_openssl_thread_per_core<P, H, Observer, ServerObserver, Factory, AppState>(
     config: LocalTcpRuntimeConfig<Observer, AppState>,
     tls_config: NacelleOpenSslConfig,
     server_factory: Factory,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P, AppState> + 'static,
-    OH: LocalTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -926,7 +905,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         let tls_config = tls_config.clone();
@@ -949,7 +928,6 @@ where
 pub fn run_local_serial_tcp_openssl_thread_per_core<
     P,
     H,
-    OH,
     Observer,
     ServerObserver,
     Factory,
@@ -961,12 +939,11 @@ pub fn run_local_serial_tcp_openssl_thread_per_core<
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P, AppState> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalSerialTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -989,7 +966,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         let tls_config = tls_config.clone();
@@ -1012,7 +989,6 @@ where
 pub fn run_local_serial_tcp_optional_openssl_thread_per_core<
     P,
     H,
-    OH,
     Observer,
     ServerObserver,
     Factory,
@@ -1025,12 +1001,11 @@ pub fn run_local_serial_tcp_optional_openssl_thread_per_core<
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P, AppState> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P, AppState> + 'static,
+    H: nacelle_tcp::LocalSerialTcpService<P, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
-    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, OH, ServerObserver>, NacelleError>
+    Factory: Fn(Worker) -> Result<LocalSerialTcpServer<P, H, ServerObserver>, NacelleError>
         + Clone
         + Send
         + 'static,
@@ -1053,7 +1028,7 @@ where
         let server = std::rc::Rc::new(
             server_factory(context.worker)?
                 .with_app_state(app_state.clone())
-                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?),
+                .with_runtime_context(telemetry.clone(), limits.state_for(context.worker)?)?,
         );
         let tcp_options = tcp_options.clone();
         let tls_config = tls_config.clone();
@@ -1081,7 +1056,7 @@ pub fn run_local_http_thread_per_core<H, F, Observer, ServerObserver, Factory, A
 ) -> Result<(), NacelleError>
 where
     F: LocalHttpConnectionStateFactory,
-    H: LocalHttpHandler<F::State, AppState> + 'static,
+    H: nacelle_http::LocalHttpService<F::State, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
@@ -1111,7 +1086,7 @@ where
                 telemetry.clone(),
                 limits.state_for(context.worker)?,
                 shared_state.clone(),
-            );
+            )?;
         Ok(async move {
             server
                 .serve_listener(
@@ -1133,7 +1108,7 @@ pub fn run_local_http_tls_thread_per_core<H, F, Observer, ServerObserver, Factor
 ) -> Result<(), NacelleError>
 where
     F: LocalHttpConnectionStateFactory,
-    H: LocalHttpHandler<F::State, AppState> + 'static,
+    H: nacelle_http::LocalHttpService<F::State, AppState> + 'static,
     AppState: Send + Sync + 'static,
     Observer: NacelleTelemetryObserver,
     ServerObserver: NacelleTelemetryObserver,
@@ -1163,7 +1138,7 @@ where
                 telemetry.clone(),
                 limits.state_for(context.worker)?,
                 shared_state.clone(),
-            );
+            )?;
         let tls_config = tls_config.clone();
         Ok(async move {
             server
@@ -1203,9 +1178,8 @@ mod tests {
     };
     #[cfg(all(target_os = "linux", feature = "tcp"))]
     use nacelle_tcp::{
-        DecodedMessage, DecodedRequest, FrameBuffer, LocalSerialTcpHandler, LocalSerialTcpServer,
-        LocalTcpServer, Protocol, SerialTcpRequestContext, TcpHandlerCompletion, TcpRequestContext,
-        TcpResponse,
+        DecodedRequest, FrameBuffer, LocalSerialTcpHandler, LocalSerialTcpServer, LocalTcpServer,
+        Protocol, SerialTcpRequestContext, TcpHandlerCompletion, TcpRequestContext, TcpResponse,
     };
 
     #[test]
@@ -1317,13 +1291,14 @@ mod tests {
     #[test]
     fn worker_limits_partition_capacity() {
         let limits = NacelleLimits::default()
-            .with_max_connections(5)
-            .with_max_connections_per_second(1)
             .with_max_in_flight_requests(7)
-            .with_max_streaming_tasks(4);
-        #[cfg(feature = "experimental-memory")]
-        let limits = limits.with_max_memory_bytes(10);
+            .with_max_streaming_tasks(4)
+            .with_connection_tracking(nacelle_core::NacelleConnectionTracking::new(1).unwrap());
         let policy = ThreadPerCoreLimits::worker(limits, 2).expect("worker limits should build");
+        policy
+            .control()
+            .set_max_connections(Some(5))
+            .expect("process cap");
         let first = policy
             .state_for(Worker {
                 index: 0,
@@ -1337,78 +1312,118 @@ mod tests {
             })
             .expect("second worker state");
 
-        assert_eq!(first.limits().max_connections, 3);
-        assert_eq!(second.limits().max_connections, 2);
-        assert_eq!(first.limits().max_connections_per_second, 1);
-        assert_eq!(second.limits().max_connections_per_second, 0);
-        drop(
-            first
-                .acquire_connection()
-                .expect("first worker rate budget"),
-        );
+        assert_eq!(first.control().snapshot().max_connections, Some(3));
+        assert_eq!(second.control().snapshot().max_connections, Some(2));
+        assert_eq!(first.startup_limits().max_in_flight_requests, 4);
+        assert_eq!(second.startup_limits().max_in_flight_requests, 3);
+        assert_eq!(first.startup_limits().max_streaming_tasks, 2);
+        assert_eq!(second.startup_limits().max_streaming_tasks, 2);
+
+        let metadata = nacelle_core::NacelleConnectionMeta::tcp(None, None);
+        let connection = first.register_connection(&metadata).unwrap();
         assert!(matches!(
-            second.acquire_connection(),
+            second.register_connection(&nacelle_core::NacelleConnectionMeta::tcp(None, None)),
             Err(NacelleError::ResourceLimit(
-                NacelleResourceLimitReason::ConnectionRate
+                nacelle_core::NacelleResourceLimitReason::ConnectionRegistry
             ))
         ));
-        assert_eq!(first.limits().max_in_flight_requests, 4);
-        assert_eq!(second.limits().max_in_flight_requests, 3);
-        assert_eq!(first.limits().max_streaming_tasks, 2);
-        assert_eq!(second.limits().max_streaming_tasks, 2);
+        assert_eq!(policy.control().connections(2).unwrap().len(), 1);
+        drop(connection);
+        assert!(policy.control().connections(2).unwrap().is_empty());
 
         let first_request = first.acquire_request().expect("first worker request");
         let second_request = second.acquire_request().expect("second worker request");
         assert_eq!(first.active_requests(), 1);
         assert_eq!(second.active_requests(), 1);
 
-        #[cfg(feature = "experimental-memory")]
-        let first_memory = {
-            let first_memory = first.allocate_memory(6).expect("first memory allocation");
-            assert!(matches!(
-                second.allocate_memory(5),
-                Err(NacelleError::ResourceLimit(
-                    NacelleResourceLimitReason::MemoryBytes
-                ))
-            ));
-            assert_eq!(first.memory_used_bytes(), 6);
-            assert_eq!(second.memory_used_bytes(), 6);
-            first_memory
-        };
-
-        #[cfg(feature = "experimental-memory")]
-        drop(first_memory);
         drop(first_request);
         drop(second_request);
-    }
-
-    #[test]
-    fn worker_limits_preserve_unlimited_global_connection_controls() {
-        let policy =
-            ThreadPerCoreLimits::worker(NacelleLimits::default(), 2).expect("worker limits");
-        for index in 0..2 {
-            let state = policy
-                .state_for(Worker {
-                    index,
-                    core_id: index,
-                })
-                .expect("worker");
-            assert_eq!(state.limits().max_connections, usize::MAX);
-            assert_eq!(state.limits().max_connections_per_second, usize::MAX);
-        }
     }
 
     #[cfg(feature = "peer-limits")]
     #[test]
     fn worker_limits_require_one_rate_limit_slot_per_worker() {
-        let limits = NacelleLimits::default()
-            .with_max_connection_opens_per_peer_per_second(1)
-            .with_connection_rate_limit_table_capacity(1);
-
+        let limits = NacelleLimits::default().with_connection_rate_limit_table_capacity(1);
+        let policy = ThreadPerCoreLimits::worker(limits, 2).expect("disabled rate");
+        policy
+            .control()
+            .set_global_connection_open_rate(Some(1))
+            .expect("global rate needs no peer slots");
+        let first = policy
+            .state_for(Worker {
+                index: 0,
+                core_id: 0,
+            })
+            .expect("first worker");
+        let second = policy
+            .state_for(Worker {
+                index: 1,
+                core_id: 1,
+            })
+            .expect("second worker");
+        drop(first.acquire_connection().expect("first rate share"));
         assert!(matches!(
-            ThreadPerCoreLimits::worker(limits, 2),
+            second.acquire_connection(),
             Err(NacelleError::ResourceLimit(
-                NacelleResourceLimitReason::ConnectionRateLimitTableCapacity
+                NacelleResourceLimitReason::ConnectionRate
+            ))
+        ));
+        assert!(matches!(
+            policy.control().set_peer_connection_open_rate(Some(1)),
+            Err(NacelleError::Configuration(
+                nacelle_core::NacelleConfigurationError::ConnectionRateTableCapacity
+            ))
+        ));
+    }
+
+    #[test]
+    fn global_control_updates_the_state_shared_by_every_worker() {
+        let policy = ThreadPerCoreLimits::global(NacelleRuntimeState::default());
+        let control = policy.control();
+        assert_eq!(control.scope(), nacelle_core::NacelleControlScope::Shared);
+        control.set_max_connections(Some(1)).expect("process cap");
+        let first = policy
+            .state_for(Worker {
+                index: 0,
+                core_id: 0,
+            })
+            .expect("first");
+        let second = policy
+            .state_for(Worker {
+                index: 1,
+                core_id: 1,
+            })
+            .expect("second");
+        let permit = first.acquire_connection().expect("shared capacity");
+        assert!(second.acquire_connection().is_err());
+        control.set_max_connections(None).expect("unlimited total");
+        control
+            .set_global_connection_open_rate(Some(1))
+            .expect("shared global rate");
+        drop(first.acquire_connection().expect("shared rate budget"));
+        assert!(matches!(
+            second.acquire_connection(),
+            Err(NacelleError::ResourceLimit(
+                NacelleResourceLimitReason::ConnectionRate
+            ))
+        ));
+        control.set_max_connections(Some(0)).expect("pause");
+        drop(permit);
+        assert!(second.acquire_connection().is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tcp"))]
+    #[test]
+    fn local_config_rejects_mismatched_partition_count() {
+        let workers = WorkerSet::first(1).expect("worker");
+        assert!(matches!(
+            LocalTcpRuntimeConfig::new(
+                ThreadPerCoreConfig::new(workers),
+                "127.0.0.1:8080".parse().expect("address"),
+                ThreadPerCoreLimits::worker(NacelleLimits::default(), 2).expect("partitions"),
+            ),
+            Err(NacelleError::Configuration(
+                nacelle_core::NacelleConfigurationError::PartitionCount
             ))
         ));
     }
@@ -1580,7 +1595,7 @@ mod tests {
         struct TestDecoder;
 
         impl MessageDecoder for TestDecoder {
-            type Message = DecodedMessage<(), std::convert::Infallible>;
+            type Message = DecodedRequest<()>;
             type Error = NacelleError;
 
             fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Message>, Self::Error> {
@@ -1593,16 +1608,15 @@ mod tests {
                     return Ok(None);
                 }
                 let _ = src.split_to(4);
-                Ok(Some(DecodedMessage::Request(DecodedRequest {
+                Ok(Some(DecodedRequest {
                     request: (),
                     body_len,
-                })))
+                }))
             }
         }
 
         impl Protocol for TestProtocol {
             type Request = ();
-            type OneWayRequest = std::convert::Infallible;
             type Response = TcpResponse;
             type ConnectionState = Rc<Cell<usize>>;
             type Decoder = TestDecoder;
@@ -1622,14 +1636,6 @@ mod tests {
 
             fn request_wire_bytes(&self, _request: &(), body_len: usize) -> usize {
                 4 + body_len
-            }
-
-            fn one_way_wire_bytes(
-                &self,
-                request: &std::convert::Infallible,
-                _body_len: usize,
-            ) -> usize {
-                match *request {}
             }
 
             fn response_context(&self, _request: &()) {}
@@ -1673,13 +1679,12 @@ mod tests {
                 dst.put_u32_le(0)
             }
 
-            fn encode_error(
+            fn error_response(
                 &self,
                 _context: Option<&()>,
                 _error: &NacelleError,
-                dst: &mut FrameBuffer<'_>,
-            ) -> Result<(), NacelleError> {
-                dst.put_u32_le(0)
+            ) -> Option<nacelle_tcp::TcpCompletion<TcpResponse, ()>> {
+                Some(nacelle_tcp::TcpCompletion::new(TcpResponse::empty(), ()))
             }
         }
 
@@ -1732,6 +1737,25 @@ mod tests {
         drop(probe);
         let workers = WorkerSet::first(1).expect("one worker should be available");
         let shutdown = NacelleShutdown::new();
+        let config = LocalTcpRuntimeConfig::new(
+            ThreadPerCoreConfig::new(workers),
+            addr,
+            ThreadPerCoreLimits::worker(
+                NacelleLimits::default().with_connection_tracking(
+                    nacelle_core::NacelleConnectionTracking::new(1).unwrap(),
+                ),
+                1,
+            )
+            .expect("worker limits should build"),
+        )
+        .expect("runtime config")
+        .with_shutdown(shutdown.clone())
+        .with_drain_timeout(std::time::Duration::from_secs(1));
+        let control = config.runtime_control();
+        let final_control = control.clone();
+        control
+            .set_max_connections(Some(0))
+            .expect("pause before worker startup");
         let client_shutdown = shutdown.clone();
         let client = thread::spawn(move || {
             let mut stream = loop {
@@ -1745,6 +1769,15 @@ mod tests {
             };
             use std::io::{Read, Write};
             stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("read timeout");
+            assert_eq!(stream.read(&mut [0]).expect("rejected connection EOF"), 0);
+            control.set_max_connections(Some(1)).expect("resume worker");
+            let mut stream = std::net::TcpStream::connect(addr).expect("resumed listener");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .expect("read timeout");
+            stream
                 .write_all(&[4, 0, 0, 0, b'p', b'i', b'n', b'g'])
                 .expect("request should write");
             let mut response = [0_u8; 8];
@@ -1752,32 +1785,31 @@ mod tests {
                 .read_exact(&mut response)
                 .expect("response should read");
             assert_eq!(&response, &[4, 0, 0, 0, b'p', b'i', b'n', b'g']);
+            let connection = control
+                .connections(1)
+                .unwrap()
+                .pop()
+                .expect("tracked worker connection");
+            assert_eq!(connection.partition, 0);
+            assert_eq!(
+                control.close_connection(connection.connection.connection_id),
+                nacelle_core::NacelleCloseOutcome::Selected
+            );
+            assert_eq!(stream.read(&mut [0]).expect("administrative close EOF"), 0);
             client_shutdown.shutdown();
         });
 
-        let result = run_local_tcp_thread_per_core(
-            LocalTcpRuntimeConfig::new(
-                ThreadPerCoreConfig::new(workers),
-                addr,
-                NacelleRuntimeState::default(),
-            )
-            .with_shutdown(shutdown)
-            .with_limits(
-                ThreadPerCoreLimits::worker(NacelleLimits::default(), 1)
-                    .expect("worker limits should build"),
-            )
-            .with_drain_timeout(std::time::Duration::from_secs(1)),
-            |_worker| {
-                Ok(LocalTcpServer::new(
-                    TestProtocol,
-                    LocalStateHandler {
-                        requests: Rc::new(RefCell::new(0)),
-                    },
-                ))
-            },
-        );
+        let result = run_local_tcp_thread_per_core(config, |_worker| {
+            Ok(LocalTcpServer::new(
+                TestProtocol,
+                LocalStateHandler {
+                    requests: Rc::new(RefCell::new(0)),
+                },
+            ))
+        });
         client.join().expect("client thread should join");
         result.expect("worker-local TCP runtime should shut down cleanly");
+        assert!(final_control.connections(1).unwrap().is_empty());
 
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe should bind");
         let serial_addr = probe.local_addr().expect("probe address");
@@ -1811,13 +1843,11 @@ mod tests {
             LocalTcpRuntimeConfig::new(
                 ThreadPerCoreConfig::new(serial_workers),
                 serial_addr,
-                NacelleRuntimeState::default(),
-            )
-            .with_shutdown(serial_shutdown)
-            .with_limits(
                 ThreadPerCoreLimits::worker(NacelleLimits::default(), 1)
                     .expect("worker limits should build"),
             )
+            .expect("runtime config")
+            .with_shutdown(serial_shutdown)
             .with_drain_timeout(std::time::Duration::from_secs(1)),
             |_worker| {
                 Ok(LocalSerialTcpServer::new(
@@ -1885,6 +1915,22 @@ mod tests {
         drop(probe);
         let workers = WorkerSet::first(1).expect("one worker should be available");
         let shutdown = NacelleShutdown::new();
+        let config = LocalHttpRuntimeConfig::new(
+            ThreadPerCoreConfig::new(workers),
+            addr,
+            ThreadPerCoreLimits::worker(
+                NacelleLimits::default().with_connection_tracking(
+                    nacelle_core::NacelleConnectionTracking::new(4).unwrap(),
+                ),
+                1,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_shutdown(shutdown.clone())
+        .with_drain_timeout(std::time::Duration::from_secs(1));
+        let control = config.runtime_control();
+        let client_control = control.clone();
         let client_shutdown = shutdown.clone();
         let client = thread::spawn(move || {
             let mut stream = loop {
@@ -1911,25 +1957,44 @@ mod tests {
             assert_eq!(response.matches("HTTP/1.1 200 OK").count(), 2);
             assert!(response.contains("\r\n3\r\n1:3"));
             assert!(response.contains("\r\n3\r\n2:4"));
+            let mut idle = std::net::TcpStream::connect(addr).expect("idle connection");
+            idle.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let peer = idle.local_addr().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let snapshot = loop {
+                if let Some(snapshot) = client_control
+                    .connections(4)
+                    .unwrap()
+                    .into_iter()
+                    .find(|snapshot| snapshot.connection.peer_addr == Some(peer))
+                {
+                    break snapshot;
+                }
+                assert!(std::time::Instant::now() < deadline, "HTTP registration");
+                thread::yield_now();
+            };
+            assert_eq!(snapshot.partition, 0);
+            assert!(!snapshot.capabilities.idle_reclaim);
+            assert_eq!(
+                client_control.retire_connection(
+                    snapshot.connection.connection_id,
+                    std::time::Duration::from_secs(1)
+                ),
+                nacelle_core::NacelleRetireOutcome::Selected,
+            );
+            assert_eq!(idle.read(&mut [0]).expect("retirement EOF"), 0);
             client_shutdown.shutdown();
         });
 
-        let result = run_local_http_thread_per_core(
-            LocalHttpRuntimeConfig::new(
-                ThreadPerCoreConfig::new(workers),
-                addr,
-                NacelleRuntimeState::default(),
-            )
-            .with_shutdown(shutdown)
-            .with_drain_timeout(std::time::Duration::from_secs(1)),
-            |_worker| {
-                Ok(LocalHyperServer::new(LocalHttpHandlerState {
-                    total_requests: Rc::new(RefCell::new(0)),
-                })
-                .with_connection_state_factory(LocalStateFactory))
-            },
-        );
+        let result = run_local_http_thread_per_core(config, |_worker| {
+            Ok(LocalHyperServer::new(LocalHttpHandlerState {
+                total_requests: Rc::new(RefCell::new(0)),
+            })
+            .with_connection_state_factory(LocalStateFactory))
+        });
         client.join().expect("client thread should join");
         result.expect("worker-local HTTP runtime should shut down cleanly");
+        assert!(control.connections(4).unwrap().is_empty());
     }
 }

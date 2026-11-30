@@ -12,14 +12,9 @@ max_upstream_response_bytes = 1048576
 
 # Startup-only Nacelle admission limits.
 max_connections = 64
-# Optional global connection-open rate; omit for unlimited.
-# max_connections_per_second = 128
 max_in_flight_requests = 32
-# Requires the non-default peer-limits feature:
+# Requires the peer-limits feature.
 # max_connections_per_peer = 16
-# Requires the non-default experimental-memory feature. This covers
-# Nacelle-managed allocations, not total process RSS or upstream buffers.
-# max_memory_bytes = 134217728
 handler_timeout_ms = 60000
 
 # With the default tls-self-signed feature, omitting both paths creates an

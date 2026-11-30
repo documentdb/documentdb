@@ -29,5 +29,13 @@ artifacts
 *.secret
 docs/internal
 .github/plans/
-.temp/
+.github/ledger/
 .data/
+.docs/
+.patch/
+
+# Generated Reports
+.reports/
+
+# Agency
+agency.toml

@@ -14,7 +14,6 @@ autobins = false
 default = ["tcp"]
 tcp = ["nacelle/tcp"]
 http = ["nacelle/http", "dep:http"]
-experimental-memory = ["nacelle/experimental-memory"]
 peer-limits = ["nacelle/peer-limits"]
 tls-self-signed = ["nacelle/tls-self-signed"]
 openssl = ["tcp", "nacelle/openssl"]
@@ -23,7 +22,7 @@ bench = []
 [dependencies]
 bytes = { workspace = true }
 http = { workspace = true, optional = true }
-nacelle = { path = "../../nacelle", version = "0.3.3", default-features = false }
+nacelle = { path = "../../nacelle", version = "0.4.0-rc.2", default-features = false }
 nacelle-reference-protocol = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 
@@ -40,11 +39,36 @@ harness = false
 [[bench]]
 name = "critical_paths"
 harness = false
-required-features = ["bench", "tcp", "experimental-memory"]
+required-features = ["bench", "tcp"]
+
+[[bench]]
+name = "admission"
+harness = false
+required-features = ["bench", "tcp", "http"]
+
+[[bench]]
+name = "connection_lifecycle"
+harness = false
+required-features = ["bench", "tcp"]
+
+[[bench]]
+name = "http_connection_lifecycle"
+harness = false
+required-features = ["bench", "http"]
 
 [[bin]]
 name = "echo"
 path = "src/bin/echo.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "tcp_admission"
+path = "src/bin/tcp_admission.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "tcp_connection_control"
+path = "src/bin/tcp_connection_control.rs"
 required-features = ["tcp"]
 
 [[bin]]
@@ -83,19 +107,19 @@ path = "src/bin/http_echo.rs"
 required-features = ["http"]
 
 [[bin]]
-name = "direct_http"
-path = "src/bin/direct_http.rs"
+name = "http_admission"
+path = "src/bin/http_admission.rs"
 required-features = ["http"]
 
 [[bin]]
-name = "memory_guard"
-path = "src/bin/memory_guard.rs"
-required-features = ["http", "experimental-memory"]
+name = "http_connection_control"
+path = "src/bin/http_connection_control.rs"
+required-features = ["http"]
 
 [[bin]]
-name = "tcp_memory_guard"
-path = "src/bin/tcp_memory_guard.rs"
-required-features = ["tcp", "experimental-memory"]
+name = "direct_http"
+path = "src/bin/direct_http.rs"
+required-features = ["http"]
 
 [[bin]]
 name = "tls_http_echo"

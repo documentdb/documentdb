@@ -7,21 +7,27 @@ response_buffer_capacity = 16384
 request_body_chunk_size = 16384
 request_body_channel_capacity = 8
 low_memory = false
-byte_metrics = true
-phase_duration_metrics = false
 tls_self_signed = false
 
-[limits]
+[telemetry]
+request_metrics = "counters-and-bytes"
+request_duration = false
+request_in_flight = false
+tcp_phase_duration = false
+
+[connection_limits]
 max_connections = 128000
-# Optional global connection-open rate; omit for unlimited.
-# max_connections_per_second = 8192
-# Requires the non-default peer-limits feature:
-# max_connections_per_peer = 4096
+# Optional per-peer churn protection; requires the peer-limits feature.
 # max_connection_opens_per_peer_per_second = 2048
+# unlimited_connections = true
+# disable_peer_connection_open_rate = true
+
+[limits]
+# Requires the peer-limits feature.
+# max_connections_per_peer = 4096
+# connection_rate_limit_table_capacity = 16384
 max_in_flight_requests = 64000
 max_streaming_tasks = 8192
-# Requires the non-default experimental-memory feature:
-# max_memory_bytes = 8589934592
 max_request_body_bytes = 16777216
 max_response_body_bytes = 16777216
 handler_timeout_ms = 60000

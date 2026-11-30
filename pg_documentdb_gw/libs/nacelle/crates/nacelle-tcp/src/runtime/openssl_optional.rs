@@ -5,10 +5,7 @@ use std::time::Duration;
 use openssl::ssl::Ssl;
 
 use crate::options::{NacelleTcpBindOptions, NacelleTcpOptions, NacelleTlsDetectionOptions};
-use crate::protocol::{
-    Protocol, SerialTcpHandler, SerialTcpOneWayHandler, SharedProtocol, TcpHandler,
-    TcpOneWayHandler,
-};
+use crate::protocol::{Protocol, SharedProtocol};
 use crate::serial_server::SerialTcpServer;
 use crate::server::TcpServer;
 use nacelle_core::error::{NacelleError, NacelleTimeoutReason};
@@ -24,31 +21,29 @@ use super::common::{
     reap_finished_connections, record_connection_rejection,
 };
 
-pub async fn serve_tcp_optional_openssl<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
     serve_tcp_optional_openssl_with_shutdown(server, addr, tls_config, token).await
 }
 
-pub async fn serve_tcp_optional_openssl_with_shutdown<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_shutdown<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     shutdown: NacelleShutdownToken,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_tcp_optional_openssl_with_options_and_shutdown(
@@ -62,8 +57,8 @@ where
     .await
 }
 
-pub async fn serve_tcp_optional_openssl_with_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_shutdown_timeout<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     shutdown: NacelleShutdownToken,
@@ -71,8 +66,7 @@ pub async fn serve_tcp_optional_openssl_with_shutdown_timeout<P, H, OH, Observer
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_tcp_optional_openssl_with_options_and_shutdown_timeout(
@@ -87,8 +81,8 @@ where
     .await
 }
 
-pub async fn serve_tcp_optional_openssl_with_options<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_options<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -96,8 +90,7 @@ pub async fn serve_tcp_optional_openssl_with_options<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -112,8 +105,8 @@ where
     .await
 }
 
-pub async fn serve_tcp_optional_openssl_with_options_and_shutdown<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_options_and_shutdown<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -122,8 +115,7 @@ pub async fn serve_tcp_optional_openssl_with_options_and_shutdown<P, H, OH, Obse
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_tcp_optional_openssl_with_options_and_shutdown_timeout(
@@ -139,8 +131,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_timeout<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -150,8 +142,7 @@ pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_timeout<P, H, 
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_tcp_optional_openssl_with_options_and_shutdown_deadline(
@@ -168,8 +159,8 @@ where
 
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_deadline<P, H, OH, Observer>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_deadline<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -179,8 +170,7 @@ pub async fn serve_tcp_optional_openssl_with_options_and_shutdown_deadline<P, H,
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_tcp_optional_openssl_with_bind_options_and_shutdown_deadline(
@@ -197,13 +187,8 @@ where
 
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_tcp_optional_openssl_with_bind_options_and_shutdown_deadline<
-    P,
-    H,
-    OH,
-    Observer,
->(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub async fn serve_tcp_optional_openssl_with_bind_options_and_shutdown_deadline<P, H, Observer>(
+    server: Arc<TcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     bind_options: NacelleTcpBindOptions,
@@ -213,8 +198,7 @@ pub async fn serve_tcp_optional_openssl_with_bind_options_and_shutdown_deadline<
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let listener = bind_tcp_listener(addr, &bind_options)?;
@@ -235,10 +219,9 @@ where
 pub async fn serve_tcp_optional_openssl_listener_with_options_and_shutdown_deadline<
     P,
     H,
-    OH,
     Observer,
 >(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+    server: Arc<TcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -248,8 +231,7 @@ pub async fn serve_tcp_optional_openssl_listener_with_options_and_shutdown_deadl
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let handshake_timeout = tls_config.handshake_timeout();
@@ -267,9 +249,9 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr);
-                let connection_permit = match super::common::acquire_connection(server.runtime_state(), peer_addr) {
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server.runtime_state().register_connection(&connection) {
                     Ok(permit) => permit,
                     Err(error) => {
                         record_connection_rejection(server.as_ref(), NacelleTransport::new("tcp"), "unknown", &error);
@@ -279,11 +261,14 @@ where
                         continue;
                     }
                 };
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let server = server.clone();
                 let acceptor = tls_config.acceptor();
                 let detection_timeout = detection_options.timeout;
-                connections.spawn(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn(registration.run(async move {
                     let is_tls = match detect_tls_handshake(&stream, detection_timeout).await {
                         Ok(is_tls) => is_tls,
                         Err(error) => {
@@ -297,7 +282,7 @@ where
                     };
 
                     if !is_tls {
-                        return server.serve_io_without_connection_limit(stream, connection).await;
+                        return server.serve_io_admitted(stream, connection, activity).await;
                     }
 
                     let ssl = Ssl::new(acceptor.context()).map_err(NacelleError::protocol)?;
@@ -320,8 +305,8 @@ where
                     }
                     let connection =
                         connection.with_tls(nacelle_openssl::connection_tls_meta(stream.ssl()));
-                    server.serve_io_without_connection_limit(stream, connection).await
-                });
+                    server.serve_io_admitted(stream, connection, activity).await
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_connection_result(joined, NacelleTransport::new("tcp"));
@@ -343,16 +328,15 @@ where
 }
 
 /// Listen on `addr` and serve serial plaintext or OpenSSL connections.
-pub async fn serve_serial_tcp_optional_openssl<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -360,8 +344,8 @@ where
 }
 
 /// Listen for serial plaintext or OpenSSL connections until shutdown is requested.
-pub async fn serve_serial_tcp_optional_openssl_with_shutdown<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_shutdown<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     shutdown: NacelleShutdownToken,
@@ -369,8 +353,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_shutdown<P, H, OH, Observer>
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_tcp_optional_openssl_with_bind_options_and_shutdown_deadline(
@@ -386,8 +369,8 @@ where
 }
 
 /// Listen for serial plaintext or OpenSSL connections with bounded drain.
-pub async fn serve_serial_tcp_optional_openssl_with_shutdown_timeout<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_shutdown_timeout<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     shutdown: NacelleShutdownToken,
@@ -396,8 +379,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_shutdown_timeout<P, H, OH, O
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_tcp_optional_openssl_with_options_and_shutdown_timeout(
@@ -413,8 +395,8 @@ where
 }
 
 /// Listen for serial plaintext or OpenSSL connections with edge options.
-pub async fn serve_serial_tcp_optional_openssl_with_options<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_options<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -423,8 +405,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_options<P, H, OH, Observer>(
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let (_shutdown, token) = nacelle_core::lifecycle::NacelleShutdown::pair();
@@ -440,8 +421,8 @@ where
 }
 
 /// Listen with serial optional OpenSSL edge options until shutdown.
-pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown<P, H, OH, Observer>(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -451,8 +432,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown<P, H, O
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_tcp_optional_openssl_with_options_and_shutdown_timeout(
@@ -468,13 +448,8 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_timeout<
-    P,
-    H,
-    OH,
-    Observer,
->(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_timeout<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -485,8 +460,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_timeout
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_tcp_optional_openssl_with_options_and_shutdown_deadline(
@@ -503,13 +477,8 @@ where
 
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_deadline<
-    P,
-    H,
-    OH,
-    Observer,
->(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_deadline<P, H, Observer>(
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -520,8 +489,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_options_and_shutdown_deadlin
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     serve_serial_tcp_optional_openssl_with_bind_options_and_shutdown_deadline(
@@ -541,10 +509,9 @@ where
 pub async fn serve_serial_tcp_optional_openssl_with_bind_options_and_shutdown_deadline<
     P,
     H,
-    OH,
     Observer,
 >(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     addr: SocketAddr,
     tls_config: NacelleOpenSslConfig,
     bind_options: NacelleTcpBindOptions,
@@ -555,8 +522,7 @@ pub async fn serve_serial_tcp_optional_openssl_with_bind_options_and_shutdown_de
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let listener = bind_tcp_listener(addr, &bind_options)?;
@@ -577,10 +543,9 @@ where
 pub async fn serve_serial_tcp_optional_openssl_listener_with_options_and_shutdown_deadline<
     P,
     H,
-    OH,
     Observer,
 >(
-    server: Arc<SerialTcpServer<P, H, OH, Observer>>,
+    server: Arc<SerialTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tls_config: NacelleOpenSslConfig,
     tcp_options: NacelleTcpOptions,
@@ -591,8 +556,7 @@ pub async fn serve_serial_tcp_optional_openssl_listener_with_options_and_shutdow
 where
     P: Protocol,
     P::ConnectionState: Send,
-    H: SerialTcpHandler<P>,
-    OH: SerialTcpOneWayHandler<P>,
+    H: crate::admission::SerialTcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -612,10 +576,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
                 let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
                     .with_listener(server.listener_label());
-                let connection_permit = match super::common::acquire_connection(server.runtime_state(), peer_addr)
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -633,11 +598,14 @@ where
                         continue;
                     }
                 };
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let server = server.clone();
                 let acceptor = tls_config.acceptor();
                 let detection_timeout = detection_options.timeout;
-                connections.spawn(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn(registration.run(async move {
                     let is_tls = match detect_tls_handshake(&stream, detection_timeout).await {
                         Ok(is_tls) => is_tls,
                         Err(error) => {
@@ -650,7 +618,7 @@ where
 
                     if !is_tls {
                         return server
-                            .serve_io_without_connection_limit(stream, connection)
+                            .serve_io_admitted(stream, connection, activity)
                             .await;
                     }
 
@@ -673,9 +641,9 @@ where
                     let connection =
                         connection.with_tls(nacelle_openssl::connection_tls_meta(stream.ssl()));
                     server
-                        .serve_io_without_connection_limit(stream, connection)
+                        .serve_io_admitted(stream, connection, activity)
                         .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_connection_result(joined, transport);

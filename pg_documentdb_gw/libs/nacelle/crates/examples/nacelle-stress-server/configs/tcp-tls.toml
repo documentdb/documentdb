@@ -6,11 +6,15 @@ response_buffer_capacity = 16384
 request_body_chunk_size = 16384
 request_body_channel_capacity = 8
 low_memory = false
-byte_metrics = true
 tls_self_signed = true
 
-[limits]
+[telemetry]
+request_metrics = "counters-and-bytes"
+
+[connection_limits]
 max_connections = 16384
+
+[limits]
 max_in_flight_requests = 65536
 max_streaming_tasks = 8192
 max_request_body_bytes = 16777216

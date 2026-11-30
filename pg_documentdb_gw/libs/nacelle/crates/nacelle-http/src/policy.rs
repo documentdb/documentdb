@@ -18,6 +18,7 @@ pub enum NacelleForwardedHeader {
     Forwarded,
 }
 
+/// HTTP edge policy; per-peer request-rate settings require `peer-limits`.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "peer-limits"), derive(Default))]
 pub struct NacelleHttpPolicy {
@@ -151,9 +152,7 @@ impl Default for NacelleHttpPolicy {
             max_uri_len: None,
             max_header_count: None,
             max_header_bytes: None,
-            #[cfg(feature = "peer-limits")]
             max_requests_per_peer_per_second: None,
-            #[cfg(feature = "peer-limits")]
             peer_rate_limit_table_capacity: DEFAULT_PEER_RATE_LIMIT_TABLE_CAPACITY,
             trusted_proxy_ips: None,
             forwarded_header: NacelleForwardedHeader::default(),

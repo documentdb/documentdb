@@ -1,17 +1,30 @@
-#[cfg(feature = "mimalloc-allocator")]
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "allocation-counting")))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(all(feature = "mimalloc-allocator", feature = "allocation-counting"))]
+#[global_allocator]
+static ALLOC: nacelle_stress_common::CountingAllocator<mimalloc::MiMalloc> =
+    nacelle_stress_common::CountingAllocator::new(mimalloc::MiMalloc);
+#[cfg(all(not(feature = "mimalloc-allocator"), feature = "allocation-counting"))]
+#[global_allocator]
+static ALLOC: nacelle_stress_common::CountingAllocator<std::alloc::System> =
+    nacelle_stress_common::CountingAllocator::new(std::alloc::System);
 
-#[path = "shared.rs"]
-mod shared;
-use shared::{StressServer, build_server, configure_allocator, parse_args, print_config};
+mod recorder;
+use nacelle_stress_server::shared;
+use recorder::{ByteTotals, ConsoleRecorder};
+use shared::{
+    ResponseWriteMode, ServerConfig, StressServer, build_runtime_state,
+    build_server_with_runtime_state, configure_allocator, parse_args, print_config,
+};
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+use metrics_util::debugging::{DebugValue, Snapshotter};
 #[cfg(feature = "tls-self-signed")]
 use nacelle::core::NacelleTimeoutReason;
 use nacelle::core::telemetry::NacelleTelemetryObserver;
@@ -93,7 +106,7 @@ where
 
 async fn serve_accepted_stream<H, Observer>(
     server: StressServer<H, Observer>,
-    stream: TcpStream,
+    mut stream: TcpStream,
     tls_config: Option<StressTlsConfig>,
 ) -> Result<(), NacelleError>
 where
@@ -113,28 +126,109 @@ where
     #[cfg(not(feature = "tls-self-signed"))]
     let _ = tls_config;
 
-    server.serve_io(stream).await
+    match server {
+        StressServer::Shared(server) => {
+            let (reader, writer) = stream.split();
+            server.serve_halves(reader, writer).await
+        }
+        StressServer::Serial(server) => {
+            let (reader, writer) = stream.split();
+            server.serve_halves(reader, writer).await
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-fn spawn_server_thread<H, Observer>(
+fn validate_worker_affinity(cpus: Option<&[usize]>) -> Result<(), NacelleError> {
+    let Some(cpus) = cpus else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let available = core_affinity::get_core_ids()
+            .ok_or_else(|| std::io::Error::other("unable to discover available worker CPUs"))?;
+        for cpu in cpus {
+            if !available.iter().any(|core| core.id == *cpu) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("worker CPU {cpu} is outside the process affinity mask"),
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "explicit worker CPU affinity requires Linux",
+        )
+        .into())
+    }
+}
+
+fn pin_worker(cpu: Option<usize>) -> Result<(), NacelleError> {
+    let Some(cpu) = cpu else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if core_affinity::set_for_current(core_affinity::CoreId { id: cpu }) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("unable to pin listener worker to CPU {cpu}")).into())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "explicit worker CPU affinity requires Linux",
+        )
+        .into())
+    }
+}
+
+fn spawn_server_thread<H, Observer, Factory>(
     listener: TcpListener,
-    server: StressServer<H, Observer>,
     tls_config: Option<StressTlsConfig>,
     shutdown: watch::Receiver<bool>,
+    cpu: Option<usize>,
+    factory: Factory,
+    ready: mpsc::Sender<Result<(), String>>,
 ) -> thread::JoinHandle<Result<(), NacelleError>>
 where
     H: TcpHandler<LengthDelimitedProtocol>,
     Observer: NacelleTelemetryObserver,
+    Factory: FnOnce() -> Result<StressServer<H, Observer>, NacelleError> + Send + 'static,
 {
     thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(NacelleError::from)?;
+        let startup = (|| {
+            pin_worker(cpu)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(NacelleError::from)?;
+            let server = factory()?;
+            Ok::<_, NacelleError>((runtime, server))
+        })();
+        let (runtime, server) = match startup {
+            Ok(started) => {
+                let _ = ready.send(Ok(()));
+                started
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error.to_string()));
+                return Err(error);
+            }
+        };
+        drop(ready);
         runtime.block_on(run_server(listener, server, tls_config, shutdown))
     })
 }
@@ -187,47 +281,37 @@ fn format_bytes(bytes: u64) -> String {
 // Metrics console export
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-struct StressByteMetrics {
-    byte_counts: bool,
-}
-
-impl From<&shared::ServerConfig> for StressByteMetrics {
-    fn from(config: &shared::ServerConfig) -> Self {
-        Self {
-            byte_counts: config.byte_metrics,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct StressMetricsConsole {
     snapshotter: Snapshotter,
-    byte_metrics: StressByteMetrics,
+    byte_totals: ByteTotals,
+    request_metrics: nacelle::core::NacelleRequestMetrics,
     active_connections: i64,
     active_connection_delta: i64,
     active_requests: i64,
     active_streaming_tasks: i64,
-    #[cfg(feature = "experimental-memory")]
-    memory_used_bytes: i64,
+    #[cfg(feature = "allocation-counting")]
+    previous_allocations: nacelle_stress_common::AllocationSnapshot,
 }
 
 impl StressMetricsConsole {
     fn install(
         config: &shared::ServerConfig,
-    ) -> Result<Self, metrics::SetRecorderError<DebuggingRecorder>> {
-        let recorder = DebuggingRecorder::new();
+    ) -> Result<Self, metrics::SetRecorderError<ConsoleRecorder>> {
+        let recorder = ConsoleRecorder::new();
         let snapshotter = recorder.snapshotter();
-        recorder.install()?;
+        let byte_totals = recorder.byte_totals();
+        metrics::set_global_recorder(recorder)?;
         Ok(Self {
             snapshotter,
-            byte_metrics: StressByteMetrics::from(config),
+            byte_totals,
+            request_metrics: config.request_metrics,
             active_connections: 0,
             active_connection_delta: 0,
             active_requests: 0,
             active_streaming_tasks: 0,
-            #[cfg(feature = "experimental-memory")]
-            memory_used_bytes: 0,
+            #[cfg(feature = "allocation-counting")]
+            previous_allocations: nacelle_stress_common::allocation_snapshot(),
         })
     }
 }
@@ -238,8 +322,6 @@ struct StressMetricsSnapshot {
     active_connection_delta: i64,
     active_requests: u64,
     active_streaming_tasks: u64,
-    #[cfg(feature = "experimental-memory")]
-    memory_used_bytes: u64,
     accepted_connections: u64,
     closed_connections: u64,
     started_requests: u64,
@@ -251,6 +333,8 @@ struct StressMetricsSnapshot {
     request_bytes: u64,
     response_bytes: u64,
     phase_durations: BTreeMap<String, PhaseDurationSnapshot>,
+    #[cfg(feature = "allocation-counting")]
+    allocations: nacelle_stress_common::AllocationSnapshot,
 }
 
 #[derive(Debug, Default)]
@@ -278,7 +362,21 @@ impl PhaseDurationSnapshot {
 
 impl StressMetricsConsole {
     fn snapshot(&mut self) -> StressMetricsSnapshot {
-        let mut snapshot = StressMetricsSnapshot::default();
+        #[cfg(feature = "allocation-counting")]
+        let allocations = {
+            let current = nacelle_stress_common::allocation_snapshot();
+            let delta = current.delta_since(self.previous_allocations);
+            self.previous_allocations = current;
+            delta
+        };
+        let (request_bytes, response_bytes) = self.byte_totals.take();
+        let mut snapshot = StressMetricsSnapshot {
+            request_bytes,
+            response_bytes,
+            #[cfg(feature = "allocation-counting")]
+            allocations,
+            ..StressMetricsSnapshot::default()
+        };
         for (key, _, _, value) in self.snapshotter.snapshot().into_vec() {
             let metric_name = key.key().name();
             match value {
@@ -320,25 +418,7 @@ impl StressMetricsConsole {
                             self.active_streaming_tasks =
                                 self.active_streaming_tasks.saturating_add(delta);
                         }
-                        #[cfg(feature = "experimental-memory")]
-                        "server.memory.usage" => {
-                            self.memory_used_bytes = self.memory_used_bytes.saturating_add(delta);
-                        }
                         _ => {}
-                    }
-                }
-                DebugValue::Histogram(values) if metric_name == "server.request.body.size" => {
-                    for value in values {
-                        snapshot.request_bytes = snapshot
-                            .request_bytes
-                            .saturating_add(value.into_inner() as u64);
-                    }
-                }
-                DebugValue::Histogram(values) if metric_name == "server.response.body.size" => {
-                    for value in values {
-                        snapshot.response_bytes = snapshot
-                            .response_bytes
-                            .saturating_add(value.into_inner() as u64);
                     }
                 }
                 DebugValue::Histogram(values) if metric_name == "server.phase.duration_ms" => {
@@ -362,10 +442,6 @@ impl StressMetricsConsole {
         snapshot.active_connection_delta = self.active_connection_delta;
         snapshot.active_requests = self.active_requests.max(0) as u64;
         snapshot.active_streaming_tasks = self.active_streaming_tasks.max(0) as u64;
-        #[cfg(feature = "experimental-memory")]
-        {
-            snapshot.memory_used_bytes = self.memory_used_bytes.max(0) as u64;
-        }
         snapshot
     }
 }
@@ -389,18 +465,21 @@ async fn run_metrics_console(
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    print_metrics_snapshot(console.snapshot(), console.byte_metrics);
+                    print_metrics_snapshot(console.snapshot(), console.request_metrics);
                     break;
                 }
             }
             _ = interval.tick() => {
-                print_metrics_snapshot(console.snapshot(), console.byte_metrics);
+                print_metrics_snapshot(console.snapshot(), console.request_metrics);
             }
         }
     }
 }
 
-fn print_metrics_snapshot(snapshot: StressMetricsSnapshot, byte_metrics: StressByteMetrics) {
+fn print_metrics_snapshot(
+    snapshot: StressMetricsSnapshot,
+    request_metrics: nacelle::core::NacelleRequestMetrics,
+) {
     let interval_secs = METRICS_EXPORT_INTERVAL.as_secs_f64();
     println!("nacelle-stress-server metrics window={interval_secs:.1}s");
     println!(
@@ -425,7 +504,10 @@ fn print_metrics_snapshot(snapshot: StressMetricsSnapshot, byte_metrics: StressB
         snapshot.operation_errors,
         snapshot.resource_limit_rejections,
     );
-    if byte_metrics.byte_counts {
+    if matches!(
+        request_metrics,
+        nacelle::core::NacelleRequestMetrics::CountersAndBytes
+    ) {
         println!(
             "  bytes        request={} ({:.2} MiB/s) response={} ({:.2} MiB/s)",
             format_bytes(snapshot.request_bytes),
@@ -434,19 +516,30 @@ fn print_metrics_snapshot(snapshot: StressMetricsSnapshot, byte_metrics: StressB
             bytes_to_mib(snapshot.response_bytes) / interval_secs,
         );
     } else {
-        println!("  bytes        byte_metrics=off");
+        println!("  bytes        request_metrics=no-bytes");
     }
-    #[cfg(feature = "experimental-memory")]
-    println!(
-        "  runtime      streaming_tasks_active={} memory_used={}",
-        snapshot.active_streaming_tasks,
-        format_bytes(snapshot.memory_used_bytes),
-    );
-    #[cfg(not(feature = "experimental-memory"))]
     println!(
         "  runtime      streaming_tasks_active={}",
         snapshot.active_streaming_tasks,
     );
+    #[cfg(feature = "allocation-counting")]
+    {
+        let allocations = snapshot.allocations;
+        println!(
+            "  allocations  instrumented=rust-global-allocator successful={} realloc={} requested_bytes={} frees={}",
+            allocations.successful_allocations(),
+            allocations.realloc_calls,
+            allocations.requested_bytes,
+            allocations.free_calls,
+        );
+        if snapshot.completed_requests > 0 {
+            println!(
+                "  allocation_cost calls_per_request={:.6} requested_bytes_per_request={:.6}",
+                allocations.successful_allocations() as f64 / snapshot.completed_requests as f64,
+                allocations.requested_bytes as f64 / snapshot.completed_requests as f64,
+            );
+        }
+    }
     for (phase, duration) in snapshot.phase_durations {
         let mean_ms = if duration.count == 0 {
             0.0
@@ -479,17 +572,41 @@ async fn wait_for_shutdown_signal() -> Result<(), std::io::Error> {
     }
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let config = parse_args(std::env::args().skip(1), "tokio")?;
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let config = Arc::new(parse_args(std::env::args().skip(1), "tokio")?);
+    validate_worker_affinity(config.worker_cpus.as_deref())?;
+    let single_loop = (!cfg!(target_os = "linux") || config.server_threads <= 1)
+        && !config.worker_local_response
+        && config.worker_cpus.is_none()
+        && config.response_write_mode == ResponseWriteMode::Immediate;
+    let mut runtime = if single_loop {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        runtime.worker_threads(1);
+        runtime
+    };
+    runtime.enable_all().build()?.block_on(run(config))
+}
+
+async fn run(config: Arc<ServerConfig>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     configure_allocator(config.low_memory);
 
     let metrics_console = StressMetricsConsole::install(&config)?;
 
     let telemetry = NacelleTelemetry::default()
-        .with_byte_count_metrics(config.byte_metrics)
-        .with_phase_duration_metrics(config.phase_duration_metrics);
-    let server = build_server(&config)?.with_telemetry(telemetry);
+        .with_request_metrics(config.request_metrics)
+        .with_diagnostics(config.telemetry_diagnostics);
+    let runtime_state = build_runtime_state(&config)?;
+    let server = if config.worker_local_response {
+        None
+    } else {
+        Some(build_server_with_runtime_state(
+            &config,
+            runtime_state.clone(),
+            telemetry.clone(),
+        )?)
+    };
     let tls_config = build_tls_config(&config)?;
 
     #[cfg(not(target_os = "linux"))]
@@ -512,22 +629,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let first_listener = first_socket.listen(1024)?;
     let listen_addr = first_listener.local_addr()?;
 
-    println!(
-        "nacelle-stress-server listening on {} (threads={} transport={})",
-        listen_addr,
-        n_server_threads,
-        if config.tls_self_signed {
-            "tcp-tls"
-        } else {
-            "tcp"
-        },
-    );
-
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (metrics_shutdown_tx, metrics_shutdown_rx) = watch::channel(false);
     let metrics_task = tokio::spawn(run_metrics_console(metrics_console, metrics_shutdown_rx));
 
-    if n_server_threads == 1 {
+    if n_server_threads == 1 && !config.worker_local_response && config.worker_cpus.is_none() {
+        println!(
+            "nacelle-stress-server listening on {} (threads=1 transport={})",
+            listen_addr,
+            if config.tls_self_signed {
+                "tcp-tls"
+            } else {
+                "tcp"
+            },
+        );
+        let server = server.ok_or("shared server was not initialized")?;
         let server_task = tokio::spawn(run_server(first_listener, server, tls_config, shutdown_rx));
         wait_for_shutdown_signal().await?;
         eprintln!("\nshutting down...");
@@ -538,24 +654,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let mut server_tasks = Vec::with_capacity(n_server_threads);
-    server_tasks.push(spawn_server_thread(
-        first_listener,
-        server.clone(),
-        clone_tls_config(&tls_config),
-        shutdown_rx.clone(),
-    ));
+    let mut listeners = Vec::with_capacity(n_server_threads);
+    listeners.push(first_listener);
     for _ in 1..n_server_threads {
         let socket = make_server_socket(&listen_addr, true)?;
         socket.bind(listen_addr)?;
-        let listener = socket.listen(1024)?;
+        listeners.push(socket.listen(1024)?);
+    }
+    let mut server_tasks = Vec::with_capacity(n_server_threads);
+    let (ready_tx, ready_rx) = mpsc::channel();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let server = server.clone();
+        let config = config.clone();
+        let state = runtime_state.clone();
+        let telemetry = telemetry.clone();
+        let cpu = config.worker_cpus.as_ref().map(|cpus| cpus[index]);
         server_tasks.push(spawn_server_thread(
             listener,
-            server.clone(),
             clone_tls_config(&tls_config),
             shutdown_rx.clone(),
+            cpu,
+            move || match server {
+                Some(server) => Ok(server),
+                None => build_server_with_runtime_state(&config, state, telemetry),
+            },
+            ready_tx.clone(),
         ));
     }
+    drop(ready_tx);
+    for _ in 0..n_server_threads {
+        let error = match ready_rx.recv() {
+            Ok(Ok(())) => continue,
+            Ok(Err(error)) => error,
+            Err(_) => "listener worker stopped before completing startup".to_owned(),
+        };
+        let _ = shutdown_tx.send(true);
+        for task in server_tasks {
+            let _ = task.join();
+        }
+        let _ = metrics_shutdown_tx.send(true);
+        metrics_task.await?;
+        return Err(error.into());
+    }
+    println!(
+        "nacelle-stress-server listening on {} (threads={} transport={})",
+        listen_addr,
+        n_server_threads,
+        if config.tls_self_signed {
+            "tcp-tls"
+        } else {
+            "tcp"
+        },
+    );
 
     wait_for_shutdown_signal().await?;
     eprintln!("\nshutting down...");
@@ -574,3 +724,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
+
+#[cfg(all(test, target_os = "linux"))]
+mod worker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_is_pinned_before_server_initialization() {
+        let before = core_affinity::get_core_ids().expect("available CPUs");
+        let cpu = before[0].id;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let config = shared::ServerConfig::default();
+        let state = build_runtime_state(&config).expect("runtime state");
+        let (shutdown, receiver) = watch::channel(false);
+        let (ready, started) = mpsc::channel();
+        let worker = spawn_server_thread(
+            listener,
+            None,
+            receiver,
+            Some(cpu),
+            move || {
+                let current = core_affinity::get_core_ids().expect("worker CPUs");
+                assert_eq!(current.len(), 1);
+                assert_eq!(current[0].id, cpu);
+                build_server_with_runtime_state(&config, state, NacelleTelemetry::default())
+            },
+            ready,
+        );
+        started
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker startup")
+            .expect("worker initialization");
+        shutdown.send(true).expect("shutdown");
+        worker.join().expect("worker join").expect("worker result");
+        let after = core_affinity::get_core_ids().expect("parent CPUs");
+        assert_eq!(
+            before.iter().map(|core| core.id).collect::<Vec<_>>(),
+            after.iter().map(|core| core.id).collect::<Vec<_>>()
+        );
+        assert!(validate_worker_affinity(Some(&[usize::MAX])).is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_reports_initialization_failure_before_serving() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let config = shared::ServerConfig::default();
+        let state = build_runtime_state(&config).expect("runtime state");
+        let (_, receiver) = watch::channel(false);
+        let (ready, started) = mpsc::channel();
+        let worker = spawn_server_thread(
+            listener,
+            None,
+            receiver,
+            None,
+            move || {
+                let server =
+                    build_server_with_runtime_state(&config, state, NacelleTelemetry::default())?;
+                Err::<(), NacelleError>(
+                    std::io::Error::other("synthetic worker initialization failure").into(),
+                )
+                .map(|()| server)
+            },
+            ready,
+        );
+        let error = started
+            .recv_timeout(Duration::from_secs(3))
+            .expect("startup result")
+            .expect_err("startup should fail");
+        assert!(error.contains("synthetic worker initialization failure"));
+        assert!(worker.join().expect("worker join").is_err());
+    }
+}

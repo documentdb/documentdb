@@ -12,18 +12,49 @@ Stable enough for prototype integrations:
 - `nacelle::core::{NacelleLimits, NacelleRuntimeState}`
 - `nacelle::NacelleApp` listener registration and `NacelleApp::run(...)`
 - `nacelle::prelude::*` for common application imports
-- `nacelle::core::{NacelleTelemetry, NacelleTelemetryConfig}`
+- `nacelle::core::{NacelleTelemetry, NacelleTelemetryConfig,
+  NacelleRequestMetrics, NacelleTelemetryDiagnostics}`
 - `nacelle::core::NacelleTelemetryObserver` for statically dispatched application telemetry
 - the `phase-timing` feature and its documented low-cardinality phase schema
 - the `error-hints` feature and `NacelleError::hint()` method
-- the opt-in `peer-limits` feature for per-peer connection and HTTP request limits
 
 Experimental:
 
-- runtime memory accounting behind `experimental-memory`
 - Linux thread-per-core execution behind `experimental-thread-per-core`
 - plaintext/OpenSSL detection behind `experimental-openssl-detection`
 - stress tooling config
+
+## TCP body-timeout migration
+
+The `0.4` development line changes TCP request-body timeouts from a fresh
+`NacelleTcpLimits::read_timeout` for each read to one absolute deadline for the
+remaining body. Buffered and streaming bodies share this policy; streaming
+channel waits count toward the deadline. The default remains 30 seconds.
+Regular progress no longer extends body processing: a body taking more than
+30 seconds can now fail with `NacelleTimeoutReason::RequestBodyRead` even if
+every individual read takes less than 30 seconds.
+
+Set `with_read_timeout(...)` to a budget that covers the complete body and
+streaming backpressure for the expected workload. Use `without_read_timeout()`
+only when an unbounded active-read policy is intentional. The body deadline
+is independent of the handler and idle deadlines; disabling handler timeouts
+does not disable body expiry.
+
+## Telemetry configuration migration
+
+The `0.4` development line replaces `NacelleRequestMetricsConfig` and its five
+per-series booleans with `NacelleRequestMetrics::{Off, Counters,
+CountersAndBytes}`. Request duration, labelled request in-flight, and TCP phase
+timing move to `NacelleTelemetryDiagnostics`. Use `with_request_metrics(...)`
+and `with_diagnostics(...)`; the superseded per-switch builder methods are
+removed rather than retained as aliases.
+
+The stress server likewise replaces top-level `byte_metrics` and
+`phase_duration_metrics` with a strict `[telemetry]` table. Its CLI uses
+`--request-metrics`, `--request-duration-metrics`,
+`--request-in-flight-metrics`, and `--tcp-phase-duration-metrics`. Removed TOML
+keys and CLI flags fail as unknown configuration instead of silently falling
+back.
 
 Features prefixed with `experimental-` are default-off and use at your own
 risk. They are not part of the supported `0.3` contract and may change or be
@@ -69,31 +100,46 @@ there is no compatibility adapter.
 
 Before `1.0`, minor releases may change defaults or builder methods when production safety requires it. After `1.0`, public API changes should follow semver, with migration notes for config/default changes.
 
-## Global and peer limit migration
+## Peer limit migration
 
-This is a breaking configuration and API change:
+The `peer-limits` Cargo feature is default-off. Enable it to retain per-peer
+concurrent connection limits, connection-open rates, and HTTP request rates.
+Without it, the corresponding settings, APIs, and tracking state are not
+compiled. Global connection controls remain available with no extra feature.
 
-- `NacelleLimits::default().max_connections` is now `usize::MAX` (unlimited),
-  rather than 16,384. Call `with_max_connections(16_384)` to retain that ceiling.
-- The new `max_connections_per_second` also defaults to `usize::MAX`. Configure
-  it independently of concurrent connections; it counts admission attempts in
-  fixed one-second windows, not requests on established connections.
-- Enable `peer-limits` on the facade or directly used transport crates to use
-  per-peer connection fields/builders, peer-rate types, peer resource-limit
-  reasons, and HTTP per-peer request-rate builders. They are compiled out
-  without the feature; no compatibility shim silently ignores configuration.
-- Stress-server and proxy TOML reject peer-limit keys when built without
-  `peer-limits`. Enable the feature before restoring those keys.
+The earlier 0.4 RC setter `set_connection_open_rate` is renamed
+`set_peer_connection_open_rate`. The setter still limits each IP independently.
+Both peer and global rate validation use `NacelleConfigurationError::ConnectionOpenRate`;
+global rates must be below `usize::MAX`, and peer rates must also fit `u32`.
+Use `set_global_connection_open_rate` for a budget
+across metered listeners sharing runtime state. See
+[runtime limits](../topics/runtime-limits.md#live-connection-control).
 
-For example:
+## Experimental memory removal
 
-```toml
-nacelle = { version = "0.3", features = ["http", "peer-limits"] }
-```
+The `0.4` development line removes `experimental-memory` and its runtime memory
+accounting APIs. The formerly unconditional
+`NacelleResourceLimitReason::{MemoryBytes, MemoryLimitMismatch}` and
+`NacelleTimeoutReason::MemoryAllocation` variants are also removed, including
+their exports through `nacelle_core::error` and the crate root. Applications
+must stop matching those variants. Body, frame, connection, and request limits
+and streaming backpressure remain available; they are not a process memory cap.
 
-Applications that relied on bounded defaults must set explicit global budgets
-before exposing listeners. See [runtime limits](../topics/runtime-limits.md)
-for window boundaries, rejection accounting, and worker-local partitioning.
+The release compatibility gate in `.github/scripts/check-public-api.sh` accepts
+only these six variant removals in the two core provider comparisons against
+its pinned baseline. It retains the complete diff artifacts, rejects other
+core removals and changed items, and continues to deny removals and changes
+for every other compared surface. An accepted experimental removal does not
+authorize unrelated API breaks.
+
+## Unified TCP completion migration
+
+TCP now uses one request type and handler for both responses and explicit silent
+completion. The separate one-way handler API has been removed. Protocol error
+replies are typed responses passed through the normal encoder rather than a
+separate `encode_error` hook. These are source-breaking changes; follow the
+[TCP migration guide](protocol.md#migrating-from-separate-one-way-handlers).
+HTTP retains its required-response contract.
 
 ## Reference protocol migration
 

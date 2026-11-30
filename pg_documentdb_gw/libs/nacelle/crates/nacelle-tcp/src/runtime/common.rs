@@ -2,33 +2,19 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::options::NacelleTcpBindOptions;
-use crate::protocol::{SharedProtocol, TcpHandler, TcpOneWayHandler};
+use crate::protocol::SharedProtocol;
 use crate::server::TcpServer;
 use nacelle_core::error::NacelleError;
 use nacelle_core::lifecycle::{NacelleDrainDeadline, NacelleShutdownToken};
-use nacelle_core::limits::{NacelleRuntimeState, TrackedPermit};
 use nacelle_core::request::NacelleConnectionMeta;
 use nacelle_core::telemetry::{
     NacelleMetricsContext, NacelleTelemetry, NacelleTelemetryEventKind, NacelleTelemetryObserver,
     NacelleTransport,
 };
+use nacelle_core::tracking::NacelleConnectionActivity;
 use std::future::Future;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-
-pub(super) fn acquire_connection(
-    state: &NacelleRuntimeState,
-    _peer_addr: SocketAddr,
-) -> Result<TrackedPermit, NacelleError> {
-    #[cfg(feature = "peer-limits")]
-    {
-        state.acquire_connection_for_peer(_peer_addr.ip())
-    }
-    #[cfg(not(feature = "peer-limits"))]
-    {
-        state.acquire_connection()
-    }
-}
 
 pub(super) fn bind_tcp_listener(
     addr: SocketAddr,
@@ -98,15 +84,14 @@ pub(super) fn connection_rejection_reason(error: &NacelleError) -> &'static str 
     }
 }
 
-pub(super) fn record_connection_rejection<P, H, OH, Observer>(
-    server: &TcpServer<P, H, OH, Observer>,
+pub(super) fn record_connection_rejection<P, H, Observer>(
+    server: &TcpServer<P, H, Observer>,
     transport: NacelleTransport,
     tls: &'static str,
     error: &NacelleError,
 ) where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
 {
     let context = NacelleMetricsContext::new(
@@ -161,8 +146,8 @@ pub(super) async fn drain_connection_tasks<Observer>(
 /// handshake where applicable). `tls_label` is used only for rejection
 /// telemetry.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_accept_loop<P, H, OH, Observer, Prepare, Serve, Fut>(
-    server: Arc<TcpServer<P, H, OH, Observer>>,
+pub(super) async fn run_accept_loop<P, H, Observer, Prepare, Serve, Fut>(
+    server: Arc<TcpServer<P, H, Observer>>,
     listener: TcpListener,
     tls_label: &'static str,
     mut shutdown: NacelleShutdownToken,
@@ -172,15 +157,14 @@ pub(super) async fn run_accept_loop<P, H, OH, Observer, Prepare, Serve, Fut>(
 ) -> Result<(), NacelleError>
 where
     P: SharedProtocol,
-    H: TcpHandler<P>,
-    OH: TcpOneWayHandler<P>,
+    H: crate::admission::TcpService<P>,
     Observer: NacelleTelemetryObserver,
     Prepare: Fn(&TcpStream) -> Result<(), NacelleError>,
     Serve: FnMut(
-        Arc<TcpServer<P, H, OH, Observer>>,
+        Arc<TcpServer<P, H, Observer>>,
         TcpStream,
         NacelleConnectionMeta,
-        TrackedPermit,
+        Option<NacelleConnectionActivity>,
     ) -> Fut,
     Fut: Future<Output = Result<(), NacelleError>> + Send + 'static,
 {
@@ -191,17 +175,20 @@ where
         "tcp",
         server.telemetry().runtime_metrics_enabled(),
     );
-    loop {
+    let listener_result = loop {
         // Reap finished connection tasks without competing with `accept()`.
         reap_finished_connections(&mut connections, transport);
         tokio::select! {
             biased;
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => break Ok(()),
             accepted = listener.accept() => {
-                let (stream, peer_addr) = accepted?;
-                prepare_stream(&stream)?;
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr);
-                let connection_permit = match acquire_connection(server.runtime_state(), peer_addr) {
+                let (stream, peer_addr) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error.into()),
+                };
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server.runtime_state().register_connection(&connection) {
                     Ok(permit) => permit,
                     Err(error) => {
                         record_connection_rejection(server.as_ref(), transport, tls_label, &error);
@@ -211,14 +198,20 @@ where
                         continue;
                     }
                 };
-                let task = serve_connection(server.clone(), stream, connection, connection_permit);
-                connections.spawn(task);
+                let owned = (stream, registration);
+                if let Err(error) = prepare_stream(&owned.0) {
+                    break Err(error);
+                }
+                let (stream, registration) = owned;
+                let activity = registration.activity();
+                let task = serve_connection(server.clone(), stream, connection, activity);
+                connections.spawn(registration.run(task));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_connection_result(joined, transport);
             }
         }
-    }
+    };
     server.telemetry().shutdown_event(
         NacelleTelemetryEventKind::ListenerStoppedAccepting,
         transport,
@@ -230,25 +223,5 @@ where
         server.telemetry().clone(),
     )
     .await;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn global_rate_applies_across_tcp_peers_without_leaking_permits() {
-        let state = NacelleRuntimeState::new(
-            nacelle_core::NacelleLimits::default().with_max_connections_per_second(1),
-        );
-        drop(acquire_connection(&state, "127.0.0.1:1".parse().expect("peer")).expect("first"));
-        let error = acquire_connection(&state, "127.0.0.2:2".parse().expect("peer"))
-            .expect_err("global rate must not depend on peer identity");
-        assert!(matches!(
-            error,
-            NacelleError::ResourceLimit(nacelle_core::NacelleResourceLimitReason::ConnectionRate)
-        ));
-        assert_eq!(state.active_connections(), 0);
-    }
+    listener_result
 }

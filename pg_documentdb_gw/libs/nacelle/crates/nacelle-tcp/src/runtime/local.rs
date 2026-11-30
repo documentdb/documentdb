@@ -15,16 +15,11 @@ use nacelle_rustls::NacelleTlsConfig;
 #[cfg(feature = "openssl")]
 use openssl::ssl::Ssl;
 
-use crate::connection::{
-    serve_local_serial_stream_without_connection_limit, serve_local_stream_without_connection_limit,
-};
+use crate::connection::{serve_local_serial_stream_admitted, serve_local_stream_admitted};
 use crate::options::NacelleTcpOptions;
 #[cfg(feature = "experimental-openssl-detection")]
 use crate::options::NacelleTlsDetectionOptions;
-use crate::protocol::{
-    LocalSerialTcpHandler, LocalSerialTcpOneWayHandler, LocalTcpHandler, LocalTcpOneWayHandler,
-    Protocol,
-};
+use crate::protocol::Protocol;
 use crate::serial_server::LocalSerialTcpServer;
 use crate::server::LocalTcpServer;
 
@@ -37,8 +32,8 @@ use super::openssl_optional::detect_tls_handshake;
 ///
 /// This function must run inside a Tokio [`tokio::task::LocalSet`]. Each
 /// accepted stream is spawned locally and remains on the accepting worker.
-pub async fn serve_local_tcp_listener<P, H, OH, Observer>(
-    server: Rc<LocalTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_tcp_listener<P, H, Observer>(
+    server: Rc<LocalTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     mut shutdown: NacelleShutdownToken,
@@ -46,8 +41,7 @@ pub async fn serve_local_tcp_listener<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P> + 'static,
-    OH: LocalTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -62,8 +56,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -73,24 +70,25 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
-                    serve_local_stream_without_connection_limit(
+                connections.spawn_local(registration.run(async move {
+                    serve_local_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -113,8 +111,8 @@ where
 }
 
 /// Serve one worker-local serial TCP listener until shared shutdown.
-pub async fn serve_local_serial_tcp_listener<P, H, OH, Observer>(
-    server: Rc<LocalSerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_serial_tcp_listener<P, H, Observer>(
+    server: Rc<LocalSerialTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     mut shutdown: NacelleShutdownToken,
@@ -122,8 +120,7 @@ pub async fn serve_local_serial_tcp_listener<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalSerialTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -138,8 +135,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -149,24 +149,25 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
-                    serve_local_serial_stream_without_connection_limit(
+                connections.spawn_local(registration.run(async move {
+                    serve_local_serial_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -190,8 +191,8 @@ where
 
 /// Serve one worker-local Rustls TCP listener until shared shutdown.
 #[cfg(feature = "rustls")]
-pub async fn serve_local_tcp_tls_listener<P, H, OH, Observer>(
-    server: Rc<LocalTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_tcp_tls_listener<P, H, Observer>(
+    server: Rc<LocalTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     tls_config: NacelleTlsConfig,
@@ -200,8 +201,7 @@ pub async fn serve_local_tcp_tls_listener<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P> + 'static,
-    OH: LocalTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -217,8 +217,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -228,12 +231,13 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let acceptor = tokio_rustls::TlsAcceptor::from(tls_config.server_config());
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn_local(registration.run(async move {
                     let stream = match tokio::time::timeout(
                         handshake_timeout,
                         acceptor.accept(stream),
@@ -251,19 +255,19 @@ where
                     };
                     let connection = connection
                         .with_tls(nacelle_rustls::connection_tls_meta(stream.get_ref().1));
-                    serve_local_stream_without_connection_limit(
+                    serve_local_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -287,8 +291,8 @@ where
 
 /// Serve one worker-local required-OpenSSL TCP listener until shared shutdown.
 #[cfg(feature = "openssl")]
-pub async fn serve_local_tcp_openssl_listener<P, H, OH, Observer>(
-    server: Rc<LocalTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_tcp_openssl_listener<P, H, Observer>(
+    server: Rc<LocalTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     tls_config: NacelleOpenSslConfig,
@@ -297,8 +301,7 @@ pub async fn serve_local_tcp_openssl_listener<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalTcpHandler<P> + 'static,
-    OH: LocalTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -314,8 +317,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -325,12 +331,13 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let acceptor = tls_config.acceptor();
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn_local(registration.run(async move {
                     let ssl = Ssl::new(acceptor.context()).map_err(NacelleError::protocol)?;
                     let mut stream = tokio_openssl::SslStream::new(ssl, stream)
                         .map_err(NacelleError::protocol)?;
@@ -352,19 +359,19 @@ where
                     let connection = connection.with_tls(
                         nacelle_openssl::connection_tls_meta(stream.ssl()),
                     );
-                    serve_local_stream_without_connection_limit(
+                    serve_local_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -388,8 +395,8 @@ where
 
 /// Serve one worker-local serial required-OpenSSL listener until shutdown.
 #[cfg(feature = "openssl")]
-pub async fn serve_local_serial_tcp_openssl_listener<P, H, OH, Observer>(
-    server: Rc<LocalSerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_serial_tcp_openssl_listener<P, H, Observer>(
+    server: Rc<LocalSerialTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     tls_config: NacelleOpenSslConfig,
@@ -398,8 +405,7 @@ pub async fn serve_local_serial_tcp_openssl_listener<P, H, OH, Observer>(
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalSerialTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -415,8 +421,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -427,12 +436,13 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let acceptor = tls_config.acceptor();
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn_local(registration.run(async move {
                     let ssl = Ssl::new(acceptor.context()).map_err(NacelleError::protocol)?;
                     let mut stream = tokio_openssl::SslStream::new(ssl, stream)
                         .map_err(NacelleError::protocol)?;
@@ -452,19 +462,19 @@ where
                     let connection = connection.with_tls(
                         nacelle_openssl::connection_tls_meta(stream.ssl()),
                     );
-                    serve_local_serial_stream_without_connection_limit(
+                    serve_local_serial_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -489,8 +499,8 @@ where
 /// Serve one worker-local serial plaintext-or-OpenSSL listener until shutdown.
 #[cfg(feature = "experimental-openssl-detection")]
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_local_serial_tcp_optional_openssl_listener<P, H, OH, Observer>(
-    server: Rc<LocalSerialTcpServer<P, H, OH, Observer>>,
+pub async fn serve_local_serial_tcp_optional_openssl_listener<P, H, Observer>(
+    server: Rc<LocalSerialTcpServer<P, H, Observer>>,
     listener: tokio::net::TcpListener,
     tcp_options: NacelleTcpOptions,
     tls_config: NacelleOpenSslConfig,
@@ -500,8 +510,7 @@ pub async fn serve_local_serial_tcp_optional_openssl_listener<P, H, OH, Observer
 ) -> Result<(), NacelleError>
 where
     P: Protocol,
-    H: LocalSerialTcpHandler<P> + 'static,
-    OH: LocalSerialTcpOneWayHandler<P> + 'static,
+    H: crate::admission::LocalSerialTcpService<P> + 'static,
     Observer: NacelleTelemetryObserver,
 {
     let transport = NacelleTransport::new("tcp");
@@ -517,8 +526,11 @@ where
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let (stream, peer_addr) = accepted?;
-                tcp_options.apply_to_stream(&stream)?;
-                let connection_permit = match super::common::acquire_connection(&server.runtime_state(), peer_addr)
+                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
+                    .with_listener(server.listener_label());
+                let registration = match server
+                    .runtime_state()
+                    .register_connection(&connection)
                 {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -529,13 +541,14 @@ where
                         continue;
                     }
                 };
-                let connection = NacelleConnectionMeta::tcp(Some(peer_addr), local_addr)
-                    .with_listener(server.listener_label());
+                let owned = (stream, registration);
+                tcp_options.apply_to_stream(&owned.0)?;
+                let (stream, registration) = owned;
+                let activity = registration.activity();
                 let acceptor = tls_config.acceptor();
                 let detection_timeout = detection_options.timeout;
                 let server = server.clone();
-                connections.spawn_local(async move {
-                    let _connection_permit = connection_permit;
+                connections.spawn_local(registration.run(async move {
                     let is_tls = match detect_tls_handshake(&stream, detection_timeout).await {
                         Ok(is_tls) => is_tls,
                         Err(error) => {
@@ -547,16 +560,16 @@ where
                     };
 
                     if !is_tls {
-                        return serve_local_serial_stream_without_connection_limit(
+                        return serve_local_serial_stream_admitted(
                             stream,
                             server.protocol(),
                             server.handler(),
-                            server.one_way_handler(),
                             server.config(),
                             server.telemetry(),
                             server.runtime_state(),
                             server.tcp_limits(),
                             connection,
+                            activity,
                         )
                         .await;
                     }
@@ -580,19 +593,19 @@ where
                     let connection = connection.with_tls(
                         nacelle_openssl::connection_tls_meta(stream.ssl()),
                     );
-                    serve_local_serial_stream_without_connection_limit(
+                    serve_local_serial_stream_admitted(
                         stream,
                         server.protocol(),
                         server.handler(),
-                        server.one_way_handler(),
                         server.config(),
                         server.telemetry(),
                         server.runtime_state(),
                         server.tcp_limits(),
                         connection,
+                        activity,
                     )
                     .await
-                });
+                }));
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 log_local_connection_result(joined);
@@ -688,12 +701,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::{DecodedMessage, DecodedRequest, FrameBuffer, TcpRequestContext, TcpResponse};
+    use crate::{DecodedRequest, FrameBuffer, TcpRequestContext, TcpResponse};
 
     struct Decoder;
 
     impl MessageDecoder for Decoder {
-        type Message = DecodedMessage<(), std::convert::Infallible>;
+        type Message = DecodedRequest<()>;
         type Error = NacelleError;
 
         fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Message>, Self::Error> {
@@ -701,10 +714,10 @@ mod tests {
                 return Ok(None);
             }
             let _ = src.split_to(1);
-            Ok(Some(DecodedMessage::Request(DecodedRequest {
+            Ok(Some(DecodedRequest {
                 request: (),
                 body_len: 0,
-            })))
+            }))
         }
     }
 
@@ -712,7 +725,6 @@ mod tests {
 
     impl Protocol for TestProtocol {
         type Request = ();
-        type OneWayRequest = std::convert::Infallible;
         type Response = TcpResponse;
         type ConnectionState = ();
         type Decoder = Decoder;
@@ -725,13 +737,6 @@ mod tests {
         fn connection_state(&self, _connection: &nacelle_core::pipeline::ConnectionInfo) {}
         fn request_wire_bytes(&self, _request: &(), body_len: usize) -> usize {
             body_len
-        }
-        fn one_way_wire_bytes(
-            &self,
-            request: &std::convert::Infallible,
-            _body_len: usize,
-        ) -> usize {
-            match *request {}
         }
         fn response_context(&self, _request: &()) {}
         fn error_context(&self, _request: &()) {}
@@ -765,14 +770,6 @@ mod tests {
         ) -> Result<(), NacelleError> {
             Ok(())
         }
-        fn encode_error(
-            &self,
-            _context: Option<&()>,
-            _error: &NacelleError,
-            _dst: &mut FrameBuffer<'_>,
-        ) -> Result<(), NacelleError> {
-            Ok(())
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -785,10 +782,9 @@ mod tests {
                     .expect("listener");
                 let addr = listener.local_addr().expect("address");
                 let generated = NacelleTlsConfig::self_signed(["localhost"]).expect("TLS config");
-                let certificate =
-                    nacelle_rustls::parse_pem_certificates(generated.certificate_pem.as_bytes())
-                        .expect("certificate")
-                        .remove(0);
+                let certificate = crate::runtime::rustls_tests::test_certificate(
+                    generated.certificate_pem.as_bytes(),
+                );
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(certificate).expect("root");
                 let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(

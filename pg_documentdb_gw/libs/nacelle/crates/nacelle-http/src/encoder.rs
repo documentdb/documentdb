@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::Response;
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 
 use crate::limits::NacelleHttpLimits;
 use crate::pipeline::HttpResponse;
@@ -17,32 +17,68 @@ use crate::policy::{NacelleHttpPolicy, apply_security_headers};
 use nacelle_core::error::{NacelleError, NacelleResourceLimitReason, NacelleTimeoutReason};
 use nacelle_core::limits::NacelleRuntimeState;
 use nacelle_core::request::NacelleBody;
-#[cfg(feature = "experimental-memory")]
-use nacelle_core::request::TrackedBodySender as RequestBodySender;
 use nacelle_core::telemetry::{NacelleTelemetry, NacelleTelemetryObserver, NacelleTransport};
 
-#[cfg(not(feature = "experimental-memory"))]
 type RequestBodySender = tokio::sync::mpsc::Sender<Result<Bytes, NacelleError>>;
 
-pub(crate) type HttpBody<Observer> = StreamBody<HttpBodyStream<Observer>>;
+type ResponseBody<Observer> = StreamBody<HttpBodyStream<Observer>>;
 
-pub(crate) fn incoming_to_body<Observer>(
+/// The permit is owned, not structurally pinned, and never exposed through Pin.
+pub(crate) struct HttpBody<Observer: NacelleTelemetryObserver, Permit> {
+    body: ResponseBody<Observer>,
+    permit: Option<Permit>,
+}
+
+impl<Observer: NacelleTelemetryObserver, Permit> Unpin for HttpBody<Observer, Permit> {}
+
+impl<Observer: NacelleTelemetryObserver, Permit> HttpBody<Observer, Permit> {
+    pub(crate) const fn new(body: ResponseBody<Observer>, permit: Option<Permit>) -> Self {
+        Self { body, permit }
+    }
+}
+
+impl<Observer: NacelleTelemetryObserver, Permit> Body for HttpBody<Observer, Permit> {
+    type Data = Bytes;
+    type Error = NacelleError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, NacelleError>>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            this.permit.take();
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        Body::size_hint(&self.body)
+    }
+}
+
+pub(crate) fn incoming_to_body<'a, Observer>(
     incoming: Incoming,
     body_len_hint: Option<usize>,
-    request_body_bytes: &AtomicUsize,
-    runtime_state: NacelleRuntimeState,
+    request_body_bytes: &'a AtomicUsize,
+    runtime_state: &'a NacelleRuntimeState,
     http_limits: NacelleHttpLimits,
-    telemetry: NacelleTelemetry<Observer>,
-) -> (NacelleBody, impl Future<Output = ()>)
+    telemetry: &'a NacelleTelemetry<Observer>,
+) -> (
+    NacelleBody,
+    impl Future<Output = Result<(), NacelleError>> + 'a,
+)
 where
     Observer: NacelleTelemetryObserver,
 {
     let (tx, body) = if incoming_body_is_empty(body_len_hint) {
         (None, NacelleBody::empty())
     } else {
-        #[cfg(feature = "experimental-memory")]
-        let (tx, body) = NacelleBody::tracked_channel(8, body_len_hint.unwrap_or_default());
-        #[cfg(not(feature = "experimental-memory"))]
         let (tx, body) = NacelleBody::channel_with_remaining(8, body_len_hint.unwrap_or_default());
         (Some(tx), body)
     };
@@ -57,7 +93,9 @@ where
                 telemetry,
                 tx,
             )
-            .await;
+            .await
+        } else {
+            Ok(())
         }
     };
     (body, pump)
@@ -68,64 +106,32 @@ async fn pump_incoming_body<Observer>(
     mut incoming: Incoming,
     body_len_hint: Option<usize>,
     request_body_bytes: &AtomicUsize,
-    runtime_state: NacelleRuntimeState,
+    runtime_state: &NacelleRuntimeState,
     http_limits: NacelleHttpLimits,
-    telemetry: NacelleTelemetry<Observer>,
+    telemetry: &NacelleTelemetry<Observer>,
     tx: RequestBodySender,
-) where
+) -> Result<(), NacelleError>
+where
     Observer: NacelleTelemetryObserver,
 {
-    #[cfg(feature = "experimental-memory")]
-    let mut tx = tx;
     if let Some(body_len_hint) = body_len_hint
-        && body_len_hint > runtime_state.limits().max_request_body_bytes
+        && body_len_hint > runtime_state.startup_limits().max_request_body_bytes
     {
-        let _ = tx
-            .send(Err(NacelleError::ResourceLimit(
-                NacelleResourceLimitReason::RequestBodyBytes,
-            )))
-            .await;
-        return;
+        return Err(NacelleError::ResourceLimit(
+            NacelleResourceLimitReason::RequestBodyBytes,
+        ));
     }
-    #[cfg(feature = "experimental-memory")]
-    if let Some(bytes) = body_len_hint {
-        match runtime_state
-            .allocate_memory_with_timeout(bytes, runtime_state.limits().memory_allocation_timeout)
-            .await
-        {
-            Ok(allocation) => {
-                if tx.send_memory_allocation(allocation).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                let _ = tx.send(Err(error)).await;
-                return;
-            }
-        }
-    }
-    let _streaming_permit = match runtime_state.acquire_streaming_task_tracked() {
-        Ok(permit) => permit,
-        Err(error) => {
-            let _ = tx.send(Err(error)).await;
-            return;
-        }
-    };
+    let _streaming_permit = runtime_state.acquire_streaming_task_borrowed()?;
     let mut body_bytes = 0_usize;
     loop {
         let frame = {
             let next = incoming.frame();
             if let Some(timeout) = http_limits.request_body_read_timeout {
-                match tokio::time::timeout(timeout, next).await {
+                match nacelle_core::runtime::timeout(timeout, next).await {
                     Ok(frame) => frame,
                     Err(_) => {
                         telemetry.timeout(NacelleTransport::new("http"), "http_body_read");
-                        let _ = tx
-                            .send(Err(NacelleError::Timeout(
-                                NacelleTimeoutReason::HttpBodyRead,
-                            )))
-                            .await;
-                        break;
+                        return Err(NacelleError::Timeout(NacelleTimeoutReason::HttpBodyRead));
                     }
                 }
             } else {
@@ -137,55 +143,30 @@ async fn pump_incoming_body<Observer>(
         };
         match frame {
             Ok(frame) => {
-                if let Some(data) = frame.data_ref() {
+                if let Ok(data) = frame.into_data() {
                     let Some(next) = body_bytes.checked_add(data.len()) else {
-                        let _ = tx
-                            .send(Err(NacelleError::ResourceLimit(
-                                NacelleResourceLimitReason::RequestBodyBytes,
-                            )))
-                            .await;
-                        break;
+                        return Err(NacelleError::ResourceLimit(
+                            NacelleResourceLimitReason::RequestBodyBytes,
+                        ));
                     };
-                    if next > runtime_state.limits().max_request_body_bytes {
-                        let _ = tx
-                            .send(Err(NacelleError::ResourceLimit(
-                                NacelleResourceLimitReason::RequestBodyBytes,
-                            )))
-                            .await;
-                        break;
+                    if next > runtime_state.startup_limits().max_request_body_bytes {
+                        return Err(NacelleError::ResourceLimit(
+                            NacelleResourceLimitReason::RequestBodyBytes,
+                        ));
                     }
                     body_bytes = next;
-                    request_body_bytes.fetch_add(data.len(), Ordering::Relaxed);
-                    let data = data.clone();
-                    #[cfg(feature = "experimental-memory")]
-                    let data = if body_len_hint.is_none() {
-                        match runtime_state
-                            .allocate_memory_with_timeout(
-                                data.len(),
-                                runtime_state.limits().memory_allocation_timeout,
-                            )
-                            .await
-                        {
-                            Ok(allocation) => NacelleBody::accounted_chunk(data, allocation),
-                            Err(error) => {
-                                let _ = tx.send(Err(error)).await;
-                                break;
-                            }
-                        }
-                    } else {
-                        data
-                    };
+                    request_body_bytes.store(body_bytes, Ordering::Relaxed);
                     if tx.send(Ok(data)).await.is_err() {
                         break;
                     }
                 }
             }
             Err(error) => {
-                let _ = tx.send(Err(NacelleError::protocol(error))).await;
-                break;
+                return Err(NacelleError::protocol(error));
             }
         }
     }
+    Ok(())
 }
 
 const fn incoming_body_is_empty(body_len_hint: Option<usize>) -> bool {
@@ -194,10 +175,10 @@ const fn incoming_body_is_empty(body_len_hint: Option<usize>) -> bool {
 
 pub(crate) fn response_to_http<Observer>(
     response: HttpResponse,
-    runtime_state: NacelleRuntimeState,
+    max_response_body_bytes: usize,
     telemetry: NacelleTelemetry<Observer>,
     policy: &NacelleHttpPolicy,
-) -> Result<Response<HttpBody<Observer>>, NacelleError>
+) -> Result<Response<ResponseBody<Observer>>, NacelleError>
 where
     Observer: NacelleTelemetryObserver,
 {
@@ -210,7 +191,7 @@ where
     builder
         .body(nacelle_body_to_http(
             response.body,
-            runtime_state,
+            max_response_body_bytes,
             telemetry,
         ))
         .map_err(NacelleError::protocol)
@@ -218,15 +199,15 @@ where
 
 fn nacelle_body_to_http<Observer>(
     body: NacelleBody,
-    runtime_state: NacelleRuntimeState,
+    max_response_body_bytes: usize,
     telemetry: NacelleTelemetry<Observer>,
-) -> HttpBody<Observer>
+) -> ResponseBody<Observer>
 where
     Observer: NacelleTelemetryObserver,
 {
     StreamBody::new(HttpBodyStream {
         body,
-        runtime_state,
+        max_response_body_bytes,
         telemetry,
         response_body_bytes: 0,
         response_body_metric_pending: true,
@@ -235,7 +216,7 @@ where
 
 pub(crate) struct HttpBodyStream<Observer: NacelleTelemetryObserver> {
     body: NacelleBody,
-    runtime_state: NacelleRuntimeState,
+    max_response_body_bytes: usize,
     telemetry: NacelleTelemetry<Observer>,
     response_body_bytes: usize,
     response_body_metric_pending: bool,
@@ -257,7 +238,7 @@ where
                         NacelleResourceLimitReason::ResponseBodyBytes,
                     ))));
                 };
-                if next > this.runtime_state.limits().max_response_body_bytes {
+                if next > this.max_response_body_bytes {
                     this.response_body_metric_pending = false;
                     return Poll::Ready(Some(Err(NacelleError::ResourceLimit(
                         NacelleResourceLimitReason::ResponseBodyBytes,
@@ -313,12 +294,14 @@ mod tests {
         let observer = NacelleInMemoryObserver::new();
         let response = response_to_http(
             HttpResponse::bytes(StatusCode::OK, "hello"),
-            runtime_state,
+            runtime_state.startup_limits().max_response_body_bytes,
             NacelleTelemetry::new().with_observer(observer.clone()),
             &NacelleHttpPolicy::default(),
         )
         .expect("response should build");
-        let mut body = response.into_body();
+        let capacity = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        let mut body = super::HttpBody::new(response.into_body(), Some(permit));
 
         let error = body
             .frame()
@@ -329,7 +312,9 @@ mod tests {
             error,
             NacelleError::ResourceLimit(NacelleResourceLimitReason::ResponseBodyBytes)
         ));
+        assert_eq!(capacity.available_permits(), 1);
         assert!(body.frame().await.is_none());
+        assert_eq!(capacity.available_permits(), 1);
         assert!(
             observer
                 .events()
@@ -343,7 +328,7 @@ mod tests {
         let observer = NacelleInMemoryObserver::new();
         let response = response_to_http(
             HttpResponse::empty(StatusCode::NO_CONTENT),
-            NacelleRuntimeState::default(),
+            NacelleLimits::default().max_response_body_bytes,
             NacelleTelemetry::new().with_observer(observer.clone()),
             &NacelleHttpPolicy::default(),
         )
@@ -371,7 +356,7 @@ mod tests {
         let observer = NacelleInMemoryObserver::new();
         let response = response_to_http(
             HttpResponse::bytes(StatusCode::OK, "partial"),
-            NacelleRuntimeState::default(),
+            NacelleLimits::default().max_response_body_bytes,
             NacelleTelemetry::new().with_observer(observer.clone()),
             &NacelleHttpPolicy::default(),
         )

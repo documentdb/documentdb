@@ -6,8 +6,21 @@ permissions:
 
 on:
   pull_request:
+    # Include workflows, validation scripts, and test fixtures under .github.
+    paths:
+      - "**"
+      - "!.github/**"
+      - ".github/**/*.yml"
+      - ".github/scripts/**"
+      - ".github/fixtures/**"
   push:
     branches: [main, "release/**"]
+    paths:
+      - "**"
+      - "!.github/**"
+      - ".github/**/*.yml"
+      - ".github/scripts/**"
+      - ".github/fixtures/**"
 
 env:
   RUSTFLAGS: -Dwarnings
@@ -28,7 +41,9 @@ jobs:
       - name: Install Rust
         run: rustup update stable
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          rustfmt --edition 2024 --check .github/fixtures/peer-limit-unification.rs
 
   serving-docs:
     name: serving docs
@@ -37,6 +52,24 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Audit serving documentation
         run: .github/scripts/check-serving-docs.sh
+
+  architecture:
+    name: architecture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Test architecture gate
+        run: python3 .github/scripts/test-architecture.py
+      - name: Check dependency direction
+        run: python3 .github/scripts/check-architecture.py
+
+  stress-tools:
+    name: stress tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Test stress launcher
+        run: python3 .github/scripts/test-stress-launcher.py
 
   public-api:
     name: public API
@@ -58,6 +91,8 @@ jobs:
         uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff # v2.87.8
         with:
           tool: cargo-public-api@0.52.0
+      - name: Test public API gate
+        run: python3 .github/scripts/test-public-api.py
       - name: Check public API compatibility
         run: .github/scripts/check-public-api.sh
 
