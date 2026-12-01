@@ -3953,7 +3953,7 @@ $cmd$);
          ->  Index Scan using uq_merge_k on documentdb_data.documents_8815
                Output: documents_8815.ctid, documents_8815.document
                Index Cond: (documents_8815.document @= documentdb_api_internal.bson_dollar_extract_merge_filter(agg_stage_0.document, 'k'::text))
-               Filter: ((documents_8815.shard_key_value OPERATOR(pg_catalog.=) '8815'::bigint) AND documentdb_api_internal.bson_dollar_merge_join(documents_8815.document, documentdb_api_internal.bson_dollar_extract_merge_filter(agg_stage_0.document, 'k'::text), 'k'::text))
+               Filter: documentdb_api_internal.bson_dollar_merge_join(documents_8815.document, documentdb_api_internal.bson_dollar_extract_merge_filter(agg_stage_0.document, 'k'::text), 'k'::text)
 (19 rows)
 
 SELECT documentdb_api.drop_collection('coll_q_db','coll_merge_src');
