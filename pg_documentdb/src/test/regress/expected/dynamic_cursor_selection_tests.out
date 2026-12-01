@@ -1965,7 +1965,7 @@ NOTICE:  creating collection
                      Output: collection.document, '2605'::bigint, documentdb_api_internal.bson_dollar_merge_generate_object_id(collection.document)
          ->  Index Scan using _id_ on documentdb_data.documents_2605
                Output: documents_2605.ctid, documents_2605.object_id
-               Index Cond: ((documents_2605.shard_key_value OPERATOR(pg_catalog.=) '2605'::bigint) AND (documents_2605.object_id = bson_get_value(agg_stage_0.document, '_id'::text)))
+               Index Cond: ((documents_2605.shard_key_value = '2605'::bigint) AND (documents_2605.object_id = bson_get_value(agg_stage_0.document, '_id'::text)))
 (11 rows)
 
 SET documentdb.enableDynamicCursors TO off;
@@ -1982,7 +1982,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Output: collection.document, '2605'::bigint, documentdb_api_internal.bson_dollar_merge_generate_object_id(collection.document)
          ->  Index Scan using _id_ on documentdb_data.documents_2605
                Output: documents_2605.ctid, documents_2605.object_id
-               Index Cond: ((documents_2605.shard_key_value OPERATOR(pg_catalog.=) '2605'::bigint) AND (documents_2605.object_id = bson_get_value(agg_stage_0.document, '_id'::text)))
+               Index Cond: ((documents_2605.shard_key_value = '2605'::bigint) AND (documents_2605.object_id = bson_get_value(agg_stage_0.document, '_id'::text)))
 (11 rows)
 
 -- $out — non-streamable (RequiresPersistentCursorTrue)
@@ -2008,9 +2008,9 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Output: collection.document, '2606'::bigint, documentdb_api_internal.bson_dollar_merge_generate_object_id(collection.document)
          ->  Bitmap Heap Scan on documentdb_data.documents_2606
                Output: documents_2606.ctid, documents_2606.shard_key_value
-               Recheck Cond: (documents_2606.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value)
+               Recheck Cond: (documents_2606.shard_key_value = agg_stage_0.target_shard_key_value)
                ->  Bitmap Index Scan on _id_
-                     Index Cond: (documents_2606.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value)
+                     Index Cond: (documents_2606.shard_key_value = agg_stage_0.target_shard_key_value)
 (13 rows)
 
 SET documentdb.enableDynamicCursors TO off;
@@ -2027,9 +2027,9 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Output: collection.document, '2606'::bigint, documentdb_api_internal.bson_dollar_merge_generate_object_id(collection.document)
          ->  Bitmap Heap Scan on documentdb_data.documents_2606
                Output: documents_2606.ctid, documents_2606.shard_key_value
-               Recheck Cond: (documents_2606.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value)
+               Recheck Cond: (documents_2606.shard_key_value = agg_stage_0.target_shard_key_value)
                ->  Bitmap Index Scan on _id_
-                     Index Cond: (documents_2606.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value)
+                     Index Cond: (documents_2606.shard_key_value = agg_stage_0.target_shard_key_value)
 (13 rows)
 
 -- ============================================================================
