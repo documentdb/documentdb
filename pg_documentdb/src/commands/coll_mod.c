@@ -1597,7 +1597,7 @@ UpdatePostgresIndexesForPrepareUnique(List *indexOids, bool prepareUnique)
 		Oid currentIndexOid = lfirst_oid(cell);
 		Relation indexRel = index_open(currentIndexOid, AccessShareLock);
 		IndexInfo *indexInfo = BuildIndexInfo(indexRel);
-		const char *indexName = RelationGetRelationName(indexRel);
+		const char *indexName = pstrdup(RelationGetRelationName(indexRel));
 		Oid shardTableOid = indexRel->rd_index->indrelid;
 		RelationClose(indexRel);
 
