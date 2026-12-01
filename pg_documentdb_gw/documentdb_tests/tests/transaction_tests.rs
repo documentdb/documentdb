@@ -29,6 +29,14 @@ async fn abort() -> Result<(), Error> {
 }
 
 #[tokio::test]
+async fn snapshot_read_concern_rejected_when_not_allowed() -> Result<(), Error> {
+    let client = initialize::initialize().await?;
+    let db = clients::setup_db(&client, "snapshot_rejected").await?;
+
+    transaction::validate_snapshot_read_concern_rejected_when_not_allowed(&client, &db).await
+}
+
+#[tokio::test]
 async fn end_transaction_without_active_transaction() -> Result<(), Error> {
     let client = initialize::initialize().await?;
     transaction::validate_end_transaction_without_active_transaction(&client).await
