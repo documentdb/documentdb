@@ -7,9 +7,10 @@ use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
 
-sub CreateExpiredCursorFile
+sub CreateAgedCursorFile
 {
-	my ($node, $file_name) = @_;
+	my ($node, $file_name, $age_seconds) = @_;
+	$age_seconds //= 10;
 	my $cursor_file =
 		$node->data_dir . "/pg_documentdb_cursor_files/$file_name";
 
@@ -19,8 +20,8 @@ sub CreateExpiredCursorFile
 	close($cursor_fh)
 		or die "could not close cursor file '$cursor_file': $!";
 
-	my $expired_time = time() - 10;
-	utime($expired_time, $expired_time, $cursor_file)
+	my $modified_time = time() - $age_seconds;
+	utime($modified_time, $modified_time, $cursor_file)
 		or die "could not age cursor file '$cursor_file': $!";
 
 	return $cursor_file;
@@ -57,14 +58,14 @@ WHERE job_id = 92;"),
 		$background_owns ? '1' : '0',
 		"$description: registry reflects ownership");
 
-	my $background_file = CreateExpiredCursorFile($node, 'background_entrypoint');
+	my $background_file = CreateAgedCursorFile($node, 'background_entrypoint');
 	$node->safe_psql('postgres', "$sql
 SELECT documentdb_api_internal.cursor_directory_cleanup_background();");
 	ok($background_owns ? !-e $background_file : -e $background_file,
 		"$description: background entry point matches ownership");
 	unlink($background_file) if -e $background_file;
 
-	my $legacy_file = CreateExpiredCursorFile($node, 'legacy_entrypoint');
+	my $legacy_file = CreateAgedCursorFile($node, 'legacy_entrypoint');
 	$node->safe_psql('postgres', "$sql
 SELECT documentdb_api_internal.cursor_directory_cleanup(NULL::bigint);");
 	ok($background_owns ? -e $legacy_file : !-e $legacy_file,
@@ -78,7 +79,6 @@ $node->init;
 $node->append_conf('postgresql.conf', "include '$test_dir/postgresql.conf'");
 $node->append_conf('postgresql.conf', q{
 log_line_prefix = '%u %a '
-documentdb.defaultCursorExpiryTimeLimitSeconds = 3600
 documentdb.enable_cursor_cleanup_background = off
 documentdb.enable_bgworker_promotion_barrier = off
 });
@@ -113,6 +113,19 @@ is(
 		  WHERE jobname = 'documentdb_cursor_cleanup_task'}),
 	'0',
 	'primary cron cursor cleanup is disabled for scheduler isolation');
+
+my $unexpired_cursor_file =
+	CreateAgedCursorFile($node, 'before_default_expiry', 9 * 60);
+my $expired_cursor_file =
+	CreateAgedCursorFile($node, 'after_default_expiry', 11 * 60);
+$node->safe_psql('postgres', q{
+SELECT documentdb_api_internal.cursor_directory_cleanup(NULL::bigint);
+});
+ok(-e $unexpired_cursor_file,
+	'default expiry retains file cursors idle for nine minutes');
+ok(!-e $expired_cursor_file,
+	'default expiry removes file cursors idle for eleven minutes');
+unlink($unexpired_cursor_file) if -e $unexpired_cursor_file;
 
 CheckPrimaryOwnership(
 	$node,
@@ -151,7 +164,7 @@ WHERE job_id = 92;
 }, 't') or BAIL_OUT('primary background ownership was not enabled');
 
 my $suppressed_cron_file =
-	CreateExpiredCursorFile($node, 'suppressed_cron_cleanup');
+	CreateAgedCursorFile($node, 'suppressed_cron_cleanup');
 $node->safe_psql('postgres', q{
 SELECT cron.alter_job(
 	(SELECT jobid FROM cron.job
@@ -179,7 +192,7 @@ $node->append_conf('postgresql.conf',
 $node->reload;
 
 my $primary_cursor_file =
-	CreateExpiredCursorFile($node, 'primary_cleanup_tap_test');
+	CreateAgedCursorFile($node, 'primary_cleanup_tap_test');
 WaitForFileRemoval(
 	$primary_cursor_file,
 	90,
@@ -198,7 +211,7 @@ FROM documentdb_api_internal.documentdb_stat_bgworker_jobs
 WHERE job_id = 92;
 }, 'f') or BAIL_OUT('primary background ownership was not disabled');
 my $rollback_cursor_file =
-	CreateExpiredCursorFile($node, 'cron_rollback_cleanup');
+	CreateAgedCursorFile($node, 'cron_rollback_cleanup');
 $node->safe_psql('postgres', q{
 UPDATE cron.job SET active = true
 WHERE jobname = 'documentdb_cursor_cleanup_task';
@@ -243,7 +256,7 @@ like(
 	'cursor cleanup job is enabled and registered for both roles');
 
 my $recovery_cursor_file =
-	CreateExpiredCursorFile($node, 'recovery_cleanup_tap_test');
+	CreateAgedCursorFile($node, 'recovery_cleanup_tap_test');
 ok(-e $recovery_cursor_file,
 	'expired cursor file exists before scheduled recovery cleanup');
 WaitForFileRemoval(
@@ -258,7 +271,7 @@ $node->append_conf('postgresql.conf',
 $node->start;
 
 my $manual_cursor_file =
-	CreateExpiredCursorFile($node, 'manual_cleanup_tap_test');
+	CreateAgedCursorFile($node, 'manual_cleanup_tap_test');
 $node->safe_psql('postgres', q{
 SELECT documentdb_api_internal.cursor_directory_cleanup_background();
 });
