@@ -47,6 +47,7 @@
 #include "utils/error_utils.h"
 #include "utils/documentdb_errors.h"
 #include "utils/feature_counter.h"
+#include "utils/guc_utils.h"
 #include "utils/index_utils.h"
 #include "utils/version_utils.h"
 #include "utils/query_utils.h"
@@ -54,6 +55,7 @@
 #include "api_hooks.h"
 
 extern bool EnableCommutativeDeleteMany;
+extern bool EnableDeleteWorkerPlanCache;
 extern bool EnableDeleteManyWorkerPushdown;
 
 
@@ -1717,18 +1719,11 @@ CallDeleteWorker(MongoCollection *collection,
 				 pgbsonsequence *sequence)
 {
 	int argCount = 6;
-	Datum argValues[6];
+	Datum argValues[6] = { 0 };
 
 	/* whitespace means not null, n means null */
 	char argNulls[6] = { ' ', ' ', ' ', ' ', 'n', 'n' };
 	Oid argTypes[6] = { INT8OID, INT8OID, REGCLASSOID, BYTEAOID, BYTEAOID, TEXTOID };
-
-	const char *updateQuery = FormatSqlQuery(
-		"SELECT %s.delete_worker($1, $2, $3, $4::%s.bson, $5::%s.bsonsequence, $6) FROM %s.documents_"
-		UINT64_FORMAT " WHERE shard_key_value = %ld",
-		DocumentDBApiInternalSchemaName, CoreSchemaNameV2, CoreSchemaNameV2,
-		ApiDataSchemaName, collection->collectionId,
-		shardKeyHash);
 
 	argValues[0] = UInt64GetDatum(collection->collectionId);
 
@@ -1755,14 +1750,79 @@ CallDeleteWorker(MongoCollection *collection,
 	bool readOnly = false;
 
 	Datum resultDatum[1] = { 0 };
-	bool isNulls[1] = { false };
+	bool isNulls[1] = { true };
 	int numResults = 1;
 
-	/* forceDelegation assumes nested distribution */
-	RunMultiValueQueryWithNestedDistribution(updateQuery, argCount, argTypes, argValues,
-											 argNulls,
-											 readOnly, SPI_OK_SELECT, resultDatum,
-											 isNulls, numResults);
+	/* For generic plans, $3 stays a parameter because the plan is built before the values are known.
+	 * The worker planner only replaces a constant with the shard OID, writing 0 in query text makes it constant in every plan.
+	 */
+	const char *shardOidArg = EnableDeleteWorkerPlanCache ? "0" :
+							  "$3";
+	StringInfoData deleteQuery;
+	initStringInfo(&deleteQuery);
+	appendStringInfo(&deleteQuery,
+					 "SELECT %s.delete_worker($1, $2, %s, $4::%s.bson, $5::%s.bsonsequence, $6) FROM %s.documents_"
+					 UINT64_FORMAT,
+					 DocumentDBApiInternalSchemaName, shardOidArg, CoreSchemaNameV2,
+					 CoreSchemaNameV2, ApiDataSchemaName, collection->collectionId);
+
+	if (EnableDeleteWorkerPlanCache)
+	{
+		/* Keep the dispatch statement reusable across shard key values. */
+		appendStringInfoString(&deleteQuery, " WHERE shard_key_value = $2");
+
+		if (SPI_connect() != SPI_OK_CONNECT)
+		{
+			ereport(ERROR, (errmsg("could not connect to SPI manager")));
+		}
+
+		int gucLevel = NewGUCNestLevel();
+		AllowNestedDistributionInCurrentTransaction();
+
+		SPIPlanPtr plan = GetSPIQueryPlan(collection->collectionId,
+										  QUERY_CALL_DELETE_WORKER,
+										  deleteQuery.data, argTypes, argCount);
+
+		long maxTupleCount = 1;
+		if (SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount) !=
+			SPI_OK_SELECT)
+		{
+			ereport(ERROR, (errmsg("could not run SPI plan")));
+		}
+
+		if (SPI_processed > 0 && SPI_tuptable != NULL)
+		{
+			int columnNumber = 1;
+			Datum tupleDatum = SPI_getbinval(SPI_tuptable->vals[0],
+											 SPI_tuptable->tupdesc, columnNumber,
+											 &isNulls[0]);
+			if (!isNulls[0])
+			{
+				/* Preserve the BSON response after SPI_finish frees its context. */
+				bool typeByValue = false;
+				int typeLength = -1;
+				resultDatum[0] = SPI_datumTransfer(tupleDatum, typeByValue,
+												   typeLength);
+			}
+		}
+
+		RollbackGUCChange(gucLevel);
+
+		if (SPI_finish() != SPI_OK_FINISH)
+		{
+			ereport(ERROR, (errmsg("could not finish SPI connection")));
+		}
+	}
+	else
+	{
+		appendStringInfo(&deleteQuery, " WHERE shard_key_value = %ld", shardKeyHash);
+		RunMultiValueQueryWithNestedDistribution(deleteQuery.data, argCount, argTypes,
+												 argValues, argNulls, readOnly,
+												 SPI_OK_SELECT, resultDatum, isNulls,
+												 numResults);
+	}
+
+	pfree(deleteQuery.data);
 
 	if (isNulls[0])
 	{
