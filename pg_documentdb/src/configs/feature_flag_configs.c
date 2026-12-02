@@ -673,6 +673,11 @@ bool EnableBatchInsertRetryEndIndexFix = DEFAULT_ENABLE_BATCH_INSERT_RETRY_END_I
 #define DEFAULT_ENABLE_IN_GRANULAR_SELECTIVITY true
 bool EnableInGranularSelectivity = DEFAULT_ENABLE_IN_GRANULAR_SELECTIVITY;
 
+/* Added on v1.2, pending stabilization, enable on v1.5 */
+#define DEFAULT_ENABLE_DELETE_WORKER_PLAN_CACHE false
+bool EnableDeleteWorkerPlanCache =
+	DEFAULT_ENABLE_DELETE_WORKER_PLAN_CACHE;
+
 
 /*
  * SECTION: Changestream feature flags
@@ -1813,6 +1818,17 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		NULL,
 		&EnableUpdateWorkerSingleWriteNoSubTransaction,
 		DEFAULT_ENABLE_UPDATE_WORKER_SINGLE_WRITE_NO_SUB_TRANSACTION,
+		PGC_USERSET,
+		0,
+		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_delete_worker_plan_cache", newGucPrefix),
+		gettext_noop(
+			"Whether to reuse a cached prepared statement for delete worker dispatch."),
+		NULL,
+		&EnableDeleteWorkerPlanCache,
+		DEFAULT_ENABLE_DELETE_WORKER_PLAN_CACHE,
 		PGC_USERSET,
 		0,
 		NULL, NULL, NULL);
