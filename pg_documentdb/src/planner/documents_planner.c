@@ -2639,6 +2639,16 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 static List *
 AugmentBaseRestrictInfo(PlannerInfo *root, RelOptInfo *rel)
 {
+	/*
+	 * Not every caller plans a parsed query: plan_cluster_use_sort() builds a
+	 * bare Query without a jointree to cost a CLUSTER. There are no quals to
+	 * augment then, so no partial index predicate can be implied.
+	 */
+	if (root->parse->jointree == NULL)
+	{
+		return NIL;
+	}
+
 	List *clauselist = make_ands_implicit((Expr *) root->parse->jointree->quals);
 
 	/* This function is a placeholder for the actual implementation */

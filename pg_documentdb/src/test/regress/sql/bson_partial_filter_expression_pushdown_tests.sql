@@ -377,6 +377,14 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('pfedb', '{ "find
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('pfedb', '{ "find": "pfecoll", "filter": { "label": "test" } }');
 
 -- =============================================
+-- Section 17: CLUSTER on a collection that has partial filter indexes
+-- =============================================
+
+-- CLUSTER costs the sort with a query that has no jointree; this must not crash
+CLUSTER documentdb_data.documents_87101 USING collection_pk_87101;
+SELECT COUNT(*) FROM documentdb_api.collection('pfedb', 'pfecoll');
+
+-- =============================================
 -- Cleanup
 -- =============================================
 SELECT documentdb_api.drop_collection('pfedb', 'pfecoll');
