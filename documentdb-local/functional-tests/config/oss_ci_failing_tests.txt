@@ -21,6 +21,7 @@
 # 2026-11-11: removed 20 $collStats queryExecStats cases fixed in the shared backend aggregation path. Evidence: strict XPASS in build 246015631 parallel shards p0-p5 and all three recovery passes; no OSS lane execution claimed. Strict node-id count after removal: 12697.
 # 2026-11-13: removed 2 collation strength-range cases fixed in the shared parser. Evidence: strict XPASS in build 246382911 main pass and all three recovery passes; no OSS lane execution claimed. Strict node-id count after removal: 12695.
 # 2026-11-17: restored the 2 collation strength-range cases removed on 2026-11-13: OSS CI still rejects the collation option with code 115. Moved hidden-index unhide_resets_counter to the flaky list (strict XPASS once, failed on rerun).
+# 2026-12-01: removed all_punct_whitespace_equals_empty after the BSON comparison fix. The pinned case passes with collation enabled. Strict node-id count after removal: 12697.
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-agnostic_empty_pipeline]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-agnostic_list_local_sessions]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-documents_with_string_collection]
@@ -769,7 +770,6 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/index
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/index_level/test_index_level_special.py::test_collation_special_indexes[documentdb-text_index_with_non_simple_collation_rejected]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/index_level/test_index_level_special.py::test_collation_special_indexes[documentdb-text_index_with_simple_collation_on_collated_collection]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/index_level/test_index_level_special.py::test_collation_special_indexes[documentdb-text_search_ignores_collation]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-all_punct_whitespace_equals_empty]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_non_ignorable_default]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_null_uses_default_non_ignorable]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_shifted_strength3_punct]
