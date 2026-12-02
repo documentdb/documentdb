@@ -13,9 +13,9 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[1] / "internal-ci-trigger.yml"
 ADO_PIPELINE = next(
     (
-        parent / ".pipelines/oss_documentdb_external_ci.yml"
+        parent / ".pipelines/templates/oss_documentdb_external_offline_pipeline.yml"
         for parent in WORKFLOW.parents
-        if (parent / ".pipelines/oss_documentdb_external_ci.yml").is_file()
+        if (parent / ".pipelines/templates/oss_documentdb_external_offline_pipeline.yml").is_file()
     ),
     None,
 )
@@ -389,11 +389,11 @@ class InternalCiTriggerTests(unittest.TestCase):
         pipeline = ADO_PIPELINE.read_text()
 
         self.assertIn(
-            "value: ${{ parameters.WebHook.repository.full_name }}",
+            "value: ${{ parameters.webhookPayload.repository.full_name }}",
             pipeline,
         )
         self.assertIn(
-            "value: ${{ parameters.WebHook.pull_request.head.repo.full_name }}",
+            "value: ${{ parameters.webhookPayload.pull_request.head.repo.full_name }}",
             pipeline,
         )
         self.assertIn("GH_REPO: $(ghRepo)", pipeline)
