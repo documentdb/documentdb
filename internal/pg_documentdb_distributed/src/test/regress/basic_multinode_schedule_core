@@ -17,6 +17,7 @@ test: multinode/move_collection_local_execution
 test: multinode/nested_lookup_post_join_tests
 test: multinode/bson_composite_rct_planner_pruning_tests
 test: multinode/bson_collation_group_decomposed
+test: multinode/bson_first_last_n_distributed
 test: multinode/bson_collation_collection_write_multinode
 test: multinode/collstats_nested_distribution
 test: multinode/commands_update_remote!PG16_OR_LOWER!

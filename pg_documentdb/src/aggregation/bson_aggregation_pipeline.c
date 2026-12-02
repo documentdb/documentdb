@@ -7907,7 +7907,7 @@ AddMergeObjectsGroupAccumulator(Query *query, const bson_value_t *accumulatorVal
 /*
  * Simple helper method that has logic to insert a Group accumulator to a query.
  * This adds the group aggregate to the TargetEntry (for projection)
- * and also adds the necessary data to the bson_expression_map arguments.
+ * and also adds the necessary data to the bson_repath_and_build arguments.
  */
 inline static List *
 AddSimpleNGroupAccumulator(Query *query, const bson_value_t *input,
@@ -7915,45 +7915,84 @@ AddSimpleNGroupAccumulator(Query *query, const bson_value_t *input,
 						   List *repathArgs, Const *accumulatorText,
 						   ParseState *parseState, char *identifiers,
 						   Expr *documentExpr, Oid aggregateFunctionOid,
-						   StringView *accumulatorName, Expr *variableSpec)
+						   StringView *accumulatorName,
+						   AggregationPipelineBuildContext *context)
 {
 	ValidateElementForNGroupAccumulators(elementsToFetch, accumulatorName->string);
 
-	/* First add the agg function */
 	Const *nConst = makeConst(INT8OID, -1, InvalidOid, sizeof(int64_t),
 							  Int64GetDatum(elementsToFetch->value.v_int64), false, true);
-	Aggref *aggref = CreateMultiArgAggregate(aggregateFunctionOid,
-											 list_make2((Expr *) documentExpr, nConst),
-											 list_make2_oid(BsonTypeId(),
-															nConst->consttype),
-											 parseState);
-
-	/* First apply the map function to the document */
-	Const *fieldConst = makeConst(TEXTOID, -1, InvalidOid, -1, CStringGetTextDatum(""),
-								  false,
-								  false);
 	Expr *constValue = (Expr *) MakeBsonConst(BsonValueToDocumentPgbson(input));
-
-	Const *trueConst = makeConst(BOOLOID, -1, InvalidOid, 1, BoolGetDatum(true), false,
-								 true);
-	List *groupArgs;
-	Oid functionOid;
-
-	if (variableSpec != NULL)
+	bool useWithExpr = CanUseFirstLastNWithExprAccumulators();
+	List *aggregateArgs;
+	List *aggregateArgTypes;
+	if (useWithExpr)
 	{
-		functionOid = BsonExpressionMapWithLetFunctionOid();
-		groupArgs = list_make5(aggref, fieldConst, constValue, trueConst,
-							   variableSpec);
+		if (IsDistributedShardContext(context) && BsonTypeId() !=
+			DocumentDBCoreBsonTypeId())
+		{
+			documentExpr = (Expr *) makeFuncExpr(DocumentDBCoreBsonToBsonFunctionOId(),
+												 BsonTypeId(), list_make1(documentExpr),
+												 InvalidOid, InvalidOid,
+												 COERCE_EXPLICIT_CALL);
+		}
+
+		/* Applied after the conversion above so a substituted const, which is
+		 * already typed as the API bson, is not wrapped in the core conversion.
+		 */
+		documentExpr = GetDocumentExprForGroupAccumulatorValue(input, documentExpr,
+															   context->collationString);
+
+		Const *collation = IsCollationApplicable(context->collationString) ?
+						   MakeTextConst(context->collationString, strlen(
+											 context->collationString)) :
+						   makeNullConst(TEXTOID, -1, InvalidOid);
+		aggregateArgs = list_make5(documentExpr, nConst, constValue,
+								   context->variableSpec != NULL ? context->variableSpec :
+								   (Expr *) makeNullConst(BsonTypeId(), -1, InvalidOid),
+								   collation);
+		aggregateArgTypes = list_make5_oid(BsonTypeId(), INT8OID, BsonTypeId(),
+										   BsonTypeId(), TEXTOID);
 	}
 	else
 	{
-		functionOid = BsonExpressionMapFunctionOid();
-		groupArgs = list_make4(aggref, fieldConst, constValue, trueConst);
+		RejectCollationForGroupAccumulator(context, accumulatorName->string);
+		aggregateArgs = list_make2(documentExpr, nConst);
+		aggregateArgTypes = list_make2_oid(BsonTypeId(), nConst->consttype);
 	}
 
-	FuncExpr *accumFunc = makeFuncExpr(
-		functionOid, BsonTypeId(), groupArgs, InvalidOid,
-		InvalidOid, COERCE_EXPLICIT_CALL);
+	Aggref *aggref = CreateMultiArgAggregate(aggregateFunctionOid, aggregateArgs,
+											 aggregateArgTypes, parseState);
+	Expr *accumFunc = (Expr *) aggref;
+
+	if (!useWithExpr)
+	{
+		Const *fieldConst = makeConst(TEXTOID, -1, InvalidOid, -1, CStringGetTextDatum(
+										  ""),
+									  false,
+									  false);
+		Const *trueConst = makeConst(BOOLOID, -1, InvalidOid, 1, BoolGetDatum(true),
+									 false,
+									 true);
+		List *groupArgs;
+		Oid functionOid;
+
+		if (context->variableSpec != NULL)
+		{
+			functionOid = BsonExpressionMapWithLetFunctionOid();
+			groupArgs = list_make5(aggref, fieldConst, constValue, trueConst,
+								   context->variableSpec);
+		}
+		else
+		{
+			functionOid = BsonExpressionMapFunctionOid();
+			groupArgs = list_make4(aggref, fieldConst, constValue, trueConst);
+		}
+
+		accumFunc = (Expr *) makeFuncExpr(
+			functionOid, BsonTypeId(), groupArgs, InvalidOid,
+			InvalidOid, COERCE_EXPLICIT_CALL);
+	}
 
 	repathArgs = lappend(repathArgs, AddGroupExpression((Expr *) accumulatorText,
 														parseState, identifiers,
@@ -8757,13 +8796,25 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		else if (StringViewEqualsCString(&accumulatorName, "$firstN"))
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_FIRST_N);
-			RejectCollationForGroupAccumulator(context, accumulatorElement.path);
 			bson_value_t input = { 0 };
 			bson_value_t elementsToFetch = { 0 };
 			ParseInputForNGroupAccumulators(&accumulatorElement.bsonValue, &input,
 											&elementsToFetch, accumulatorName.string);
 			if (context->sortSpec.value_type == BSON_TYPE_EOD)
 			{
+				Oid aggregateFunctionOid;
+				if (CanUseFirstLastNWithExprAccumulators())
+				{
+					aggregateFunctionOid = context->allowShardBaseTable ?
+										   BsonFirstNWithExprInternalAggregateFunctionOid()
+										   :
+										   BsonFirstNWithExprAggregateFunctionOid();
+				}
+				else
+				{
+					aggregateFunctionOid = BsonFirstNOnSortedAggregateFunctionOid();
+				}
+
 				repathArgs = AddSimpleNGroupAccumulator(query,
 														&input,
 														&elementsToFetch,
@@ -8771,12 +8822,13 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 														accumulatorText, parseState,
 														identifiers,
 														origEntry->expr,
-														BsonFirstNOnSortedAggregateFunctionOid(),
+														aggregateFunctionOid,
 														&accumulatorName,
-														context->variableSpec);
+														context);
 			}
 			else
 			{
+				RejectCollationForGroupAccumulator(context, accumulatorElement.path);
 				repathArgs = AddSortedNGroupAccumulator(query,
 														&input,
 														&elementsToFetch,
@@ -8793,13 +8845,25 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		else if (StringViewEqualsCString(&accumulatorName, "$lastN"))
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_LAST_N);
-			RejectCollationForGroupAccumulator(context, accumulatorElement.path);
 			bson_value_t input = { 0 };
 			bson_value_t elementsToFetch = { 0 };
 			ParseInputForNGroupAccumulators(&accumulatorElement.bsonValue, &input,
 											&elementsToFetch, accumulatorName.string);
 			if (context->sortSpec.value_type == BSON_TYPE_EOD)
 			{
+				Oid aggregateFunctionOid;
+				if (CanUseFirstLastNWithExprAccumulators())
+				{
+					aggregateFunctionOid = context->allowShardBaseTable ?
+										   BsonLastNWithExprInternalAggregateFunctionOid()
+										   :
+										   BsonLastNWithExprAggregateFunctionOid();
+				}
+				else
+				{
+					aggregateFunctionOid = BsonLastNOnSortedAggregateFunctionOid();
+				}
+
 				repathArgs = AddSimpleNGroupAccumulator(query,
 														&input,
 														&elementsToFetch,
@@ -8807,12 +8871,13 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 														accumulatorText, parseState,
 														identifiers,
 														origEntry->expr,
-														BsonLastNOnSortedAggregateFunctionOid(),
+														aggregateFunctionOid,
 														&accumulatorName,
-														context->variableSpec);
+														context);
 			}
 			else
 			{
+				RejectCollationForGroupAccumulator(context, accumulatorElement.path);
 				repathArgs = AddSortedNGroupAccumulator(query,
 														&input,
 														&elementsToFetch,

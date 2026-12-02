@@ -1,0 +1,1 @@
+/* Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT */ \i sql/bson_first_last_n.sql

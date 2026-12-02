@@ -372,6 +372,10 @@ bool EnableCompositeParallelIndexScan = DEFAULT_ENABLE_COMPOSITE_PARALLEL_INDEX_
 bool EnableParallelSafeWithExprAccumulators =
 	DEFAULT_ENABLE_PARALLEL_SAFE_WITH_EXPR_ACCUMULATORS;
 
+/* Added on v1.4, pending stabilization, enable on v1.5 */
+#define DEFAULT_ENABLE_FIRST_LAST_N_WITH_EXPR false
+bool EnableFirstLastNWithExpr = DEFAULT_ENABLE_FIRST_LAST_N_WITH_EXPR;
+
 /* Added on v0.113, enabled on v1.3, remove after v1.9 */
 #define DEFAULT_ENABLE_DYNAMIC_CURSORS true
 bool EnableDynamicCursors = DEFAULT_ENABLE_DYNAMIC_CURSORS;
@@ -1623,6 +1627,14 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 			"Whether to use the parallel-safe internal-state variants of the WithExpr min, max, first, and last accumulators when the query can run against the shard base table."),
 		NULL, &EnableParallelSafeWithExprAccumulators,
 		DEFAULT_ENABLE_PARALLEL_SAFE_WITH_EXPR_ACCUMULATORS,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_first_last_n_with_expr", newGucPrefix),
+		gettext_noop(
+			"Whether to use typed-state unsorted firstN and lastN accumulators with collation and partial aggregation support."),
+		NULL, &EnableFirstLastNWithExpr,
+		DEFAULT_ENABLE_FIRST_LAST_N_WITH_EXPR,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
