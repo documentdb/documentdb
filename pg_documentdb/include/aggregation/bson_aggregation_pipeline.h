@@ -266,6 +266,14 @@ GenerateFirstPageQueryData(void)
 
 
 extern bool EnableParallelSafeWithExprAccumulators;
+extern bool EnableFirstLastNWithExpr;
+
+inline static bool
+CanUseFirstLastNWithExprAccumulators(void)
+{
+	return EnableFirstLastNWithExpr && IsClusterVersionAtleast(DocDB_V1, 4, 0);
+}
+
 
 /*
  * Feature flag and version check for the parallel-safe internal-state variants

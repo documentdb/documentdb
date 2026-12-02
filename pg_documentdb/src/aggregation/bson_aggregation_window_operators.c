@@ -2939,7 +2939,15 @@ HandleDollarFirstNWindowOperator(const bson_value_t *opValue,
 	}
 	else
 	{
-		functionOid = BsonFirstNOnSortedAggregateAllArgsFunctionOid();
+		useWithExpr = CanUseFirstLastNWithExprAccumulators();
+		if (useWithExpr)
+		{
+			functionOid = BsonFirstNWithExprAggregateFunctionOid();
+		}
+		else
+		{
+			functionOid = BsonFirstNOnSortedAggregateAllArgsFunctionOid();
+		}
 	}
 
 	return HandleDollarFirstLastOperators(opValue, context, "$firstN", functionOid,
@@ -2971,7 +2979,15 @@ HandleDollarLastNWindowOperator(const bson_value_t *opValue,
 	}
 	else
 	{
-		functionOid = BsonLastNOnSortedAggregateAllArgsFunctionOid();
+		useWithExpr = CanUseFirstLastNWithExprAccumulators();
+		if (useWithExpr)
+		{
+			functionOid = BsonLastNWithExprAggregateFunctionOid();
+		}
+		else
+		{
+			functionOid = BsonLastNOnSortedAggregateAllArgsFunctionOid();
+		}
 	}
 
 	return HandleDollarFirstLastOperators(opValue, context, "$lastN", functionOid,
@@ -3059,8 +3075,11 @@ HandleDollarFirstLastOperators(const bson_value_t *opValue,
 		/* Collation is not supported in $setWindowFields yet, so pass NULL */
 		Const *collationConst = makeNullConst(TEXTOID, -1, InvalidOid);
 
-		windowFunc->args = list_make4(context->docExpr, constValue,
-									  variableSpec, collationConst);
+		windowFunc->args = isNOperator ?
+						   list_make5(context->docExpr, nConst, constValue, variableSpec,
+									  collationConst) :
+						   list_make4(context->docExpr, constValue, variableSpec,
+									  collationConst);
 	}
 	else
 	{
