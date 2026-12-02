@@ -57,7 +57,7 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
   EXPLAIN (COSTS OFF, VERBOSE ON)
   SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_txn_combine_dist", "pipeline": [ { "$group": { "_id": "$category", "maxVal": { "$max": "$val" } } } ], "cursor": {} }')
 $cmd$, p_ignore_distributed_subplan_ids => true);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -92,7 +92,7 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
   EXPLAIN (COSTS OFF, VERBOSE ON)
   SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_txn_combine_dist", "pipeline": [ { "$group": { "_id": "$category", "minVal": { "$min": "$val" } } } ], "cursor": {} }')
 $cmd$, p_ignore_distributed_subplan_ids => true);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -127,7 +127,7 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
   EXPLAIN (COSTS OFF, VERBOSE ON)
   SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_txn_combine_dist", "pipeline": [ { "$group": { "_id": "$category", "firstVal": { "$first": "$val" } } } ], "cursor": {} }')
 $cmd$, p_ignore_distributed_subplan_ids => true);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
@@ -157,6 +157,88 @@ $cmd$, p_ignore_distributed_subplan_ids => true);
                Function Call: read_intermediate_result('XXX_1'::text, 'binary'::citus_copy_format)
 (26 rows)
 
+-- ===== $firstN/$lastN transition + combine pushdown =====
+-- Extended explain exposes both aggregate signatures in the worker query.
+SET documentdb.enable_first_last_n_with_expr = on;
+SET documentdb.enable_parallel_safe_with_expr_accumulators = off;
+SET documentdb.enableExtendedExplainPlans = on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+  EXPLAIN (COSTS OFF, VERBOSE ON)
+  SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":"$val"}},"last":{"$lastN":{"n":2,"input":"$val"}}}}]}')
+$cmd$, p_ignore_distributed_subplan_ids => true);
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Output: remote_scan.document
+   ->  Distributed Subplan XXX_1
+         ->  HashAggregate
+               Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson), remote_scan.c5, coord_combine_agg('xxxx'::oid, remote_scan.c6, NULL::bson)
+               Group Key: remote_scan.c2
+               ->  Custom Scan (Citus Adaptive)
+                     Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, remote_scan.c4, remote_scan.c5, remote_scan.c6
+                     Task Count: 8
+                     Tasks Shown: One of 8
+                     ->  Task
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'first'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonfirstnwithexpr(documentdb_core.bson,bigint,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(document, '2'::bigint, '{ "" : "$val" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4, 'last'::text AS c5, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonlastnwithexpr(documentdb_core.bson,bigint,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(document, '2'::bigint, '{ "" : "$val" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c6 FROM documentdb_data.documents_9100_910016 collection WHERE (documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "category" : { "$numberInt" : "1" } }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Node: host=localhost port=58070 dbname=regression
+                           ->  HashAggregate
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'first'::text, worker_partial_agg('xxxx'::oid, ROW(document, '2'::bigint, '{ "" : "$val" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)), 'last'::text, worker_partial_agg('xxxx'::oid, ROW(document, '2'::bigint, '{ "" : "$val" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
+                                 Group Key: documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
+                                 ->  Seq Scan on documentdb_data.documents_9100_910016 collection
+                                       Output: documentdb_api_internal.bson_expression_get(document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), document
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4, c5, c6) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4, intermediate_result.c5, intermediate_result.c6 FROM read_intermediate_result('XXX_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson, c5 text, c6 documentdb_core.bson)) agg_stage_0
+         Node: host=localhost port=58070 dbname=regression
+         ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
+               Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4, intermediate_result.c5, intermediate_result.c6)
+               Function Call: read_intermediate_result('XXX_1'::text, 'binary'::citus_copy_format)
+(26 rows)
+
+RESET documentdb.enableExtendedExplainPlans;
+-- ===== $firstN/$lastN variables and collation over text transport =====
+-- Remote partial states preserve variables and case-insensitive comparison.
+SET documentdb_core.enableCollation = on;
+SET citus.propagate_set_commands = 'local';
+BEGIN;
+SET LOCAL citus.max_adaptive_executor_pool_size = 1;
+SET LOCAL citus.enable_local_execution = off;
+SET LOCAL citus.enable_binary_protocol = off;
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"$eq":["$category","$$target"]}}},"last":{"$lastN":{"n":2,"input":{"$eq":["$category","$$target"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a"},"collation":{"locale":"en","strength":1}}');
+                                document                                
+---------------------------------------------------------------------
+ { "_id" : "A", "first" : [ true, true ], "last" : [ true, true ] }
+ { "_id" : "B", "first" : [ false, false ], "last" : [ false, false ] }
+ { "_id" : "C", "first" : [ false ], "last" : [ false ] }
+(3 rows)
+
+-- ===== $firstN/$lastN nested results over text transport =====
+-- Finalization preserves nested values, BSON longs, and missing-field nulls.
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}},"last":{"$lastN":{"n":5,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a","label":{"key":{"$numberLong":"42"}}},"collation":{"locale":"en","strength":1}}');
+                                                                                                                                                                                                                                         document                                                                                                                                                                                                                                         
+---------------------------------------------------------------------
+ { "_id" : "A", "first" : [ { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+ { "_id" : "B", "first" : [ { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+ { "_id" : "C", "first" : [ { "matched" : false, "nested" : [ "C", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : false, "nested" : [ "C", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+(3 rows)
+
+-- ===== $firstN/$lastN nested results over binary transport =====
+-- Binary transport produces the same nested results as text transport.
+SET LOCAL citus.enable_binary_protocol = on;
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}},"last":{"$lastN":{"n":5,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a","label":{"key":{"$numberLong":"42"}}},"collation":{"locale":"en","strength":1}}');
+                                                                                                                                                                                                                                         document                                                                                                                                                                                                                                         
+---------------------------------------------------------------------
+ { "_id" : "A", "first" : [ { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : true, "nested" : [ "A", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+ { "_id" : "B", "first" : [ { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] }, { "matched" : false, "nested" : [ "B", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+ { "_id" : "C", "first" : [ { "matched" : false, "nested" : [ "C", { "key" : { "$numberLong" : "42" } }, null ] } ], "last" : [ { "matched" : false, "nested" : [ "C", { "key" : { "$numberLong" : "42" } }, null ] } ] }
+(3 rows)
+
+ROLLBACK;
+RESET citus.propagate_set_commands;
+RESET documentdb_core.enableCollation;
+RESET documentdb.enable_first_last_n_with_expr;
+RESET documentdb.enable_parallel_safe_with_expr_accumulators;
 -- Cleanup
 SELECT documentdb_api.drop_collection('db', 'group_txn_combine_dist');
  drop_collection 

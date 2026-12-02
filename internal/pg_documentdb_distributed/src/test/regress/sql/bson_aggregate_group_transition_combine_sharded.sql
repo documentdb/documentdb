@@ -39,5 +39,40 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
   SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "group_txn_combine_dist", "pipeline": [ { "$group": { "_id": "$category", "firstVal": { "$first": "$val" } } } ], "cursor": {} }')
 $cmd$, p_ignore_distributed_subplan_ids => true);
 
+-- ===== $firstN/$lastN transition + combine pushdown =====
+-- Extended explain exposes both aggregate signatures in the worker query.
+SET documentdb.enable_first_last_n_with_expr = on;
+SET documentdb.enable_parallel_safe_with_expr_accumulators = off;
+SET documentdb.enableExtendedExplainPlans = on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+  EXPLAIN (COSTS OFF, VERBOSE ON)
+  SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":"$val"}},"last":{"$lastN":{"n":2,"input":"$val"}}}}]}')
+$cmd$, p_ignore_distributed_subplan_ids => true);
+RESET documentdb.enableExtendedExplainPlans;
+
+-- ===== $firstN/$lastN variables and collation over text transport =====
+-- Remote partial states preserve variables and case-insensitive comparison.
+SET documentdb_core.enableCollation = on;
+SET citus.propagate_set_commands = 'local';
+BEGIN;
+SET LOCAL citus.max_adaptive_executor_pool_size = 1;
+SET LOCAL citus.enable_local_execution = off;
+SET LOCAL citus.enable_binary_protocol = off;
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"$eq":["$category","$$target"]}}},"last":{"$lastN":{"n":2,"input":{"$eq":["$category","$$target"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a"},"collation":{"locale":"en","strength":1}}');
+
+-- ===== $firstN/$lastN nested results over text transport =====
+-- Finalization preserves nested values, BSON longs, and missing-field nulls.
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}},"last":{"$lastN":{"n":5,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a","label":{"key":{"$numberLong":"42"}}},"collation":{"locale":"en","strength":1}}');
+
+-- ===== $firstN/$lastN nested results over binary transport =====
+-- Binary transport produces the same nested results as text transport.
+SET LOCAL citus.enable_binary_protocol = on;
+SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":"group_txn_combine_dist","pipeline":[{"$group":{"_id":"$category","first":{"$firstN":{"n":2,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}},"last":{"$lastN":{"n":5,"input":{"matched":{"$eq":["$category","$$target"]},"nested":["$category","$$label","$missing"]}}}}},{"$sort":{"_id":1}}],"let":{"target":"a","label":{"key":{"$numberLong":"42"}}},"collation":{"locale":"en","strength":1}}');
+ROLLBACK;
+RESET citus.propagate_set_commands;
+RESET documentdb_core.enableCollation;
+RESET documentdb.enable_first_last_n_with_expr;
+RESET documentdb.enable_parallel_safe_with_expr_accumulators;
+
 -- Cleanup
 SELECT documentdb_api.drop_collection('db', 'group_txn_combine_dist');

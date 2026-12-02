@@ -6,6 +6,7 @@ s/bson_aggregation_pipeline_tests_graphlookup//
 s/bson_aggregation_pipeline_tests_inverse_match_explain_pg19//
 s/bson_aggregation_pipeline_tests_firstlast_group_pg16//
 s/bson_aggregation_pipeline_tests_sumavg_group_pg16//
+s/bson_first_last_n_pg16/bson_first_last_n_pg18/
 s/extended_statistics_mgmt_tests//
 s/bson_aggregation_pipeline_diagnostic_command_tests//
 s/bson_collation_query_tests_explain_index_pg17//

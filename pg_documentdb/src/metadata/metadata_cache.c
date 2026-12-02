@@ -1035,6 +1035,18 @@ typedef struct DocumentDBApiOidCacheData
 	/* OID of the BSONLASTWITHEXPRINTERNAL aggregate function */
 	Oid ApiInternalBsonLastWithExprInternalAggregateFunctionOid;
 
+	/* OID of the BSONFIRSTNWITHEXPR aggregate function */
+	Oid ApiInternalBsonFirstNWithExprAggregateFunctionOid;
+
+	/* OID of the BSONFIRSTNWITHEXPRINTERNAL aggregate function */
+	Oid ApiInternalBsonFirstNWithExprInternalAggregateFunctionOid;
+
+	/* OID of the BSONLASTNWITHEXPR aggregate function */
+	Oid ApiInternalBsonLastNWithExprAggregateFunctionOid;
+
+	/* OID of the BSONLASTNWITHEXPRINTERNAL aggregate function */
+	Oid ApiInternalBsonLastNWithExprInternalAggregateFunctionOid;
+
 	/* OID of the BSONSUMWITHEXPR aggregate function */
 	Oid ApiInternalBsonSumWithExprAggregateFunctionOid;
 
@@ -4977,6 +4989,46 @@ BsonLastWithExprInternalAggregateFunctionOid(void)
 	return GetAggregateFunctionByName(
 		&Cache.ApiInternalBsonLastWithExprInternalAggregateFunctionOid,
 		DocumentDBApiInternalSchemaName, "bsonlastwithexprinternal");
+}
+
+
+Oid
+BsonFirstNWithExprAggregateFunctionOid(void)
+{
+	return GetOperatorFunctionIdFiveArgs(
+		&Cache.ApiInternalBsonFirstNWithExprAggregateFunctionOid,
+		DocumentDBApiInternalSchemaName, "bsonfirstnwithexpr",
+		BsonTypeId(), INT8OID, BsonTypeId(), BsonTypeId(), TEXTOID);
+}
+
+
+Oid
+BsonFirstNWithExprInternalAggregateFunctionOid(void)
+{
+	return GetOperatorFunctionIdFiveArgs(
+		&Cache.ApiInternalBsonFirstNWithExprInternalAggregateFunctionOid,
+		DocumentDBApiInternalSchemaName, "bsonfirstnwithexprinternal",
+		BsonTypeId(), INT8OID, BsonTypeId(), BsonTypeId(), TEXTOID);
+}
+
+
+Oid
+BsonLastNWithExprAggregateFunctionOid(void)
+{
+	return GetOperatorFunctionIdFiveArgs(
+		&Cache.ApiInternalBsonLastNWithExprAggregateFunctionOid,
+		DocumentDBApiInternalSchemaName, "bsonlastnwithexpr",
+		BsonTypeId(), INT8OID, BsonTypeId(), BsonTypeId(), TEXTOID);
+}
+
+
+Oid
+BsonLastNWithExprInternalAggregateFunctionOid(void)
+{
+	return GetOperatorFunctionIdFiveArgs(
+		&Cache.ApiInternalBsonLastNWithExprInternalAggregateFunctionOid,
+		DocumentDBApiInternalSchemaName, "bsonlastnwithexprinternal",
+		BsonTypeId(), INT8OID, BsonTypeId(), BsonTypeId(), TEXTOID);
 }
 
 
