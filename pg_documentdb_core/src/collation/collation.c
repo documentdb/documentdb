@@ -18,7 +18,6 @@
 #include <utils/hsearch.h>
 #include <utils/memutils.h>
 #include <unicode/umachine.h>
-#include <utils/pg_locale.h>
 #include <common/hashfn.h>
 
 #include "io/bson_core.h"
@@ -27,6 +26,8 @@
 #include "collation/collation.h"
 
 #define ALPHABET_SIZE 26
+
+extern bool UseBsonUtf8ForCollationSortKeys;
 
 typedef struct
 {
@@ -50,6 +51,7 @@ typedef enum CollationField
 
 
 static UConverter *icu_converter = NULL;
+static int icu_converter_encoding;
 
 /*
  *
@@ -568,8 +570,9 @@ StringCompareWithCollation(const char *left, uint32_t leftLength,
 
 
 /*
- * Generates a collation-aware sort key (usable in strcmp()/hashing). *sortKey points
- * into 'scratch' when it fits, else a palloc'd buffer the caller must pfree.
+ * Generate a collation-aware sort key from UTF-8 BSON text. The returned length
+ * excludes the terminating zero. *sortKey points into scratch when it fits;
+ * otherwise the caller must pfree the allocated buffer.
  */
 int32_t
 GetCollationSortKey(const char *collationString, const char *string,
@@ -1072,40 +1075,43 @@ GenerateICULocaleAndExtractCollationOption(char *inputLocale, char **locale,
 
 
 /*
- * Ported from pg_locale.c in Postgres 17:
- * See https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/utils/adt/pg_locale.c#L2758
- * Initialuze the default ICU converter for the database encoding.
+ * BSON stores UTF-8 even when the PostgreSQL database uses a different encoding.
+ * Decode it as UTF-8 so sort keys agree with StringCompareWithCollation.
  */
 static void
 init_icu_converter(void)
 {
-	const char *icu_encoding_name;
-	UErrorCode status;
-	UConverter *conv;
-
-	if (icu_converter)
+	int encoding = UseBsonUtf8ForCollationSortKeys ? PG_UTF8 : GetDatabaseEncoding();
+	if (icu_converter != NULL && icu_converter_encoding == encoding)
 	{
-		return;                 /* already done */
+		return;
 	}
-	icu_encoding_name = get_encoding_name_for_icu(GetDatabaseEncoding());
-	if (!icu_encoding_name)
+
+	const char *icuEncodingName = get_encoding_name_for_icu(encoding);
+	if (icuEncodingName == NULL)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("encoding \"%s\" not supported by ICU",
-						pg_encoding_to_char(GetDatabaseEncoding()))));
+						pg_encoding_to_char(encoding))));
 	}
 
-	status = U_ZERO_ERROR;
-	conv = ucnv_open(icu_encoding_name, &status);
+	UErrorCode status = U_ZERO_ERROR;
+	UConverter *conv = ucnv_open(icuEncodingName, &status);
 	if (U_FAILURE(status))
 	{
 		ereport(ERROR,
 				(errmsg("could not open ICU converter for encoding \"%s\": %s",
-						icu_encoding_name, u_errorName(status))));
+						icuEncodingName, u_errorName(status))));
+	}
+
+	if (icu_converter != NULL)
+	{
+		ucnv_close(icu_converter);
 	}
 
 	icu_converter = conv;
+	icu_converter_encoding = encoding;
 }
 
 
@@ -1136,9 +1142,9 @@ uchar_convert(UConverter *converter, UChar *dest, int32_t destlen,
 /*
  * Ported from pg_locale.c in Postgres 17:
  * See https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/utils/adt/pg_locale.c#L2758
- * Convert a database-encoding string (buff, nbytes, needn't be nul-terminated) into
- * UChars. *buff_uchar points into 'scratch' when it fits, else a palloc'd buffer the
- * caller must pfree.
+ * Convert BSON text (buff, nbytes, needn't be nul-terminated) into UChars.
+ * *buff_uchar points into 'scratch' when it fits, else a palloc'd buffer
+ * the caller must pfree.
  */
 static int32_t
 icu_to_uchar_core(UChar **buff_uchar, UChar *scratch, int32_t scratchCapacity,

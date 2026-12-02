@@ -265,5 +265,47 @@ SELECT bson_dollar_eq('{"a": "Cat"}', json_build_object(
   'collation', 'en@colStrength=primary;foo=' || repeat('a', 109 - length('en@colStrength=primary;foo='))
 )::text::bson);
 
+-- Shifted collation ignores punctuation at primary strength; simple comparison does not.
+SELECT bson_dollar_eq('{"a": ""}', '{"a": "-", "collation": "en-u-ks-level1-ka-shifted"}'::bson);
+SELECT bson_dollar_eq('{"a": ""}', '{"a": "-"}'::bson);
+
+-- BSON strings remain UTF-8 in a LATIN1 database. pg_cron permits extension
+-- installation in contrib_regression as well as its configured database.
+\set ON_ERROR_STOP on
+SELECT current_database() AS original_database \gset
+CREATE DATABASE contrib_regression TEMPLATE template0 ENCODING 'LATIN1' LOCALE_PROVIDER libc LOCALE 'C';
+\connect contrib_regression
+SET client_min_messages TO WARNING;
+CREATE EXTENSION documentdb CASCADE;
+SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
+SET documentdb_core.enableCollation TO on;
+
+-- Primary strength ignores the accent; tertiary strength distinguishes it.
+SELECT document FROM bson_aggregation_pipeline('collation_basic_db',
+    '{ "aggregate": 1, "pipeline": [
+        { "$documents": [{ "value": "e" }, { "value": "\u00e9" }] },
+        { "$group": { "_id": null, "values": { "$addToSet": "$value" } } },
+        { "$project": { "_id": 0, "count": { "$size": "$values" }, "equal": { "$eq": ["e", "\u00e9"] } } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('collation_basic_db',
+    '{ "aggregate": 1, "pipeline": [
+        { "$documents": [{ "value": "e" }, { "value": "\u00e9" }] },
+        { "$group": { "_id": null, "values": { "$addToSet": "$value" } } },
+        { "$project": { "_id": 0, "count": { "$size": "$values" }, "equal": { "$eq": ["e", "\u00e9"] } } }
+    ], "collation": { "locale": "en", "strength": 3 } }');
+
+-- Roll back decoding in the same session after the UTF-8 converter has been used.
+SET documentdb_core.use_bson_utf8_for_collation_sort_keys TO off;
+SELECT document FROM bson_aggregation_pipeline('collation_basic_db',
+    '{ "aggregate": 1, "pipeline": [
+        { "$documents": [{ "value": "e" }, { "value": "\u00e9" }] },
+        { "$group": { "_id": null, "values": { "$addToSet": "$value" } } },
+        { "$project": { "_id": 0, "count": { "$size": "$values" }, "equal": { "$eq": ["e", "\u00e9"] } } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+RESET documentdb_core.use_bson_utf8_for_collation_sort_keys;
+
+\connect :original_database
+DROP DATABASE contrib_regression;
+
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
 RESET documentdb_core.enableCollation;

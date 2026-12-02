@@ -31,6 +31,11 @@ bool BsonTextUseJsonRepresentation = DEFAULT_BSON_TEXT_USE_JSON_REPRESENTATION;
 bool EnableCollation = DEFAULT_ENABLE_COLLATION;
 
 /* FeatureFlag */
+/* Added on v1.4, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_USE_BSON_UTF8_FOR_COLLATION_SORT_KEYS true
+bool UseBsonUtf8ForCollationSortKeys = DEFAULT_USE_BSON_UTF8_FOR_COLLATION_SORT_KEYS;
+
+/* FeatureFlag */
 /* Added in v0.114, Pending stabilization, enable in v1.6 */
 #define DEFAULT_ENABLE_BSON_SELECTIVITY_FROM_BTREE_STATS false
 bool EnableBsonSelectivityFromBtreeStats =
@@ -63,6 +68,14 @@ InitDocumentDBCoreConfigurations(const char *prefix)
 			"Determines whether collation is supported."),
 		NULL, &EnableCollation,
 		DEFAULT_ENABLE_COLLATION,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.use_bson_utf8_for_collation_sort_keys", prefix),
+		gettext_noop(
+			"Decode BSON text as UTF-8 rather than the database encoding when generating collation sort keys."),
+		NULL, &UseBsonUtf8ForCollationSortKeys,
+		DEFAULT_USE_BSON_UTF8_FOR_COLLATION_SORT_KEYS,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
