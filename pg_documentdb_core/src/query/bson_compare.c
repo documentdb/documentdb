@@ -1501,14 +1501,14 @@ int
 CompareStrings(const char *left, uint32_t leftLength, const char *right, uint32_t
 			   rightLength, const char *collationString)
 {
-	uint32_t minLength = leftLength < rightLength ? leftLength : rightLength;
-	if (minLength == 0)
-	{
-		return leftLength - rightLength;
-	}
-
 	if (!IsCollationValid(collationString))
 	{
+		uint32_t minLength = leftLength < rightLength ? leftLength : rightLength;
+		if (minLength == 0)
+		{
+			return leftLength - rightLength;
+		}
+
 		int32_t cmp = memcmp(left, right, minLength);
 		if (cmp != 0)
 		{
@@ -1527,7 +1527,8 @@ CompareStrings(const char *left, uint32_t leftLength, const char *right, uint32_
 	 * the configured collation strength, so its result is final. Applying a
 	 * byte-length tiebreaker here would incorrectly report collation-equal
 	 * strings of different byte lengths (e.g. "cafe" vs "café" at strength 1)
-	 * as unequal.
+	 * as unequal. That includes the empty string, which can equal a string of
+	 * only ignorable characters.
 	 */
 	return StringCompareWithCollation(left, leftLength, right, rightLength,
 									  collationString);
