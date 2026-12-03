@@ -16,7 +16,7 @@ use crate::{
     protocol::{
         self,
         bson_scanner::{self, RawField},
-        bson_writer, reader,
+        bson_writer, parse_error, reader,
     },
     requests::{RequestPreview, WireRequest},
 };
@@ -112,9 +112,8 @@ fn parse_query_document(message: &[u8]) -> Result<QueryCommand<'_>> {
     let mut buf = message;
 
     if buf.remaining() < 4 {
-        return Err(DocumentDBError::documentdb_error(
-            ErrorCode::InvalidLength,
-            "OP_QUERY message too short for flags".to_owned(),
+        return Err(parse_error::invalid_length_message_too_short(
+            "OP_QUERY", "flags",
         ));
     }
     let _flags = buf.get_u32_le();
@@ -124,9 +123,9 @@ fn parse_query_document(message: &[u8]) -> Result<QueryCommand<'_>> {
     buf.advance(endpos + 1); // skip past string + null terminator
 
     if buf.remaining() < 8 {
-        return Err(DocumentDBError::documentdb_error(
-            ErrorCode::InvalidLength,
-            "OP_QUERY message too short for skip/return counts".to_owned(),
+        return Err(parse_error::invalid_length_message_too_short(
+            "OP_QUERY",
+            "skip/return counts",
         ));
     }
     let _number_to_skip = buf.get_u32_le();
@@ -134,9 +133,9 @@ fn parse_query_document(message: &[u8]) -> Result<QueryCommand<'_>> {
 
     // The remaining buffer starts at the BSON query document (including its length prefix)
     if buf.remaining() < 4 {
-        return Err(DocumentDBError::documentdb_error(
-            ErrorCode::InvalidLength,
-            "OP_QUERY message too short for query document".to_owned(),
+        return Err(parse_error::invalid_length_message_too_short(
+            "OP_QUERY",
+            "query document",
         ));
     }
 
@@ -144,9 +143,9 @@ fn parse_query_document(message: &[u8]) -> Result<QueryCommand<'_>> {
     let query_size = bson_writer::bson_doc_size(buf)?;
 
     if buf.remaining() < query_size {
-        return Err(DocumentDBError::documentdb_error(
-            ErrorCode::InvalidLength,
-            "OP_QUERY query document extends beyond message".to_owned(),
+        return Err(parse_error::invalid_length_message_extends_beyond(
+            "OP_QUERY",
+            "query document",
         ));
     }
 
@@ -479,6 +478,17 @@ mod tests {
     }
 
     #[test]
+    fn op_query_payload_valid_body_db_uses_body_hint() {
+        let command = rawdoc! { "ping": 1, "$db": "fromBody" };
+        let msg = build_op_query_message("wiredb.$cmd", command.as_bytes());
+
+        let request = parse_query_payload(&msg).expect("should parse OP_QUERY payload");
+
+        assert_eq!(request.db_hint(), Some("fromBody"));
+        assert_eq!(request.document().get_str("$db").unwrap(), "fromBody");
+    }
+
+    #[test]
     fn op_query_payload_injects_db_when_missing() {
         let command = rawdoc! { "ping": 1 };
         let msg = build_op_query_message("payloadDb.$cmd", command.as_bytes());
@@ -724,7 +734,7 @@ mod tests {
             parse_query(&msg, true, true).expect_err("malformed command document"),
             parse_query_payload(&msg).expect_err("malformed command document"),
         ] {
-            assert_eq!(error.error_code(), ErrorCode::BadValue);
+            assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
         }
     }
 

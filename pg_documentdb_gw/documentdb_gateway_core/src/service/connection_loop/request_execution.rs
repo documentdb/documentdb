@@ -17,7 +17,7 @@ use crate::{
     protocol::header::Header,
     requests::{RequestIntervalKind, RequestObservation},
     responses,
-    service::connection_loop::routing::RequestRouter,
+    service::connection_loop::{response_policy::ResponsePolicy, routing::RequestRouter},
     telemetry::{self, client_info},
 };
 
@@ -57,7 +57,7 @@ where
         .tracker
         .record_duration(RequestIntervalKind::HandleMessage, handle_message_start);
 
-    if connection_context.requires_response {
+    if ResponsePolicy::from_connection(connection_context).requires_response() {
         let handle_response_start = Instant::now();
         let raw_response = response.as_raw_document()?;
         let write_response_start = Instant::now();
@@ -72,23 +72,24 @@ where
             .record_duration(RequestIntervalKind::HandleResponse, handle_response_start);
     }
 
+    let request_observation = RequestObservation::strict(request_context.request());
+
     if connection_context.request_metrics_enabled() {
         telemetry::record_gateway_metrics(
             header,
-            Some(RequestObservation::Strict(request_context.request())),
+            Some(request_observation),
             Left(&response),
-            request_context.request().collection().unwrap_or(""),
             request_context.tracker,
         );
     }
 
     if let Some(telemetry) = connection_context.telemetry_provider.as_ref() {
-        let collection = request_context.request().collection().unwrap_or("");
+        let collection = request_observation.collection_or_empty();
 
         telemetry.emit_request_event(
             connection_context,
             header,
-            Some(RequestObservation::Strict(request_context.request())),
+            Some(request_observation),
             Left(&response),
             collection,
             request_context.tracker,
@@ -111,6 +112,7 @@ mod tests {
         postgres::DocumentDBDataClient,
         protocol::opcode::OpCode,
         requests::{request_tracker::RequestTracker, Request, RequestType, WireRequest},
+        responses::Response,
         service::connection_loop::routing::DefaultRequestRouter,
         testing::{
             assert_header_matches, assert_success_response, build_op_msg_parts, build_raw_document,
@@ -123,12 +125,14 @@ mod tests {
         connection_context: &mut ConnectionContext,
         header: &Header,
         request_context: &RequestContext<'_>,
+        response_policy: ResponsePolicy,
         handle_message_start: Instant,
     ) -> (Result<()>, Vec<u8>)
     where
         T: PgDataClient,
     {
         let (mut response_writer, mut response_reader) = tokio::io::duplex(4096);
+        connection_context.requires_response = response_policy.requires_response();
         let result = handle_request::<T, _, _>(
             connection_context,
             header,
@@ -177,6 +181,7 @@ mod tests {
             &mut connection_context,
             &header,
             &request_context,
+            ResponsePolicy::respond(),
             Instant::now(),
         )
         .await;
@@ -226,8 +231,6 @@ mod tests {
             Some(Box::new(telemetry_provider.clone())),
         )
         .await;
-        connection_context.requires_response = false;
-
         let logout_document = logout_document();
         let request = Request::RawBuf(RequestType::Logout, build_raw_document(&logout_document));
         let request_info = request
@@ -246,6 +249,7 @@ mod tests {
             &mut connection_context,
             &header,
             &request_context,
+            ResponsePolicy::no_response(),
             Instant::now(),
         )
         .await;
@@ -256,7 +260,7 @@ mod tests {
         );
         assert!(
             response_bytes.is_empty(),
-            "no wire response should be produced when requires_response is false"
+            "no wire response should be produced when policy says no response"
         );
 
         let events = telemetry_provider.events();
@@ -266,5 +270,62 @@ mod tests {
             "activity-handle-request-no-response"
         );
         assert!(!events[0].is_error());
+    }
+
+    /// Clears the reply flag while handling the request, as a custom router may.
+    struct SuppressingRouter;
+
+    #[async_trait::async_trait]
+    impl<D: PgDataClient> RequestRouter<D> for SuppressingRouter {
+        async fn handle_request(
+            &self,
+            _request_context: &RequestContext<'_>,
+            connection_context: &mut ConnectionContext,
+        ) -> Result<Response> {
+            connection_context.requires_response = false;
+            Ok(Response::ok())
+        }
+    }
+
+    #[tokio::test]
+    async fn router_can_suppress_the_reply_while_handling_the_request() {
+        let dynamic_configuration = Arc::new(TestDynamicConfiguration::default());
+        let mut connection_context =
+            test_connection_context(true, dynamic_configuration, None).await;
+        let logout_document = logout_document();
+        let request = Request::RawBuf(RequestType::Logout, build_raw_document(&logout_document));
+        let request_info = request
+            .extract_common(true, true)
+            .expect("logout request should have valid common fields");
+        let wire_request = WireRequest::from_request_and_info(&request, request_info);
+        let request_tracker = RequestTracker::new();
+        let request_context = RequestContext::new(
+            "activity-router-suppression",
+            &wire_request,
+            &request_tracker,
+        );
+        let (header, _) = build_op_msg_parts(&logout_document, 73);
+        connection_context.requires_response = true;
+
+        let (mut response_writer, mut response_reader) = tokio::io::duplex(4096);
+        let result = handle_request::<DocumentDBDataClient, _, _>(
+            &mut connection_context,
+            &header,
+            &request_context,
+            &SuppressingRouter,
+            &mut response_writer,
+            Instant::now(),
+            Instant::now(),
+        )
+        .await;
+        drop(response_writer);
+        let mut response_bytes = Vec::new();
+        response_reader
+            .read_to_end(&mut response_bytes)
+            .await
+            .expect("response reader should drain bytes");
+
+        assert!(result.is_ok(), "suppressed request should still succeed");
+        assert_eq!(response_bytes, Vec::<u8>::new());
     }
 }

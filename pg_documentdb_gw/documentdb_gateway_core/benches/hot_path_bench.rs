@@ -17,6 +17,7 @@ use std::{
 };
 
 use bson::{rawdoc, RawDocument, RawDocumentBuf};
+use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use documentdb_gateway_core::{
     protocol::{header::Header, opcode::OpCode, reader},
@@ -277,7 +278,7 @@ fn op_msg_message(request_id: i32, flags: u32, sections: &[Vec<u8>]) -> RequestM
         body.extend_from_slice(section);
     }
 
-    RequestMessage::new(body.into(), OpCode::Msg, request_id, 0)
+    RequestMessage::new(Bytes::from(body), OpCode::Msg, request_id, 0)
 }
 
 #[expect(
@@ -299,9 +300,13 @@ fn op_query_message(request_id: i32, namespace: &str, command: &RawDocumentBuf) 
     body.extend_from_slice(&1_u32.to_le_bytes());
     body.extend_from_slice(command.as_bytes());
 
-    RequestMessage::new(body.into(), OpCode::Query, request_id, 0)
+    RequestMessage::new(Bytes::from(body), OpCode::Query, request_id, 0)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Benchmark groups intentionally cover several request parser shapes together"
+)]
 fn bench_request_parse(c: &mut Criterion) {
     let find_command = rawdoc! {
         "find": "users",
@@ -319,6 +324,10 @@ fn bench_request_parse(c: &mut Criterion) {
         rawdoc! { "_id": 1_i32, "name": "one" },
         rawdoc! { "_id": 2_i32, "name": "two" },
     ];
+    let invalid_common_command = rawdoc! {
+        "ping": 1_i32,
+        "$db": 7_i32,
+    };
 
     let find_section = document_section(&find_command);
     let extra_section = document_section(&extra_document);
@@ -332,12 +341,17 @@ fn bench_request_parse(c: &mut Criterion) {
     let op_msg_sequence_before_command =
         op_msg_message(103, 0, &[sequence_section, insert_section]);
     let op_msg_more_to_come = op_msg_message(104, MORE_TO_COME_FLAG, &[find_section]);
+    let op_msg_invalid_common =
+        op_msg_message(105, 0, &[document_section(&invalid_common_command)]);
+
     let op_query_existing_db = op_query_message(
         200,
         "wiredb.$cmd",
         &rawdoc! { "find": "users", "$db": "bodydb" },
     );
     let op_query_missing_db = op_query_message(201, "wiredb.$cmd", &rawdoc! { "find": "users" });
+    let op_query_invalid_db =
+        op_query_message(202, "wiredb.$cmd", &rawdoc! { "ping": 1_i32, "$db": true });
 
     let mut group = c.benchmark_group("request_parse");
     group.throughput(Throughput::Elements(1));
@@ -365,6 +379,60 @@ fn bench_request_parse(c: &mut Criterion) {
             });
         });
     }
+
+    group.bench_with_input(
+        BenchmarkId::new("preview", "op_msg_invalid_common"),
+        &op_msg_invalid_common,
+        |b, message| {
+            b.iter(|| {
+                let mut requires_response = true;
+                let preview =
+                    reader::parse_request_payload(black_box(message), &mut requires_response)
+                        .unwrap();
+                black_box(preview.request_type());
+                black_box(preview.db_hint());
+            });
+        },
+    );
+
+    group.bench_with_input(
+        BenchmarkId::new("preview", "op_query_invalid_db"),
+        &op_query_invalid_db,
+        |b, message| {
+            b.iter(|| {
+                let mut requires_response = true;
+                let preview =
+                    reader::parse_request_payload(black_box(message), &mut requires_response)
+                        .unwrap();
+                black_box(preview.request_type());
+                black_box(preview.db_hint());
+            });
+        },
+    );
+
+    group.bench_with_input(
+        BenchmarkId::new("response_policy", "op_msg_find"),
+        &op_msg_find,
+        |b, message| {
+            b.iter(|| {
+                black_box(reader::requires_response_from_parsed_message(black_box(
+                    message,
+                )));
+            });
+        },
+    );
+
+    group.bench_with_input(
+        BenchmarkId::new("response_policy", "op_msg_more_to_come"),
+        &op_msg_more_to_come,
+        |b, message| {
+            b.iter(|| {
+                black_box(reader::requires_response_from_parsed_message(black_box(
+                    message,
+                )));
+            });
+        },
+    );
 
     group.finish();
 }

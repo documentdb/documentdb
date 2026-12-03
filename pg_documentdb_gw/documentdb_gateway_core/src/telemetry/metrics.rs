@@ -17,7 +17,10 @@ use crate::{
         request_tracker::RequestTracker, RequestIntervalKind, RequestObservation, RequestType,
     },
     responses::Response,
-    telemetry::consts::{labels, metric_names},
+    telemetry::{
+        consts::{labels, metric_names},
+        utils,
+    },
 };
 
 // ============================================================================
@@ -208,19 +211,20 @@ pub fn record_authentication_attempt(mechanism: &str, outcome: AuthenticationOut
 /// Called unconditionally for every request. When no global [`metrics::Recorder`]
 /// is installed, all metric operations are no-ops.
 ///
+/// Operation, database, and collection dimensions are derived from `request` through
+/// `RequestObservation` accessors. Pass `None` only when no strict request or parse preview is
+/// available.
+///
 /// Aggregation (averages, percentiles) is delegated to the collector.
 pub fn record_gateway_metrics(
     header: &Header,
     request: Option<RequestObservation<'_, '_>>,
     response: Either<&Response, (&DocumentDBError, usize)>,
-    collection: &str,
     request_tracker: &RequestTracker,
 ) {
-    let operation = request.map_or_else(|| "unknown".to_owned(), |r| r.request_type().to_string());
-
-    let db_name = request
-        .and_then(RequestObservation::db)
-        .unwrap_or("unknown");
+    let operation = utils::get_safe_operation_name(request);
+    let db_name = utils::get_database_name_or_unknown(request);
+    let collection = utils::get_collection_name_or_empty(request);
 
     let duration_to_secs = |ns: u64| -> f64 { Duration::from_nanos(ns).as_secs_f64() };
 
