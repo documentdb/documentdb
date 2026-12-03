@@ -28,6 +28,7 @@ use crate::{
         error_reply,
         read_ahead::{self, PendingHeaderRead},
         request_execution,
+        response_policy::ResponsePolicy,
         routing::RequestRouter,
         writer::FailureTrackingWriter,
     },
@@ -95,8 +96,7 @@ where
                 &error,
                 None,
                 writer,
-                true,
-                None,
+                ResponsePolicy::respond(),
                 &request_tracker,
                 activity_id,
                 None,
@@ -178,8 +178,7 @@ where
         header.request_id(),
         header.response_to(),
     );
-    let requires_response =
-        protocol::reader::requires_response_from_parsed_message(&message).unwrap_or(true);
+    let response_policy = ResponsePolicy::from_parsed_message(&message);
     if usize::try_from(header.message_length()) != Ok(message_length) {
         let error = DocumentDBError::documentdb_error(
             ErrorCode::InvalidLength,
@@ -191,8 +190,7 @@ where
             &error,
             None,
             &mut writer,
-            requires_response,
-            None,
+            response_policy,
             &request_tracker,
             activity_id,
             None,
@@ -210,8 +208,7 @@ where
             &error,
             None,
             &mut writer,
-            requires_response,
-            None,
+            response_policy,
             &request_tracker,
             activity_id,
             None,
@@ -251,15 +248,14 @@ async fn process_message<T, W, R>(
     W: AsyncWrite + Unpin,
     R: RequestRouter<T>,
 {
-    let mut requires_response =
-        protocol::reader::requires_response_from_parsed_message(message).unwrap_or(true);
-    let shutdown_requires_response = if connection_context
+    let mut response_policy = ResponsePolicy::from_parsed_message(message);
+    let shutdown_response_policy = if connection_context
         .dynamic_configuration()
         .send_shutdown_responses()
     {
-        requires_response
+        response_policy
     } else {
-        true
+        ResponsePolicy::respond()
     };
 
     // HandleMessage captures the overall duration needed by the server to handle/process
@@ -271,7 +267,7 @@ async fn process_message<T, W, R>(
         connection_context,
         header,
         writer,
-        shutdown_requires_response,
+        shutdown_response_policy,
         request_tracker,
         activity_id,
         handle_message_start,
@@ -284,7 +280,7 @@ async fn process_message<T, W, R>(
         connection_context,
         header,
         writer,
-        requires_response,
+        response_policy,
         request_tracker,
         activity_id,
         handle_message_start,
@@ -300,35 +296,40 @@ async fn process_message<T, W, R>(
     let write_concern_validation = connection_context
         .dynamic_configuration()
         .enable_write_concern_validation();
+    let mut requires_response = response_policy.requires_response();
     let wire_request = match protocol::reader::parse_request(
         message,
         &mut requires_response,
         read_concern_validation,
         write_concern_validation,
     ) {
-        Ok(request) => request,
+        Ok(request) => {
+            response_policy.set_requires_response(requires_response);
+            request
+        }
         Err(error) => {
             let span = tracing::Span::current();
             context_propagation::mark_span_error(&span);
             let telemetry_wire_request =
                 protocol::reader::parse_request_payload(message, &mut requires_response).ok();
-            if let Some(preview) = telemetry_wire_request.as_ref() {
+            response_policy.set_requires_response(requires_response);
+            let request_observation = telemetry_wire_request
+                .as_ref()
+                .map(RequestObservation::preview);
+            if let Some(observation) = request_observation {
                 span.record(
                     labels::DB_OPERATION_NAME,
-                    tracing::field::display(preview.request_type()),
+                    tracing::field::display(observation.request_type()),
                 );
-                span.record(labels::DB_NAMESPACE, preview.db_hint().unwrap_or(""));
+                span.record(labels::DB_NAMESPACE, observation.database().unwrap_or(""));
             }
             error_reply::reply_with_request_error::<W>(
                 connection_context,
                 header,
                 &error,
-                telemetry_wire_request
-                    .as_ref()
-                    .map(RequestObservation::Preview),
+                request_observation,
                 writer,
-                requires_response,
-                None,
+                response_policy,
                 request_tracker,
                 activity_id,
                 Some(handle_message_start),
@@ -338,7 +339,9 @@ async fn process_message<T, W, R>(
             return;
         }
     };
-    connection_context.requires_response = requires_response;
+    // Record the parsed policy on the connection so a router can clear it while
+    // handling the request; it is reset for every successfully parsed frame.
+    connection_context.requires_response = response_policy.requires_response();
     request_tracker.record_duration(RequestIntervalKind::FormatRequest, format_request_start);
     let interop_start = Instant::now();
 
@@ -364,15 +367,14 @@ async fn process_message<T, W, R>(
     if let Err(error) = validation::validate_request(connection_context, &wire_request) {
         request_tracker.record_duration(RequestIntervalKind::Interop, interop_start);
         context_propagation::mark_span_error(&span);
-        let collection = wire_request.collection().unwrap_or("").to_owned();
+        let request_observation = RequestObservation::strict(&wire_request);
         error_reply::reply_with_request_error::<W>(
             connection_context,
             header,
             &error,
-            Some(RequestObservation::Strict(&wire_request)),
+            Some(request_observation),
             writer,
-            connection_context.requires_response,
-            Some(collection),
+            response_policy,
             request_tracker,
             activity_id,
             Some(handle_message_start),
@@ -398,19 +400,15 @@ async fn process_message<T, W, R>(
     .await
     {
         context_propagation::mark_span_error(&span);
-        let collection = request_context
-            .request()
-            .collection()
-            .unwrap_or("")
-            .to_owned();
+        let request_observation = RequestObservation::strict(request_context.request());
+        let response_policy = ResponsePolicy::from_connection(connection_context);
         error_reply::reply_with_request_error::<W>(
             connection_context,
             header,
             &error,
-            Some(RequestObservation::Strict(request_context.request())),
+            Some(request_observation),
             writer,
-            connection_context.requires_response,
-            Some(collection),
+            response_policy,
             request_context.tracker,
             activity_id,
             Some(handle_message_start),
@@ -441,9 +439,10 @@ mod tests {
         telemetry::TelemetryProvider,
         testing::{
             assert_error_response, assert_header_matches, build_document_section,
-            build_op_msg_parts, build_op_msg_parts_with_sections, decode_op_msg_response,
+            build_op_msg_parts, build_op_msg_parts_with_flags,
+            build_op_msg_parts_with_sections_and_flags, decode_op_msg_response,
             invalid_transaction_find_document, logout_document, malformed_sasl_start_document,
-            test_connection_context, TestDynamicConfiguration,
+            test_connection_context, RecordingTelemetryProvider, TestDynamicConfiguration,
         },
     };
 
@@ -945,8 +944,13 @@ mod tests {
     #[tokio::test]
     async fn handle_message_replies_when_common_field_extraction_fails() {
         let dynamic_configuration = Arc::new(TestDynamicConfiguration::default());
-        let mut connection_context =
-            test_connection_context(false, dynamic_configuration, None).await;
+        let telemetry_provider = RecordingTelemetryProvider::default();
+        let mut connection_context = test_connection_context(
+            false,
+            dynamic_configuration,
+            Some(Box::new(telemetry_provider.clone())),
+        )
+        .await;
         let invalid_document = doc! {
             "ping": 1_i32,
             "$db": 7_i32,
@@ -976,6 +980,18 @@ mod tests {
                 .is_none(),
             "connection should be at EOF after the single invalid request"
         );
+        let events = telemetry_provider.events();
+        assert_eq!(events.len(), 1, "parse error should emit telemetry");
+        assert_eq!(
+            events[0].request_type(),
+            Some(crate::requests::RequestType::Ping)
+        );
+        assert_eq!(
+            events[0].database(),
+            "",
+            "preview telemetry must not require strict database metadata"
+        );
+        assert_eq!(events[0].collection(), "");
     }
 
     #[tokio::test]
@@ -987,8 +1003,7 @@ mod tests {
             "ping": 1_i32,
             "$db": 7_i32,
         };
-        let (header, mut body) = build_op_msg_parts(&invalid_document, 68);
-        body[..std::mem::size_of::<u32>()].copy_from_slice(&2_u32.to_le_bytes());
+        let (header, body) = build_op_msg_parts_with_flags(&invalid_document, 68, 2);
 
         let (response_bytes, next_header_result) = execute_handle_message::<DocumentDBDataClient>(
             &mut connection_context,
@@ -1011,11 +1026,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handle_message_response_policy_resets_after_successful_more_to_come() {
+        let dynamic_configuration = Arc::new(TestDynamicConfiguration::default());
+        let mut connection_context =
+            test_connection_context(false, dynamic_configuration, None).await;
+        let first_document = logout_document();
+        let (first_header, first_body) = build_op_msg_parts_with_flags(&first_document, 80, 2);
+        let second_document = doc! {
+            "ping": 1_i32,
+            "$db": 7_i32,
+        };
+        let (second_header, second_body) = build_op_msg_parts(&second_document, 81);
+
+        let (mut request_reader, mut request_writer) = tokio::io::duplex(8192);
+        request_writer
+            .write_all(&first_body)
+            .await
+            .expect("first request body should be written");
+        second_header
+            .write_to(&mut request_writer)
+            .await
+            .expect("second request header should be written");
+        request_writer
+            .write_all(&second_body)
+            .await
+            .expect("second request body should be written");
+        request_writer
+            .shutdown()
+            .await
+            .expect("request writer should shut down cleanly");
+
+        let (mut outbound_sink, mut outbound_source) = tokio::io::duplex(8192);
+        let next_header = handle_message::<DocumentDBDataClient, _, _, _>(
+            &mut connection_context,
+            &first_header,
+            &mut request_reader,
+            &DefaultRequestRouter {},
+            &mut outbound_sink,
+            "activity-success-more-to-come",
+            NON_EXPIRING_IDLE_TIMEOUT,
+        )
+        .await
+        .await
+        .expect("read-ahead should parse second header")
+        .expect("second header should be available");
+        let final_header = handle_message::<DocumentDBDataClient, _, _, _>(
+            &mut connection_context,
+            &next_header,
+            &mut request_reader,
+            &DefaultRequestRouter {},
+            &mut outbound_sink,
+            "activity-after-more-to-come",
+            NON_EXPIRING_IDLE_TIMEOUT,
+        )
+        .await
+        .await
+        .expect("read-ahead should resolve after second request");
+        drop(outbound_sink);
+
+        let mut response_bytes = Vec::new();
+        outbound_source
+            .read_to_end(&mut response_bytes)
+            .await
+            .expect("response reader should drain bytes");
+        let (reply_header, response_document) = decode_op_msg_response(&response_bytes);
+        assert_header_matches(
+            &reply_header,
+            reply_header.message_length(),
+            81,
+            81,
+            OpCode::Msg,
+        );
+        assert_error_response(&response_document, ErrorCode::BadValue);
+        assert!(
+            final_header.is_none(),
+            "connection should be at EOF after the second request"
+        );
+    }
+
+    #[tokio::test]
     async fn handle_message_skips_error_response_when_more_to_come_msg_is_malformed() {
         let dynamic_configuration = Arc::new(TestDynamicConfiguration::default());
         let mut connection_context =
             test_connection_context(false, dynamic_configuration, None).await;
-        connection_context.requires_response = false;
         let body = 2_u32.to_le_bytes().to_vec();
         let length =
             i32::try_from(Header::LENGTH + body.len()).expect("message size should fit into i32");
@@ -1083,11 +1176,11 @@ mod tests {
         let command_section = build_document_section(&command);
         let first_extra_section = build_document_section(&extra_a);
         let second_extra_section = build_document_section(&extra_b);
-        let (header, mut body) = build_op_msg_parts_with_sections(
+        let (header, body) = build_op_msg_parts_with_sections_and_flags(
             &[command_section, first_extra_section, second_extra_section],
             70,
+            2,
         );
-        body[..std::mem::size_of::<u32>()].copy_from_slice(&2_u32.to_le_bytes());
 
         let (response_bytes, next_header_result) = execute_handle_message::<DocumentDBDataClient>(
             &mut connection_context,
@@ -1116,8 +1209,7 @@ mod tests {
         let mut connection_context =
             test_connection_context(false, dynamic_configuration, None).await;
         let command = doc! { "ping": 1_i32, "$db": "admin" };
-        let (header, mut body) = build_op_msg_parts(&command, 71);
-        body[..std::mem::size_of::<u32>()].copy_from_slice(&2_u32.to_le_bytes());
+        let (header, body) = build_op_msg_parts_with_flags(&command, 71, 2);
 
         let (response_bytes, next_header_result) = execute_handle_message::<DocumentDBDataClient>(
             &mut connection_context,
@@ -1145,7 +1237,6 @@ mod tests {
         dynamic_configuration.set_send_shutdown_responses(true);
         let mut connection_context =
             test_connection_context(false, dynamic_configuration, None).await;
-        connection_context.requires_response = false;
         let body = 2_u32.to_le_bytes().to_vec();
         let length =
             i32::try_from(Header::LENGTH + body.len()).expect("message size should fit into i32");

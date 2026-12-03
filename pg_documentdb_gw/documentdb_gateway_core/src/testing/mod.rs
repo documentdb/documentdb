@@ -35,9 +35,13 @@ pub use dynamic_configuration::TestDynamicConfiguration;
 pub use env_guard::EnvGuard;
 #[cfg(test)]
 pub use op_msg::{
-    assert_error_response, assert_header_matches, assert_success_response, build_document_section,
-    build_document_sequence_section, build_op_msg_parts, build_op_msg_parts_with_sections,
-    build_op_msg_request, build_raw_document, decode_op_msg_response, decode_op_msg_responses,
+    assert_error_response, assert_header_matches, assert_success_response,
+    build_bson_document_with_declared_length, build_document_section,
+    build_document_sequence_section, build_op_msg_parts, build_op_msg_parts_with_flags,
+    build_op_msg_parts_with_sections, build_op_msg_parts_with_sections_and_flags,
+    build_op_msg_request, build_raw_document, build_raw_document_sequence_section,
+    build_truncated_document_sequence_section, build_unsupported_section, decode_op_msg_response,
+    decode_op_msg_responses,
 };
 #[cfg(test)]
 pub use pool::{test_connection_pool, test_setup_configuration};

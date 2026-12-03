@@ -10,51 +10,89 @@ use std::io::Cursor;
 
 use bson::{Decimal128, RawBsonRef, RawDocument};
 
-use crate::{error::DocumentDBError, protocol::util::SyncLittleEndianRead};
+use crate::error::{DocumentDBError, ErrorCode};
+
+/// Builds the error for bytes that do not form a valid BSON document.
+///
+/// Malformed framing or element encoding reports `InvalidBSON`, as the wire protocol does.
+#[cold]
+pub(crate) fn invalid_bson(message: String) -> DocumentDBError {
+    DocumentDBError::documentdb_error(ErrorCode::InvalidBSON, message)
+}
+
+fn invalid_document_cursor_position(error: impl std::fmt::Display) -> DocumentDBError {
+    invalid_bson(format!("BSON document cursor position is invalid: {error}"))
+}
+
+fn negative_document_size(error: impl std::fmt::Display) -> DocumentDBError {
+    invalid_bson(format!("BSON document size is negative: {error}"))
+}
+
+fn undersized_document_size(length: usize) -> DocumentDBError {
+    invalid_bson(format!(
+        "BSON document size {length} is smaller than the minimum document size"
+    ))
+}
+
+fn document_size_exceeds_remaining(length: usize, remaining: usize) -> DocumentDBError {
+    invalid_bson(format!(
+        "BSON document size {length} exceeds remaining buffer {remaining}"
+    ))
+}
+
+fn document_cursor_position_exceeds_buffer(
+    position: usize,
+    buffer_length: usize,
+) -> DocumentDBError {
+    invalid_bson(format!(
+        "BSON document cursor position {position} exceeds buffer length {buffer_length}"
+    ))
+}
+
+fn truncated_document_size(remaining: usize) -> DocumentDBError {
+    invalid_bson(format!(
+        "BSON document length field needs 4 bytes, but only {remaining} remain"
+    ))
+}
 
 /// Read a document's raw BSON bytes from the provided reader.
+///
+/// This validates the outer BSON document length before slicing the message buffer. Field-level
+/// validation is intentionally left to `protocol::bson_scanner` and `RawDocument` accessors.
 ///
 /// # Errors
 /// Returns error if the operation fails.
 pub fn read_document_bytes<'a>(
     cursor: &mut Cursor<&'a [u8]>,
 ) -> Result<(&'a RawDocument, usize), DocumentDBError> {
-    let position = usize::try_from(cursor.position()).map_err(|error| {
-        DocumentDBError::bad_value(format!("BSON document cursor position is invalid: {error}"))
-    })?;
-
+    let position = usize::try_from(cursor.position()).map_err(invalid_document_cursor_position)?;
     let buffer = *cursor.get_ref();
     if position > buffer.len() {
-        return Err(DocumentDBError::bad_value(format!(
-            "BSON document cursor position {position} exceeds buffer length {}",
-            buffer.len()
-        )));
-    }
-
-    let length = cursor.read_i32_sync()?;
-    let length = usize::try_from(length).map_err(|error| {
-        DocumentDBError::bad_value(format!("BSON document size is negative: {error}"))
-    })?;
-
-    if length < 5 {
-        return Err(DocumentDBError::bad_value(format!(
-            "BSON document size {length} is smaller than the minimum document size"
-        )));
+        return Err(document_cursor_position_exceeds_buffer(
+            position,
+            buffer.len(),
+        ));
     }
 
     let data = &buffer[position..];
-    if length > data.len() {
-        return Err(DocumentDBError::bad_value(format!(
-            "BSON document size {length} exceeds remaining buffer {}",
-            data.len()
-        )));
+    let Some(length_bytes) = data.first_chunk::<4>() else {
+        return Err(truncated_document_size(data.len()));
+    };
+    let length =
+        usize::try_from(i32::from_le_bytes(*length_bytes)).map_err(negative_document_size)?;
+
+    if length < 5 {
+        return Err(undersized_document_size(length));
     }
 
-    let doc = RawDocument::from_bytes(&data[..length])?;
-    cursor.set_position(u64::try_from(position + length).map_err(|error| {
-        DocumentDBError::bad_value(format!("BSON document cursor position is invalid: {error}"))
-    })?);
+    if length > data.len() {
+        return Err(document_size_exceeds_remaining(length, data.len()));
+    }
 
+    let doc = RawDocument::from_bytes(&data[..length])
+        .map_err(|error| invalid_bson(format!("BSON document is malformed: {error}")))?;
+    cursor
+        .set_position(u64::try_from(position + length).map_err(invalid_document_cursor_position)?);
     Ok((doc, length))
 }
 
@@ -176,21 +214,36 @@ mod tests {
         }
     }
 
+    use crate::testing::build_bson_document_with_declared_length;
+
     #[test]
     fn read_document_bytes_rejects_negative_length() {
-        let bytes = (-1_i32).to_le_bytes();
+        let bytes = build_bson_document_with_declared_length(-1, &[]);
         let mut cursor = Cursor::new(bytes.as_slice());
 
-        read_document_bytes(&mut cursor).expect_err("negative length should be rejected");
+        let error =
+            read_document_bytes(&mut cursor).expect_err("negative length should be rejected");
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+    }
+
+    #[test]
+    fn read_document_bytes_rejects_undersized_length() {
+        let bytes = build_bson_document_with_declared_length(4, &[]);
+        let mut cursor = Cursor::new(bytes.as_slice());
+
+        let error =
+            read_document_bytes(&mut cursor).expect_err("undersized length should be rejected");
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
     }
 
     #[test]
     fn read_document_bytes_rejects_length_beyond_buffer() {
-        let mut bytes = 100_i32.to_le_bytes().to_vec();
-        bytes.push(0);
+        let bytes = build_bson_document_with_declared_length(100, &[0]);
         let mut cursor = Cursor::new(bytes.as_slice());
 
-        read_document_bytes(&mut cursor).expect_err("oversized document should be rejected");
+        let error =
+            read_document_bytes(&mut cursor).expect_err("oversized document should be rejected");
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
     }
 
     #[test]
@@ -199,7 +252,9 @@ mod tests {
         let mut cursor = Cursor::new(bytes.as_slice());
         cursor.set_position(u64::try_from(usize::MAX).expect("usize max should fit in u64"));
 
-        read_document_bytes(&mut cursor).expect_err("cursor past buffer should be rejected");
+        let error =
+            read_document_bytes(&mut cursor).expect_err("cursor past buffer should be rejected");
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
     }
 
     #[test]

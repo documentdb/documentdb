@@ -1233,4 +1233,10 @@ typedef int DocumentdbErrorEreportCode;
 
 #define ERRCODE_DOCUMENTDB_LOCATION40413 MAKE_SQLSTATE('M', '0', '0', 'F', 'P')
 
+#define ERRCODE_DOCUMENTDB_INVALIDBSON MAKE_SQLSTATE('M', '0', '0', 'F', 'Q')
+
+#define ERRCODE_DOCUMENTDB_LOCATION40432 MAKE_SQLSTATE('M', '0', '0', 'F', 'R')
+
+#define ERRCODE_DOCUMENTDB_LOCATION40587 MAKE_SQLSTATE('M', '0', '0', 'F', 'S')
+
 #endif

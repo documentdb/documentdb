@@ -15,6 +15,7 @@ pub mod message;
 pub mod op_insert;
 pub mod op_query;
 pub mod opcode;
+pub(crate) mod parse_error;
 pub mod reader;
 pub mod util;
 

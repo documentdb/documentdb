@@ -15,8 +15,8 @@ use bytes::Buf;
 
 use crate::{
     error::{DocumentDBError, Result},
-    protocol::{bson_writer, extract_database_and_collection_names, reader},
-    requests::{RequestExecutionMode, RequestMessage, RequestPreview, RequestType, WireRequest},
+    protocol::{bson_writer, extract_database_and_collection_names, parse_error, reader},
+    requests::{RequestMessage, RequestPreview, WireRequest},
 };
 
 /// Parse an `OP_INSERT` message into a `WireRequest`.
@@ -25,13 +25,9 @@ use crate::{
 /// Returns an error if the message is malformed or cannot be parsed.
 pub fn parse_insert(message: &RequestMessage) -> Result<WireRequest<'static>> {
     let doc = build_insert_request_document(message)?;
-    WireRequest::from_owned_command_document(
-        RequestType::Insert,
-        RequestExecutionMode::Normal,
-        None,
-        doc,
-        None,
-    )
+    // The synthesized insert command carries no client read or write concern, so concern
+    // validation state is immaterial here.
+    reader::parse_cmd_buf(doc, true, true)
 }
 
 /// Parse an `OP_INSERT` message into a payload-only request.
@@ -47,8 +43,9 @@ fn build_insert_request_document(message: &RequestMessage) -> Result<RawDocument
     let mut buf = message.request_as_u8();
 
     if buf.remaining() < 4 {
-        return Err(DocumentDBError::bad_value(
-            "OP_INSERT message too short for flags".to_owned(),
+        return Err(parse_error::bad_value_message_too_short(
+            "OP_INSERT",
+            "flags",
         ));
     }
     let flags = buf.get_i32_le();
@@ -98,7 +95,7 @@ mod tests {
     use bson::{rawdoc, RawArrayBuf};
 
     use super::*;
-    use crate::protocol::opcode::OpCode;
+    use crate::{error::ErrorCode, protocol::opcode::OpCode};
 
     /// Build a small but realistic BSON document as raw bytes.
     fn make_test_document(id: i32) -> Vec<u8> {
@@ -182,6 +179,17 @@ mod tests {
 
         assert_eq!(request.db_hint(), Some("mydb"));
         assert_eq!(request.document().get_str("$db").unwrap(), "mydb");
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "testing legacy OP_INSERT path")]
+    fn parse_insert_short_flags_returns_bad_value() {
+        let message =
+            RequestMessage::new(bytes::Bytes::from_static(&[0_u8; 3]), OpCode::Insert, 1, 0);
+
+        let error = parse_insert(&message).expect_err("short flags should be rejected");
+
+        assert_eq!(error.error_code(), ErrorCode::BadValue);
     }
 
     #[test]

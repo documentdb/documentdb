@@ -29,6 +29,7 @@ use crate::{
         message::{Message, MessageFlags, MessageSection},
         op_insert, op_query,
         opcode::OpCode,
+        parse_error,
     },
     requests::{
         extract_request_type_and_info_from_document, RequestExecutionMode, RequestMessage,
@@ -235,18 +236,13 @@ pub fn requires_response_from_parsed_message(message: &RequestMessage) -> Option
 ///
 /// Returns an error if the operation fails.
 pub fn str_from_u8_nul_utf8(utf8_src: &[u8]) -> Result<(&str, usize)> {
-    let nul_range_end =
-        utf8_src
-            .iter()
-            .position(|&c| c == b'\0')
-            .ok_or(DocumentDBError::bad_value(
-                "Message did not contain a string".to_owned(),
-            ))?;
+    let nul_range_end = utf8_src
+        .iter()
+        .position(|&c| c == b'\0')
+        .ok_or_else(parse_error::message_missing_string)?;
 
-    let s = std::str::from_utf8(&utf8_src[0..nul_range_end]).map_err(|error| {
-        tracing::error!("String was not a utf-8 string: {error}");
-        DocumentDBError::bad_value("String was not a utf-8 string".to_owned())
-    })?;
+    let s = std::str::from_utf8(&utf8_src[0..nul_range_end])
+        .map_err(parse_error::invalid_utf8_string)?;
 
     Ok((s, nul_range_end))
 }
@@ -258,52 +254,128 @@ fn parse_msg<'a>(
     read_concern_validation: bool,
     write_concern_validation: bool,
 ) -> Result<WireRequest<'a>> {
-    let reader = Cursor::new(message.request_as_u8());
-    let msg: Message = Message::read_from_op_msg(reader, message.response_to())?;
-
-    *requires_response = !msg.flags.contains(MessageFlags::MORE_TO_COME);
-    if msg.too_many_sections {
-        return Err(DocumentDBError::bad_value(
-            "Expected at most one command document and one extra section.".to_owned(),
-        ));
-    }
-    let command = msg
-        .command
-        .ok_or_else(|| DocumentDBError::bad_value("Message had no command document".to_owned()))?;
-
-    parse_cmd_from_message(
-        command,
-        msg.extra.as_ref(),
-        read_concern_validation,
-        write_concern_validation,
-    )
+    CommandPayload::from_op_msg(message, requires_response)?
+        .parse_strict(read_concern_validation, write_concern_validation)
 }
 
 fn parse_msg_payload<'a>(
     message: &'a RequestMessage,
     requires_response: &mut bool,
 ) -> Result<RequestPreview<'a>> {
-    let reader = Cursor::new(message.request_as_u8());
-    let msg: Message = Message::read_from_op_msg(reader, message.response_to())?;
+    CommandPayload::from_op_msg(message, requires_response)?.parse_preview()
+}
 
-    *requires_response = !msg.flags.contains(MessageFlags::MORE_TO_COME);
-    if msg.too_many_sections {
-        return Err(DocumentDBError::bad_value(
-            "Expected at most one command document and one extra section.".to_owned(),
-        ));
+#[derive(Clone, Copy, Debug)]
+struct CommandPayload<'a> {
+    command: &'a RawDocument,
+    extra: Option<&'a [u8]>,
+    sequence_identifier: Option<&'a str>,
+    db_hint: Option<&'a str>,
+}
+
+impl<'a> CommandPayload<'a> {
+    #[must_use]
+    const fn borrowed(command: &'a RawDocument, extra: Option<&'a [u8]>) -> Self {
+        Self {
+            command,
+            extra,
+            sequence_identifier: None,
+            db_hint: None,
+        }
     }
-    let command = msg
-        .command
-        .ok_or_else(|| DocumentDBError::bad_value("Message had no command document".to_owned()))?;
 
-    parse_cmd_payload_from_message(command, msg.extra.as_ref())
+    fn from_op_msg(message: &'a RequestMessage, requires_response: &mut bool) -> Result<Self> {
+        let reader = Cursor::new(message.request_as_u8());
+        let msg = Message::read_from_op_msg(reader, message.response_to())?;
+
+        *requires_response = msg.requires_response();
+        if msg.too_many_sections() {
+            return Err(DocumentDBError::bad_value(
+                "Expected at most one command document and one extra section.".to_owned(),
+            ));
+        }
+
+        Ok(Self {
+            command: msg.command(),
+            extra: msg.extra_bytes(),
+            sequence_identifier: msg.extra().and_then(MessageSection::sequence_identifier),
+            db_hint: None,
+        })
+    }
+
+    #[must_use]
+    const fn with_db_hint(mut self, db_hint: &'a str) -> Self {
+        self.db_hint = Some(db_hint);
+        self
+    }
+
+    fn parse_strict(
+        self,
+        read_concern_validation: bool,
+        write_concern_validation: bool,
+    ) -> Result<WireRequest<'a>> {
+        let (request_type, common) = extract_request_type_and_info_from_document(
+            self.command,
+            read_concern_validation,
+            write_concern_validation,
+        )?;
+        let common = StrictRequestInfo::try_from_info(common)?;
+        validate_sequence_identifier(request_type, self.sequence_identifier)?;
+        let execution = execution_for(request_type, self.command, &common);
+
+        let request = WireRequest::from_borrowed_parts(
+            request_type,
+            execution.mode,
+            None,
+            self.command,
+            self.extra,
+            common,
+        );
+
+        Ok(match execution.explain_target {
+            Some(target) => {
+                request.with_borrowed_explain_target(target.document, target.collection)
+            }
+            None => request,
+        })
+    }
+
+    fn parse_preview(self) -> Result<RequestPreview<'a>> {
+        let request_type = request_type_from_command(self.command)?;
+        validate_sequence_identifier(request_type, self.sequence_identifier)?;
+        let db_hint = self.db_hint.or_else(|| self.command.get_str("$db").ok());
+
+        Ok(RequestPreview::from_borrowed_parts(
+            request_type,
+            None,
+            self.command,
+            self.extra,
+            db_hint,
+        ))
+    }
+}
+
+/// Parse a command document - shared by `OP_QUERY` and `OP_MSG` paths.
+///
+/// Uses a single BSON scanner pass to extract the command identity and common metadata.
+///
+/// # Errors
+/// Returns an error if the command document is empty or contains an unrecognized command.
+pub fn parse_cmd<'a>(
+    command: &'a RawDocument,
+    extra: Option<&'a [u8]>,
+    read_concern_validation: bool,
+    write_concern_validation: bool,
+) -> Result<WireRequest<'a>> {
+    CommandPayload::borrowed(command, extra)
+        .parse_strict(read_concern_validation, write_concern_validation)
 }
 
 fn validate_sequence_identifier(
     request_type: RequestType,
-    extra: Option<&MessageSection<'_>>,
+    sequence_identifier: Option<&str>,
 ) -> Result<()> {
-    let Some(identifier) = extra.and_then(MessageSection::sequence_identifier) else {
+    let Some(identifier) = sequence_identifier else {
         return Ok(());
     };
 
@@ -319,87 +391,7 @@ fn validate_sequence_identifier(
             "Unexpected document sequence identifier '{identifier}' for {request_type}"
         )));
     }
-
     Ok(())
-}
-
-/// Parse a command document - shared by `OP_QUERY` and `OP_MSG` paths.
-///
-/// Uses a single BSON scanner pass to extract the command identity and common metadata.
-///
-/// # Errors
-/// Returns an error if the command document is empty or contains an unrecognized command.
-pub fn parse_cmd<'a>(
-    command: &'a RawDocument,
-    extra: Option<&'a [u8]>,
-    read_concern_validation: bool,
-    write_concern_validation: bool,
-) -> Result<WireRequest<'a>> {
-    parse_cmd_core(
-        command,
-        extra,
-        read_concern_validation,
-        write_concern_validation,
-        |_| Ok(()),
-    )
-}
-
-fn parse_cmd_from_message<'a>(
-    command: &'a RawDocument,
-    extra: Option<&MessageSection<'a>>,
-    read_concern_validation: bool,
-    write_concern_validation: bool,
-) -> Result<WireRequest<'a>> {
-    parse_cmd_core(
-        command,
-        extra.map(MessageSection::as_bytes),
-        read_concern_validation,
-        write_concern_validation,
-        |request_type| validate_sequence_identifier(request_type, extra),
-    )
-}
-
-fn parse_cmd_payload_from_message<'a>(
-    command: &'a RawDocument,
-    extra: Option<&MessageSection<'a>>,
-) -> Result<RequestPreview<'a>> {
-    let request = parse_cmd_payload(command, extra.map(MessageSection::as_bytes))?;
-    validate_sequence_identifier(request.request_type(), extra)?;
-    Ok(request)
-}
-
-fn parse_cmd_core<'a, F>(
-    command: &'a RawDocument,
-    extra: Option<&'a [u8]>,
-    read_concern_validation: bool,
-    write_concern_validation: bool,
-    validate_extra: F,
-) -> Result<WireRequest<'a>>
-where
-    F: FnOnce(RequestType) -> Result<()>,
-{
-    let (request_type, common) = extract_request_type_and_info_from_document(
-        command,
-        read_concern_validation,
-        write_concern_validation,
-    )?;
-    let common = StrictRequestInfo::try_from_info(common)?;
-    validate_extra(request_type)?;
-    let execution = execution_for(request_type, command, &common);
-
-    let request = WireRequest::from_borrowed_parts(
-        request_type,
-        execution.mode,
-        None,
-        command,
-        extra,
-        common,
-    );
-
-    Ok(match execution.explain_target {
-        Some(target) => request.with_borrowed_explain_target(target.document, target.collection),
-        None => request,
-    })
 }
 
 /// Parse a command document into a payload-only request.
@@ -410,16 +402,7 @@ pub fn parse_cmd_payload<'a>(
     command: &'a RawDocument,
     extra: Option<&'a [u8]>,
 ) -> Result<RequestPreview<'a>> {
-    let request_type = request_type_from_command(command)?;
-    let db_hint = command.get_str("$db").ok();
-
-    Ok(RequestPreview::from_borrowed_parts(
-        request_type,
-        None,
-        command,
-        extra,
-        db_hint,
-    ))
+    CommandPayload::borrowed(command, extra).parse_preview()
 }
 
 /// Parse a command document into a payload-only request with known database metadata.
@@ -431,14 +414,67 @@ pub(crate) fn parse_cmd_payload_with_db<'a>(
     extra: Option<&'a [u8]>,
     db: &'a str,
 ) -> Result<RequestPreview<'a>> {
-    let request_type = request_type_from_command(command)?;
-    Ok(RequestPreview::from_borrowed_parts(
-        request_type,
-        None,
-        command,
-        extra,
-        Some(db),
-    ))
+    CommandPayload::borrowed(command, extra)
+        .with_db_hint(db)
+        .parse_preview()
+}
+
+#[derive(Debug)]
+struct OwnedCommandPayload {
+    command: RawDocumentBuf,
+}
+
+impl OwnedCommandPayload {
+    #[must_use]
+    const fn new(command: RawDocumentBuf) -> Self {
+        Self { command }
+    }
+
+    fn parse_strict(
+        self,
+        read_concern_validation: bool,
+        write_concern_validation: bool,
+    ) -> Result<WireRequest<'static>> {
+        let (request_type, common) = extract_request_type_and_info_from_document(
+            self.command.as_ref(),
+            read_concern_validation,
+            write_concern_validation,
+        )?;
+        let common = StrictRequestInfo::try_from_info(common)?;
+        let (execution_mode, target_collection) = {
+            let execution = execution_for(request_type, self.command.as_ref(), &common);
+            (
+                execution.mode,
+                execution
+                    .explain_target
+                    .and_then(|target| target.collection.map(str::to_owned)),
+            )
+        };
+        let common = common.into_owned_metadata();
+
+        Ok(WireRequest::from_owned_command(
+            request_type,
+            execution_mode,
+            None,
+            self.command,
+            None,
+            common,
+        )
+        .with_owned_explain_target_collection(target_collection))
+    }
+
+    fn parse_preview(self) -> Result<RequestPreview<'static>> {
+        let request_type = request_type_from_command(self.command.as_ref())?;
+        let db_hint = self.command.as_ref().get_str("$db").ok().map(str::to_owned);
+
+        Ok(RequestPreview::from_owned_command(
+            request_type,
+            None,
+            self.command,
+            None,
+            db_hint,
+        ))
+    }
 }
 
 /// Parse an owned command document into a `WireRequest`.
@@ -454,28 +490,8 @@ pub(crate) fn parse_cmd_buf(
     read_concern_validation: bool,
     write_concern_validation: bool,
 ) -> Result<WireRequest<'static>> {
-    let (request_type, common) = extract_request_type_and_info_from_document(
-        command.as_ref(),
-        read_concern_validation,
-        write_concern_validation,
-    )?;
-    let common = StrictRequestInfo::try_from_info(common)?;
-    let (execution_mode, target_collection) = {
-        let execution = execution_for(request_type, command.as_ref(), &common);
-        (
-            execution.mode,
-            execution
-                .explain_target
-                .and_then(|target| target.collection.map(str::to_owned)),
-        )
-    };
-    let common = common.into_owned_metadata();
-
-    let request =
-        WireRequest::from_owned_command(request_type, execution_mode, None, command, None, common)
-            .with_owned_explain_target_collection(target_collection);
-
-    Ok(request)
+    OwnedCommandPayload::new(command)
+        .parse_strict(read_concern_validation, write_concern_validation)
 }
 
 /// Parse an owned command document into a payload-only `WireRequest`.
@@ -483,16 +499,7 @@ pub(crate) fn parse_cmd_buf(
 /// # Errors
 /// Returns an error if the command document is empty or contains an unrecognized command.
 pub(crate) fn parse_cmd_buf_payload(command: RawDocumentBuf) -> Result<RequestPreview<'static>> {
-    let request_type = request_type_from_command(command.as_ref())?;
-    let db_hint = command.as_ref().get_str("$db").ok().map(str::to_owned);
-
-    Ok(RequestPreview::from_owned_command(
-        request_type,
-        None,
-        command,
-        None,
-        db_hint,
-    ))
+    OwnedCommandPayload::new(command).parse_preview()
 }
 
 fn request_type_from_command(command: &RawDocument) -> Result<RequestType> {
@@ -565,7 +572,9 @@ mod tests {
         error::ErrorCode,
         testing::{
             build_document_section, build_document_sequence_section,
-            build_op_msg_parts_with_sections, build_raw_document,
+            build_op_msg_parts_with_sections, build_op_msg_parts_with_sections_and_flags,
+            build_raw_document, build_raw_document_sequence_section,
+            build_truncated_document_sequence_section, build_unsupported_section,
         },
     };
 
@@ -770,51 +779,130 @@ mod tests {
         let msg = make_op_msg_from_body(body, header.request_id());
         let mut requires_response = true;
 
-        parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Location40587);
     }
 
     #[test]
     fn parse_request_rejects_unsupported_section_payload_type() {
         let command = doc! { "insert": "users", "$db": "myapp" };
         let command_section = build_document_section(&command);
-        let unsupported_section = vec![2, 0, 0, 0, 0];
+        let unsupported_section = build_unsupported_section(2);
         let (header, body) =
             build_op_msg_parts_with_sections(&[command_section, unsupported_section], 5);
         let msg = make_op_msg_from_body(body, header.request_id());
         let mut requires_response = true;
 
-        parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Location40432);
     }
 
     #[test]
     fn parse_request_rejects_truncated_document_sequence() {
         let command = doc! { "insert": "users", "$db": "myapp" };
         let command_section = build_document_section(&command);
-        let mut truncated_sequence = Vec::new();
-        truncated_sequence.push(1);
-        truncated_sequence.extend_from_slice(&32_i32.to_le_bytes());
-        truncated_sequence.extend_from_slice(b"documents\0");
+        let truncated_sequence = build_truncated_document_sequence_section("documents", 32);
         let (header, body) =
             build_op_msg_parts_with_sections(&[command_section, truncated_sequence], 6);
         let msg = make_op_msg_from_body(body, header.request_id());
         let mut requires_response = true;
 
-        parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Overflow);
     }
 
     #[test]
     fn parse_request_rejects_sequence_identifier_past_declared_section() {
         let command = doc! { "insert": "users", "$db": "myapp" };
         let command_section = build_document_section(&command);
-        let mut sequence = Vec::new();
-        sequence.push(1);
-        sequence.extend_from_slice(&7_i32.to_le_bytes());
-        sequence.extend_from_slice(b"abc\0");
+        let sequence = build_raw_document_sequence_section(7, b"abc\0");
         let (header, body) = build_op_msg_parts_with_sections(&[command_section, sequence], 7);
         let msg = make_op_msg_from_body(body, header.request_id());
         let mut requires_response = true;
 
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn parse_request_rejects_body_section_with_truncated_document_length() {
+        let truncated_body = vec![0, 5, 0];
+        let (header, body) = build_op_msg_parts_with_sections(&[truncated_body], 8);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+    }
+
+    #[test]
+    fn parse_request_rejects_sequence_with_truncated_size() {
+        let command = doc! { "insert": "users", "$db": "myapp" };
+        let command_section = build_document_section(&command);
+        let truncated_sequence = vec![1, 8, 0];
+        let (header, body) =
+            build_op_msg_parts_with_sections(&[command_section, truncated_sequence], 9);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Overflow);
+    }
+
+    #[test]
+    fn parse_request_rejects_sequence_identifier_without_terminator() {
+        let command = doc! { "insert": "users", "$db": "myapp" };
+        let command_section = build_document_section(&command);
+        let sequence = build_raw_document_sequence_section(7, b"abc");
+        let (header, body) = build_op_msg_parts_with_sections(&[command_section, sequence], 10);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::Overflow);
+        assert!(
+            error
+                .to_string()
+                .contains("Document sequence identifier is missing its NUL terminator"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_request_rejects_sequence_identifier_with_invalid_utf8() {
+        let command = doc! { "insert": "users", "$db": "myapp" };
+        let command_section = build_document_section(&command);
+        let sequence = build_raw_document_sequence_section(7, b"\xff\xfe\0");
+        let (header, body) = build_op_msg_parts_with_sections(&[command_section, sequence], 11);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let error = parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::BadValue);
+    }
+
+    #[test]
+    fn parse_request_more_to_come_too_many_sections_updates_requires_response() {
+        let command = doc! { "find": "users", "$db": "myapp" };
+        let extra_one = doc! { "cursor": { "batchSize": 10_i32 } };
+        let extra_two = doc! { "extra": true };
+        let command_section = build_document_section(&command);
+        let extra_one_section = build_document_section(&extra_one);
+        let extra_two_section = build_document_section(&extra_two);
+        let (header, body) = build_op_msg_parts_with_sections_and_flags(
+            &[command_section, extra_one_section, extra_two_section],
+            9,
+            MessageFlags::MORE_TO_COME.bits(),
+        );
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
         parse_request(&msg, &mut requires_response, true, true).unwrap_err();
+
+        assert!(
+            !requires_response,
+            "moreToCome must be captured before section-count validation fails"
+        );
     }
 
     #[test]
@@ -959,6 +1047,7 @@ mod tests {
         // This must NOT panic (previously hit unreachable!())
         let request = parse_request(&msg, &mut requires_response, true, true).unwrap();
         assert_eq!(request.request_type(), RequestType::Insert);
+        assert_eq!(request.execution_mode(), RequestExecutionMode::Normal);
         let frame = request
             .frame()
             .expect("parser should attach frame metadata");
@@ -1106,6 +1195,27 @@ mod tests {
         let error = request_message_size(false, &header)
             .expect_err("oversized pre-auth message should be rejected");
         assert_eq!(error.error_code(), crate::error::ErrorCode::InvalidLength);
+    }
+
+    #[test]
+    fn command_payload_strict_and_preview_share_identity_but_not_metadata_strictness() {
+        let doc = rawdoc! {
+            "find": "users",
+            "$db": "myapp",
+            "maxTimeMS": "not a number",
+        };
+        let payload = CommandPayload::borrowed(&doc, None);
+
+        payload
+            .parse_strict(true, true)
+            .expect_err("strict parsing should reject invalid common metadata");
+        let preview = payload
+            .parse_preview()
+            .expect("preview parsing should keep command identity");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), Some("myapp"));
+        assert_eq!(preview.document().as_bytes(), doc.as_bytes());
     }
 }
 

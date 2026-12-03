@@ -15,6 +15,7 @@ use crate::{
     protocol::header::Header,
     requests::{request_tracker::RequestTracker, RequestIntervalKind, RequestObservation},
     responses::{self, error_to_raw_document_buf},
+    service::connection_loop::response_policy::ResponsePolicy,
     telemetry::{self, client_info},
 };
 
@@ -28,8 +29,7 @@ pub(super) async fn log_and_write_error<W>(
     error: &DocumentDBError,
     request: Option<RequestObservation<'_, '_>>,
     writer: &mut W,
-    requires_response: bool,
-    collection: Option<String>,
+    response_policy: ResponsePolicy,
     request_tracker: &RequestTracker,
     activity_id: &str,
     handle_message_start: Option<Instant>,
@@ -44,7 +44,7 @@ where
         request_tracker.record_duration(RequestIntervalKind::HandleMessage, start);
     }
 
-    let response_length = if requires_response {
+    let response_length = if response_policy.requires_response() {
         let response_length = response.as_bytes().len();
 
         let write_response_start = Instant::now();
@@ -60,14 +60,13 @@ where
     // telemetry can block so do it after write and flush.
     telemetry::log_request_failure(error, activity_id, request);
 
-    let collection = collection.unwrap_or_default();
+    let collection = telemetry::utils::get_collection_name_or_empty(request).to_owned();
 
     if connection_context.request_metrics_enabled() {
         telemetry::record_gateway_metrics(
             header,
             request,
             Right((error, response_length)),
-            &collection,
             request_tracker,
         );
     }
@@ -98,8 +97,7 @@ pub(super) async fn reply_with_request_error<W>(
     error: &DocumentDBError,
     request: Option<RequestObservation<'_, '_>>,
     writer: &mut W,
-    requires_response: bool,
-    collection: Option<String>,
+    response_policy: ResponsePolicy,
     request_tracker: &RequestTracker,
     activity_id: &str,
     handle_message_start: Option<Instant>,
@@ -112,8 +110,7 @@ pub(super) async fn reply_with_request_error<W>(
         error,
         request,
         writer,
-        requires_response,
-        collection,
+        response_policy,
         request_tracker,
         activity_id,
         handle_message_start,
@@ -131,7 +128,7 @@ pub(super) async fn maybe_reply_shutdown<W>(
     connection_context: &ConnectionContext,
     header: &Header,
     writer: &mut W,
-    requires_response: bool,
+    response_policy: ResponsePolicy,
     request_tracker: &RequestTracker,
     activity_id: &str,
     handle_message_start: Instant,
@@ -156,8 +153,7 @@ where
         &error,
         None,
         writer,
-        requires_response,
-        None,
+        response_policy,
         request_tracker,
         activity_id,
         Some(handle_message_start),
@@ -172,7 +168,7 @@ pub(super) async fn maybe_reply_cert_rotation_closure<W>(
     connection_context: &mut ConnectionContext,
     header: &Header,
     writer: &mut W,
-    requires_response: bool,
+    response_policy: ResponsePolicy,
     request_tracker: &RequestTracker,
     activity_id: &str,
     handle_message_start: Instant,
@@ -199,8 +195,7 @@ where
         &error,
         None,
         writer,
-        requires_response,
-        None,
+        response_policy,
         request_tracker,
         activity_id,
         Some(handle_message_start),
@@ -232,14 +227,14 @@ mod tests {
         request_tracker: &RequestTracker,
         activity_id: &str,
         handle_message_start: Instant,
-        requires_response: bool,
+        response_policy: ResponsePolicy,
     ) -> (bool, Vec<u8>) {
         let (mut response_writer, mut response_reader) = tokio::io::duplex(4096);
         let should_stop = maybe_reply_shutdown(
             connection_context,
             header,
             &mut response_writer,
-            requires_response,
+            response_policy,
             request_tracker,
             activity_id,
             handle_message_start,
@@ -270,7 +265,7 @@ mod tests {
             &request_tracker,
             "activity-shutdown-disabled",
             Instant::now(),
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
 
@@ -299,7 +294,7 @@ mod tests {
             &request_tracker,
             "activity-shutdown-enabled",
             Instant::now(),
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
 
@@ -330,7 +325,7 @@ mod tests {
             &request_tracker,
             "activity-shutdown-no-response",
             Instant::now(),
-            false,
+            ResponsePolicy::no_response(),
         )
         .await;
 
@@ -372,10 +367,9 @@ mod tests {
             &connection_context,
             &header,
             &error,
-            Some(RequestObservation::Strict(&wire_request)),
+            Some(RequestObservation::strict(&wire_request)),
             &mut response_writer,
-            true,
-            Some("admin".to_owned()),
+            ResponsePolicy::respond(),
             &request_tracker,
             "activity-log-and-write-error",
             Some(Instant::now()),
@@ -406,7 +400,7 @@ mod tests {
             "error path should emit one telemetry event"
         );
         assert_eq!(events[0].activity_id(), "activity-log-and-write-error");
-        assert_eq!(events[0].collection(), "admin");
+        assert_eq!(events[0].collection(), "");
         assert_eq!(events[0].request_type(), Some(RequestType::Logout));
         assert!(
             events[0].is_error(),
@@ -434,14 +428,14 @@ mod tests {
         header: &Header,
         request_tracker: &RequestTracker,
         activity_id: &str,
-        requires_response: bool,
+        response_policy: ResponsePolicy,
     ) -> (bool, Vec<u8>) {
         let (mut response_writer, mut response_reader) = tokio::io::duplex(4096);
         let should_stop = maybe_reply_cert_rotation_closure(
             connection_context,
             header,
             &mut response_writer,
-            requires_response,
+            response_policy,
             request_tracker,
             activity_id,
             Instant::now(),
@@ -475,7 +469,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-disabled",
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
 
@@ -503,7 +497,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-unchanged",
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
 
@@ -532,7 +526,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-triggered",
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
 
@@ -571,7 +565,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-first",
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
         assert!(first_stop, "first check should detect rotation");
@@ -581,7 +575,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-second",
-            true,
+            ResponsePolicy::respond(),
         )
         .await;
         assert!(
@@ -608,7 +602,7 @@ mod tests {
             &header,
             &request_tracker,
             "activity-cert-rotation-no-response",
-            false,
+            ResponsePolicy::no_response(),
         )
         .await;
 

@@ -27,6 +27,7 @@
 * Fix the gateway rejecting legacy `OP_QUERY` commands wrapped in `$query` with `CommandNotFound`. The gateway now runs the wrapped command, validates and preserves an outer `$readPreference`, and rejects ambiguous wrapper fields. *[Bugfix]*
 * Recognize the all-lowercase spelling of mixed-case command names, such as `getlasterror`, as legacy clients send them. Unsupported commands report `CommandNotSupported` instead of `CommandNotFound` for those spellings, and `listindexes`, `dropindexes`, `shardcollection`, `reshardcollection`, and `unshardcollection` name their collection. `collstats` reports that the `collStats` field is missing. *[Bugfix]*
 * Support the legacy `deleteIndexes` command as an alias for `dropIndexes` in the gateway. *[Feature]*
+* Report the documented wire-protocol error codes for malformed `OP_MSG` frames in the gateway instead of `BadValue` or an internal error: `InvalidBSON` (22) for a document whose bytes or length field are malformed, `Location40432` for an unknown section kind, `Overflow` (15) for a document sequence header that does not fit the message, and `Location40587` for a message without a body section. *[Bugfix]*
 
 ### documentdb v1.3-0 (Unreleased) ###
 * Accept nonzero `readConcern.afterClusterTime` timestamp values for request-shape compatibility without enforcing causal visibility, while retaining read-concern validation enabled by default, and treat a null `readConcern` as omitted with validation on or off. *[Bugfix]*

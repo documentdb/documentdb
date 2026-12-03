@@ -10,6 +10,7 @@ ErrorMapping,ErrorName
 16,InvalidLength
 18,AuthenticationFailed
 20,IllegalOperation
+22,InvalidBSON
 23,AlreadyInitialized
 24,LockTimeout
 26,NamespaceNotFound
@@ -350,6 +351,7 @@ ErrorMapping,ErrorName
 40413,Location40413
 40414,Location40414
 40415,UnknownBsonField
+40432,Location40432
 40485,Location40485
 40489,Location40489
 40515,Location40515
@@ -370,6 +372,7 @@ ErrorMapping,ErrorName
 40540,Location40540
 40541,Location40541
 40542,Location40542
+40587,Location40587
 40600,Location40600
 40601,Location40601
 40602,Location40602

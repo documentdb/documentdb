@@ -207,6 +207,10 @@ impl WireRequestBody<'_> {
 }
 
 /// A lenient request preview used for parse-error telemetry.
+///
+/// Previews preserve the parsed command identity, command bytes, optional bulk payload bytes, and
+/// a best-effort database hint. They are intentionally not executable requests and may omit strict
+/// metadata such as a validated `$db` or collection name.
 #[derive(Debug)]
 pub struct RequestPreview<'a> {
     request_type: RequestType,
@@ -288,12 +292,31 @@ impl RequestPreview<'static> {
 }
 
 /// Request metadata observed by telemetry and metrics.
+///
+/// `Strict` observations wrap executable requests with validated common metadata. `Preview`
+/// observations wrap best-effort parse results for diagnostics on error paths. Telemetry and
+/// metrics code should use this type's accessors for operation, database, collection, and document
+/// bytes so fallback behavior stays centralized.
 #[derive(Clone, Copy, Debug)]
 pub enum RequestObservation<'request, 'data> {
     /// A fully parsed executable request.
     Strict(&'request WireRequest<'data>),
     /// A best-effort parse preview for error paths.
     Preview(&'request RequestPreview<'data>),
+}
+
+impl<'request, 'data> RequestObservation<'request, 'data> {
+    /// Creates an observation for a fully parsed executable request.
+    #[must_use]
+    pub const fn strict(request: &'request WireRequest<'data>) -> Self {
+        Self::Strict(request)
+    }
+
+    /// Creates an observation for a best-effort parse preview.
+    #[must_use]
+    pub const fn preview(preview: &'request RequestPreview<'data>) -> Self {
+        Self::Preview(preview)
+    }
 }
 
 impl<'request> RequestObservation<'request, '_> {
@@ -306,13 +329,40 @@ impl<'request> RequestObservation<'request, '_> {
         }
     }
 
+    /// Returns the operation name used for telemetry dimensions.
+    #[must_use]
+    pub fn operation_name(self) -> String {
+        self.request_type().to_string()
+    }
+
     /// Returns the database name for strict requests, or a best-effort database hint for previews.
     #[must_use]
-    pub fn db(self) -> Option<&'request str> {
+    pub fn database(self) -> Option<&'request str> {
         match self {
             Self::Strict(request) => Some(request.db()),
             Self::Preview(preview) => preview.db_hint(),
         }
+    }
+
+    /// Returns the database name for strict requests, or a best-effort database hint for previews.
+    #[must_use]
+    pub fn db(self) -> Option<&'request str> {
+        self.database()
+    }
+
+    /// Returns the collection name when it is available without making preview parsing strict.
+    #[must_use]
+    pub fn collection(self) -> Option<&'request str> {
+        match self {
+            Self::Strict(request) => request.collection().ok(),
+            Self::Preview(_) => None,
+        }
+    }
+
+    /// Returns the collection name or an empty string when collection metadata is unavailable.
+    #[must_use]
+    pub fn collection_or_empty(self) -> &'request str {
+        self.collection().unwrap_or("")
     }
 
     /// Returns the command document for telemetry and diagnostics.
@@ -322,6 +372,21 @@ impl<'request> RequestObservation<'request, '_> {
             Self::Strict(request) => request.document(),
             Self::Preview(preview) => preview.document(),
         }
+    }
+
+    /// Returns the raw command document bytes for telemetry and diagnostics.
+    #[must_use]
+    pub fn document_bytes(self) -> &'request [u8] {
+        self.document().as_bytes()
+    }
+
+    /// Returns whether the request targets user-management redaction paths.
+    #[must_use]
+    pub const fn is_create_or_update_user(self) -> bool {
+        matches!(
+            self.request_type(),
+            RequestType::CreateUser | RequestType::UpdateUser
+        )
     }
 }
 
@@ -880,5 +945,53 @@ mod tests {
             None,
         )
         .expect_err("owned command construction should enforce command-first request identity");
+    }
+
+    #[test]
+    fn strict_observation_exposes_request_dimensions() {
+        let wire_request = WireRequest::from_owned_command_document(
+            RequestType::Find,
+            RequestExecutionMode::Normal,
+            None,
+            rawdoc! {
+                "find": "users",
+                "$db": "app",
+            },
+            None,
+        )
+        .expect("common fields should parse");
+        let observation = RequestObservation::strict(&wire_request);
+
+        assert_eq!(observation.operation_name(), "Find");
+        assert_eq!(observation.database(), Some("app"));
+        assert_eq!(observation.collection(), Some("users"));
+        assert_eq!(observation.collection_or_empty(), "users");
+        assert_eq!(
+            observation.document_bytes(),
+            wire_request.document().as_bytes()
+        );
+        assert!(!observation.is_create_or_update_user());
+    }
+
+    #[test]
+    fn preview_observation_exposes_lenient_dimensions_without_collection() {
+        let command = rawdoc! {
+            "find": "users",
+            "maxTimeMS": "not numeric",
+        };
+        let preview = RequestPreview::from_borrowed_parts(
+            RequestType::Find,
+            None,
+            &command,
+            None,
+            Some("previewdb"),
+        );
+        let observation = RequestObservation::preview(&preview);
+
+        assert_eq!(observation.operation_name(), "Find");
+        assert_eq!(observation.database(), Some("previewdb"));
+        assert_eq!(observation.collection(), None);
+        assert_eq!(observation.collection_or_empty(), "");
+        assert_eq!(observation.document_bytes(), command.as_bytes());
     }
 }
