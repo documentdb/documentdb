@@ -29,6 +29,7 @@
 #include <catalog/dependency.h>
 
 #include "api_hooks.h"
+#include "index_am/index_option_extension.h"
 #include "io/bson_core.h"
 #include "query/bson_compare.h"
 #include "commands/create_indexes.h"
@@ -2915,6 +2916,20 @@ AreIndexOptionsStillEquivalent(const char *path, const bson_value_t *src,
 							   const bson_value_t *target,
 							   bool *treatEquivalentAsEqual)
 {
+	/*
+	 * The parser removes an option equal to its extension's default, so a
+	 * plain value comparison is enough.
+	 */
+	if (GetIndexOptionExtensionByName(path) != NULL)
+	{
+		if (src == NULL || target == NULL)
+		{
+			return src == target;
+		}
+
+		return BsonValueEquals(src, target);
+	}
+
 	bool areEquivalent = true;
 
 	if (IsOptionsKeyOrderedIndex(path))

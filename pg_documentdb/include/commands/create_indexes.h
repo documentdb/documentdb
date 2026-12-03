@@ -100,6 +100,21 @@ typedef struct IndexDefKey
 } IndexDefKey;
 
 typedef struct AmIndexCreationOptions AmIndexCreationOptions;
+typedef struct IndexOptionExtension IndexOptionExtension;
+
+/*
+ * An extension-registered option captured from an index specification.
+ * Built-in options have their own fields in IndexDef; this one is kept as a
+ * BSON element because core does not know its type.
+ */
+typedef struct IndexDefExtensionOption
+{
+	/* The extension that registered the option */
+	const IndexOptionExtension *extension;
+
+	/* The option's registered name and a copy of its value from the specification */
+	pgbsonelement element;
+} IndexDefExtensionOption;
 
 typedef struct IndexDef
 {
@@ -213,6 +228,15 @@ typedef struct IndexDef
 
 	/* Collation string from the parsed collation spec */
 	const char *collationString;
+
+	/*
+	 * The extension-registered option of the index specification, for example
+	 * "myOption": true, with the extension that registered it. An index can
+	 * use at most one. NULL if the specification has none. The parser also
+	 * sets it to NULL after validation if the value equals the extension's
+	 * default value.
+	 */
+	IndexDefExtensionOption *extensionOption;
 } IndexDef;
 
 /*
@@ -274,6 +298,8 @@ typedef struct
 
 	/* TODO: other things such as commitQuorum, comment ... */
 } CreateIndexesArg;
+
+bool IsBuiltinIndexOptionName(const char *optionName);
 
 bool IsCallCreateIndexesStmt(const Node *node);
 bool IsCallReIndexStmt(const Node *node);

@@ -51,6 +51,7 @@
 #include "commands/parse_error.h"
 #include "geospatial/bson_geospatial_common.h"
 #include "geospatial/bson_geospatial_geonear.h"
+#include "index_am/index_option_extension.h"
 #include "metadata/collection.h"
 #include "metadata/index.h"
 #include "metadata/metadata_cache.h"
@@ -168,6 +169,59 @@ typedef struct
 	bool skipCollCheck;
 	bool collAutoCreated;
 } CreateIndexesDispatchOptions;
+
+/*
+ * Top-level index specification fields that the server parses itself.
+ * Extensions cannot register these names (see index_option_extension.h).
+ */
+typedef enum BuiltinIndexOptionKind
+{
+	BuiltinIndexOptionKind_Unknown = 0,
+
+	/*
+	 * Names the server writes into stored specifications, such as
+	 * isExtendedIndex. Listed only so that extensions cannot register them.
+	 */
+	BuiltinIndexOptionKind_ReservedMetadata,
+
+	BuiltinIndexOptionKind_SphereIndexVersion,
+	BuiltinIndexOptionKind_Background,
+	BuiltinIndexOptionKind_Bits,
+	BuiltinIndexOptionKind_Blocking,
+	BuiltinIndexOptionKind_BuildAsUnique,
+	BuiltinIndexOptionKind_CoarsestIndexedLevel,
+	BuiltinIndexOptionKind_Collation,
+	BuiltinIndexOptionKind_CosmosSearchOptions,
+	BuiltinIndexOptionKind_DefaultLanguage,
+	BuiltinIndexOptionKind_DropDups,
+	BuiltinIndexOptionKind_EnableOrderedIndex,
+	BuiltinIndexOptionKind_EnableLargeIndexKeys,
+	BuiltinIndexOptionKind_EnableReducedWildcardTerm,
+	BuiltinIndexOptionKind_ExpireAfterSeconds,
+	BuiltinIndexOptionKind_FinestIndexedLevel,
+	BuiltinIndexOptionKind_Hidden,
+	BuiltinIndexOptionKind_Key,
+	BuiltinIndexOptionKind_LanguageOverride,
+	BuiltinIndexOptionKind_Max,
+	BuiltinIndexOptionKind_Min,
+	BuiltinIndexOptionKind_Name,
+	BuiltinIndexOptionKind_Namespace,
+	BuiltinIndexOptionKind_PartialFilterExpression,
+	BuiltinIndexOptionKind_PrepareUnique,
+	BuiltinIndexOptionKind_Sparse,
+	BuiltinIndexOptionKind_StorageEngine,
+	BuiltinIndexOptionKind_TextIndexVersion,
+	BuiltinIndexOptionKind_Unique,
+	BuiltinIndexOptionKind_Version,
+	BuiltinIndexOptionKind_Weights,
+	BuiltinIndexOptionKind_WildcardProjection
+} BuiltinIndexOptionKind;
+
+typedef struct BuiltinIndexOptionEntry
+{
+	const char *name;
+	BuiltinIndexOptionKind kind;
+} BuiltinIndexOptionEntry;
 
 
 extern bool ForceIndexTermTruncation;
@@ -400,6 +454,21 @@ static pgbson * DispatchCreateIndexesWithPrivilegeChecks(Datum databaseName, con
 														 CreateIndexesDispatchOptions *
 														 options);
 
+static BuiltinIndexOptionKind GetBuiltinIndexOptionKind(const char *optionName);
+static int CompareBuiltinIndexOptionName(const void *key, const void *entry);
+
+/*
+ * IsBuiltinIndexOptionName returns true for a top-level index specification
+ * field that the server parses or writes itself, which an extension cannot
+ * register.
+ */
+bool
+IsBuiltinIndexOptionName(const char *optionName)
+{
+	return GetBuiltinIndexOptionKind(optionName) != BuiltinIndexOptionKind_Unknown;
+}
+
+
 /*
  * IsCallCreateIndexesStmt returns true if given node is a CallStmt that runs
  * ApiSchema.create_indexes() UDF.
@@ -615,6 +684,76 @@ DispatchCreateIndexesWithPrivilegeChecks(Datum databaseName,
 	}
 
 	return DatumGetPgBson(response);
+}
+
+
+/*
+ * GetBuiltinIndexOptionKind returns the kind of a top-level index
+ * specification field that the server parses itself, or
+ * BuiltinIndexOptionKind_Unknown for any other name.
+ */
+static BuiltinIndexOptionKind
+GetBuiltinIndexOptionKind(const char *optionName)
+{
+	/* Keep sorted by name for bsearch. */
+	static const BuiltinIndexOptionEntry builtinOptions[] = {
+		{ "2dsphereIndexVersion", BuiltinIndexOptionKind_SphereIndexVersion },
+		{ "background", BuiltinIndexOptionKind_Background },
+		{ "bits", BuiltinIndexOptionKind_Bits },
+		{ "blocking", BuiltinIndexOptionKind_Blocking },
+		{ "buildAsUnique", BuiltinIndexOptionKind_BuildAsUnique },
+		{ "coarsestIndexedLevel", BuiltinIndexOptionKind_CoarsestIndexedLevel },
+		{ "collation", BuiltinIndexOptionKind_Collation },
+		{ "cosmosSearchOptions", BuiltinIndexOptionKind_CosmosSearchOptions },
+		{ "default_language", BuiltinIndexOptionKind_DefaultLanguage },
+		{ "dropDups", BuiltinIndexOptionKind_DropDups },
+
+		/* Legacy alias of enableOrderedIndex. */
+		{ "enableCompositeTerm", BuiltinIndexOptionKind_EnableOrderedIndex },
+		{ "enableLargeIndexKeys", BuiltinIndexOptionKind_EnableLargeIndexKeys },
+		{ "enableOrderedIndex", BuiltinIndexOptionKind_EnableOrderedIndex },
+		{ "enableReducedWildcardTerm", BuiltinIndexOptionKind_EnableReducedWildcardTerm },
+		{ "expireAfterSeconds", BuiltinIndexOptionKind_ExpireAfterSeconds },
+		{ "finestIndexedLevel", BuiltinIndexOptionKind_FinestIndexedLevel },
+		{ "hidden", BuiltinIndexOptionKind_Hidden },
+
+		/* "isExtendedIndex" */
+		{ EXTENDED_INDEX_SPEC_FLAG_FIELD_NAME, BuiltinIndexOptionKind_ReservedMetadata },
+		{ "key", BuiltinIndexOptionKind_Key },
+		{ "language_override", BuiltinIndexOptionKind_LanguageOverride },
+		{ "max", BuiltinIndexOptionKind_Max },
+		{ "min", BuiltinIndexOptionKind_Min },
+		{ "name", BuiltinIndexOptionKind_Name },
+		{ "ns", BuiltinIndexOptionKind_Namespace },
+		{ "partialFilterExpression", BuiltinIndexOptionKind_PartialFilterExpression },
+		{ "prepareUnique", BuiltinIndexOptionKind_PrepareUnique },
+		{ "sparse", BuiltinIndexOptionKind_Sparse },
+		{ "storageEngine", BuiltinIndexOptionKind_StorageEngine },
+		{ "textIndexVersion", BuiltinIndexOptionKind_TextIndexVersion },
+		{ "unique", BuiltinIndexOptionKind_Unique },
+		{ "v", BuiltinIndexOptionKind_Version },
+		{ "weights", BuiltinIndexOptionKind_Weights },
+		{ "wildcardProjection", BuiltinIndexOptionKind_WildcardProjection }
+	};
+
+	const BuiltinIndexOptionEntry *option = bsearch(
+		optionName,
+		builtinOptions,
+		lengthof(builtinOptions),
+		sizeof(builtinOptions[0]),
+		CompareBuiltinIndexOptionName);
+
+	return option != NULL ? option->kind : BuiltinIndexOptionKind_Unknown;
+}
+
+
+static int
+CompareBuiltinIndexOptionName(const void *key, const void *entry)
+{
+	const char *optionName = key;
+	const BuiltinIndexOptionEntry *option = entry;
+
+	return strcmp(optionName, option->name);
 }
 
 
@@ -2025,129 +2164,178 @@ ParseIndexDefDocument(const bson_iter_t *indexesArrayIter, bool ignoreUnknownInd
 
 
 static bool
-ParseCustomIndexDefOption(const char *indexDefDocKey, bson_iter_t *indexDefDocIter,
+ParseCustomIndexDefOption(BuiltinIndexOptionKind optionKind,
+						  const char *indexDefDocKey,
+						  bson_iter_t *indexDefDocIter,
 						  IndexDef *indexDef)
 {
-	if (strcmp(indexDefDocKey, "enableLargeIndexKeys") == 0)
+	switch (optionKind)
 	{
-		const bson_value_t *value = bson_iter_value(indexDefDocIter);
-		if (BsonValueAsBool(value))
+		case BuiltinIndexOptionKind_EnableLargeIndexKeys:
 		{
-			indexDef->enableLargeIndexKeys = BoolIndexOption_True;
-		}
-		else
-		{
-			indexDef->enableLargeIndexKeys = BoolIndexOption_False;
-		}
-
-		return true;
-	}
-
-	if (strcmp(indexDefDocKey, "enableCompositeTerm") == 0 || strcmp(
-			indexDefDocKey, "enableOrderedIndex") == 0)
-	{
-		EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
-		const bson_value_t *value = bson_iter_value(indexDefDocIter);
-
-		/*
-		 * If the caller passes a numeric value, cast it directly to the
-		 * CustomIndexOption enum so that sentinel values (e.g. -1 for
-		 * CustomIndexOption_False, 1 for CustomIndexOption_DefaultTrue) are
-		 * preserved correctly instead of being collapsed to true/false by
-		 * BsonValueAsBool (which treats any non-zero number as true).
-		 */
-		if (value->value_type == BSON_TYPE_BOOL)
-		{
+			const bson_value_t *value = bson_iter_value(indexDefDocIter);
 			if (BsonValueAsBool(value))
 			{
-				indexDef->enableCompositeTerm = CustomIndexOption_True;
+				indexDef->enableLargeIndexKeys = BoolIndexOption_True;
 			}
 			else
 			{
-				indexDef->enableCompositeTerm = CustomIndexOption_False;
+				indexDef->enableLargeIndexKeys = BoolIndexOption_False;
 			}
+
+			return true;
 		}
-		else if (BsonTypeIsNumber(value->value_type))
+
+		case BuiltinIndexOptionKind_EnableOrderedIndex:
 		{
+			EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
+			const bson_value_t *value = bson_iter_value(indexDefDocIter);
+
 			/*
-			 * Reject values that are not whole numbers or fall outside int64
-			 * range (e.g. 2.1, NaN, Inf, 999999999999999999999).
+			 * If the caller passes a numeric value, cast it directly to the
+			 * CustomIndexOption enum so that sentinel values (e.g. -1 for
+			 * CustomIndexOption_False, 1 for CustomIndexOption_DefaultTrue) are
+			 * preserved correctly instead of being collapsed to true/false by
+			 * BsonValueAsBool (which treats any non-zero number as true).
 			 */
-			bool checkFixedInteger = true;
-			bool shouldError = false;
-			int32 numericValue = BsonValueAsInt32(value);
-			if (IsBsonValue32BitInteger(value, checkFixedInteger))
+			if (value->value_type == BSON_TYPE_BOOL)
 			{
-				indexDef->enableCompositeTerm = (CustomIndexOption) numericValue;
+				if (BsonValueAsBool(value))
+				{
+					indexDef->enableCompositeTerm = CustomIndexOption_True;
+				}
+				else
+				{
+					indexDef->enableCompositeTerm = CustomIndexOption_False;
+				}
+			}
+			else if (BsonTypeIsNumber(value->value_type))
+			{
+				/*
+				 * Reject values that are not whole numbers or fall outside int64
+				 * range (e.g. 2.1, NaN, Inf, 999999999999999999999).
+				 */
+				bool checkFixedInteger = true;
+				bool shouldError = false;
+				int32 numericValue = BsonValueAsInt32(value);
+				if (IsBsonValue32BitInteger(value, checkFixedInteger))
+				{
+					indexDef->enableCompositeTerm = (CustomIndexOption) numericValue;
+				}
+				else
+				{
+					shouldError = true;
+				}
+
+				if (shouldError || (numericValue != CustomIndexOption_False &&
+									numericValue != CustomIndexOption_DefaultTrue &&
+									numericValue != CustomIndexOption_True))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+									errmsg(
+										"The field '%s' must be a boolean or one of the sentinel values -1, 1, or 2",
+										indexDefDocKey)));
+				}
+			}
+
+			return true;
+		}
+
+		case BuiltinIndexOptionKind_BuildAsUnique:
+		{
+			ReportFeatureUsage(FEATURE_CREATE_INDEX_BUILD_AS_UNIQUE);
+			EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
+			const bson_value_t *value = bson_iter_value(indexDefDocIter);
+			if (BsonValueAsBool(value))
+			{
+				indexDef->buildAsUnique = BoolIndexOption_True;
 			}
 			else
 			{
-				shouldError = true;
+				indexDef->buildAsUnique = BoolIndexOption_False;
 			}
 
-			if (shouldError || (numericValue != CustomIndexOption_False &&
-								numericValue != CustomIndexOption_DefaultTrue &&
-								numericValue != CustomIndexOption_True))
+			return true;
+		}
+
+		case BuiltinIndexOptionKind_EnableReducedWildcardTerm:
+		{
+			const bson_value_t *value = bson_iter_value(indexDefDocIter);
+			if (BsonValueAsBool(value))
 			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-								errmsg(
-									"The field '%s' must be a boolean or one of the sentinel values -1, 1, or 2",
-									indexDefDocKey)));
+				indexDef->enableReducedWildcardTerms = BoolIndexOption_True;
 			}
+			else
+			{
+				indexDef->enableReducedWildcardTerms = BoolIndexOption_False;
+			}
+
+			return true;
 		}
 
-		return true;
-	}
+		case BuiltinIndexOptionKind_Blocking:
+		{
+			EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
+			const bson_value_t *value = bson_iter_value(indexDefDocIter);
+			if (BsonValueAsBool(value))
+			{
+				indexDef->blocking = BoolIndexOption_True;
+			}
+			else
+			{
+				indexDef->blocking = BoolIndexOption_False;
+			}
 
-	if (strcmp(indexDefDocKey, "buildAsUnique") == 0)
+			return true;
+		}
+
+		default:
+		{
+			return false;
+		}
+	}
+}
+
+
+/*
+ * Store a registered extension option in indexDef for later processing.
+ * Return true if stored, or false if no extension handles this name.
+ */
+static bool
+TryCaptureIndexSpecOption(IndexDef *indexDef, const bson_iter_t *optionIter,
+						  const char *indexSpecRepr)
+{
+	const char *optionName = bson_iter_key(optionIter);
+	const IndexOptionExtension *extension = GetIndexOptionExtensionByName(optionName);
+
+	if (extension == NULL)
 	{
-		ReportFeatureUsage(FEATURE_CREATE_INDEX_BUILD_AS_UNIQUE);
-		EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
-		const bson_value_t *value = bson_iter_value(indexDefDocIter);
-		if (BsonValueAsBool(value))
-		{
-			indexDef->buildAsUnique = BoolIndexOption_True;
-		}
-		else
-		{
-			indexDef->buildAsUnique = BoolIndexOption_False;
-		}
-
-		return true;
+		return false;
 	}
 
-	if (strcmp(indexDefDocKey, "enableReducedWildcardTerm") == 0)
+	/* A repeated name replaces the earlier value, as for built-in fields. */
+	if (indexDef->extensionOption != NULL &&
+		indexDef->extensionOption->extension != extension)
 	{
-		const bson_value_t *value = bson_iter_value(indexDefDocIter);
-		if (BsonValueAsBool(value))
-		{
-			indexDef->enableReducedWildcardTerms = BoolIndexOption_True;
-		}
-		else
-		{
-			indexDef->enableReducedWildcardTerms = BoolIndexOption_False;
-		}
-
-		return true;
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDINDEXSPECIFICATIONOPTION),
+						errmsg(
+							"The fields '%s' and '%s' cannot be used together in an index specification. Provided specification: %s",
+							indexDef->extensionOption->element.path, optionName,
+							indexSpecRepr)));
 	}
 
-	if (strcmp(indexDefDocKey, "blocking") == 0)
-	{
-		EnsureTopLevelFieldIsBooleanLike(indexDefDocKey, indexDefDocIter);
-		const bson_value_t *value = bson_iter_value(indexDefDocIter);
-		if (BsonValueAsBool(value))
-		{
-			indexDef->blocking = BoolIndexOption_True;
-		}
-		else
-		{
-			indexDef->blocking = BoolIndexOption_False;
-		}
-
-		return true;
-	}
-
-	return false;
+	/*
+	 * Copy the value and use the registered name, so that neither points
+	 * into the source document.
+	 */
+	bson_iter_t valueIter = *optionIter;
+	IndexDefExtensionOption *captured = palloc0(sizeof(IndexDefExtensionOption));
+	captured->extension = extension;
+	captured->element.path = extension->optionName;
+	captured->element.pathLength = strlen(extension->optionName);
+	bson_value_copy(bson_iter_value(&valueIter), &captured->element.bsonValue);
+	indexDef->extensionOption = captured;
+	return true;
 }
 
 
@@ -2194,447 +2382,533 @@ ParseIndexDefDocumentInternal(const bson_iter_t *indexesDocIter,
 	while (bson_iter_next(&indexDefDocIter))
 	{
 		const char *indexDefDocKey = bson_iter_key(&indexDefDocIter);
-		if (strcmp(indexDefDocKey, "key") == 0)
+		BuiltinIndexOptionKind optionKind = GetBuiltinIndexOptionKind(indexDefDocKey);
+		bool isUnsupportedField = false;
+		switch (optionKind)
 		{
-			EnsureIndexDefDocFieldType(&indexDefDocIter,
-									   BSON_TYPE_DOCUMENT);
-
-			gotKeyDocument = true;
-
-			indexDef->key = ParseIndexDefKeyDocument(&indexDefDocIter);
-			indexDef->keyDocument = PgbsonInitFromIterDocumentValue(&indexDefDocIter);
-		}
-		else if (strcmp(indexDefDocKey, "wildcardProjection") == 0)
-		{
-			if (!BSON_ITER_HOLDS_DOCUMENT(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg("The field 'wildcardProjection' must be "
-									   "a non-empty object, but got %s",
-									   BsonIterTypeName(&indexDefDocIter))));
-			}
-
-			indexDef->wildcardProjectionTree =
-				ParseIndexDefWildcardProjDoc(&indexDefDocIter);
-		}
-		else if (strcmp(indexDefDocKey, "name") == 0)
-		{
-			EnsureIndexDefDocFieldType(&indexDefDocIter,
-									   BSON_TYPE_UTF8);
-
-			const bson_value_t *nameVal = bson_iter_value(&indexDefDocIter);
-			ValidateIndexName(nameVal);
-			indexDef->name = pstrdup(nameVal->value.v_utf8.str);
-		}
-		else if (strcmp(indexDefDocKey, "unique") == 0)
-		{
-			ReportFeatureUsage(FEATURE_CREATE_INDEX_UNIQUE);
-			EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
-
-			bool uniqueVal = bson_iter_as_bool(&indexDefDocIter);
-			indexDef->unique = uniqueVal ? BoolIndexOption_True
-							   : BoolIndexOption_False;
-		}
-		else if (strcmp(indexDefDocKey, "partialFilterExpression") == 0)
-		{
-			EnsureIndexDefDocFieldType(&indexDefDocIter,
-									   BSON_TYPE_DOCUMENT);
-
-			indexDef->partialFilterExprDocument =
-				PgbsonInitFromIterDocumentValue(&indexDefDocIter);
-		}
-		else if (strcmp(indexDefDocKey, "sparse") == 0)
-		{
-			EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
-
-			const bool sparseVal = bson_iter_as_bool(&indexDefDocIter);
-			indexDef->sparse = sparseVal ? BoolIndexOption_True :
-							   BoolIndexOption_False;
-		}
-		else if (strcmp(indexDefDocKey, "v") == 0)
-		{
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The field 'v' requires a numeric value, but instead received %s",
-									BsonIterTypeName(&indexDefDocIter))));
-			}
-
-			double vValAsDouble = BsonValueAsDouble(bson_iter_value(&indexDefDocIter));
-			int vValAsInt = (int) vValAsDouble;
-			if (vValAsDouble < INT_MIN || vValAsDouble > INT_MAX ||
-				vValAsInt != vValAsDouble)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-								errmsg("Index version must be representable as a "
-									   "32-bit integer, but got %lf",
-									   vValAsDouble)));
-			}
-			else if (!IsSupportedIndexVersion(vValAsInt))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-								errmsg(
-									"Invalid index specification %s; unable to create an index using v=%d",
-									indexSpecRepr, vValAsInt)));
-			}
-
-			indexDef->version = vValAsInt;
-		}
-		else if (strcmp(indexDefDocKey, "expireAfterSeconds") == 0)
-		{
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(GetTTLIndexErrorCode(
-											useTTLIndexInvalidOptionsError,
-											ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
-								errmsg(
-									"The 'expireAfterSeconds' option for a TTL index must be a numeric value, but a different data type was provided: %s.",
-									BsonIterTypeName(&indexDefDocIter))));
-			}
-
-			/* TTL Index */
-			double expireAfterSecondsValAsDouble = BsonValueAsDouble(bson_iter_value(
-																		 &indexDefDocIter));
-			int expireAfterSecondsValAsInt = (int) expireAfterSecondsValAsDouble;
-			if (expireAfterSecondsValAsDouble < INT_MIN ||
-				expireAfterSecondsValAsDouble > INT_MAX)
-			{
-				ereport(ERROR, (errcode(GetTTLIndexErrorCode(
-											useTTLIndexInvalidOptionsError,
-											ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
-								errmsg(
-									"TTL index 'expireAfterSeconds' option must be within an acceptable range, try a different number than %lf.",
-									expireAfterSecondsValAsDouble)));
-			}
-			else if (expireAfterSecondsValAsInt < 0)
-			{
-				ereport(ERROR, (errcode(GetTTLIndexErrorCode(
-											useTTLIndexInvalidOptionsError,
-											ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
-								errmsg(
-									"TTL index 'expireAfterSeconds' option cannot be less than 0.")));
-			}
-
-			indexDef->expireAfterSeconds = palloc0(sizeof(int));
-			*(indexDef->expireAfterSeconds) = expireAfterSecondsValAsInt;
-			isTTLIndex = true;
-		}
-		else if (strcmp(indexDefDocKey, "default_language") == 0)
-		{
-			EnsureIndexDefDocFieldType(&indexDefDocIter,
-									   BSON_TYPE_UTF8);
-
-			const bson_value_t *languageValue = bson_iter_value(&indexDefDocIter);
-			indexDef->defaultLanguage = pstrdup(languageValue->value.v_utf8.str);
-		}
-		else if (strcmp(indexDefDocKey, "language_override") == 0)
-		{
-			EnsureIndexDefDocFieldType(&indexDefDocIter,
-									   BSON_TYPE_UTF8);
-
-			const bson_value_t *languageOveride = bson_iter_value(&indexDefDocIter);
-			indexDef->languageOverride = pstrdup(languageOveride->value.v_utf8.str);
-		}
-		else if (strcmp(indexDefDocKey, "weights") == 0)
-		{
-			/* Special case, "weight": "$**"  is allowed */
-			if (bson_iter_type(&indexDefDocIter) == BSON_TYPE_UTF8 &&
-				strcmp(bson_iter_utf8(&indexDefDocIter, NULL), "$**") == 0)
-			{
-				pgbson_writer writer;
-				PgbsonWriterInit(&writer);
-				PgbsonWriterAppendDouble(&writer, "$**", 3, 1);
-				indexDef->weightsDocument = PgbsonWriterGetPgbson(&writer);
-			}
-			else
+			case BuiltinIndexOptionKind_Key:
 			{
 				EnsureIndexDefDocFieldType(&indexDefDocIter,
 										   BSON_TYPE_DOCUMENT);
-				indexDef->weightsDocument = PgbsonInitFromIterDocumentValue(
-					&indexDefDocIter);
-			}
-		}
-		else if (strcmp(indexDefDocKey, "textIndexVersion") == 0)
-		{
-			/*
-			 * Capture the requested textIndexVersion. We deliberately do NOT
-			 * reject unsupported versions here: createIndexes against an
-			 * existing equivalent text index is treated as a no-op regardless
-			 * of textIndexVersion, so we defer validation until we know we'd
-			 * actually be creating a new index (see CheckForConflictsAndPruneExistingIndexes).
-			 */
-			const bson_value_t *value = bson_iter_value(&indexDefDocIter);
-			if (!BsonValueIsNumber(value))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The field 'textIndexVersion' should contain a numeric value, but a different type was provided: %s",
-									BsonTypeName(value->value_type))));
+
+				gotKeyDocument = true;
+
+				indexDef->key = ParseIndexDefKeyDocument(&indexDefDocIter);
+				indexDef->keyDocument = PgbsonInitFromIterDocumentValue(&indexDefDocIter);
+				break;
 			}
 
-			indexDef->textIndexVersion = BsonValueAsInt32(value);
-		}
-		else if (strcmp(indexDefDocKey, "background") == 0)
-		{
-			/* This is deprecated but old drivers can call it - ignore */
-			continue;
-		}
-		else if (strcmp(indexDefDocKey, "ns") == 0)
-		{
-			/* This operation performs no action */
-			continue;
-		}
-		else if (strcmp(indexDefDocKey, "cosmosSearchOptions") == 0)
-		{
-			if (!BSON_ITER_HOLDS_DOCUMENT(&indexDefDocIter))
+			case BuiltinIndexOptionKind_WildcardProjection:
 			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-								errmsg(
-									"The field cosmosSearch is required to be a document, but received '%s' instead.",
-									BsonTypeName(bson_iter_type(&indexDefDocIter)))));
+				if (!BSON_ITER_HOLDS_DOCUMENT(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg("The field 'wildcardProjection' must be "
+										   "a non-empty object, but got %s",
+										   BsonIterTypeName(&indexDefDocIter))));
+				}
+
+				indexDef->wildcardProjectionTree =
+					ParseIndexDefWildcardProjDoc(&indexDefDocIter);
+				break;
 			}
 
-			indexDef->cosmosSearchOptions =
-				ParseCosmosSearchOptionsDoc(&indexDefDocIter);
-
-			indexDef->cosmosSearchOptions->searchOptionsDoc =
-				BsonValueToDocumentPgbson(bson_iter_value(&indexDefDocIter));
-		}
-		else if (strcmp(indexDefDocKey, "hidden") == 0)
-		{
-			if (!BSON_ITER_HOLDS_BOOL(&indexDefDocIter))
+			case BuiltinIndexOptionKind_Name:
 			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-								errmsg(
-									"The 'hidden' field must contain a boolean value, but received '%s'.",
-									BsonTypeName(bson_iter_type(&indexDefDocIter)))));
+				EnsureIndexDefDocFieldType(&indexDefDocIter,
+										   BSON_TYPE_UTF8);
+
+				const bson_value_t *nameVal = bson_iter_value(&indexDefDocIter);
+				ValidateIndexName(nameVal);
+				indexDef->name = pstrdup(nameVal->value.v_utf8.str);
+				break;
 			}
 
-			bool hidden = bson_iter_bool(&indexDefDocIter);
-			if (hidden)
+			case BuiltinIndexOptionKind_Unique:
 			{
-				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-								errmsg("hidden indexes are not supported yet.")));
-			}
-		}
-		else if (strcmp(indexDefDocKey, "dropDups") == 0)
-		{
-			/* dropDups is deprecated and is supposed to be ignored */
-			continue;
-		}
-		else if (strcmp(indexDefDocKey, "max") == 0)
-		{
-			/* Optional for 2d index */
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The 'max' field must contain a numeric value, but received %s instead.",
-									BsonIterTypeName(&indexDefDocIter))));
+				ReportFeatureUsage(FEATURE_CREATE_INDEX_UNIQUE);
+				EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
+
+				bool uniqueVal = bson_iter_as_bool(&indexDefDocIter);
+				indexDef->unique = uniqueVal ? BoolIndexOption_True
+								   : BoolIndexOption_False;
+				break;
 			}
 
-			/* max bound */
-			double maxBound = BsonValueAsDoubleQuiet(bson_iter_value(&indexDefDocIter));
-			indexDef->maxBound = palloc0(sizeof(double));
-			*(indexDef->maxBound) = maxBound;
-		}
-		else if (strcmp(indexDefDocKey, "min") == 0)
-		{
-			/* Optional for 2d index */
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+			case BuiltinIndexOptionKind_PartialFilterExpression:
 			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The field 'min' is required to be a numeric value, but received %s instead.",
-									BsonIterTypeName(&indexDefDocIter))));
+				EnsureIndexDefDocFieldType(&indexDefDocIter,
+										   BSON_TYPE_DOCUMENT);
+
+				indexDef->partialFilterExprDocument =
+					PgbsonInitFromIterDocumentValue(&indexDefDocIter);
+				break;
 			}
 
-			/* min bound*/
-			double minBound = BsonValueAsDoubleQuiet(bson_iter_value(&indexDefDocIter));
-			indexDef->minBound = palloc0(sizeof(double));
-			*(indexDef->minBound) = minBound;
-		}
-		else if (strcmp(indexDefDocKey, "bits") == 0)
-		{
-			/* Optional for 2d index */
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+			case BuiltinIndexOptionKind_Sparse:
 			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The 'bits' field requires a numeric value, but a different type was provided: %s.",
-									BsonIterTypeName(&indexDefDocIter))));
+				EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
+
+				const bool sparseVal = bson_iter_as_bool(&indexDefDocIter);
+				indexDef->sparse = sparseVal ? BoolIndexOption_True :
+								   BoolIndexOption_False;
+				break;
 			}
 
-			int32_t bits = BsonValueAsInt32(bson_iter_value(&indexDefDocIter));
+			case BuiltinIndexOptionKind_Version:
+			{
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The field 'v' requires a numeric value, but instead received %s",
+										BsonIterTypeName(&indexDefDocIter))));
+				}
 
-			if (bits < 1 || bits > 32)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-								errmsg(
-									"The number of bits for the hash must be greater than 0 and no more than 32, but %d bits were provided instead.",
-									bits)));
-			}
-
-			indexDef->bits = bits;
-		}
-		else if (strcmp(indexDefDocKey, "2dsphereIndexVersion") == 0)
-		{
-			if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-								errmsg(
-									"The '2dsphereIndexVersion' field is expected to be numeric, but instead received %s.",
-									BsonIterTypeName(&indexDefDocIter))));
-			}
-			int32_t sphereIndexVersion = BsonValueAsInt32(bson_iter_value(
-															  &indexDefDocIter));
-			if (sphereIndexVersion != 3)
-			{
-				/* Only version 3 of 2dsphere index is supported currently */
-				ereport(ERROR, (
-							errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-							errmsg("unsupported geo index version found, "
-								   "only versions: [3] is supported")));
-			}
-		}
-		/*
-		 * This is parse-only and no-op currently
-		 */
-		else if (strcmp(indexDefDocKey, "finestIndexedLevel") == 0)
-		{
-			EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
-			const bson_value_t *value = bson_iter_value(&indexDefDocIter);
-			bool checkFixed = true;
-			if (!IsBsonValue32BitInteger(value, checkFixed))
-			{
-				ereport(ERROR, (
-							errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-							errmsg(
-								"Expected field \"finestIndexedLevel\" to have a value exactly representable "
-								"as a 64-bit integer, but found finestIndexedLevel: %s",
-								BsonValueToJsonForLogging(value)),
-							errdetail_log(
-								"Expected field \"finestIndexedLevel\" to have a value exactly representable "
-								"as a 64-bit integer")));
-			}
-			indexDef->finestIndexedLevel = palloc0(sizeof(int32_t));
-			*(indexDef->finestIndexedLevel) = BsonValueAsInt32(bson_iter_value(
-																   &indexDefDocIter));
-		}
-		/*
-		 * This is parse-only and no-op currently
-		 */
-		else if (strcmp(indexDefDocKey, "coarsestIndexedLevel") == 0)
-		{
-			EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
-			const bson_value_t *value = bson_iter_value(&indexDefDocIter);
-			bool checkFixed = true;
-			if (!IsBsonValue32BitInteger(value, checkFixed))
-			{
-				ereport(ERROR, (
-							errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-							errmsg(
-								"Expected field \"coarsestIndexedLevel\" to have a value exactly representable "
-								"as a 64-bit integer, but found coarsestIndexedLevel: %s",
-								BsonValueToJsonForLogging(value)),
-							errdetail_log(
-								"Expected field \"coarsestIndexedLevel\" to have a value exactly representable "
-								"as a 64-bit integer")));
-			}
-			indexDef->coarsestIndexedLevel = palloc0(sizeof(int32_t));
-			*(indexDef->coarsestIndexedLevel) = BsonValueAsInt32(bson_iter_value(
-																	 &indexDefDocIter));
-		}
-		else if (buildAsUniqueForPrepareUnique && strcmp(indexDefDocKey,
-														 "prepareUnique") == 0)
-		{
-			if (!BSON_ITER_HOLDS_BOOL(&indexDefDocIter))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-								errmsg(
-									"The 'prepareUnique' field must contain a boolean value, but received '%s'.",
-									BsonTypeName(bson_iter_type(&indexDefDocIter)))));
-			}
-
-			bool prepareUnique = bson_iter_bool(&indexDefDocIter);
-			indexDef->buildAsUnique = prepareUnique ? BoolIndexOption_True :
-									  BoolIndexOption_False;
-		}
-		else if (ParseCustomIndexDefOption(indexDefDocKey, &indexDefDocIter, indexDef))
-		{
-			/* parsed by the method above*/
-			continue;
-		}
-		else if (strcmp(indexDefDocKey, "collation") == 0)
-		{
-			hasExplicitCollation = true;
-			ReportFeatureUsage(FEATURE_COLLATION_CREATE_INDEX);
-			if (EnableCollationWithNonUniqueOrderedIndexes)
-			{
-				EnsureTopLevelFieldType("collation", &indexDefDocIter,
-										BSON_TYPE_DOCUMENT);
-
-				const bson_value_t *value = bson_iter_value(&indexDefDocIter);
-				if (IsBsonValueEmptyDocument(value))
+				double vValAsDouble =
+					BsonValueAsDouble(bson_iter_value(&indexDefDocIter));
+				int vValAsInt = (int) vValAsDouble;
+				if (vValAsDouble < INT_MIN || vValAsDouble > INT_MAX ||
+					vValAsInt != vValAsDouble)
 				{
 					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+									errmsg("Index version must be representable as a "
+										   "32-bit integer, but got %lf",
+										   vValAsDouble)));
+				}
+				else if (!IsSupportedIndexVersion(vValAsInt))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
 									errmsg(
-										"The field 'collation' cannot be an empty object.")));
+										"Invalid index specification %s; unable to create an index using v=%d",
+										indexSpecRepr, vValAsInt)));
 				}
 
-				char collationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
-				ParseAndGetCollationString(value, collationString);
-
-				if (IsCollationValid(collationString))
-				{
-					indexDef->collationString = pstrdup(collationString);
-					indexDef->collationSpec = palloc0(sizeof(bson_value_t));
-					bson_value_copy(value, indexDef->collationSpec);
-				}
+				indexDef->version = vValAsInt;
+				break;
 			}
-			else if (!SkipFailOnCollation)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
-								errmsg(
-									"Collation support for indexes is disabled. "
-									"Enable it to use 'createIndexes.indexes.collation'.")));
-			}
-		}
-		else if (strcmp(indexDefDocKey, "storageEngine") == 0)
-		{
-			/* We use storageEngine to pass custom options from the client as drivers pass through
-			 * the storageEngine option. This allows for more flexible index creation options.
-			 */
-			EnsureIndexDefDocFieldType(&indexDefDocIter, BSON_TYPE_DOCUMENT);
-			bson_iter_t storageEngineIter;
-			bson_iter_recurse(&indexDefDocIter, &storageEngineIter);
 
-			while (bson_iter_next(&storageEngineIter))
+			case BuiltinIndexOptionKind_ExpireAfterSeconds:
 			{
-				const char *key = bson_iter_key(&storageEngineIter);
-				if (ParseCustomIndexDefOption(key, &storageEngineIter, indexDef))
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
 				{
-					continue;
-				}
-				else if (!ignoreUnknownIndexOptions)
-				{
-					ereport(ERROR, (errcode(
-										ERRCODE_DOCUMENTDB_INVALIDINDEXSPECIFICATIONOPTION),
+					ereport(ERROR, (errcode(GetTTLIndexErrorCode(
+												useTTLIndexInvalidOptionsError,
+												ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
 									errmsg(
-										"The 'storageEngine.%s' field is invalid for use in an index specification. "
-										"Full specification provided: %s",
-										key, indexSpecRepr)));
+										"The 'expireAfterSeconds' option for a TTL index must be a numeric value, but a different data type was provided: %s.",
+										BsonIterTypeName(&indexDefDocIter))));
 				}
+
+				/* TTL Index */
+				double expireAfterSecondsValAsDouble =
+					BsonValueAsDouble(bson_iter_value(&indexDefDocIter));
+				int expireAfterSecondsValAsInt = (int) expireAfterSecondsValAsDouble;
+				if (expireAfterSecondsValAsDouble < INT_MIN ||
+					expireAfterSecondsValAsDouble > INT_MAX)
+				{
+					ereport(ERROR, (errcode(GetTTLIndexErrorCode(
+												useTTLIndexInvalidOptionsError,
+												ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
+									errmsg(
+										"TTL index 'expireAfterSeconds' option must be within an acceptable range, try a different number than %lf.",
+										expireAfterSecondsValAsDouble)));
+				}
+				else if (expireAfterSecondsValAsInt < 0)
+				{
+					ereport(ERROR, (errcode(GetTTLIndexErrorCode(
+												useTTLIndexInvalidOptionsError,
+												ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX)),
+									errmsg(
+										"TTL index 'expireAfterSeconds' option cannot be less than 0.")));
+				}
+
+				indexDef->expireAfterSeconds = palloc0(sizeof(int));
+				*(indexDef->expireAfterSeconds) = expireAfterSecondsValAsInt;
+				isTTLIndex = true;
+				break;
 			}
-		}
-		else if (!ignoreUnknownIndexOptions)
-		{
+
+			case BuiltinIndexOptionKind_DefaultLanguage:
+			{
+				EnsureIndexDefDocFieldType(&indexDefDocIter,
+										   BSON_TYPE_UTF8);
+
+				const bson_value_t *languageValue = bson_iter_value(&indexDefDocIter);
+				indexDef->defaultLanguage = pstrdup(languageValue->value.v_utf8.str);
+				break;
+			}
+
+			case BuiltinIndexOptionKind_LanguageOverride:
+			{
+				EnsureIndexDefDocFieldType(&indexDefDocIter,
+										   BSON_TYPE_UTF8);
+
+				const bson_value_t *languageOveride = bson_iter_value(&indexDefDocIter);
+				indexDef->languageOverride = pstrdup(languageOveride->value.v_utf8.str);
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Weights:
+			{
+				/* Special case, "weight": "$**"  is allowed */
+				if (bson_iter_type(&indexDefDocIter) == BSON_TYPE_UTF8 &&
+					strcmp(bson_iter_utf8(&indexDefDocIter, NULL), "$**") == 0)
+				{
+					pgbson_writer writer;
+					PgbsonWriterInit(&writer);
+					PgbsonWriterAppendDouble(&writer, "$**", 3, 1);
+					indexDef->weightsDocument = PgbsonWriterGetPgbson(&writer);
+				}
+				else
+				{
+					EnsureIndexDefDocFieldType(&indexDefDocIter,
+											   BSON_TYPE_DOCUMENT);
+					indexDef->weightsDocument = PgbsonInitFromIterDocumentValue(
+						&indexDefDocIter);
+				}
+				break;
+			}
+
+			case BuiltinIndexOptionKind_TextIndexVersion:
+			{
+				/*
+				 * Capture the requested textIndexVersion. We deliberately do NOT
+				 * reject unsupported versions here: createIndexes against an
+				 * existing equivalent text index is treated as a no-op regardless
+				 * of textIndexVersion, so we defer validation until we know we'd
+				 * actually be creating a new index (see CheckForConflictsAndPruneExistingIndexes).
+				 */
+				const bson_value_t *value = bson_iter_value(&indexDefDocIter);
+				if (!BsonValueIsNumber(value))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The field 'textIndexVersion' should contain a numeric value, but a different type was provided: %s",
+										BsonTypeName(value->value_type))));
+				}
+
+				indexDef->textIndexVersion = BsonValueAsInt32(value);
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Background:
+			{
+				/* This is deprecated but old drivers can call it - ignore */
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Namespace:
+			{
+				/* This operation performs no action */
+				break;
+			}
+
+			case BuiltinIndexOptionKind_CosmosSearchOptions:
+			{
+				if (!BSON_ITER_HOLDS_DOCUMENT(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
+									errmsg(
+										"The field cosmosSearch is required to be a document, but received '%s' instead.",
+										BsonTypeName(bson_iter_type(&indexDefDocIter)))));
+				}
+
+				indexDef->cosmosSearchOptions =
+					ParseCosmosSearchOptionsDoc(&indexDefDocIter);
+
+				indexDef->cosmosSearchOptions->searchOptionsDoc =
+					BsonValueToDocumentPgbson(bson_iter_value(&indexDefDocIter));
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Hidden:
+			{
+				if (!BSON_ITER_HOLDS_BOOL(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
+									errmsg(
+										"The 'hidden' field must contain a boolean value, but received '%s'.",
+										BsonTypeName(bson_iter_type(&indexDefDocIter)))));
+				}
+
+				bool hidden = bson_iter_bool(&indexDefDocIter);
+				if (hidden)
+				{
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									errmsg("hidden indexes are not supported yet.")));
+				}
+				break;
+			}
+
+			case BuiltinIndexOptionKind_DropDups:
+			{
+				/* dropDups is deprecated and is supposed to be ignored */
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Max:
+			{
+				/* Optional for 2d index */
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The 'max' field must contain a numeric value, but received %s instead.",
+										BsonIterTypeName(&indexDefDocIter))));
+				}
+
+				/* max bound */
+				double maxBound =
+					BsonValueAsDoubleQuiet(bson_iter_value(&indexDefDocIter));
+				indexDef->maxBound = palloc0(sizeof(double));
+				*(indexDef->maxBound) = maxBound;
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Min:
+			{
+				/* Optional for 2d index */
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The field 'min' is required to be a numeric value, but received %s instead.",
+										BsonIterTypeName(&indexDefDocIter))));
+				}
+
+				/* min bound*/
+				double minBound =
+					BsonValueAsDoubleQuiet(bson_iter_value(&indexDefDocIter));
+				indexDef->minBound = palloc0(sizeof(double));
+				*(indexDef->minBound) = minBound;
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Bits:
+			{
+				/* Optional for 2d index */
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The 'bits' field requires a numeric value, but a different type was provided: %s.",
+										BsonIterTypeName(&indexDefDocIter))));
+				}
+
+				int32_t bits = BsonValueAsInt32(bson_iter_value(&indexDefDocIter));
+
+				if (bits < 1 || bits > 32)
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+									errmsg(
+										"The number of bits for the hash must be greater than 0 and no more than 32, but %d bits were provided instead.",
+										bits)));
+				}
+
+				indexDef->bits = bits;
+				break;
+			}
+
+			case BuiltinIndexOptionKind_SphereIndexVersion:
+			{
+				if (!BSON_ITER_HOLDS_NUMBER(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+									errmsg(
+										"The '2dsphereIndexVersion' field is expected to be numeric, but instead received %s.",
+										BsonIterTypeName(&indexDefDocIter))));
+				}
+				int32_t sphereIndexVersion = BsonValueAsInt32(bson_iter_value(
+																  &indexDefDocIter));
+				if (sphereIndexVersion != 3)
+				{
+					/* Only version 3 of 2dsphere index is supported currently */
+					ereport(ERROR, (
+								errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
+								errmsg("unsupported geo index version found, "
+									   "only versions: [3] is supported")));
+				}
+				break;
+			}
+
 			/*
-			 * TODO: Should also handle options in separate conditional blocks.
-			 *       When the key doesn't correspond any of those, then we would
-			 *       error here for the unexpected field.
+			 * This is parse-only and no-op currently
 			 */
+			case BuiltinIndexOptionKind_FinestIndexedLevel:
+			{
+				EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
+				const bson_value_t *value = bson_iter_value(&indexDefDocIter);
+				bool checkFixed = true;
+				if (!IsBsonValue32BitInteger(value, checkFixed))
+				{
+					ereport(ERROR, (
+								errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+								errmsg(
+									"Expected field \"finestIndexedLevel\" to have a value exactly representable "
+									"as a 64-bit integer, but found finestIndexedLevel: %s",
+									BsonValueToJsonForLogging(value)),
+								errdetail_log(
+									"Expected field \"finestIndexedLevel\" to have a value exactly representable "
+									"as a 64-bit integer")));
+				}
+				indexDef->finestIndexedLevel = palloc0(sizeof(int32_t));
+				*(indexDef->finestIndexedLevel) = BsonValueAsInt32(bson_iter_value(
+																	   &indexDefDocIter));
+				break;
+			}
+
+			/*
+			 * This is parse-only and no-op currently
+			 */
+			case BuiltinIndexOptionKind_CoarsestIndexedLevel:
+			{
+				EnsureIndexDefDocFieldConvertibleToBool(&indexDefDocIter);
+				const bson_value_t *value = bson_iter_value(&indexDefDocIter);
+				bool checkFixed = true;
+				if (!IsBsonValue32BitInteger(value, checkFixed))
+				{
+					ereport(ERROR, (
+								errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+								errmsg(
+									"Expected field \"coarsestIndexedLevel\" to have a value exactly representable "
+									"as a 64-bit integer, but found coarsestIndexedLevel: %s",
+									BsonValueToJsonForLogging(value)),
+								errdetail_log(
+									"Expected field \"coarsestIndexedLevel\" to have a value exactly representable "
+									"as a 64-bit integer")));
+				}
+				indexDef->coarsestIndexedLevel = palloc0(sizeof(int32_t));
+				*(indexDef->coarsestIndexedLevel) = BsonValueAsInt32(bson_iter_value(
+																		 &indexDefDocIter));
+				break;
+			}
+
+			case BuiltinIndexOptionKind_PrepareUnique:
+			{
+				if (!buildAsUniqueForPrepareUnique)
+				{
+					isUnsupportedField = true;
+					break;
+				}
+
+				if (!BSON_ITER_HOLDS_BOOL(&indexDefDocIter))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
+									errmsg(
+										"The 'prepareUnique' field must contain a boolean value, but received '%s'.",
+										BsonTypeName(bson_iter_type(&indexDefDocIter)))));
+				}
+
+				bool prepareUnique = bson_iter_bool(&indexDefDocIter);
+				indexDef->buildAsUnique = prepareUnique ? BoolIndexOption_True :
+										  BoolIndexOption_False;
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Blocking:
+			case BuiltinIndexOptionKind_BuildAsUnique:
+			case BuiltinIndexOptionKind_EnableLargeIndexKeys:
+			case BuiltinIndexOptionKind_EnableOrderedIndex:
+			case BuiltinIndexOptionKind_EnableReducedWildcardTerm:
+			{
+				/* storageEngine can also hold these, so they share one parser. */
+				isUnsupportedField = !ParseCustomIndexDefOption(optionKind,
+																indexDefDocKey,
+																&indexDefDocIter,
+																indexDef);
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Collation:
+			{
+				hasExplicitCollation = true;
+				ReportFeatureUsage(FEATURE_COLLATION_CREATE_INDEX);
+				if (EnableCollationWithNonUniqueOrderedIndexes)
+				{
+					EnsureTopLevelFieldType("collation", &indexDefDocIter,
+											BSON_TYPE_DOCUMENT);
+
+					const bson_value_t *value = bson_iter_value(&indexDefDocIter);
+					if (IsBsonValueEmptyDocument(value))
+					{
+						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+										errmsg(
+											"The field 'collation' cannot be an empty object.")));
+					}
+
+					char collationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
+					ParseAndGetCollationString(value, collationString);
+
+					if (IsCollationValid(collationString))
+					{
+						indexDef->collationString = pstrdup(collationString);
+						indexDef->collationSpec = palloc0(sizeof(bson_value_t));
+						bson_value_copy(value, indexDef->collationSpec);
+					}
+				}
+				else if (!SkipFailOnCollation)
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+									errmsg(
+										"Collation support for indexes is disabled. "
+										"Enable it to use 'createIndexes.indexes.collation'.")));
+				}
+				break;
+			}
+
+			case BuiltinIndexOptionKind_StorageEngine:
+			{
+				/* We use storageEngine to pass custom options from the client as drivers pass through
+				 * the storageEngine option. This allows for more flexible index creation options.
+				 */
+				EnsureIndexDefDocFieldType(&indexDefDocIter, BSON_TYPE_DOCUMENT);
+				bson_iter_t storageEngineIter;
+				bson_iter_recurse(&indexDefDocIter, &storageEngineIter);
+
+				while (bson_iter_next(&storageEngineIter))
+				{
+					const char *key = bson_iter_key(&storageEngineIter);
+
+					BuiltinIndexOptionKind storageOptionKind =
+						GetBuiltinIndexOptionKind(key);
+
+					if (ParseCustomIndexDefOption(storageOptionKind, key,
+												  &storageEngineIter,
+												  indexDef))
+					{
+						continue;
+					}
+					else if (!ignoreUnknownIndexOptions)
+					{
+						ereport(ERROR, (errcode(
+											ERRCODE_DOCUMENTDB_INVALIDINDEXSPECIFICATIONOPTION),
+										errmsg(
+											"The 'storageEngine.%s' field is invalid for use in an index specification. "
+											"Full specification provided: %s",
+											key, indexSpecRepr)));
+					}
+				}
+				break;
+			}
+
+			case BuiltinIndexOptionKind_Unknown:
+			{
+				isUnsupportedField = !TryCaptureIndexSpecOption(indexDef,
+																&indexDefDocIter,
+																indexSpecRepr);
+				break;
+			}
+
+			case BuiltinIndexOptionKind_ReservedMetadata:
+			{
+				isUnsupportedField = true;
+				break;
+			}
+		}
+
+		if (isUnsupportedField && !ignoreUnknownIndexOptions)
+		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDINDEXSPECIFICATIONOPTION),
 							errmsg(
 								"The field '%s' cannot be used in an index specification. Provided specification: %s",
@@ -3260,6 +3534,14 @@ ParseIndexDefDocumentInternal(const bson_iter_t *indexesDocIter,
 				}
 			}
 		}
+	}
+
+	ValidateIndexDefExtensionOption(indexDef);
+
+	/* An option equal to its extension's default means the same as omitting it. */
+	if (IsIndexDefExtensionOptionDefault(indexDef))
+	{
+		indexDef->extensionOption = NULL;
 	}
 
 	return indexDef;
@@ -5695,6 +5977,7 @@ MakeCollatedBuiltinIdIndexDef(const bson_value_t *collation, IndexSpec *indexSpe
 
 /*
  * MakeIndexSpecFromIndexDef creates an IndexSpec object based on given IndexDef.
+ * The result is stored in the catalog and includes any extension options.
  */
 IndexSpec
 MakeIndexSpecFromIndexDef(IndexDef *indexDef)
@@ -5828,6 +6111,13 @@ MakeIndexSpecFromIndexDef(IndexDef *indexDef)
 					(errmsg("Index AM options will be ignored since index AM does "
 							"not support appending index options to index spec")));
 		}
+	}
+
+	if (indexDef->extensionOption != NULL)
+	{
+		const pgbsonelement *option = &indexDef->extensionOption->element;
+		PgbsonWriterAppendValue(&writer, option->path, option->pathLength,
+								&option->bsonValue);
 	}
 
 	if (!IsPgbsonWriterEmptyDocument(&writer))
