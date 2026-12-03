@@ -14,18 +14,18 @@ use bitflags::bitflags;
 use crate::{
     bson,
     error::DocumentDBError,
-    protocol::{reader::str_from_u8_nul_utf8, util::SyncLittleEndianRead},
+    protocol::{parse_error, util::SyncLittleEndianRead},
 };
 
 #[derive(Debug)]
 pub struct Message<'a> {
-    pub(crate) _response_to: i32,
-    pub(crate) flags: MessageFlags,
-    pub(crate) command: Option<&'a RawDocument>,
-    pub(crate) extra: Option<MessageSection<'a>>,
-    pub(crate) too_many_sections: bool,
-    pub(crate) _checksum: Option<u32>,
-    pub(crate) _request_id: Option<i32>,
+    _response_to: i32,
+    flags: MessageFlags,
+    command: &'a RawDocument,
+    extra: Option<MessageSection<'a>>,
+    too_many_sections: bool,
+    _checksum: Option<u32>,
+    _request_id: Option<i32>,
 }
 
 impl<'a> Message<'a> {
@@ -114,11 +114,7 @@ impl<'a> Message<'a> {
             None
         };
 
-        if command.is_none() {
-            return Err(DocumentDBError::bad_value(
-                "Message had no command document".to_owned(),
-            ));
-        }
+        let command = command.ok_or_else(parse_error::op_msg_missing_body)?;
 
         Ok(Message {
             _response_to: response_to,
@@ -129,6 +125,31 @@ impl<'a> Message<'a> {
             _checksum: checksum,
             _request_id: None,
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn requires_response(&self) -> bool {
+        !self.flags.contains(MessageFlags::MORE_TO_COME)
+    }
+
+    #[must_use]
+    pub(crate) const fn command(&self) -> &'a RawDocument {
+        self.command
+    }
+
+    #[must_use]
+    pub(crate) const fn extra(&self) -> Option<&MessageSection<'a>> {
+        self.extra.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn extra_bytes(&self) -> Option<&'a [u8]> {
+        self.extra.as_ref().map(MessageSection::as_bytes)
+    }
+
+    #[must_use]
+    pub(crate) const fn too_many_sections(&self) -> bool {
+        self.too_many_sections
     }
 }
 
@@ -281,66 +302,73 @@ impl<'a> MessageSection<'a> {
             return Ok(MessageSection::Document(doc));
         }
         if payload_type != 1 {
-            return Err(DocumentDBError::bad_value(format!(
-                "Unsupported OP_MSG section payload type {payload_type}"
-            )));
+            return Err(parse_error::unsupported_op_msg_section(payload_type));
         }
 
-        let size = reader.read_i32_sync()?;
-        let size = usize::try_from(size).map_err(|error| {
-            DocumentDBError::bad_value(format!("Document sequence size is negative: {error}"))
-        })?;
+        let remaining = reader
+            .get_ref()
+            .get(usize::try_from(reader.position()).unwrap_or(usize::MAX)..)
+            .unwrap_or_default();
+        let Some(size_bytes) = remaining.first_chunk::<4>() else {
+            return Err(parse_error::document_sequence_size_truncated(
+                remaining.len(),
+            ));
+        };
+        reader.set_position(reader.position() + 4);
+        let size = usize::try_from(i32::from_le_bytes(*size_bytes))
+            .map_err(parse_error::document_sequence_size_negative)?;
 
         if size < std::mem::size_of::<i32>() {
-            return Err(DocumentDBError::bad_value(format!(
-                "Document sequence size {size} is smaller than the size field"
-            )));
+            return Err(parse_error::document_sequence_size_too_small(size));
         }
 
         let payload_len = size - std::mem::size_of::<i32>();
-        let payload_start = usize::try_from(reader.position()).map_err(|error| {
-            DocumentDBError::bad_value(format!("Document sequence offset is invalid: {error}"))
-        })?;
+        let payload_start = usize::try_from(reader.position())
+            .map_err(parse_error::document_sequence_offset_invalid)?;
 
-        let end = payload_start.checked_add(payload_len).ok_or_else(|| {
-            DocumentDBError::bad_value("Document sequence size overflows message".to_owned())
-        })?;
+        let end = payload_start
+            .checked_add(payload_len)
+            .ok_or_else(parse_error::document_sequence_size_overflows)?;
 
         if reader.get_ref().len() < end {
-            return Err(DocumentDBError::bad_value(format!(
-                "Document sequence extends beyond message: end {end}, len {}",
-                reader.get_ref().len()
-            )));
+            return Err(parse_error::document_sequence_extends_beyond(
+                end,
+                reader.get_ref().len(),
+            ));
         }
 
-        let identifier_start = usize::try_from(reader.position()).map_err(|error| {
-            DocumentDBError::bad_value(format!("Document sequence offset is invalid: {error}"))
-        })?;
+        let identifier_start = usize::try_from(reader.position())
+            .map_err(parse_error::document_sequence_offset_invalid)?;
 
         if identifier_start > end {
-            return Err(DocumentDBError::bad_value(format!(
-                "Document sequence identifier starts beyond section: position {identifier_start}, end {end}"
-            )));
+            return Err(parse_error::document_sequence_identifier_starts_beyond(
+                identifier_start,
+                end,
+            ));
         }
-        let (identifier, id_size) = str_from_u8_nul_utf8(&reader.get_ref()[identifier_start..end])?;
+        let identifier_bytes = &reader.get_ref()[identifier_start..end];
+        let id_size = identifier_bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(parse_error::document_sequence_identifier_unterminated)?;
+        let identifier = std::str::from_utf8(&identifier_bytes[..id_size])
+            .map_err(parse_error::document_sequence_identifier_not_utf8)?;
         reader.set_position(reader.position() + id_size as u64 + 1);
 
         let pos = reader.position() as usize;
         if pos > end {
-            return Err(DocumentDBError::bad_value(format!(
-                "Document sequence identifier extends beyond section: position {pos}, end {end}"
-            )));
+            return Err(parse_error::document_sequence_identifier_extends_beyond(
+                pos, end,
+            ));
         }
 
         let documents = &reader.get_ref()[pos..end];
-        reader.set_position(u64::try_from(end).map_err(|error| {
-            DocumentDBError::bad_value(format!("Document sequence end offset is invalid: {error}"))
-        })?);
+        reader.set_position(
+            u64::try_from(end).map_err(parse_error::document_sequence_end_offset_invalid)?,
+        );
 
         Ok(MessageSection::Sequence {
-            _size: i32::try_from(size).map_err(|error| {
-                DocumentDBError::bad_value(format!("Document sequence size is too large: {error}"))
-            })?,
+            _size: i32::try_from(size).map_err(parse_error::document_sequence_size_too_large)?,
             identifier,
             documents,
         })

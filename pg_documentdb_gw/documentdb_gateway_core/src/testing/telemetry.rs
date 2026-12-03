@@ -35,6 +35,7 @@ use crate::{
 pub struct RecordedTelemetryEvent {
     activity_id: String,
     collection: String,
+    database: String,
     user_agent: String,
     request_type: Option<RequestType>,
     is_error: bool,
@@ -49,6 +50,10 @@ impl RecordedTelemetryEvent {
 
     pub fn collection(&self) -> &str {
         &self.collection
+    }
+
+    pub fn database(&self) -> &str {
+        &self.database
     }
 
     pub fn user_agent(&self) -> &str {
@@ -113,6 +118,10 @@ impl TelemetryProvider for RecordingTelemetryProvider {
             .push(RecordedTelemetryEvent {
                 activity_id: activity_id.to_owned(),
                 collection: collection.to_owned(),
+                database: request
+                    .and_then(RequestObservation::database)
+                    .unwrap_or("")
+                    .to_owned(),
                 user_agent: user_agent.to_owned(),
                 request_type: request.map(RequestObservation::request_type),
                 is_error,

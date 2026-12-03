@@ -20,7 +20,10 @@
  *-------------------------------------------------------------------------
  */
 
-use crate::error::{DocumentDBError, Result};
+use crate::{
+    bson::invalid_bson,
+    error::{DocumentDBError, Result},
+};
 
 /// BSON element type bytes (subset needed for command parsing).
 mod element_type {
@@ -349,17 +352,15 @@ where
     F: FnMut(RawField<'a>) -> Result<()>,
 {
     if doc_bytes.len() < 5 {
-        return Err(DocumentDBError::bad_value(
-            "BSON document too short".to_owned(),
-        ));
+        return Err(invalid_bson("BSON document too short".to_owned()));
     }
 
     let doc_size = i32::from_le_bytes([doc_bytes[0], doc_bytes[1], doc_bytes[2], doc_bytes[3]]);
     let doc_size = usize::try_from(doc_size)
-        .map_err(|e| DocumentDBError::bad_value(format!("BSON document size is negative: {e}")))?;
+        .map_err(|e| invalid_bson(format!("BSON document size is negative: {e}")))?;
 
     if doc_size > doc_bytes.len() || doc_size < 5 {
-        return Err(DocumentDBError::bad_value(format!(
+        return Err(invalid_bson(format!(
             "BSON document size {doc_size} invalid for buffer of {} bytes",
             doc_bytes.len()
         )));
@@ -368,7 +369,7 @@ where
     let mut pos = 4; // skip the document size
     let end = doc_size - 1; // last byte should be 0x00
     if doc_bytes[end] != 0 {
-        return Err(DocumentDBError::bad_value(
+        return Err(invalid_bson(
             "BSON document missing null terminator".to_owned(),
         ));
     }
@@ -377,7 +378,7 @@ where
         // Read element type
         let et = doc_bytes[pos];
         if et == 0x00 {
-            return Err(DocumentDBError::bad_value(
+            return Err(invalid_bson(
                 "BSON document contains an early null terminator".to_owned(),
             ));
         }
@@ -388,9 +389,7 @@ where
         let name_end = doc_bytes[pos..end]
             .iter()
             .position(|&b| b == 0)
-            .ok_or_else(|| {
-                DocumentDBError::bad_value("Unterminated field name in BSON document".to_owned())
-            })?
+            .ok_or_else(|| invalid_bson("Unterminated field name in BSON document".to_owned()))?
             + pos;
 
         let name = &doc_bytes[name_start..name_end];
@@ -398,14 +397,14 @@ where
 
         // Determine value length
         let val_len = value_length(et, &doc_bytes[pos..]).ok_or_else(|| {
-            DocumentDBError::bad_value(format!("Unknown or truncated BSON element type 0x{et:02X}"))
+            invalid_bson(format!("Unknown or truncated BSON element type 0x{et:02X}"))
         })?;
 
-        let value_end = pos.checked_add(val_len).ok_or_else(|| {
-            DocumentDBError::bad_value("BSON element value length overflow".to_owned())
-        })?;
+        let value_end = pos
+            .checked_add(val_len)
+            .ok_or_else(|| invalid_bson("BSON element value length overflow".to_owned()))?;
         if value_end > end {
-            return Err(DocumentDBError::bad_value(
+            return Err(invalid_bson(
                 "BSON element value extends beyond document".to_owned(),
             ));
         }
@@ -421,7 +420,7 @@ where
     }
 
     if pos != end {
-        return Err(DocumentDBError::bad_value(format!(
+        return Err(invalid_bson(format!(
             "BSON document scan ended at {pos}, expected {end}"
         )));
     }
@@ -468,6 +467,7 @@ mod tests {
     use bson::rawdoc;
 
     use super::*;
+    use crate::{error::ErrorCode, testing::build_bson_document_with_declared_length};
 
     fn cstring_field(element_type: u8, name: &str, value: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -632,6 +632,38 @@ mod tests {
     }
 
     #[test]
+    fn scanner_rejects_negative_document_length() {
+        let document = build_bson_document_with_declared_length(-1, &[0]);
+
+        let error = scan_document(&document, |_| Ok(())).unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+        assert!(error.error_message_user().contains("negative"), "{error:?}");
+    }
+
+    #[test]
+    fn scanner_rejects_undersized_document_length() {
+        let document = build_bson_document_with_declared_length(4, &[0]);
+
+        let error = scan_document(&document, |_| Ok(())).unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+        assert!(
+            error.error_message_user().contains("size 4 invalid"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn scanner_rejects_oversized_document_length() {
+        let document = build_bson_document_with_declared_length(100, &[0]);
+
+        let error = scan_document(&document, |_| Ok(())).unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+    }
+
+    #[test]
     fn explain_flag_detected() {
         let doc = rawdoc! {
             "find": "mycoll",
@@ -770,6 +802,15 @@ mod tests {
             raw_document(&[cstring_field(element_type::STRING, "find", &invalid_string)]);
 
         scan_document(&document, |_| Ok(())).unwrap_err();
+    }
+
+    #[test]
+    fn scanner_rejects_unsupported_element_type() {
+        let document = raw_document(&[cstring_field(0x42, "unsupported", &[])]);
+
+        let error = scan_document(&document, |_| Ok(())).unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
     }
 
     #[test]

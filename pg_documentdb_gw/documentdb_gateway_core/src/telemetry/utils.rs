@@ -9,6 +9,8 @@
 use crate::{error::DocumentDBError, requests::RequestObservation};
 
 pub const NANOS_PER_MILLISECOND: u64 = 1_000_000;
+pub const UNKNOWN: &str = "unknown";
+const EMPTY_SAFE_OPERATION_NAME: &str = "<empty>";
 
 /// Converts nanoseconds to milliseconds.
 #[must_use]
@@ -43,13 +45,33 @@ pub const fn get_status_code_u16(error: Option<&DocumentDBError>) -> u16 {
 #[must_use]
 pub fn get_safe_operation_name(request: Option<RequestObservation<'_, '_>>) -> String {
     let operation_name =
-        request.map_or_else(|| "unknown".to_owned(), |r| r.request_type().to_string());
+        request.map_or_else(|| UNKNOWN.to_owned(), RequestObservation::operation_name);
 
     if operation_name.is_empty() {
-        "<empty>".to_owned()
+        EMPTY_SAFE_OPERATION_NAME.to_owned()
     } else {
         operation_name
     }
+}
+
+/// Returns the database dimension or `"unknown"` when no request database is available.
+#[must_use]
+pub fn get_database_name_or_unknown<'request>(
+    request: Option<RequestObservation<'request, '_>>,
+) -> &'request str {
+    request
+        .and_then(RequestObservation::database)
+        .unwrap_or(UNKNOWN)
+}
+
+/// Returns the collection dimension or an empty string when no collection is available.
+#[must_use]
+pub fn get_collection_name_or_empty<'request>(
+    request: Option<RequestObservation<'request, '_>>,
+) -> &'request str {
+    request
+        .and_then(RequestObservation::collection)
+        .unwrap_or("")
 }
 
 #[cfg(test)]

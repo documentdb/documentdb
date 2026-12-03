@@ -2851,6 +2851,21 @@ ConvertDocumentDBErrorToWireError(int32 sqlState)
 			return 40413;
 		}
 
+		case ERRCODE_DOCUMENTDB_INVALIDBSON:
+		{
+			return 22;
+		}
+
+		case ERRCODE_DOCUMENTDB_LOCATION40432:
+		{
+			return 40432;
+		}
+
+		case ERRCODE_DOCUMENTDB_LOCATION40587:
+		{
+			return 40587;
+		}
+
 		default:
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),

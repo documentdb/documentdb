@@ -34,20 +34,34 @@ pub fn build_raw_document(document: &Document) -> RawDocumentBuf {
 }
 
 pub fn build_op_msg_parts(document: &Document, request_id: i32) -> (Header, Vec<u8>) {
-    let body = build_op_msg_body(document);
-    let length =
-        i32::try_from(Header::LENGTH + body.len()).expect("message size should fit into i32");
-    let header =
-        Header::new(length, request_id, 0, OpCode::Msg).expect("test header should be valid");
+    build_op_msg_parts_with_flags(document, request_id, 0)
+}
 
-    (header, body)
+pub fn build_op_msg_parts_with_flags(
+    document: &Document,
+    request_id: i32,
+    flags: u32,
+) -> (Header, Vec<u8>) {
+    build_op_msg_parts_with_sections_and_flags(
+        &[build_document_section(document)],
+        request_id,
+        flags,
+    )
 }
 
 pub fn build_op_msg_parts_with_sections(
     sections: &[Vec<u8>],
     request_id: i32,
 ) -> (Header, Vec<u8>) {
-    let body = build_op_msg_body_with_sections(sections);
+    build_op_msg_parts_with_sections_and_flags(sections, request_id, 0)
+}
+
+pub fn build_op_msg_parts_with_sections_and_flags(
+    sections: &[Vec<u8>],
+    request_id: i32,
+    flags: u32,
+) -> (Header, Vec<u8>) {
+    let body = build_op_msg_body_with_sections_and_flags(sections, flags);
     let length =
         i32::try_from(Header::LENGTH + body.len()).expect("message size should fit into i32");
     let header =
@@ -95,6 +109,35 @@ pub fn build_document_sequence_section(identifier: &str, documents: &[Document])
     for document in raw_documents {
         bytes.extend_from_slice(document.as_bytes());
     }
+    bytes
+}
+
+pub fn build_raw_document_sequence_section(declared_size: i32, payload_bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(1 + std::mem::size_of::<i32>() + payload_bytes.len());
+    bytes.push(1);
+    bytes.extend_from_slice(&declared_size.to_le_bytes());
+    bytes.extend_from_slice(payload_bytes);
+    bytes
+}
+
+pub fn build_truncated_document_sequence_section(identifier: &str, declared_size: i32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(identifier.len() + 1);
+    payload.extend_from_slice(identifier.as_bytes());
+    payload.push(0);
+    build_raw_document_sequence_section(declared_size, &payload)
+}
+
+pub fn build_unsupported_section(payload_type: u8) -> Vec<u8> {
+    vec![payload_type, 0, 0, 0, 0]
+}
+
+pub fn build_bson_document_with_declared_length(
+    declared_length: i32,
+    payload_bytes: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of::<i32>() + payload_bytes.len());
+    bytes.extend_from_slice(&declared_length.to_le_bytes());
+    bytes.extend_from_slice(payload_bytes);
     bytes
 }
 
@@ -213,14 +256,10 @@ fn encode_header(length: i32, request_id: i32, response_to: i32, op_code: OpCode
     bytes
 }
 
-fn build_op_msg_body(document: &Document) -> Vec<u8> {
-    build_op_msg_body_with_sections(&[build_document_section(document)])
-}
-
-fn build_op_msg_body_with_sections(sections: &[Vec<u8>]) -> Vec<u8> {
+fn build_op_msg_body_with_sections_and_flags(sections: &[Vec<u8>], flags: u32) -> Vec<u8> {
     let sections_len = sections.iter().map(Vec::len).sum::<usize>();
     let mut bytes = Vec::with_capacity(std::mem::size_of::<u32>() + sections_len);
-    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&flags.to_le_bytes());
     for section in sections {
         bytes.extend_from_slice(section);
     }
