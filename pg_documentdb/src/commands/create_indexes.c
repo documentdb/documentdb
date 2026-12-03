@@ -6568,9 +6568,9 @@ AppendUniqueColumnExpr(StringInfo indexExprStr, IndexDefKey *indexDefKey,
 		if (!ShouldEnableCompositeUniqueOptionalKey())
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
-							errmsg("collated unique indexes require "
-								   "%s.enable_composite_unique_optional_key to be enabled",
-								   ApiGucPrefixV2)));
+							errmsg("cannot create unique index with collation"),
+							errhint("Enable %s.enable_composite_unique_optional_key.",
+									ApiGucPrefixV2)));
 		}
 
 		/* We only support uniqueness when there's an optsk option (i.e., a collection ID) */
