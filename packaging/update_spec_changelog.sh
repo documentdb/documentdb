@@ -237,6 +237,12 @@ while IFS= read -r line; do
         continue
     fi
 
+    # Rendered markdown hides HTML comments such as the changelog slot markers,
+    # so keep them out of the package changelogs too.
+    if [[ "$line" == "<!--"*"-->" ]]; then
+        continue
+    fi
+
     # Collect list items: lines starting with '*' or '-' or plain text.
     if [[ "$line" =~ ^[[:space:]]*([*\-])[[:space:]]*(.*) ]]; then
         items+=("${BASH_REMATCH[2]}")

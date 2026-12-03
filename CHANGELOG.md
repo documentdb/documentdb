@@ -1,4 +1,36 @@
 ### documentdb v1.4-0 (Unreleased) ###
+<!-- changelog v1.4-0 slot 1 -->
+
+<!-- changelog v1.4-0 slot 2 -->
+
+<!-- changelog v1.4-0 slot 3 -->
+
+<!-- changelog v1.4-0 slot 4 -->
+
+<!-- changelog v1.4-0 slot 5 -->
+
+<!-- changelog v1.4-0 slot 6 -->
+
+<!-- changelog v1.4-0 slot 7 -->
+
+<!-- changelog v1.4-0 slot 8 -->
+
+<!-- changelog v1.4-0 slot 9 -->
+
+<!-- changelog v1.4-0 slot 10 -->
+
+<!-- changelog v1.4-0 slot 11 -->
+
+<!-- changelog v1.4-0 slot 12 -->
+
+<!-- changelog v1.4-0 slot 13 -->
+
+<!-- changelog v1.4-0 slot 14 -->
+
+<!-- changelog v1.4-0 slot 15 -->
+
+<!-- changelog v1.4-0 slot 16 -->
+
 * Fix queries that hint an index created with an explicit `sparse: false` skipping documents that lack the indexed field. *[Bugfix]*
 * Report node-wide base backup progress in `currentOp` under `basebackup`, including `phase`, `backup_total`, and `backup_streamed`, without PID-derived identifiers. *[Feature]*
 * Increase the default file-based cursor expiry from one minute to ten minutes, while preserving explicit expiry overrides. *[Bugfix]*
