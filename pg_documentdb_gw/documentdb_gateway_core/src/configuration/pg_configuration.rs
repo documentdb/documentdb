@@ -51,6 +51,7 @@ struct PgConfigurationInner {
     pool_manager: Arc<PoolManager>,
     instance_kind: String,
     enable_pg_file_settings_refresh: bool,
+    allow_transaction_snapshot_default: bool,
 }
 
 impl PgConfigurationInner {
@@ -227,6 +228,9 @@ impl PgConfiguration {
             instance_kind: setup_configuration.instance_kind().to_owned(),
             enable_pg_file_settings_refresh: setup_configuration
                 .enable_pg_file_settings_refresh()
+                .unwrap_or(false),
+            allow_transaction_snapshot_default: setup_configuration
+                .allow_transaction_snapshot()
                 .unwrap_or(false),
         };
 
@@ -445,7 +449,13 @@ impl DynamicConfiguration for PgConfiguration {
     }
 
     fn allow_transaction_snapshot(&self) -> bool {
-        self.get_bool("mongoAllowTransactionSnapshot", false)
+        // A loaded `mongoAllowTransactionSnapshot` setting wins; otherwise the setup file's
+        // `AllowTransactionSnapshot`, which a self-managed deployment can set (the `documentdb.`
+        // GUC prefix is reserved, so it cannot define that setting itself).
+        self.get_bool(
+            "mongoAllowTransactionSnapshot",
+            self.inner.allow_transaction_snapshot_default,
+        )
     }
 
     fn max_request_timeout_sec(&self) -> u64 {
