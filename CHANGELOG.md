@@ -1,4 +1,5 @@
 ### documentdb v1.4-0 (Unreleased) ###
+* Report node-wide base backup progress in `currentOp` under `basebackup`, including `phase`, `backup_total`, and `backup_streamed`, without PID-derived identifiers. *[Feature]*
 * Increase the default file-based cursor expiry from one minute to ten minutes, while preserving explicit expiry overrides. *[Bugfix]*
 * Refresh the retained Nacelle workspace to `0.4.0-rc.2`. *[Refactor]*
 * Avoid redundant shard-key scans and filters using the planner-only `shard_key_qual` marker, while preserving primary-key ordering, index-only scans, and cursor continuation. Controlled by the default-on `documentdb.enable_sharded_qual_planner_optimization` setting. *[Refactor]*

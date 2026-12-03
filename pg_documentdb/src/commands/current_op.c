@@ -185,6 +185,7 @@ static void MergeWorkerBsons(List *workerBsons, TupleDesc descriptor,
 							 Tuplestorestate *tupleStore);
 static pgbson * CurrentOpWorkerCore(void *spec);
 static List * WorkerGetBaseActivities(void);
+static void WriteBaseBackupActivities(pgbson_array_writer *activitiesWriter);
 static void WriteOneActivityToDocument(SingleWorkerActivity *activity,
 									   pgbson_writer *singleActivityWriter);
 static const char * WriteCommandAndGetQueryType(const char *query,
@@ -648,8 +649,86 @@ CurrentOpWorkerCore(void *specPointer)
 
 	list_free_deep(activities);
 
+	WriteBaseBackupActivities(&childWriter);
+
 	PgbsonWriterEndArray(&writer, &childWriter);
 	return PgbsonWriterGetPgbson(&writer);
+}
+
+
+/*
+ * Base backups are node-wide replication operations, independent of collection
+ * sessions and application-name filtering. Do not assign PID-derived identities.
+ */
+static void
+WriteBaseBackupActivities(pgbson_array_writer *activitiesWriter)
+{
+	MemoryContext callerContext = CurrentMemoryContext;
+	SPI_connect();
+
+	const bool readOnly = true;
+	int status = SPI_execute(
+		"SELECT phase, backup_total, backup_streamed "
+		"FROM pg_catalog.pg_stat_progress_basebackup", readOnly, 0);
+	if (status != SPI_OK_SELECT)
+	{
+		ereport(ERROR, (errmsg("Could not read base backup progress: %s",
+							   SPI_result_code_string(status))));
+	}
+
+	MemoryContextSwitchTo(callerContext);
+	for (uint64 row = 0; row < SPI_processed; row++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		HeapTuple tuple = SPI_tuptable->vals[row];
+		TupleDesc descriptor = SPI_tuptable->tupdesc;
+		pgbson_writer activityWriter;
+		PgbsonArrayWriterStartDocument(activitiesWriter, &activityWriter);
+		const bool isActive = true;
+		PgbsonWriterAppendBool(&activityWriter, "active", 6, isActive);
+		PgbsonWriterAppendUtf8(&activityWriter, "type", 4, "op");
+		PgbsonWriterAppendUtf8(&activityWriter, "op", 2, "basebackup");
+
+		pgbson_writer progressWriter;
+		PgbsonWriterStartDocument(&activityWriter, "basebackup", 10, &progressWriter);
+		bool isNull;
+		Datum phase = SPI_getbinval(tuple, descriptor, 1, &isNull);
+		if (isNull)
+		{
+			PgbsonWriterAppendNull(&progressWriter, "phase", 5);
+		}
+		else
+		{
+			PgbsonWriterAppendUtf8(&progressWriter, "phase", 5,
+								   TextDatumGetCString(phase));
+		}
+
+		Datum backupTotal = SPI_getbinval(tuple, descriptor, 2, &isNull);
+		if (isNull)
+		{
+			PgbsonWriterAppendNull(&progressWriter, "backup_total", 12);
+		}
+		else
+		{
+			PgbsonWriterAppendInt64(&progressWriter, "backup_total", 12,
+									DatumGetInt64(backupTotal));
+		}
+
+		Datum backupStreamed = SPI_getbinval(tuple, descriptor, 3, &isNull);
+		if (isNull)
+		{
+			PgbsonWriterAppendNull(&progressWriter, "backup_streamed", 15);
+		}
+		else
+		{
+			PgbsonWriterAppendInt64(&progressWriter, "backup_streamed", 15,
+									DatumGetInt64(backupStreamed));
+		}
+		PgbsonWriterEndDocument(&activityWriter, &progressWriter);
+		PgbsonArrayWriterEndDocument(activitiesWriter, &activityWriter);
+	}
+
+	SPI_finish();
 }
 
 
