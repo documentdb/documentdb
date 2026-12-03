@@ -103,6 +103,9 @@ check-extended-rum-recovery:
 check-recovery:
 	$(MAKE) -C src/test/recovery_tests all
 
+check-perltests:
+	$(MAKE) -C src/test check-perltests
+
 check-isolation:
 	$(MAKE) -C src/test/regress check-isolation
 

@@ -14,7 +14,10 @@ check-recovery:
 check-background-worker:
 	$(MAKE) -C background_worker_tests all
 
+check-perltests:
+	$(MAKE) -C perltests check-perltests
+
 installcheck:
 	$(MAKE) -C regress installcheck
 
-all: check-regress check-extended-rum check-extended-rum-recovery check-recovery check-background-worker
+all: check-regress check-extended-rum check-extended-rum-recovery check-recovery check-background-worker check-perltests
