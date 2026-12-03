@@ -398,3 +398,27 @@ RESET documentdb.enable_native_planner_index_only_scan;
 RESET documentdb_core.enableCollation;
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
 RESET max_parallel_workers_per_gather;
+
+-- An explicit "sparse": false index is not sparse: a hinted native IOS must not add the sparse existence bound, with or without a filter the index can use.
+SET documentdb.enable_native_planner_index_only_scan TO on;
+SET max_parallel_workers_per_gather TO 0;
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 1, "a": 10, "b": 1 }');
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 2, "a": null, "b": 1 }');
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 3, "b": 1 }');
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumidxonly_db',
+    '{ "createIndexes": "sparse_false_records", "indexes": [ { "key": { "a": 1, "b": 1 }, "name": "idx_sparse_false", "sparse": false } ] }', TRUE);
+
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": "idx_sparse_false" }');
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": "idx_sparse_false" }');
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": { "a": 1, "b": 1 } }');
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": { "b": 1 }, "hint": "idx_sparse_false" }');
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": { "b": 1 }, "hint": "idx_sparse_false" }');
+RESET documentdb.enable_native_planner_index_only_scan;
+RESET max_parallel_workers_per_gather;

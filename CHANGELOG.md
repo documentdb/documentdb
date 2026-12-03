@@ -1,4 +1,5 @@
 ### documentdb v1.4-0 (Unreleased) ###
+* Fix queries that hint an index created with an explicit `sparse: false` skipping documents that lack the indexed field. *[Bugfix]*
 * Report node-wide base backup progress in `currentOp` under `basebackup`, including `phase`, `backup_total`, and `backup_streamed`, without PID-derived identifiers. *[Feature]*
 * Increase the default file-based cursor expiry from one minute to ten minutes, while preserving explicit expiry overrides. *[Bugfix]*
 * Refresh the retained Nacelle workspace to `0.4.0-rc.2`. *[Refactor]*

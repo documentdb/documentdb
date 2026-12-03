@@ -823,3 +823,74 @@ RESET documentdb.enable_native_planner_index_only_scan;
 RESET documentdb_core.enableCollation;
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
 RESET max_parallel_workers_per_gather;
+-- An explicit "sparse": false index is not sparse: a hinted native IOS must not add the sparse existence bound, with or without a filter the index can use.
+SET documentdb.enable_native_planner_index_only_scan TO on;
+SET max_parallel_workers_per_gather TO 0;
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 1, "a": 10, "b": 1 }');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 2, "a": null, "b": 1 }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('rumidxonly_db', 'sparse_false_records', '{ "_id": 3, "b": 1 }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumidxonly_db',
+    '{ "createIndexes": "sparse_false_records", "indexes": [ { "key": { "a": 1, "b": 1 }, "name": "idx_sparse_false", "sparse": false } ] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": "idx_sparse_false" }');
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using idx_sparse_false on documents_29503 collection
+(2 rows)
+
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": "idx_sparse_false" }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "3" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": {}, "hint": { "a": 1, "b": 1 } }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "3" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": { "b": 1 }, "hint": "idx_sparse_false" }');
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Aggregate
+   ->  Index Only Scan using idx_sparse_false on documents_29503 collection
+         Index Cond: (document @= '{ "b" : { "$numberInt" : "1" } }'::bson)
+(3 rows)
+
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "sparse_false_records", "query": { "b": 1 }, "hint": "idx_sparse_false" }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "3" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+RESET documentdb.enable_native_planner_index_only_scan;
+RESET max_parallel_workers_per_gather;
