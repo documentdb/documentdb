@@ -10200,7 +10200,7 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 			}
 
 			indexKeyDocument = details->indexSpec.indexKeyDocument;
-			isSparse = details->indexSpec.indexSparse;
+			isSparse = details->indexSpec.indexSparse == BoolIndexOption_True;
 		}
 		else if (indexHint->value_type == BSON_TYPE_DOCUMENT)
 		{
@@ -10236,7 +10236,7 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 
 				IndexDetails *detail = linitial(indexDocs);
 				indexName = pstrdup(detail->indexSpec.indexName);
-				isSparse = detail->indexSpec.indexSparse;
+				isSparse = detail->indexSpec.indexSparse == BoolIndexOption_True;
 				list_free_deep(indexDocs);
 			}
 		}
