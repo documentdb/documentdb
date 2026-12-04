@@ -969,5 +969,228 @@ FROM pg_proc WHERE pronamespace = 'documentdb_api_catalog'::regnamespace
 COMMIT;
 RESET documentdb.indexTermLimitOverride;
 RESET documentdb.max_non_ordered_term_scan_threshold;
+-- $ne must reject the equal value but keep a different value with the same truncated term.
+SET documentdb.indexTermLimitOverride TO 40;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumget_db',
+    '{"createIndexes":"ne_truncated","indexes":[{"key":{"a":1},"name":"a_1","enableOrderedIndex":true},{"key":{"a":1,"b":-1},"name":"a_b","enableOrderedIndex":true}]}', true);
+NOTICE:  creating collection
+                                                                                                   create_indexes_non_concurrently
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated',
+    '{"_id":1,"a":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","b":"xx"}');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated', '{"_id":2,"a":"s","b":"xx"}');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated',
+    '{"_id":3,"a":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgi","b":"xx"}');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+RESET documentdb.indexTermLimitOverride;
+BEGIN;
+SET LOCAL documentdb.forceDisableSeqScan TO on;
+SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_indexonlyscan TO off;
+SET LOCAL enable_bitmapscan TO on;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$ne":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh"}},"hint":"a_1","projection":{"_id":1},"sort":{"_id":1}}' AS ne_bitmap_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'ne_bitmap_query'::bson);
+              document
+------------------------------------
+ { "_id" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "3" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'ne_bitmap_query'));
+                                                     run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
+   Sort Key: (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+   Sort Method: quicksort  Memory: xxxkB
+   ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+         namespaceName: rumget_db.ne_truncated
+         indexName: a_1
+         indexKey: {"a": 1}
+         isMultiKey: false
+         hasTruncation: true
+         truncatedPaths: a
+         indexBounds: ["a": [MinKey, MaxKey]]
+         innerScanLoops: 3 loops
+         scanType: regular
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 3), (isInequality: false, estimatedEntryCount: 0)]
+         ->  Bitmap Heap Scan on documents_1708 collection (actual rows=2 loops=1)
+               Recheck Cond: (document @!= '{ "a" : "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh" }'::bson)
+               Rows Removed by Index Recheck: 1
+               Heap Blocks: exact=1
+               ->  Bitmap Index Scan on a_1 (actual rows=3 loops=1)
+                     Index Cond: (document @!= '{ "a" : "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh" }'::bson)
+(20 rows)
+
+SET LOCAL documentdb.forceDisableSeqScan TO off;
+SET LOCAL enable_indexscan TO on;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL documentdb_rum.forceRumOrderedIndexScan TO on;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$ne":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh"}},"hint":"a_b","projection":{"_id":1},"sort":{"_id":1}}' AS ne_ordered_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'ne_ordered_query'::bson);
+              document
+------------------------------------
+ { "_id" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "3" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'ne_ordered_query'));
+                                           run_explain_and_trim
+-----------------------------------------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
+   Sort Key: (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+   Sort Method: quicksort  Memory: xxxkB
+   ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+         namespaceName: rumget_db.ne_truncated
+         indexName: a_b
+         indexKey: {"a": 1,"b": -1}
+         isMultiKey: false
+         hasTruncation: true
+         truncatedPaths: a
+         indexBounds: ["a": [MinKey, MaxKey], "b": DESC(MinKey, MaxKey)]
+         innerScanLoops: 2 loops
+         scanType: ordered
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 3)]
+         ->  Index Scan using a_b on documents_1708 collection (actual rows=2 loops=1)
+               Index Cond: (document @!= '{ "a" : "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh" }'::bson)
+               Rows Removed by Index Recheck: 1
+(17 rows)
+
+-- Multi-value $nin must reject both excluded values and retain the other truncated value.
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","s"]}},"hint":"a_b","projection":{"_id":1}}' AS nin_ordered_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_ordered_query'::bson);
+              document
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_ordered_query'));
+                                             run_explain_and_trim
+---------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=1 loops=1)
+   namespaceName: rumget_db.ne_truncated
+   indexName: a_b
+   indexKey: {"a": 1,"b": -1}
+   isMultiKey: false
+   hasTruncation: true
+   truncatedPaths: a
+   indexBounds: ["a": [MinKey, MaxKey], "b": DESC(MinKey, MaxKey)]
+   innerScanLoops: 2 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using a_b on documents_1708 collection (actual rows=1 loops=1)
+         Index Cond: (document @!*= '{ "a" : [ "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh", "s" ] }'::bson)
+         Rows Removed by Index Recheck: 1
+(14 rows)
+
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_bitmapscan TO on;
+SET LOCAL documentdb_rum.forceRumOrderedIndexScan TO off;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","s"]}},"hint":"a_1","projection":{"_id":1}}' AS nin_bitmap_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_bitmap_query'::bson);
+              document
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_bitmap_query'));
+                                                  run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=1 loops=1)
+   namespaceName: rumget_db.ne_truncated
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   hasTruncation: true
+   truncatedPaths: a
+   indexBounds: ["a": [MinKey, MaxKey]]
+   innerScanLoops: 2 loops
+   scanType: regular
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: false, estimatedEntryCount: 0)]
+   ->  Bitmap Heap Scan on documents_1708 collection (actual rows=1 loops=1)
+         Recheck Cond: (document @!*= '{ "a" : [ "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh", "s" ] }'::bson)
+         Rows Removed by Index Recheck: 1
+         Heap Blocks: exact=1
+         ->  Bitmap Index Scan on a_1 (actual rows=2 loops=1)
+               Index Cond: (document @!*= '{ "a" : [ "abcdefghijklmnopqrstuvwxyz0123456789abcdefgh", "s" ] }'::bson)
+(17 rows)
+
+-- The full-document recheck must exclude a value equivalent under collation.
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET LOCAL documentdb.fail_on_collated_index_term_truncation TO off;
+SET LOCAL documentdb.indexTermLimitOverride TO 40;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumget_db',
+    '{"createIndexes":"ne_truncated","indexes":[{"key":{"a":1},"name":"a_en_s2","enableOrderedIndex":true,"collation":{"locale":"en","strength":2}}]}', true);
+                                                                                                   create_indexes_non_concurrently
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "3" }, "numIndexesAfter" : { "$numberInt" : "4" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SET LOCAL documentdb.indexTermLimitOverride TO DEFAULT;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH","S"]}},"hint":"a_en_s2","collation":{"locale":"en","strength":2},"projection":{"_id":1}}' AS nin_collated_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_collated_query'::bson);
+              document
+------------------------------------
+ { "_id" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_collated_query'));
+                                                                run_explain_and_trim
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=1 loops=1)
+   namespaceName: rumget_db.ne_truncated
+   indexName: documents_rum_index_1724
+   indexKey: {"a": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   hasTruncation: true
+   truncatedPaths: a
+   indexBounds: ["a": [MinKey, MaxKey]]
+   innerScanLoops: 2 loops
+   scanType: regular
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: false, estimatedEntryCount: 0)]
+   ->  Bitmap Heap Scan on documents_1708 collection (actual rows=1 loops=1)
+         Recheck Cond: (document @!*= '{ "a" : [ "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH", "S" ], "collation" : "en-u-ks-level2" }'::bson)
+         Rows Removed by Index Recheck: 1
+         Heap Blocks: exact=1
+         ->  Bitmap Index Scan on documents_rum_index_1724 (actual rows=2 loops=1)
+               Index Cond: (document @!*= '{ "a" : [ "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH", "S" ], "collation" : "en-u-ks-level2" }'::bson)
+(18 rows)
+
+COMMIT;
 RESET documentdb_rum.forcerumorderedindexscan;
 RESET documentdb.defaultUseCompositeOpClass;

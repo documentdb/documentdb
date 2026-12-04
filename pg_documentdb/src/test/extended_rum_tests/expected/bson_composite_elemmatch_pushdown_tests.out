@@ -266,7 +266,7 @@ $cmd$);
          indexBounds: ["arr.k": ["k1", "k1"], "arr.v": ["", { }), "s": DESC(MinKey, MaxKey)], ["arr.k": ["k1", "k1"], "arr.v": [{ "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }], "s": DESC(MinKey, MaxKey)]
          innerScanLoops: 4 loops
          scanType: regular
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4), (isInequality: true, estimatedEntryCount: 0), (isInequality: false, estimatedEntryCount: 0)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4), (isInequality: true, estimatedEntryCount: 0)]
          ->  Index Scan using idx_arr_kv_s on documents_30001 collection (actual rows=4 loops=1)
                Index Cond: ((document @<> '{ "arr.k" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "k1", "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson) AND (document @<> '{ "arr.v" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "9" }, "value" : { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }, "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson))
                Filter: (document @#? '{ "arr" : { "k" : "k1", "v" : { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } } } }'::bson)
@@ -319,7 +319,7 @@ $cmd$);
          indexBounds: ["arr.k": ["", { }), "arr.v": ["", { }), "s": DESC(MinKey, MaxKey)], ["arr.k": [{ "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }], "arr.v": ["", { }), "s": DESC(MinKey, MaxKey)], ["arr.k": ["", { }), "arr.v": [{ "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }], "s": DESC(MinKey, MaxKey)], ["arr.k": [{ "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }], "arr.v": [{ "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }], "s": DESC(MinKey, MaxKey)]
          innerScanLoops: 4 loops
          scanType: regular
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0), (isInequality: false, estimatedEntryCount: 0)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0)]
          ->  Index Scan using idx_arr_kv_s on documents_30001 collection (actual rows=4 loops=1)
                Index Cond: ((document @<> '{ "arr.k" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "9" }, "value" : { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }, "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson) AND (document @<> '{ "arr.v" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "9" }, "value" : { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } }, "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson))
                Filter: (document @#? '{ "arr" : { "k" : { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }, "v" : { "$regularExpression" : { "pattern" : "^(v1)$", "options" : "i" } } } }'::bson)
@@ -369,7 +369,7 @@ $cmd$);
          indexBounds: ["arr.k": ["", { }), "s": DESC(MinKey, MaxKey)], ["arr.k": [{ "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } }], "s": DESC(MinKey, MaxKey)]
          innerScanLoops: 5 loops
          scanType: regular
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5), (isInequality: true, estimatedEntryCount: 0), (isInequality: false, estimatedEntryCount: 0)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5), (isInequality: true, estimatedEntryCount: 0)]
          ->  Index Scan using idx_arr_k_s on documents_30001 collection (actual rows=5 loops=1)
                Index Cond: (document @~ '{ "arr.k" : { "$regularExpression" : { "pattern" : "^(k1)$", "options" : "i" } } }'::bson)
 (15 rows)

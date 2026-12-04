@@ -1197,11 +1197,6 @@ UpdateBoundsForTruncation(CompositeQueryRunData *runData,
 		{
 			truncationFlags |= CompositeQueryTruncation_BoundTruncated;
 		}
-		if (bounds->requiresRecheckOnTruncatedIndex)
-		{
-			truncationFlags |= CompositeQueryTruncation_RequiresCompleteValue;
-		}
-
 		if (!enableMetadataBasedTracking)
 		{
 			metaInfo->requiresRecheckOnTruncatedIndex |=
@@ -1220,6 +1215,12 @@ UpdateBoundsForTruncation(CompositeQueryRunData *runData,
 				metaInfo->requiresRecheckOnTruncatedIndex = true;
 			}
 		}
+	}
+
+	/* Keep the single-entry scan eligible if no relevant path is truncated. */
+	if (metaInfo->requiresRecheckOnTruncatedIndex)
+	{
+		truncationFlags |= CompositeQueryTruncation_RequiresCompleteValue;
 	}
 
 	return truncationFlags;
@@ -2513,12 +2514,13 @@ SetBoundsForNotEqual(const bson_value_t *queryValue,
 		lappend(queryBounds->indexRecheckFunctions, args);
 
 	/*
-	 * Multi-key negations need the heap recheck (mixed array elements, or an
-	 * empty-array term that matches $ne null). IndexMultiKeyStatus_HasNoArrays paths are handled
-	 * exactly by the term-level recheck (IsValidRecheckForIndexValue).
+	 * Multi-key paths need a heap recheck regardless of truncation. For
+	 * scalar paths, IsValidRecheckForIndexValue accepts truncated terms
+	 * as candidates because they cannot prove inequality.
 	 */
 	queryBounds->requiresRuntimeRecheck = pathMultiKeyState !=
 										  IndexMultiKeyStatus_HasNoArrays;
+	queryBounds->requiresRecheckOnTruncatedIndex = !queryBounds->requiresRuntimeRecheck;
 }
 
 
@@ -3195,11 +3197,7 @@ AddSingleBoundaryForDollarNotIn(int32_t indexAttribute, const char *wildcardPath
 
 	indexBounds->variableBoundsList = lappend(indexBounds->variableBoundsList, set);
 
-	/*
-	 * Multi-key negations need the heap recheck (mixed array elements, or an
-	 * empty-array term that matches $ne null). IndexMultiKeyStatus_HasNoArrays paths are handled
-	 * exactly by the term-level recheck (IsValidRecheckForIndexValue).
-	 */
+	/* Paths that may contain arrays need a heap recheck even for complete terms. */
 	queryBounds->requiresRuntimeRecheck = pathMultiKeyState !=
 										  IndexMultiKeyStatus_HasNoArrays;
 
@@ -3213,6 +3211,10 @@ AddSingleBoundaryForDollarNotIn(int32_t indexAttribute, const char *wildcardPath
 	}
 	else
 	{
+		/* The term-level check keeps truncated terms as candidates. */
+		queryBounds->requiresRecheckOnTruncatedIndex =
+			!queryBounds->requiresRuntimeRecheck;
+
 		/* Freeze the htab so nothing can write more items to it. */
 		hash_freeze(regularValuesHash);
 
