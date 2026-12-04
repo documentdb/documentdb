@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/opclass/gin_index_term.c
  *
@@ -23,7 +23,6 @@
 #include "collation/collation.h"
 #include "utils/feature_counter.h"
 
-extern bool EnableCollationWithNonUniqueOrderedIndexes;
 extern bool FailOnCollatedIndexTermTruncation;
 extern bool EnableComparableTerms;
 
@@ -340,13 +339,16 @@ gin_bson_compare(PG_FUNCTION_ARGS)
 	bytea *right = PG_GETARG_BYTEA_PP(1);
 
 	const char *collationString = NULL;
-	if (EnableCollationWithNonUniqueOrderedIndexes && PG_HAS_OPCLASS_OPTIONS())
+	if (PG_HAS_OPCLASS_OPTIONS())
 	{
 		uint32_t collationStringLengthNotUsed;
 		BsonGinIndexOptionsBase *options =
 			(BsonGinIndexOptionsBase *) PG_GET_OPCLASS_OPTIONS();
-		Get_Index_Collation_Option(options, collation, collationString,
-								   collationStringLengthNotUsed);
+		if (options->collation != 0)
+		{
+			Get_Index_Collation_Option(options, collation, collationString,
+									   collationStringLengthNotUsed);
+		}
 	}
 
 	const uint8_t *leftBuffer = (const uint8_t *) VARDATA_ANY(left);

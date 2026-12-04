@@ -2253,16 +2253,44 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 	Query *finalQuery;
 	if (aggregationFunc->funcid == ApiCatalogAggregationPipelineFunctionId())
 	{
-		finalQuery = GenerateAggregationQuery(databaseName,
-											  pipeline,
-											  &queryData,
-											  cursorParams, setStatementTimeout);
+		MongoCollection *collection = NULL;
+		AggregationQueryPlan *plan = ParseAggregationQueryAndLookupCollection(
+			databaseName, pipeline, &queryData, cursorParams, setStatementTimeout,
+			&collection);
+
+		int64_t shardKeyValueIgnore = 0;
+		if (queryData.isAggregationQueryCursorRewrite &&
+			collection != NULL && collection->shardKey != NULL &&
+			cursorParams == CursorParamKind_Dynamic &&
+			ShouldDispatchShardedRemoteAggregationFirstPage(plan, &shardKeyValueIgnore))
+		{
+			/* While we can't determine the exact shardId, we force dynamic cursor plans
+			 * in this path by setting the shardIdOverride.
+			 */
+			SetShardOidOverrideForAggregatePlan(plan, collection->relationId);
+		}
+
+		finalQuery = ApplyParsedAggregationQuery(plan);
 	}
 	else if (aggregationFunc->funcid == ApiCatalogAggregationFindFunctionId())
 	{
-		finalQuery = GenerateFindQuery(databaseName,
-									   pipeline, &queryData,
-									   cursorParams, setStatementTimeout);
+		MongoCollection *collection = NULL;
+		FindQueryPlan *plan = ParseFindQueryAndLookupCollection(
+			databaseName, pipeline, &queryData, setStatementTimeout, &collection);
+
+		int64_t shardKeyValueIgnore = 0;
+		if (queryData.isAggregationQueryCursorRewrite &&
+			collection != NULL && collection->shardKey != NULL &&
+			cursorParams == CursorParamKind_Dynamic &&
+			ShouldDispatchShardedRemoteFindFirstPage(plan, &shardKeyValueIgnore))
+		{
+			/* While we can't determine the exact shardId, we force dynamic cursor plans
+			 * in this path by setting the shardIdOverride.
+			 */
+			SetShardOidOverrideForFindPlan(plan, collection->relationId);
+		}
+
+		finalQuery = ApplyParsedFindQuery(plan, cursorParams);
 	}
 	else if (aggregationFunc->funcid == ApiCatalogAggregationCountFunctionId())
 	{

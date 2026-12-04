@@ -195,6 +195,13 @@ typedef struct
 	 * Whether any dynamic streaming cursor page has returned a row.
 	 */
 	bool hasFetchedRows;
+
+	/*
+	 * Signed routing hash from the outer "sh" field, not the user field value.
+	 * Its absence preserves remote-unsharded routing by collection ID.
+	 */
+	int64_t shardKeyValue;
+	bool hasShardKeyValue;
 } QueryGetMoreInfo;
 
 typedef struct LocalFirstPageResult
@@ -254,6 +261,11 @@ static Datum HandleRemoteUnshardedFirstPage(text *database, pgbson *querySpec,
 											int64_t cursorId, QueryData *queryData,
 											QueryKind queryKind,
 											MongoCollection *collection);
+static Datum HandleRemoteShardedFirstPage(text *database, pgbson *querySpec,
+										  int64_t cursorId, QueryData *queryData,
+										  QueryKind queryKind,
+										  MongoCollection *collection,
+										  int64_t shardKeyValue);
 static Datum HandleLocalFirstPageRequest(text *database, pgbson *querySpec,
 										 int64_t cursorId, QueryData *queryData,
 										 QueryKind queryKind, Query *query);
@@ -288,12 +300,15 @@ typedef struct RemoteCursorPageResult
 	pgbson *continuation;
 } RemoteCursorPageResult;
 
+static MongoCollection * GetRemoteCursorCollectionForGetMore(text *database,
+															 QueryGetMoreInfo *getMoreInfo);
 static RemoteCursorPageResult DrainRemoteCursorPage(text *database,
 													QueryKind queryKind,
 													pgbson *querySpec,
 													pgbson *workerContinuation,
 													int batchSize,
-													MongoCollection *collection);
+													MongoCollection *collection,
+													int64_t shardKeyValue);
 
 static void PatchCursorPageId(pgbson *pageBson, int64_t cursorId);
 static Datum FormCursorResultDatum(pgbson *cursorPage, pgbson *continuation,
@@ -306,7 +321,8 @@ static pgbson * BuildRemoteCursorContinuationDocument(int64_t cursorId,
 													  int numIterations,
 													  pgbson *workerContinuation,
 													  Oid distributedTableOid,
-													  const QueryData *queryData);
+													  const QueryData *queryData,
+													  bson_value_t shardKeyValue);
 
 
 /* --------------------------------------------------------- */
@@ -355,7 +371,7 @@ CanDispatchRemoteUnshardedFirstPage(MongoCollection *collection)
 {
 	return ShouldEnableDynamicCursors() && collection != NULL &&
 		   collection->isShardRemote &&
-		   collection->shardKey == NULL && IsClusterVersionAtleast(DocDB_V0, 112, 2);
+		   collection->shardKey == NULL;
 }
 
 
@@ -365,7 +381,8 @@ aggregate_cursor_first_page(text *database, pgbson *aggregationSpec,
 {
 	ReportFeatureUsage(FEATURE_COMMAND_AGG_CURSOR_FIRST_PAGE);
 
-	CursorParamKind cursorParamKind = ShouldEnableDynamicCursors() ?
+	bool enableDynamicCursors = ShouldEnableDynamicCursors();
+	CursorParamKind cursorParamKind = enableDynamicCursors ?
 									  CursorParamKind_Dynamic :
 									  CursorParamKind_Streaming;
 	bool setStatementTimeout = true;
@@ -375,12 +392,14 @@ aggregate_cursor_first_page(text *database, pgbson *aggregationSpec,
 	 * Parse the spec, extract the pipeline stages, and look up the collection
 	 * without generating the query yet, so we can branch to remote dispatch (and
 	 * skip the otherwise-discarded local query generation) for remote-unsharded
-	 * collections.
+	 * collections and eligible single-shard aggregation pipelines.
 	 */
 	MongoCollection *collection = NULL;
 	AggregationQueryPlan *plan = ParseAggregationQueryAndLookupCollection(
 		database, aggregationSpec, &queryData, cursorParamKind,
 		setStatementTimeout, &collection);
+
+	int64_t shardKeyValue = 0;
 
 	/* We can't support dynamic cursors for tailable cursors as tailable cursors do their own remote dispatch management. */
 	if (queryData.cursorKind != QueryCursorType_Tailable &&
@@ -396,6 +415,13 @@ aggregate_cursor_first_page(text *database, pgbson *aggregationSpec,
 		return HandleRemoteUnshardedFirstPage(database, aggregationSpec, cursorId,
 											  &queryData, QueryKind_Aggregate,
 											  collection);
+	}
+	else if (ShouldDispatchShardedRemoteAggregationFirstPage(plan, &shardKeyValue))
+	{
+		queryData.cursorTopology = CursorTopology_DynamicShardKeyEquality;
+		return HandleRemoteShardedFirstPage(database, aggregationSpec, cursorId,
+											&queryData, QueryKind_Aggregate,
+											collection, shardKeyValue);
 	}
 
 	Query *query = ApplyParsedAggregationQuery(plan);
@@ -428,7 +454,8 @@ find_cursor_first_page(text *database, pgbson *findSpec, int64_t cursorId)
 
 	/* Parse the find spec for the purposes of query execution */
 	QueryData queryData = GenerateFirstPageQueryData();
-	CursorParamKind cursorParams = ShouldEnableDynamicCursors() ?
+	bool enableDynamicCursors = ShouldEnableDynamicCursors();
+	CursorParamKind cursorParams = enableDynamicCursors ?
 								   CursorParamKind_Dynamic :
 								   CursorParamKind_Streaming;
 	bool setStatementTimeout = true;
@@ -436,13 +463,15 @@ find_cursor_first_page(text *database, pgbson *findSpec, int64_t cursorId)
 	/*
 	 * Parse the spec and look up the collection without generating the query yet,
 	 * so we can branch to remote dispatch (and skip the otherwise-discarded local
-	 * query generation) for remote-unsharded collections.
+	 * query generation) for remote-unsharded collections and eligible sharded
+	 * finds. Dispatch proves locality only; the worker's plan selects the mode.
 	 */
 	MongoCollection *collection = NULL;
 	FindQueryPlan *plan = ParseFindQueryAndLookupCollection(
 		database, findSpec, &queryData, setStatementTimeout,
 		&collection);
 
+	int64_t shardKeyValue = 0;
 	if (CanDispatchRemoteUnshardedFirstPage(collection))
 	{
 		/*
@@ -454,6 +483,14 @@ find_cursor_first_page(text *database, pgbson *findSpec, int64_t cursorId)
 		return HandleRemoteUnshardedFirstPage(database, findSpec, cursorId,
 											  &queryData, QueryKind_Find,
 											  collection);
+	}
+	else if (ShouldDispatchShardedRemoteFindFirstPage(plan, &shardKeyValue))
+	{
+		/* ApplyFindSpec is skipped, including its legacy topology assignment. */
+		queryData.cursorTopology = CursorTopology_DynamicShardKeyEquality;
+		return HandleRemoteShardedFirstPage(database, findSpec, cursorId,
+											&queryData, QueryKind_Find,
+											collection, shardKeyValue);
 	}
 
 	Query *query = ApplyParsedFindQuery(plan, cursorParams);
@@ -608,14 +645,19 @@ command_cursor_get_more(PG_FUNCTION_ARGS)
  * special (re-dispatch / post-batch resume token) and are handled inline by the
  * coordinator rather than here.
  *
- * useFileBasedCursors selects whether new file-based persisted cursors are
- * allowed by the session or worker request. An existing "qf" continuation is
- * authoritative for getMore because its file was already created by the first
- * page. isWorker selects the worker-specific getMore feature counters.
+ * shardOidOverride is injected afresh by the receiving worker's planner on
+ * each dispatch. Dynamic getMore must use it when rebuilding the query, just
+ * as the first page does; otherwise a sharded query targets the logical
+ * distributed table again. Local callers pass InvalidOid.
+ *
+ * An existing "qf" continuation is authoritative for getMore because its file
+ * was already created by the first page, independently of current file-cursor
+ * configuration. isWorker selects the worker-specific getMore feature counters.
  */
 static pgbson *
 DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 							QueryGetMoreInfo *getMoreInfo,
+							Oid shardOidOverride,
 							pgbson_array_writer *arrayWriter,
 							uint32_t accumulatedSize,
 							bool isWorker, bool *queryFullyDrained)
@@ -712,6 +754,7 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 			queryData.cursorStateConst = getMoreInfo->dynamicCursorState;
 			queryData.streamingLimit = getMoreInfo->remainingLimit;
 			queryData.hasFetchedRows = getMoreInfo->hasFetchedRows;
+			queryData.shardOidOverride = shardOidOverride;
 
 			queryData.hasCapturedCollation =
 				getMoreInfo->queryData.hasCapturedCollation;
@@ -795,6 +838,68 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 }
 
 
+/*
+ * Revalidate sharded routing from the saved query without building a SQL plan.
+ * The first-page GUC must not affect existing cursors, but their collection,
+ * eligibility, and signed routing hash must still match before worker dispatch.
+ * Keep parsing changes local so the saved GetMore batch size and options survive.
+ */
+static MongoCollection *
+GetRemoteCursorCollectionForGetMore(text *database, QueryGetMoreInfo *getMoreInfo)
+{
+	if (!getMoreInfo->hasShardKeyValue)
+	{
+		bool requireShardTable = false;
+		return GetMongoCollectionByRelationOid(getMoreInfo->distributedTableOid,
+											   requireShardTable);
+	}
+
+	QueryData queryData = getMoreInfo->queryData;
+	MongoCollection *collection = NULL;
+	int64_t shardKeyValue = 0;
+	bool canDispatch = false;
+	bool setStatementTimeout = false;
+	switch (getMoreInfo->queryKind)
+	{
+		case QueryKind_Find:
+		{
+			FindQueryPlan *plan = ParseFindQueryAndLookupCollection(
+				database, getMoreInfo->querySpec, &queryData, setStatementTimeout,
+				&collection);
+			canDispatch = TryGetShardKeyValueForFindCursor(plan, &shardKeyValue);
+			break;
+		}
+
+		case QueryKind_Aggregate:
+		{
+			AggregationQueryPlan *plan = ParseAggregationQueryAndLookupCollection(
+				database, getMoreInfo->querySpec, &queryData, CursorParamKind_Dynamic,
+				setStatementTimeout, &collection);
+			canDispatch = TryGetShardKeyValueForAggregationCursor(plan, &shardKeyValue);
+			break;
+		}
+
+		default:
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Unsupported query kind for cursor: %d",
+								   (int) getMoreInfo->queryKind)));
+			pg_unreachable();
+		}
+	}
+
+	if (!canDispatch || collection->relationId != getMoreInfo->distributedTableOid ||
+		shardKeyValue != getMoreInfo->shardKeyValue)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
+						errmsg("Cannot resume remote cursor because its shard routing "
+							   "has changed")));
+	}
+
+	return collection;
+}
+
+
 Datum
 aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 							pgbson *cursorSpec, AttrNumber maxResponseAttributeNumber)
@@ -839,9 +944,10 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 			 * continuation. Remote-dynamic and tailable are handled below.
 			 */
 			bool isWorker = false;
+			Oid shardOidOverride = InvalidOid;
 			continuationDoc = DrainLocalCursorGetMorePage(
-				database, cursorSpec, &getMoreInfo, &arrayWriter,
-				accumulatedSize, isWorker, &queryFullyDrained);
+				database, cursorSpec, &getMoreInfo, shardOidOverride,
+				&arrayWriter, accumulatedSize, isWorker, &queryFullyDrained);
 			break;
 		}
 
@@ -859,9 +965,8 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 			 * continuation is the collection's relation OID, so recover the
 			 * collection to form the shard source table name.
 			 */
-			bool requireShardTable = false;
-			MongoCollection *remoteCollection = GetMongoCollectionByRelationOid(
-				getMoreInfo.distributedTableOid, requireShardTable);
+			MongoCollection *remoteCollection =
+				GetRemoteCursorCollectionForGetMore(database, &getMoreInfo);
 			if (remoteCollection == NULL)
 			{
 				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
@@ -870,13 +975,29 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 									   getMoreInfo.queryData.namespaceName)));
 			}
 
+			int64_t remoteShardKeyValue = remoteCollection->collectionId;
+			bson_value_t shardKeyBsonValue = { 0 };
+
+			/*
+			 * Eligibility and the first page's route were validated above without
+			 * rechecking the enablement GUC. Preserve "sh" on every page. Older
+			 * remote-unsharded envelopes omit it and use collectionId.
+			 */
+			if (getMoreInfo.hasShardKeyValue)
+			{
+				remoteShardKeyValue = getMoreInfo.shardKeyValue;
+				shardKeyBsonValue.value_type = BSON_TYPE_INT64;
+				shardKeyBsonValue.value.v_int64 = remoteShardKeyValue;
+			}
+
 			RemoteCursorPageResult page = DrainRemoteCursorPage(
 				database,
 				getMoreInfo.queryKind,
 				rmQuerySpec,
 				getMoreInfo.dynamicCursorState,
 				getMoreInfo.queryData.batchSize,
-				remoteCollection);
+				remoteCollection,
+				remoteShardKeyValue);
 
 			pgbson *remoteContinuation = NULL;
 			if (page.cursorType != 0 && page.continuation != NULL)
@@ -889,7 +1010,8 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 					getMoreInfo.numIterations + 1,
 					page.continuation,
 					getMoreInfo.distributedTableOid,
-					&getMoreInfo.queryData);
+					&getMoreInfo.queryData,
+					shardKeyBsonValue);
 			}
 
 			return FormCursorResultDatum(page.pageBson, remoteContinuation, false,
@@ -1378,7 +1500,7 @@ HandleRemoteUnshardedFirstPage(text *database, pgbson *querySpec, int64_t cursor
 	 */
 	RemoteCursorPageResult page = DrainRemoteCursorPage(
 		database, queryKind, querySpec, PgbsonInitEmpty(),
-		queryData->batchSize, collection);
+		queryData->batchSize, collection, (int64_t) collection->collectionId);
 
 	pgbson *continuationDoc = NULL;
 
@@ -1397,10 +1519,11 @@ HandleRemoteUnshardedFirstPage(text *database, pgbson *querySpec, int64_t cursor
 		ReportFeatureUsage(FEATURE_CURSOR_TYPE_DYNAMIC_REMOTE_FIRSTPAGE);
 		cursorId = GenerateCursorId(cursorId);
 		PatchCursorPageId(page.pageBson, cursorId);
+		bson_value_t shardKeyValue = { 0 };
 		continuationDoc = BuildRemoteCursorContinuationDocument(
 			cursorId, queryKind, querySpec, 1,
 			page.continuation, collection->relationId,
-			queryData);
+			queryData, shardKeyValue);
 	}
 	else
 	{
@@ -1672,6 +1795,13 @@ ReportCursorTopologyFeatureUsage(CursorTopology topology)
 		case CursorTopology_RemoteUnsharded:
 		{
 			ReportFeatureUsage(FEATURE_CURSOR_TOPOLOGY_REMOTE_UNSHARDED);
+			break;
+		}
+
+		case CursorTopology_DynamicShardKeyEquality:
+		{
+			/* Count successful first-page dispatches, including exhausted cursors. */
+			ReportFeatureUsage(FEATURE_CURSOR_TOPOLOGY_DYNAMIC_SHARD_KEY_EQUALITY);
 			break;
 		}
 
@@ -2232,6 +2362,15 @@ ParseCursorInputSpec(pgbson *cursorSpec, QueryGetMoreInfo *getMoreInfo)
 							*nowDateValue;
 						continue;
 					}
+
+					case 'h':
+					{
+						const bson_value_t *shardKeyValue = bson_iter_value(
+							&cursorSpecIter);
+						getMoreInfo->shardKeyValue = BsonValueAsInt64(shardKeyValue);
+						getMoreInfo->hasShardKeyValue = true;
+						continue;
+					}
 				}
 				continue;
 			}
@@ -2309,15 +2448,22 @@ GenerateCursorId(int64_t inputValue)
  * (streaming or file). The worker continuation is stored verbatim under "wc"
  * (opaque to the coordinator; a file cursor carries a "qf" file-state key
  * inside it), "qr" carries the query spec (and signals the unified remote
- * dynamic kind on getMore), and "dr" the distributed table OID used to route
- * the getMore back to the worker.
+ * dynamic kind on getMore). "dr" identifies the logical collection in the
+ * coordinator's own catalog; it is not interpreted as an OID on the worker.
+ *
+ * Sharded equality cursors additionally carry the signed routing hash as "sh".
+ * Its absence preserves the remote-unsharded protocol (route by collection
+ * ID). The worker-local physical OID is injected separately on every dispatch,
+ * never copied from the coordinator. Keeping routing outside the opaque "wc"
+ * lets streaming and file cursors share the same remote envelope.
  */
 static pgbson *
 BuildRemoteCursorContinuationDocument(int64_t cursorId, QueryKind queryKind,
 									  pgbson *querySpec, int numIterations,
 									  pgbson *workerContinuation,
 									  Oid distributedTableOid,
-									  const QueryData *queryData)
+									  const QueryData *queryData,
+									  bson_value_t shardKeyValue)
 {
 	Assert(queryData != NULL);
 
@@ -2359,24 +2505,34 @@ BuildRemoteCursorContinuationDocument(int64_t cursorId, QueryKind queryKind,
 								&timeSystemVariables->nowValue);
 	}
 
+	if (shardKeyValue.value_type != BSON_TYPE_EOD)
+	{
+		PgbsonWriterAppendValue(&writer, ContinuationFields.ShardKeyValue.string,
+								ContinuationFields.ShardKeyValue.length,
+								&shardKeyValue);
+	}
+
 	return PgbsonWriterGetPgbson(&writer);
 }
 
 
 /*
  * Issues the worker drain UDF as a normal shard query targeting the collection's
- * single shard (shard_key_value = collectionId for an unsharded collection), so
- * Citus routes it to the node where the shard is local. A planner hook rewrites
- * the shard scan into a function scan (see ProcessWorkerWriteQueryPath), so the
- * UDF runs exactly once regardless of shard row count — including on an empty
- * collection — and injects the local shard OID into p_shard_oid. The coordinator
- * passes an invalid OID placeholder. The UDF returns a bson[] array; its
- * elements are deconstructed here without a second pass over the batch.
+ * selected shard: shard_key_value is the collection ID for an unsharded
+ * collection, or the computed hash for shard-key equality. Keep this value
+ * signed in both SQL and continuations, including negative routing hashes.
+ * Citus routes the query to the node where that shard is local. A planner hook
+ * rewrites the shard scan into a function scan (see ProcessWorkerWriteQueryPath).
+ * The UDF runs exactly once regardless of shard row count, including on an empty
+ * shard, and receives the local shard OID in p_shard_oid. The coordinator passes
+ * an invalid OID placeholder. The UDF returns a bson[] array; its elements are
+ * deconstructed here without a second pass over the batch.
  */
 static RemoteCursorPageResult
 DrainRemoteCursorPage(text *database, QueryKind queryKind,
 					  pgbson *querySpec, pgbson *workerContinuation,
-					  int batchSize, MongoCollection *collection)
+					  int batchSize, MongoCollection *collection,
+					  int64_t shardKeyValue)
 {
 	RemoteCursorPageResult result = { 0 };
 
@@ -2422,18 +2578,19 @@ DrainRemoteCursorPage(text *database, QueryKind queryKind,
 
 	/*
 	 * Target the single shard via shard_key_value (= collectionId for an
-	 * unsharded collection). The planner rewrites this shard scan into a function
-	 * scan so the UDF runs exactly once even when the shard is empty.
+	 * unsharded collection, or the equality hash for a sharded collection).
+	 * The planner rewrites this into a function scan so the UDF runs exactly
+	 * once even when the shard is empty; LIMIT 1 would not ensure that.
 	 */
 	StringInfoData queryStr;
 	initStringInfo(&queryStr);
 	appendStringInfo(&queryStr,
 					 "SELECT %s.cursor_dynamic_drain_page($1, $2, $3, $4, $5, $6) "
-					 "FROM %s.%s WHERE shard_key_value = " UINT64_FORMAT,
+					 "FROM %s.%s WHERE shard_key_value = " INT64_FORMAT,
 					 ApiInternalSchemaNameV2,
 					 quote_identifier(ApiDataSchemaName),
 					 quote_identifier(collection->tableName),
-					 collection->collectionId);
+					 shardKeyValue);
 
 	int nargs = 6;
 	Oid argTypes[6] = {
@@ -2486,8 +2643,8 @@ DrainRemoteCursorPage(text *database, QueryKind queryKind,
 	/*
 	 * The drain UDF returns a bson[] array with fixed element positions:
 	 *   [0] result_batch : the cursor page (outbound shape)
-	 *   [1] continuation : opaque worker continuation (SQL NULL when drained)
-	 *   [2] meta         : { "ct": <cursor type int> }
+	 *   [1] meta         : { "ct": <cursor type int> }
+	 *   [2] continuation : opaque worker continuation (omitted when drained)
 	 */
 	ArrayType *resultArray = DatumGetArrayTypeP(resultDatum);
 	Datum *elems = NULL;
@@ -2586,20 +2743,23 @@ FormCursorResultDatum(pgbson *cursorPage, pgbson *continuation,
  *
  * The coordinator issues this as a normal shard query
  *   SELECT <internal>.cursor_dynamic_drain_page(...) FROM <data>.documents_<id>
- *   WHERE shard_key_value = <id>;
+ *   WHERE shard_key_value = <collection ID or shard-key hash>;
  * A planner hook rewrites the shard scan into a function scan so the UDF runs
  * exactly once regardless of shard row count (so it still runs on an empty
  * collection), and injects the local shard OID into p_shard_oid.
  *
  * First page (empty continuation): plans a dynamic cursor; a streamable query
- * drains as a dynamic streaming cursor, a non-streamable one (e.g. with a sort)
- * falls back to a worker-side file. Either way the continuation is emitted as a
- * standard local cursor spec (a "qd"/"dc" dynamic-streaming spec, or a "qn"/"qf"
- * persisted-file spec).
+ * drains as a dynamic streaming cursor, a non-streamable one (e.g. with a
+ * blocking sort) falls back to a worker-side file. Either way the continuation
+ * is emitted as a standard local cursor spec (a "qd"/"dc" dynamic-streaming
+ * spec, or a "qn"/"qf" persisted-file spec).
  *
  * getMore (non-empty continuation): the continuation is a self-describing local
  * cursor spec, so the drain delegates to the shared DrainLocalCursorGetMorePage
- * — the same machinery the coordinator getMore uses.
+ * using the same machinery as coordinator getMore.
+ *
+ * Both query kinds thread the injected shard OID through query generation on
+ * both paths; base-table construction honors it only for sharded collections.
  *
  * Arguments:
  *   $1 - database name (text)
@@ -2621,11 +2781,11 @@ FormCursorResultDatum(pgbson *cursorPage, pgbson *continuation,
  * The effective batch size therefore prefers the spec-parsed value when present
  * and falls back to p_batch_size (then INT_MAX) otherwise.
  *
- * Returns: bson[] with fixed element positions [result_batch, continuation,
- *   meta] where result_batch is the full cursor page already in outbound shape
+ * Returns: bson[] with fixed element positions [result_batch, meta,
+ *   continuation] where result_batch is the full cursor page in outbound shape
  *   { cursor: { id: 0, ns, firstBatch|nextBatch: [...] }, ok: 1.0 } (the
  *   coordinator patches cursor.id in place), continuation is the opaque worker
- *   continuation (SQL NULL when drained), and meta is { "ct": <int> } carrying
+ *   continuation (omitted when drained), and meta is { "ct": <int> } carrying
  *   the cursor type (0=drained / non-zero=has more data). A bson[] is used
  *   instead of a composite type to keep the UDF schema-independent.
  */
@@ -2767,7 +2927,7 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 		bool isWorker = true;
 		bool drained = false;
 		continuationOut = DrainLocalCursorGetMorePage(
-			database, continuation, &workerGetMore, &batchArrayWriter,
+			database, continuation, &workerGetMore, shardOid, &batchArrayWriter,
 			accumulatedSize, isWorker, &drained);
 		if (!drained)
 		{
@@ -2789,17 +2949,18 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 		/*
 		 * First page: plan the query as a dynamic cursor. Streamable queries
 		 * drain as a dynamic streaming cursor; non-streamable queries (e.g. with
-		 * a sort) fall back to a worker-side file. Either way the worker emits a
-		 * standard local cursor spec as its continuation so getMore can resume
-		 * via the shared drainer.
+		 * a blocking sort) fall back to a worker-side file. Either way the
+		 * worker emits a standard local cursor spec as its continuation so
+		 * getMore can resume via the shared drainer.
 		 *
-		 * The local-execution GUCs forced for this dispatch ensure inner SPI
-		 * queries (catalog lookups, the shard scan) run locally within this
-		 * worker process rather than acquiring a new distributed XID.
+		 * The planner-injected physical shard must reach query generation, not
+		 * just execution: the local planner needs its real indexes and must not
+		 * plan the distributed logical relation again for sharded queries.
 		 */
 		QueryData queryData = GenerateFirstPageQueryData();
 		queryData.timeSystemVariables = timeVars;
 		queryData.cursorStateConst = NULL;
+		queryData.shardOidOverride = shardOid;
 
 		bool setStatementTimeout = false;
 		Query *dynQuery = GenerateCursorQueryForKind(database, querySpec, &queryData,
@@ -2825,7 +2986,7 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 	 *   [0] result_batch : the page built above (never NULL)
 	 *   [1] meta         : { "ct": <cursor type> } where 0 = drained and
 	 *                      non-zero signals the coordinator the cursor has more.
-	 *   [2] continuation : opaque worker continuation (SQL NULL when drained)
+	 *   [2] continuation : opaque worker continuation (omitted when drained)
 	 * Using a bson[] keeps the UDF schema-independent (no custom composite type).
 	 */
 	pgbson_writer metaWriter;
@@ -2847,4 +3008,60 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 											 TYPALIGN_INT);
 
 	PG_RETURN_ARRAYTYPE_P(resultArray);
+}
+
+
+/*
+ * Reuse the remote-unsharded transport for a proven single-shard query. The
+ * outer envelope retains the routing hash while the worker continuation owns
+ * streaming versus file persistence. Neither mode holds a coordinator portal,
+ * so persistConnection remains false even when the worker materializes a file.
+ */
+static Datum
+HandleRemoteShardedFirstPage(text *database, pgbson *querySpec,
+							 int64_t cursorId, QueryData *queryData,
+							 QueryKind queryKind, MongoCollection *collection,
+							 int64_t shardKeyValue)
+{
+	RemoteCursorPageResult page = DrainRemoteCursorPage(
+		database, queryKind, querySpec, PgbsonInitEmpty(),
+		queryData->batchSize, collection, shardKeyValue);
+
+	pgbson *continuationDoc = NULL;
+
+	/*
+	 * A singleBatch request (find "singleBatch": true / aggregate
+	 * cursor.singleBatch) returns only the first batch and closes the cursor, so
+	 * never expose a non-zero cursor id or a continuation even when the worker
+	 * still has buffered rows. This mirrors the local first-page path's
+	 * QueryCursorType_SingleBatch handling, which the remote dispatch bypasses.
+	 */
+	bool isSingleBatch = queryData->cursorKind == QueryCursorType_SingleBatch;
+
+	if (page.cursorType != 0 && page.continuation != NULL && !isSingleBatch)
+	{
+		ReportFeatureUsage(FEATURE_CURSOR_TYPE_DYNAMIC_REMOTE_FIRSTPAGE);
+		cursorId = GenerateCursorId(cursorId);
+		PatchCursorPageId(page.pageBson, cursorId);
+		bson_value_t shardKeyBsonValue = { 0 };
+		shardKeyBsonValue.value_type = BSON_TYPE_INT64;
+		shardKeyBsonValue.value.v_int64 = shardKeyValue;
+		continuationDoc = BuildRemoteCursorContinuationDocument(
+			cursorId, queryKind, querySpec, 1,
+			page.continuation, collection->relationId,
+			queryData, shardKeyBsonValue);
+	}
+	else
+	{
+		/* Fully drained on the first page (or a singleBatch request). */
+		cursorId = 0;
+	}
+
+	ReportCursorTopologyFeatureUsage(queryData->cursorTopology);
+
+	AttrNumber maxOutAttrNum = 4;
+	TupleDesc tupleDesc = ConstructCursorResultTupleDesc(maxOutAttrNum);
+	bool persistConn = false;
+	return FormCursorResultDatum(page.pageBson, continuationDoc, persistConn,
+								 cursorId, tupleDesc);
 }

@@ -7918,9 +7918,9 @@ SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
 SELECT * FROM documentdb_api.insert(
     'unique_collation_db',
     '{ "insert": "flag_writes", "documents": [ { "_id": 5, "v": "RED" } ], "ordered": true }');
-                               p_result                               | p_success 
-----------------------------------------------------------------------+-----------
- { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } } | t
+                                                                                                                          p_result                                                                                                                           | p_success
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "0" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "code" : { "$numberInt" : "319029277" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'unique_v'" } ] } | f
 (1 row)
 
 SELECT document FROM documentdb_api.collection('unique_collation_db', 'flag_writes')
@@ -7928,8 +7928,7 @@ ORDER BY object_id;
                     document                     
 -------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "v" : "red" }
- { "_id" : { "$numberInt" : "5" }, "v" : "RED" }
-(2 rows)
+(1 row)
 
 ROLLBACK;
 BEGIN;

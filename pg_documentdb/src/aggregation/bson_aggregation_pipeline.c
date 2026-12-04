@@ -83,10 +83,12 @@
 #include "collation/collation.h"
 #include "utils/hashset_utils.h"
 #include "api_hooks.h"
+#include "sharding/sharding.h"
 
 extern bool EnableCursorsOnAggregationQueryRewrite;
 extern bool EnableCollation;
 extern bool EnableDynamicCursorWithSkipLimit;
+extern bool EnableDynamicCursorsOnShardKeyEquals;
 extern bool SkipFailOnCollation;
 extern bool DefaultInlineWriteOperations;
 extern int MaxAggregationStagesAllowed;
@@ -234,6 +236,9 @@ static bool IsSampleScanEligibleJoinTree(Node *node);
 static List * AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 									  AggregationPipelineBuildContext *context,
 									  TargetEntry *entry, List *existingQuals);
+static bool TryGetSingleShardKeyValueForCursor(MongoCollection *collection,
+											   const bson_value_t *filter,
+											   int64_t *shardKeyValue);
 
 /* Stage functions */
 static Query * HandleAddFields(const bson_value_t *existingValue, Query *query,
@@ -1893,6 +1898,7 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 	context->databaseNameDatum = database;
 	context->joinStatus = JoinStageStatus_Unknown;
 	context->shouldResolveDefaultCollation = true;
+	context->tableShardOidOverride = queryData->shardOidOverride;
 	queryData->cursorKind = QueryCursorType_Unspecified;
 	queryData->streamingLimit = 0;
 	queryData->streamingSkip = 0;
@@ -2120,6 +2126,77 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 }
 
 
+bool
+ShouldDispatchShardedRemoteAggregationFirstPage(AggregationQueryPlan *plan,
+												int64_t *shardKeyValue)
+{
+	return ShouldEnableDynamicCursors() && EnableDynamicCursorsOnShardKeyEquals &&
+		   TryGetShardKeyValueForAggregationCursor(plan, shardKeyValue);
+}
+
+
+/*
+ * Only the original consecutive $match prefix constrains the input shard.
+ * A later match may refer to projected values or run after skip/limit, even if
+ * pipeline optimization could move it. Conjoin the prefix so compound shard
+ * keys can be supplied across several matches.
+ *
+ * Extraction already checked the entire pipeline's stage metadata. Keep its
+ * join/union and base-shard restrictions, including conservative exclusions for
+ * nested pipelines such as $facet, rather than stopping safety checks with the
+ * match prefix. The worker still decides streaming versus file persistence.
+ */
+bool
+TryGetShardKeyValueForAggregationCursor(AggregationQueryPlan *plan,
+										int64_t *shardKeyValue)
+{
+	if (plan->collection == NULL || plan->collection->shardKey == NULL ||
+		plan->context.joinStatus != JoinStageStatus_NoJoinsOrUnions ||
+		!plan->context.allowShardBaseTable || plan->aggregationStages == NIL)
+	{
+		return false;
+	}
+
+	AggregationStage *firstStage = linitial(plan->aggregationStages);
+	if (firstStage->stageDefinition->stageEnum != Stage_Match)
+	{
+		return false;
+	}
+
+	pgbson_writer writer;
+	pgbson_array_writer matches;
+	PgbsonWriterInit(&writer);
+	PgbsonWriterStartArray(&writer, "$and", 4, &matches);
+
+	ListCell *cell;
+	foreach(cell, plan->aggregationStages)
+	{
+		AggregationStage *stage = lfirst(cell);
+		if (stage->stageDefinition->stageEnum != Stage_Match)
+		{
+			break;
+		}
+
+		if (stage->stageValue.value_type != BSON_TYPE_DOCUMENT)
+		{
+			/* Let ordinary query generation report the invalid match. */
+			PgbsonWriterEndArray(&writer, &matches);
+			PgbsonWriterFree(&writer);
+			return false;
+		}
+
+		PgbsonArrayWriterWriteValue(&matches, &stage->stageValue);
+	}
+
+	PgbsonWriterEndArray(&writer, &matches);
+	bson_value_t filter = PgbsonWriterGetValue(&writer);
+	bool canDispatch = TryGetSingleShardKeyValueForCursor(plan->collection, &filter,
+														  shardKeyValue);
+	PgbsonWriterFree(&writer);
+	return canDispatch;
+}
+
+
 /*
  * Generates the local SQL query from a previously parsed aggregation plan. This is
  * the mutation phase (base table + dynamic cursor + pipeline + cursor functions)
@@ -2158,6 +2235,22 @@ ApplyParsedAggregationQuery(AggregationQueryPlan *plan)
 											  plan->isCollectionAgnosticQuery);
 
 	return query;
+}
+
+
+void
+SetShardOidOverrideForAggregatePlan(AggregationQueryPlan *plan, Oid shardOid)
+{
+	plan->queryData->shardOidOverride = shardOid;
+	plan->context.tableShardOidOverride = shardOid;
+}
+
+
+void
+SetShardOidOverrideForFindPlan(FindQueryPlan *plan, Oid shardOid)
+{
+	plan->queryData->shardOidOverride = shardOid;
+	plan->context.tableShardOidOverride = shardOid;
 }
 
 
@@ -2984,19 +3077,16 @@ ApplyFindSpecCore(const FindSpec *spec, Query *query,
 
 /*
  * Parses a find command spec and looks up the target collection, WITHOUT
- * generating the underlying SQL query. Determines whether the collection is
- * remote-unsharded (so callers may dispatch to a worker instead of generating
- * and discarding a local query).
+ * generating the underlying SQL query. This separates dispatch eligibility
+ * (remote unsharded or shard-key equality) from worker-local plan selection,
+ * avoiding a coordinator query that would only be discarded.
  *
  * On return:
- *   *outIsRemoteUnsharded  - true iff the collection's single shard lives on a
- *                            remote worker (no usable local shard table).
- *   *outDistributedTableOid - the OID of the distributed table for the
- *                            collection (used for remote dispatch routing);
- *                            InvalidOid when the collection does not exist.
+ *   *outCollection - logical collection metadata, or NULL if it does not exist.
  *
- * The returned handle is allocated in the current memory context and is passed
- * to ApplyParsedFindQuery to finish generating the local query.
+ * Namespace and effective collation are captured even when the apply phase is
+ * skipped for dispatch. The returned handle belongs to the current memory
+ * context; ApplyParsedFindQuery consumes it when local query generation is needed.
  */
 FindQueryPlan *
 ParseFindQueryAndLookupCollection(text *database, pgbson *findSpec,
@@ -3013,6 +3103,7 @@ ParseFindQueryAndLookupCollection(text *database, pgbson *findSpec,
 	plan->context.allowShardBaseTable = true;
 	plan->context.databaseNameDatum = database;
 	plan->context.shouldResolveDefaultCollation = true;
+	plan->context.tableShardOidOverride = queryData->shardOidOverride;
 
 	/* Find queries have no joins */
 	plan->context.joinStatus = JoinStageStatus_NoJoinsOrUnions;
@@ -3042,6 +3133,64 @@ ParseFindQueryAndLookupCollection(text *database, pgbson *findSpec,
 	}
 
 	return plan;
+}
+
+
+bool
+ShouldDispatchShardedRemoteFindFirstPage(FindQueryPlan *plan,
+										 int64_t *shardKeyValue)
+{
+	return ShouldEnableDynamicCursors() && EnableDynamicCursorsOnShardKeyEquals &&
+		   TryGetShardKeyValueForFindCursor(plan, shardKeyValue);
+}
+
+
+/*
+ * Proves that an existing sharded collection can be targeted with one routing
+ * hash, using the same shard-key analysis as ordinary query routing. This is
+ * not a streamability check: the receiving worker may still need a file cursor
+ * for a blocking sort or unsupported skip/limit shape.
+ *
+ * A missing filter is BSON EOD, not a query value for the hash analyzer.
+ * Incomplete/range/multi-value predicates and collation-aware shard-key values
+ * retain the existing cursor path instead of approximating single-shard routing.
+ * GetMore revalidates the saved hash without consulting first-page feature gates.
+ */
+bool
+TryGetShardKeyValueForFindCursor(FindQueryPlan *plan, int64_t *shardKeyValue)
+{
+	return TryGetSingleShardKeyValueForCursor(plan->collection, &plan->spec.filter,
+											  shardKeyValue);
+}
+
+
+static bool
+TryGetSingleShardKeyValueForCursor(MongoCollection *collection,
+								   const bson_value_t *filter, int64_t *shardKeyValue)
+{
+	if (collection == NULL || collection->shardKey == NULL ||
+		filter->value_type == BSON_TYPE_EOD)
+	{
+		return false;
+	}
+
+	bool isShardKeyValueCollationAware = false;
+	int64_t shardKeyHash = 0;
+	if (!ComputeShardKeyHashForQueryValue(collection->shardKey,
+										  collection->collectionId, filter,
+										  &shardKeyHash,
+										  &isShardKeyValueCollationAware))
+	{
+		return false;
+	}
+
+	if (isShardKeyValueCollationAware)
+	{
+		return false;
+	}
+
+	*shardKeyValue = shardKeyHash;
+	return true;
 }
 
 
@@ -10129,6 +10278,23 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 
 		/* Add the RTFunc to the RTE */
 		rte->functions = list_make1(rangeTableFunction);
+	}
+	else if (OidIsValid(context->tableShardOidOverride) &&
+			 context->allowShardBaseTable && collection->shardKey != NULL)
+	{
+		/*
+		 * Routing already selected the physical shard on this worker. A second
+		 * lookup cannot infer that choice for a sharded collection. Suppress it
+		 * only for FillRteForMongoCollection, leaving the context authorized for
+		 * direct-shard dynamic planning. Keep logical metadata (notably shardKey)
+		 * so routing filters and the unsharded-only skip/limit guard still apply.
+		 * Unsharded collections must retain the ordinary lookup's local-execution
+		 * and transaction guards; bypassing them changes cursor modes and file use.
+		 */
+		collection->relationId = context->tableShardOidOverride;
+		bool allowShardBaseTableLocal = false;
+		FillRteForMongoCollection(query, rte, collectionAlias,
+								  &allowShardBaseTableLocal, collection);
 	}
 	else
 	{
