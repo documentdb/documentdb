@@ -483,5 +483,75 @@ COMMIT;
 
 RESET documentdb.indexTermLimitOverride;
 RESET documentdb.max_non_ordered_term_scan_threshold;
+
+-- $ne must reject the equal value but keep a different value with the same truncated term.
+SET documentdb.indexTermLimitOverride TO 40;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumget_db',
+    '{"createIndexes":"ne_truncated","indexes":[{"key":{"a":1},"name":"a_1","enableOrderedIndex":true},{"key":{"a":1,"b":-1},"name":"a_b","enableOrderedIndex":true}]}', true);
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated',
+    '{"_id":1,"a":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","b":"xx"}');
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated', '{"_id":2,"a":"s","b":"xx"}');
+SELECT documentdb_api.insert_one('rumget_db', 'ne_truncated',
+    '{"_id":3,"a":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgi","b":"xx"}');
+RESET documentdb.indexTermLimitOverride;
+
+BEGIN;
+SET LOCAL documentdb.forceDisableSeqScan TO on;
+SET LOCAL documentdb.enableExplainScanIndexCosts TO off;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_indexonlyscan TO off;
+SET LOCAL enable_bitmapscan TO on;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$ne":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh"}},"hint":"a_1","projection":{"_id":1},"sort":{"_id":1}}' AS ne_bitmap_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'ne_bitmap_query'::bson);
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'ne_bitmap_query'));
+
+SET LOCAL documentdb.forceDisableSeqScan TO off;
+SET LOCAL enable_indexscan TO on;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL documentdb_rum.forceRumOrderedIndexScan TO on;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$ne":"abcdefghijklmnopqrstuvwxyz0123456789abcdefgh"}},"hint":"a_b","projection":{"_id":1},"sort":{"_id":1}}' AS ne_ordered_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'ne_ordered_query'::bson);
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'ne_ordered_query'));
+
+-- Multi-value $nin must reject both excluded values and retain the other truncated value.
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","s"]}},"hint":"a_b","projection":{"_id":1}}' AS nin_ordered_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_ordered_query'::bson);
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_ordered_query'));
+
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_bitmapscan TO on;
+SET LOCAL documentdb_rum.forceRumOrderedIndexScan TO off;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["abcdefghijklmnopqrstuvwxyz0123456789abcdefgh","s"]}},"hint":"a_1","projection":{"_id":1}}' AS nin_bitmap_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_bitmap_query'::bson);
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_bitmap_query'));
+
+-- The full-document recheck must exclude a value equivalent under collation.
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET LOCAL documentdb.fail_on_collated_index_term_truncation TO off;
+SET LOCAL documentdb.indexTermLimitOverride TO 40;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('rumget_db',
+    '{"createIndexes":"ne_truncated","indexes":[{"key":{"a":1},"name":"a_en_s2","enableOrderedIndex":true,"collation":{"locale":"en","strength":2}}]}', true);
+SET LOCAL documentdb.indexTermLimitOverride TO DEFAULT;
+SELECT '{"find":"ne_truncated","filter":{"a":{"$nin":["ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGH","S"]}},"hint":"a_en_s2","collation":{"locale":"en","strength":2},"projection":{"_id":1}}' AS nin_collated_query \gset
+SELECT document FROM bson_aggregation_find('rumget_db', :'nin_collated_query'::bson);
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('rumget_db', %L::bson)
+$cmd$, :'nin_collated_query'));
+COMMIT;
 RESET documentdb_rum.forcerumorderedindexscan;
 RESET documentdb.defaultUseCompositeOpClass;
