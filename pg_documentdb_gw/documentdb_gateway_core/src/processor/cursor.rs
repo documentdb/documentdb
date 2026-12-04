@@ -1,12 +1,13 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/processor/cursor.rs
  *
  *-------------------------------------------------------------------------
  */
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use bson::{rawdoc, Decimal128, RawArrayBuf, RawBsonRef, RawDocumentBuf};
 
@@ -357,15 +358,47 @@ pub async fn process_kill_cursors(
         request_context.tracker.set_cursor_id(*single_cursor_id);
     }
 
-    let (removed_cursors, missing_cursors) = connection_context
-        .service_context
-        .cursor_store()
-        .kill_cursors(&cursor_ids, connection_context.user().principal()?);
+    let cursor_store = connection_context.service_context.cursor_store();
+    let principal = connection_context.user().principal()?;
+    let (mut removed_cursors, mut missing_cursors) =
+        cursor_store.kill_cursors(&cursor_ids, principal, false);
 
+    // Finish owned-cursor cleanup even if authorization for the remaining ids fails.
     if !removed_cursors.is_empty() {
         pg_data_client
             .execute_kill_cursors(request_context, connection_context, &removed_cursors)
             .await?;
+    }
+
+    // Resolve killAnyCursor whenever an id is unowned, whether or not another
+    // owner holds it, so response latency does not reveal other users' live
+    // cursor ids and unauthorized callers never scan the store.
+    if !missing_cursors.is_empty()
+        && pg_data_client
+            .caller_holds_kill_any_cursor(request_context, connection_context)
+            .await?
+    {
+        let (cross_owner_cursors, _) = cursor_store.kill_cursors(&missing_cursors, principal, true);
+        if !cross_owner_cursors.is_empty() {
+            pg_data_client
+                .execute_kill_cursors(request_context, connection_context, &cross_owner_cursors)
+                .await?;
+
+            let mut killed_ids: HashSet<_> = removed_cursors
+                .iter()
+                .copied()
+                .chain(cross_owner_cursors)
+                .collect();
+            removed_cursors.clear();
+            missing_cursors.clear();
+            for cursor_id in cursor_ids {
+                if killed_ids.remove(&cursor_id) {
+                    removed_cursors.push(cursor_id);
+                } else {
+                    missing_cursors.push(cursor_id);
+                }
+            }
+        }
     }
 
     let mut removed_cursor_buf = RawArrayBuf::new();

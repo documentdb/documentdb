@@ -99,7 +99,7 @@ impl TransactionStore {
 
     /// Removes every transaction whose lease has elapsed and hands ownership
     /// of them to the caller, which is responsible for rolling them back.
-    pub async fn evict_expired(&self) -> Vec<GatewayTransaction> {
+    pub async fn evict_expired(&self) -> Vec<(SessionKey, GatewayTransaction)> {
         let mut evicted = Vec::new();
 
         let expired_keys: Vec<SessionKey> = self
@@ -117,8 +117,8 @@ impl TransactionStore {
                 EpochClock::almost_now_timestamp() >= *expires_at
             });
 
-            if let Some((_, (_, transaction))) = removed {
-                evicted.push(transaction);
+            if let Some((session, (_, transaction))) = removed {
+                evicted.push((session, transaction));
             }
         }
 
