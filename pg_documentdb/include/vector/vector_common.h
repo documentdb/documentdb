@@ -99,15 +99,4 @@ extern int VectorPreFilterIterativeScanMode;
  */
 extern double VectorAutoFilterSelectivityThreshold;
 
-/*
- * GUC to enable vector compression feature for vector search.
- */
-extern bool EnableVectorCompressionHalf;
-extern bool EnableVectorCompressionPQ;
-
-/*
- * GUC to enable vector search default search parameter calculation.
- */
-extern bool EnableVectorCalculateDefaultSearchParameter;
-
 #endif

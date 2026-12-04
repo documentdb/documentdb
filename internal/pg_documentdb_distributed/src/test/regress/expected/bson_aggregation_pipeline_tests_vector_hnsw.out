@@ -588,48 +588,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 (17 rows)
 
 ROLLBACK;
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-SELECT document FROM bson_aggregation_pipeline('vector_hnsw_db', '{ "aggregate": "aggregation_pipeline_hnsw_efsearch", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-                                                                                                                       document
----------------------------------------------------------------------
- { "_id" : { "$numberInt" : "1" }, "a" : "some sentence", "v" : [ { "$numberInt" : "11" }, { "$numberInt" : "16" }, { "$numberDouble" : "2.1000000000000000888" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "13.726616969513441902" } } }
- { "_id" : { "$numberInt" : "2" }, "a" : "some sentence", "v" : [ { "$numberInt" : "12" }, { "$numberInt" : "17" }, { "$numberDouble" : "3.1000000000000000888" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "15.225636516225479866" } } }
- { "_id" : { "$numberInt" : "3" }, "a" : "some sentence", "v" : [ { "$numberInt" : "13" }, { "$numberInt" : "18" }, { "$numberDouble" : "4.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "16.769615416601034497" } } }
- { "_id" : { "$numberInt" : "4" }, "a" : "some sentence", "v" : [ { "$numberInt" : "14" }, { "$numberInt" : "19" }, { "$numberDouble" : "5.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "18.347206738825054373" } } }
- { "_id" : { "$numberInt" : "5" }, "a" : "some sentence", "v" : [ { "$numberInt" : "15" }, { "$numberInt" : "20" }, { "$numberDouble" : "6.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "19.950439081164354604" } } }
-(5 rows)
-
-ROLLBACK;
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_hnsw_db', '{ "aggregate": "aggregation_pipeline_hnsw_efsearch", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN
----------------------------------------------------------------------
- Custom Scan (Citus Adaptive)
-   Output: remote_scan.document
-   Task Count: 1
-   Tasks Shown: All
-   ->  Task
-         Query: SELECT documentdb_api_internal.bson_document_add_score_field(document, (public.vector(documentdb_api_internal.bson_extract_vector(document, 'v'::text), 3, true) OPERATOR(public.<->) public.vector(documentdb_api_internal.bson_extract_vector('{ "k" : { "$numberInt" : "5" }, "path" : "v", "vector" : [ { "$numberDouble" : "3.0" }, { "$numberDouble" : "4.9000000000000003553" }, { "$numberDouble" : "1.0" } ] }'::documentdb_core.bson, 'vector'::text), 3, true))) AS document FROM (SELECT collection.document FROM documentdb_data.documents_8202_8200004 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '8202'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND (documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text) IS NOT NULL)) ORDER BY (public.vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) OPERATOR(public.<->) public.vector(documentdb_api_internal.bson_extract_vector('{ "k" : { "$numberInt" : "5" }, "path" : "v", "vector" : [ { "$numberDouble" : "3.0" }, { "$numberDouble" : "4.9000000000000003553" }, { "$numberDouble" : "1.0" } ] }'::documentdb_core.bson, 'vector'::text), 3, true)) LIMIT '5'::bigint) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
-         ->  Subquery Scan on agg_stage_0
-               Output: documentdb_api_internal.bson_document_add_score_field(agg_stage_0.document, (vector(documentdb_api_internal.bson_extract_vector(agg_stage_0.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector))
-               ->  Limit
-                     Output: collection.document, ((vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector))
-                     ->  Custom Scan (DocumentDBApiQueryScan)
-                           Output: collection.document, (vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector)
-                           CosmosSearch Custom Params: { "efSearch" : 40 }
-                           ->  Index Scan using foo_1 on documentdb_data.documents_8202_8200004 collection
-                                 Output: collection.document
-                                 Order By: (vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector)
-(17 rows)
-
-ROLLBACK;
 -- more than 10000 and less than 1M documents, use default efSearch 40
 -- generate 9000 documents and insert into collection
 select vector_hnsw_test.batch_insert_testing_vector_documents('aggregation_pipeline_hnsw_efsearch', 1151, 9000, 2000);
@@ -658,48 +616,6 @@ ROLLBACK;
 BEGIN;
 SET LOCAL enable_seqscan to off;
 SET LOCAL documentdb.enableVectorPreFilter = on;
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_hnsw_db', '{ "aggregate": "aggregation_pipeline_hnsw_efsearch", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN
----------------------------------------------------------------------
- Custom Scan (Citus Adaptive)
-   Output: remote_scan.document
-   Task Count: 1
-   Tasks Shown: All
-   ->  Task
-         Query: SELECT documentdb_api_internal.bson_document_add_score_field(document, (public.vector(documentdb_api_internal.bson_extract_vector(document, 'v'::text), 3, true) OPERATOR(public.<->) public.vector(documentdb_api_internal.bson_extract_vector('{ "k" : { "$numberInt" : "5" }, "path" : "v", "vector" : [ { "$numberDouble" : "3.0" }, { "$numberDouble" : "4.9000000000000003553" }, { "$numberDouble" : "1.0" } ] }'::documentdb_core.bson, 'vector'::text), 3, true))) AS document FROM (SELECT collection.document FROM documentdb_data.documents_8202_8200004 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '8202'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND (documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text) IS NOT NULL)) ORDER BY (public.vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) OPERATOR(public.<->) public.vector(documentdb_api_internal.bson_extract_vector('{ "k" : { "$numberInt" : "5" }, "path" : "v", "vector" : [ { "$numberDouble" : "3.0" }, { "$numberDouble" : "4.9000000000000003553" }, { "$numberDouble" : "1.0" } ] }'::documentdb_core.bson, 'vector'::text), 3, true)) LIMIT '5'::bigint) agg_stage_0
-         Node: host=localhost port=58070 dbname=regression
-         ->  Subquery Scan on agg_stage_0
-               Output: documentdb_api_internal.bson_document_add_score_field(agg_stage_0.document, (vector(documentdb_api_internal.bson_extract_vector(agg_stage_0.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector))
-               ->  Limit
-                     Output: collection.document, ((vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector))
-                     ->  Custom Scan (DocumentDBApiQueryScan)
-                           Output: collection.document, (vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector)
-                           CosmosSearch Custom Params: { "efSearch" : 40 }
-                           ->  Index Scan using foo_1 on documentdb_data.documents_8202_8200004 collection
-                                 Output: collection.document
-                                 Order By: (vector(documentdb_api_internal.bson_extract_vector(collection.document, 'v'::text), 3, true) <-> '[3,4.9,1]'::vector)
-(17 rows)
-
-ROLLBACK;
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-SELECT document FROM bson_aggregation_pipeline('vector_hnsw_db', '{ "aggregate": "aggregation_pipeline_hnsw_efsearch", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-                                                                                                                       document
----------------------------------------------------------------------
- { "_id" : { "$numberInt" : "1" }, "a" : "some sentence", "v" : [ { "$numberInt" : "11" }, { "$numberInt" : "16" }, { "$numberDouble" : "2.1000000000000000888" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "13.726616969513441902" } } }
- { "_id" : { "$numberInt" : "2" }, "a" : "some sentence", "v" : [ { "$numberInt" : "12" }, { "$numberInt" : "17" }, { "$numberDouble" : "3.1000000000000000888" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "15.225636516225479866" } } }
- { "_id" : { "$numberInt" : "3" }, "a" : "some sentence", "v" : [ { "$numberInt" : "13" }, { "$numberInt" : "18" }, { "$numberDouble" : "4.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "16.769615416601034497" } } }
- { "_id" : { "$numberInt" : "4" }, "a" : "some sentence", "v" : [ { "$numberInt" : "14" }, { "$numberInt" : "19" }, { "$numberDouble" : "5.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "18.347206738825054373" } } }
- { "_id" : { "$numberInt" : "5" }, "a" : "some sentence", "v" : [ { "$numberInt" : "15" }, { "$numberInt" : "20" }, { "$numberDouble" : "6.0999999999999996447" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "19.950439081164354604" } } }
-(5 rows)
-
-ROLLBACK;
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_hnsw_db', '{ "aggregate": "aggregation_pipeline_hnsw_efsearch", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            QUERY PLAN
 ---------------------------------------------------------------------
@@ -3355,12 +3271,8 @@ NOTICE:  creating collection
 (1 row)
 
 -- error cases, create index
-SET documentdb.enableVectorCompressionHalf = off;
-SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 3, "compression": "half" } } ] }', true);
-ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 3, "compression" : "half" } }:Compression type 'half' is not enabled.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 3, "compression": "none" } } ] }', true);
 ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 3, "compression" : "none" } }:Invalid compression type of vector index: none
-SET documentdb.enableVectorCompressionHalf = on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 2001, "compression": "binary" } } ] }', true);
 ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 2001, "compression" : "binary" } }:Invalid compression type of vector index: binary
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 2001, "compression": "scalar" } } ] }', true);
@@ -4060,15 +3972,10 @@ NOTICE:  creating collection
 (1 row)
 
 -- error cases, create index
-SET documentdb.enableVectorCompressionPQ = off;
-SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 3, "compression": "pq" } } ] }', true);
-ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 3, "compression" : "pq" } }:Compression type 'pq' is not enabled.
-SET documentdb.enableVectorCompressionPQ = on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 4000, "compression": "pq" } } ] }', true);
 ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 4000, "compression" : "pq" } }:Compression type 'pq' is not supported for hnsw index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_hnsw_db', '{ "createIndexes": "aggregation_pipeline_hnsw_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-hnsw", "m": 4, "efConstruction": 16, "similarity": "L2", "dimensions": 2000, "compression": "pq" } } ] }', true);
 ERROR:  Error in specification { "key" : { "v" : "cosmosSearch" }, "name" : "foo_1", "cosmosSearchOptions" : { "kind" : "vector-hnsw", "m" : 4, "efConstruction" : 16, "similarity" : "L2", "dimensions" : 2000, "compression" : "pq" } }:Compression type 'pq' is not supported for hnsw index
-SET documentdb.enableVectorCompressionPQ = off;
 SELECT documentdb_api.drop_collection('vector_hnsw_db', 'aggregation_pipeline_hnsw_pq');
  drop_collection
 ---------------------------------------------------------------------
