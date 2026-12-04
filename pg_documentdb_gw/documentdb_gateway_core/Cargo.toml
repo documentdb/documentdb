@@ -80,5 +80,9 @@ harness = false
 name = "request_insert_bench"
 harness = false
 
+[[bench]]
+name = "allocation_audit_bench"
+harness = false
+
 [lints]
 workspace = true

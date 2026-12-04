@@ -20,9 +20,10 @@ use bson::{rawdoc, RawDocument, RawDocumentBuf};
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use documentdb_gateway_core::{
-    protocol::{header::Header, opcode::OpCode, reader},
-    requests::RequestMessage,
+    protocol::{bson_text, header::Header, opcode::OpCode, reader},
+    requests::{RequestMessage, RequestObservation},
     responses::writer as response_writer,
+    telemetry::client_info,
 };
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufReader},
@@ -381,6 +382,20 @@ fn bench_request_parse(c: &mut Criterion) {
     }
 
     group.bench_with_input(
+        BenchmarkId::new("strict_error", "op_query_invalid_db"),
+        &op_query_invalid_db,
+        |b, message| {
+            b.iter(|| {
+                let mut requires_response = true;
+                let error =
+                    reader::parse_request(black_box(message), &mut requires_response, true, true)
+                        .unwrap_err();
+                black_box(error.error_code());
+            });
+        },
+    );
+
+    group.bench_with_input(
         BenchmarkId::new("preview", "op_msg_invalid_common"),
         &op_msg_invalid_common,
         |b, message| {
@@ -433,6 +448,70 @@ fn bench_request_parse(c: &mut Criterion) {
             });
         },
     );
+
+    group.finish();
+}
+
+fn bench_byte_access_baselines(c: &mut Criterion) {
+    let read_preference_command = rawdoc! {
+        "find": "users",
+        "$db": "app",
+        "$readPreference": { "mode": "primaryPreferred", "hedge": { "enabled": false } },
+    };
+    let client_metadata = rawdoc! {
+        "application": { "name": "bench-app" },
+        "driver": { "name": "bench-driver", "version": "1.0" },
+        "os": { "type": "Linux", "name": "Linux", "architecture": "x86_64", "version": "6" },
+    };
+    let create_user_command = rawdoc! {
+        "createUser": "alice",
+        "$db": "admin",
+        "pwd": "secret",
+    };
+
+    let strict_request = reader::parse_cmd(read_preference_command.as_ref(), None, true, true)
+        .expect("baseline request should parse");
+    let create_user_request = reader::parse_cmd(create_user_command.as_ref(), None, true, true)
+        .expect("createUser should parse");
+
+    let mut group = c.benchmark_group("byte_access_baselines");
+    group.throughput(Throughput::Elements(1));
+
+    group.bench_function("read_preference_via_parse_cmd", |b| {
+        b.iter(|| {
+            let request = reader::parse_cmd(
+                black_box(read_preference_command.as_ref()),
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+            black_box(request.request_type());
+            black_box(request.db());
+        });
+    });
+
+    group.bench_function("client_metadata_raw_document", |b| {
+        b.iter(|| {
+            let info = client_info::parse_client_info(Some(black_box(&client_metadata)));
+            black_box(info);
+        });
+    });
+
+    group.bench_function("user_management_check_observation", |b| {
+        b.iter(|| {
+            let observation = RequestObservation::strict(black_box(&create_user_request));
+            black_box(observation.request_type());
+            black_box(observation.is_create_or_update_user());
+        });
+    });
+
+    group.bench_function("strict_document_bytes", |b| {
+        b.iter(|| {
+            let observation = RequestObservation::strict(black_box(&strict_request));
+            black_box(observation.document_bytes());
+        });
+    });
 
     group.finish();
 }
@@ -805,14 +884,94 @@ fn bench_request_extract_common(c: &mut Criterion) {
     group.finish();
 }
 
+/// Text budget for these benchmarks, about the size of a 2 KB log field.
+const DIAGNOSTIC_TEXT_BUDGET: usize = 2046;
+
+/// Command shapes for the bounded text renderer: a typical command, one large
+/// string value, many top-level fields, and deep nesting.
+fn bounded_text_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+    let small = rawdoc! {
+        "find": "users",
+        "$db": "myapp",
+        "filter": { "age": { "$gt": 21 }, "tags": ["a", "b"] },
+        "limit": 10_i32,
+    };
+    let large_string = rawdoc! { "insert": "users", "payload": "x".repeat(1024 * 1024) };
+    let mut many_fields = RawDocumentBuf::new();
+    for index in 0..10_000_i32 {
+        many_fields.append(format!("field{index}"), index);
+    }
+    vec![
+        ("small_command", small.into_bytes()),
+        ("one_mb_string", large_string.into_bytes()),
+        ("ten_thousand_fields", many_fields.into_bytes()),
+    ]
+}
+
+/// Builds `depth` levels of single-field document nesting.
+fn nested_document_bytes(depth: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(depth * 8 + 5);
+    for level in 0..depth {
+        let length = i32::try_from(5 + 8 * (depth - level)).expect("length fits");
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&[0x03, b'a', 0]);
+    }
+    bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+    bytes.extend(std::iter::repeat_n(0_u8, depth));
+    bytes
+}
+
+/// The previous telemetry path: convert to an owned document, render all of
+/// it, then cut to the budget.
+fn render_via_owned_document(bytes: &[u8]) -> String {
+    let document = bson::Document::try_from(RawDocument::from_bytes(bytes).expect("valid"))
+        .expect("document should convert");
+    let mut text = document.to_string();
+    text.truncate(text.floor_char_boundary(DIAGNOSTIC_TEXT_BUDGET));
+    text
+}
+fn bench_bounded_text(c: &mut Criterion) {
+    let mut group = c.benchmark_group("bounded_text");
+
+    for (name, bytes) in bounded_text_fixtures() {
+        group.bench_function(BenchmarkId::new("owned_document", name), |b| {
+            b.iter(|| black_box(render_via_owned_document(black_box(&bytes))));
+        });
+        group.bench_function(BenchmarkId::new("render_bounded", name), |b| {
+            b.iter(|| {
+                black_box(
+                    bson_text::render_bounded_document(black_box(&bytes), DIAGNOSTIC_TEXT_BUDGET)
+                        .expect("render"),
+                )
+            });
+        });
+    }
+
+    // The owned-document path overflows the stack at this depth, so only the
+    // bounded renderer is measured.
+    let nested = nested_document_bytes(100_000);
+    group.bench_function(BenchmarkId::new("render_bounded", "nested_100k"), |b| {
+        b.iter(|| {
+            black_box(
+                bson_text::render_bounded_document(black_box(&nested), DIAGNOSTIC_TEXT_BUDGET)
+                    .expect("render"),
+            )
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_request_parse,
+    bench_byte_access_baselines,
     bench_response_writer,
     bench_activity_id,
     bench_message_buffer,
     bench_bufstream_sizes,
     bench_bson_scan,
     bench_request_extract_common,
+    bench_bounded_text,
 );
 criterion_main!(benches);

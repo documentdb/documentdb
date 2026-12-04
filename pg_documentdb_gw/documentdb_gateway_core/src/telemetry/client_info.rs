@@ -10,6 +10,13 @@ use std::fmt;
 
 use bson::raw::{RawDocument, RawDocumentBuf};
 
+use crate::protocol::bson_scanner;
+
+/// Largest value kept for one client metadata field. The handshake limits the
+/// whole `client` document to 512 bytes, so no conforming field is longer;
+/// longer values are cut so the cached user agent stays small.
+const MAX_CLIENT_FIELD_BYTES: usize = 512;
+
 /// Represents metadata about a client connecting to the server.
 ///
 /// This struct contains optional fields for application, driver, and operating system information:
@@ -36,35 +43,77 @@ pub struct ClientInformation {
 impl ClientInformation {
     #[must_use]
     pub fn parse_from_client_document(doc: &RawDocument) -> Self {
-        fn get_str(doc: &RawDocument, subdoc: &str, field: &str) -> Option<String> {
-            doc.get_document(subdoc)
-                .ok()
-                .and_then(|d| d.get_str(field).ok())
-                .map(str::to_owned)
+        let mut client_information = Self::default();
+        let mut application_seen = false;
+        let mut driver_seen = false;
+        let mut os_seen = false;
+
+        let _ = bson_scanner::scan_document(doc.as_bytes(), |field| {
+            match field.name() {
+                b"application" if !application_seen => {
+                    application_seen = true;
+                    if let Some(doc_bytes) = field.as_embedded_document_bytes() {
+                        let [application_name] = extract_string_fields(doc_bytes, [b"name"]);
+                        client_information.application_name = application_name;
+                    }
+                }
+                b"driver" if !driver_seen => {
+                    driver_seen = true;
+                    if let Some(doc_bytes) = field.as_embedded_document_bytes() {
+                        let [driver_name, driver_version] =
+                            extract_string_fields(doc_bytes, [b"name", b"version"]);
+                        client_information.driver_name = driver_name;
+                        client_information.driver_version = driver_version;
+                    }
+                }
+                b"os" if !os_seen => {
+                    os_seen = true;
+                    if let Some(doc_bytes) = field.as_embedded_document_bytes() {
+                        let [os_type, os_name, os_architecture, os_version] = extract_string_fields(
+                            doc_bytes,
+                            [b"type", b"name", b"architecture", b"version"],
+                        );
+                        client_information.os_type = os_type;
+                        client_information.os_name = os_name;
+                        client_information.os_architecture = os_architecture;
+                        client_information.os_version = os_version;
+                    }
+                }
+                _ => {}
+            }
+
+            Ok(())
+        });
+
+        client_information
+    }
+}
+
+/// Copies at most `MAX_CLIENT_FIELD_BYTES` of `value`, cut on a character boundary.
+fn bounded_field(value: &str) -> String {
+    value[..value.floor_char_boundary(MAX_CLIENT_FIELD_BYTES)].to_owned()
+}
+
+fn extract_string_fields<const N: usize>(
+    doc_bytes: &[u8],
+    field_names: [&[u8]; N],
+) -> [Option<String>; N] {
+    let mut values: [Option<String>; N] = std::array::from_fn(|_| None);
+    let mut seen = [false; N];
+
+    let _ = bson_scanner::scan_document(doc_bytes, |field| {
+        for (index, field_name) in field_names.iter().enumerate() {
+            if !seen[index] && field.name() == *field_name {
+                seen[index] = true;
+                values[index] = field.as_str().map(bounded_field);
+                break;
+            }
         }
 
-        Self {
-            application_name: get_str(doc, "application", "name"),
-            driver_name: get_str(doc, "driver", "name"),
-            driver_version: get_str(doc, "driver", "version"),
-            os_type: get_str(doc, "os", "type"),
-            os_name: get_str(doc, "os", "name"),
-            os_architecture: get_str(doc, "os", "architecture"),
-            os_version: get_str(doc, "os", "version"),
-        }
-    }
+        Ok(())
+    });
 
-    #[inline]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.application_name.is_none()
-            && self.driver_name.is_none()
-            && self.driver_version.is_none()
-            && self.os_type.is_none()
-            && self.os_name.is_none()
-            && self.os_architecture.is_none()
-            && self.os_version.is_none()
-    }
+    values
 }
 
 impl fmt::Display for ClientInformation {
@@ -87,49 +136,18 @@ impl fmt::Display for ClientInformation {
     }
 }
 
-/// Parses optional `MongoDB` client metadata into a JSON string, with a safe fallback.
+/// Formats optional handshake client metadata as the telemetry user agent.
 ///
-/// Given an optional `RawDocumentBuf` from the Mongo handshake (`client` field),
-/// this function tries to extract the seven well-known fields
-/// (application.name, driver.{name,version}, os.{type,name,architecture,version})
-/// via `ClientInformation::parse_from_client_document(...)`.
-///
-/// - If parsing yields any fields → returns a **JSON array** string via `ClientInformation::to_string()`
-/// - If **none** of the expected fields are present → logs an error and returns the
-///   **entire client document** serialized to JSON (fallback).
-/// - If `client_information` is `None`, or BSON→Document conversion fails during
-///   fallback, returns an **empty string**.
-///
-/// # Parameters
-/// - `client_information`: Optional raw BSON document containing the client metadata.
-///
-/// # Returns
-/// A JSON string:
-/// - Usually a 7-element array like:
-///   `["csm","PyMongo|c","4.14.1","Linux","Linux","x86_64","5.14.0-427.70.1.el9_4.x86_64"]`
-/// - Or the raw document as JSON if the expected schema is missing
-/// - Or `""` (empty) if nothing is available.
+/// Returns the seven well-known fields (`application.name`, `driver.name`,
+/// `driver.version`, `os.type`, `os.name`, `os.architecture`, `os.version`)
+/// as a JSON array, with `null` for fields that are missing or not strings,
+/// for example `["app","driver","1.0","Linux",null,"x86_64",null]`. Other
+/// fields are ignored. Returns an empty string when there is no metadata.
+#[must_use]
 pub fn parse_client_info(client_information: Option<&RawDocumentBuf>) -> String {
-    match client_information {
-        Some(client_information_ref) => {
-            let raw_client_information = client_information_ref.as_ref();
-            let parsed_client_information =
-                ClientInformation::parse_from_client_document(raw_client_information);
-
-            if parsed_client_information.is_empty() {
-                // Fallback: stringify the whole client doc as JSON
-                tracing::error!("Failed to parse client information. Client information didn't match expected schema, falling back to raw document");
-
-                match client_information_ref.to_document() {
-                    Ok(doc) => serde_json::to_string(&doc).unwrap_or_default(),
-                    Err(_) => String::new(),
-                }
-            } else {
-                parsed_client_information.to_string()
-            }
-        }
-        None => String::new(),
-    }
+    client_information.map_or_else(String::new, |client_information| {
+        ClientInformation::parse_from_client_document(client_information).to_string()
+    })
 }
 
 #[cfg(test)]
@@ -140,6 +158,47 @@ mod tests {
 
     fn make_raw_doc(doc: &bson::Document) -> RawDocumentBuf {
         RawDocumentBuf::from_document(doc).expect("Failed to convert Document to RawDocumentBuf")
+    }
+
+    fn string_element(field_name: &str, value: &str) -> Vec<u8> {
+        let string_len = value.len() + 1;
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 4 + string_len);
+        element.push(0x02);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.extend_from_slice(
+            &i32::try_from(string_len)
+                .expect("test string length should fit into i32")
+                .to_le_bytes(),
+        );
+        element.extend_from_slice(value.as_bytes());
+        element.push(0);
+        element
+    }
+
+    fn document_element(field_name: &str, document: &RawDocumentBuf) -> Vec<u8> {
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + document.as_bytes().len());
+        element.push(0x03);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.extend_from_slice(document.as_bytes());
+        element
+    }
+
+    fn raw_document_from_elements(elements: &[Vec<u8>]) -> RawDocumentBuf {
+        let size = std::mem::size_of::<i32>() + elements.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(
+            &i32::try_from(size)
+                .expect("test document size should fit into i32")
+                .to_le_bytes(),
+        );
+        for element in elements {
+            bytes.extend_from_slice(element);
+        }
+        bytes.push(0);
+
+        RawDocumentBuf::from_bytes(bytes).expect("test document should be valid raw BSON")
     }
 
     #[test]
@@ -206,7 +265,7 @@ mod tests {
         let doc = doc! {};
         let raw = make_raw_doc(&doc);
         let result = parse_client_info(Some(&raw));
-        assert_eq!(result, "{}");
+        assert_eq!(result, serde_json::to_string(&[None::<&str>; 7]).unwrap());
     }
 
     #[test]
@@ -230,9 +289,85 @@ mod tests {
         };
         let raw = make_raw_doc(&doc);
         let result = parse_client_info(Some(&raw));
+        assert_eq!(result, serde_json::to_string(&[None::<&str>; 7]).unwrap());
+    }
+
+    #[test]
+    fn test_parse_client_info_keeps_first_duplicate_subdocument_semantics() {
+        let first_driver = make_raw_doc(&doc! { "name": "first-driver" });
+        let second_driver = make_raw_doc(&doc! { "name": "second-driver", "version": "2.0" });
+        let raw = raw_document_from_elements(&[
+            document_element("driver", &first_driver),
+            document_element("driver", &second_driver),
+        ]);
+
+        let result = parse_client_info(Some(&raw));
+
         assert_eq!(
             result,
-            "{\"user_agent\":\"Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)\"}"
+            serde_json::to_string(&[None, Some("first-driver"), None, None, None, None, None])
+                .unwrap()
         );
+    }
+
+    #[test]
+    fn test_parse_client_info_wrong_type_first_subdocument_is_ignored() {
+        let driver = make_raw_doc(&doc! { "name": "ignored-driver" });
+        let raw = raw_document_from_elements(&[
+            string_element("driver", "wrong-type"),
+            document_element("driver", &driver),
+        ]);
+
+        let result = parse_client_info(Some(&raw));
+
+        assert_eq!(result, serde_json::to_string(&[None::<&str>; 7]).unwrap());
+    }
+
+    #[test]
+    fn test_parse_client_info_deeply_nested_unknown_schema_is_not_traversed() {
+        // The removed raw-document fallback converted this recursively and
+        // overflowed the stack.
+        let depth = 100_000_usize;
+        let mut bytes = Vec::with_capacity(depth * 8 + 5);
+        for level in 0..depth {
+            let length = i32::try_from(5 + 8 * (depth - level)).unwrap();
+            bytes.extend_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(&[0x03, b'a', 0]);
+        }
+        bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+        bytes.extend(std::iter::repeat_n(0_u8, depth));
+        let raw = RawDocumentBuf::from_bytes(bytes).unwrap();
+
+        assert_eq!(
+            parse_client_info(Some(&raw)),
+            serde_json::to_string(&[None::<&str>; 7]).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parse_client_info_bounds_oversized_fields() {
+        // Control characters expand six-fold when serialized, so an unbounded
+        // field could grow the cached user agent far past the handshake size.
+        let oversized = "\u{1}".repeat(240_000);
+        let multibyte = "\u{e9}".repeat(400);
+        let doc = doc! {
+            "application": { "name": &oversized },
+            "driver": { "name": &multibyte, "version": "1.0" },
+        };
+        let raw = make_raw_doc(&doc);
+
+        let result = parse_client_info(Some(&raw));
+
+        let fields: Vec<Option<String>> = serde_json::from_str(&result).unwrap();
+        assert_eq!(
+            fields[0].as_deref(),
+            Some(&oversized[..MAX_CLIENT_FIELD_BYTES])
+        );
+        assert_eq!(
+            fields[1].as_deref(),
+            Some(&multibyte[..MAX_CLIENT_FIELD_BYTES])
+        );
+        assert_eq!(fields[2].as_deref(), Some("1.0"));
+        assert!(result.len() <= 7 * (MAX_CLIENT_FIELD_BYTES * 6 + 3) + 2);
     }
 }

@@ -713,7 +713,7 @@ impl PgResponse {
     pub fn first(&self) -> Result<&Row> {
         self.rows
             .first()
-            .ok_or(DocumentDBError::pg_response_empty())
+            .ok_or_else(DocumentDBError::pg_response_empty)
     }
 
     /// Gets the response as a raw document

@@ -11,6 +11,7 @@
 
 use std::{
     io::{self, Cursor, ErrorKind},
+    ops::ControlFlow,
     str::FromStr,
 };
 
@@ -341,9 +342,13 @@ impl<'a> CommandPayload<'a> {
     }
 
     fn parse_preview(self) -> Result<RequestPreview<'a>> {
-        let request_type = request_type_from_command(self.command)?;
+        let (request_type, command_db_hint) = if self.db_hint.is_some() {
+            (request_type_from_command(self.command)?, None)
+        } else {
+            preview_metadata_from_command(self.command)?
+        };
         validate_sequence_identifier(request_type, self.sequence_identifier)?;
-        let db_hint = self.db_hint.or_else(|| self.command.get_str("$db").ok());
+        let db_hint = self.db_hint.or(command_db_hint);
 
         Ok(RequestPreview::from_borrowed_parts(
             request_type,
@@ -464,8 +469,8 @@ impl OwnedCommandPayload {
     }
 
     fn parse_preview(self) -> Result<RequestPreview<'static>> {
-        let request_type = request_type_from_command(self.command.as_ref())?;
-        let db_hint = self.command.as_ref().get_str("$db").ok().map(str::to_owned);
+        let (request_type, db_hint) = preview_metadata_from_command(self.command.as_ref())?;
+        let db_hint = db_hint.map(str::to_owned);
 
         Ok(RequestPreview::from_owned_command(
             request_type,
@@ -505,6 +510,35 @@ pub(crate) fn parse_cmd_buf_payload(command: RawDocumentBuf) -> Result<RequestPr
 fn request_type_from_command(command: &RawDocument) -> Result<RequestType> {
     let (cmd_name, _element_type) = bson_scanner::first_field_name(command.as_bytes())?;
     RequestType::from_str(cmd_name)
+}
+
+fn preview_metadata_from_command(command: &RawDocument) -> Result<(RequestType, Option<&str>)> {
+    let mut request_type = None;
+    let mut db_hint = None;
+
+    // Stop at the first `$db`, as a keyed lookup would: nothing after it can change the result.
+    let scan_result = bson_scanner::scan_document_until(command.as_bytes(), |field| {
+        if request_type.is_none() {
+            let command_name = field.name_str().ok_or_else(|| {
+                DocumentDBError::bad_value("BSON field name is not valid UTF-8".to_owned())
+            })?;
+            request_type = Some(RequestType::from_str(command_name)?);
+        }
+
+        if field.name() == b"$db" {
+            db_hint = field.as_str();
+            return Ok(ControlFlow::Break(()));
+        }
+
+        Ok(ControlFlow::Continue(()))
+    });
+
+    match (request_type, scan_result) {
+        (Some(request_type), _) => Ok((request_type, db_hint)),
+        (None, Ok(())) => Err(DocumentDBError::bad_value("Empty BSON document".to_owned())),
+        // The first element itself is malformed; recover identity from its name alone.
+        (None, Err(_)) => Ok((request_type_from_command(command)?, None)),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -601,6 +635,55 @@ mod tests {
             bytes.extend_from_slice(build_raw_document(document).as_bytes());
         }
         bytes
+    }
+
+    fn string_element(field_name: &str, value: &str) -> Vec<u8> {
+        let string_len = value.len() + 1;
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 4 + string_len);
+        element.push(0x02);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.extend_from_slice(
+            &i32::try_from(string_len)
+                .expect("test string length should fit into i32")
+                .to_le_bytes(),
+        );
+        element.extend_from_slice(value.as_bytes());
+        element.push(0);
+        element
+    }
+
+    fn bool_element(field_name: &str, value: bool) -> Vec<u8> {
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 1);
+        element.push(0x08);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.push(u8::from(value));
+        element
+    }
+
+    fn unsupported_element(field_name: &str) -> Vec<u8> {
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1);
+        element.push(0x42);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element
+    }
+
+    fn raw_document_from_elements(elements: &[Vec<u8>]) -> RawDocumentBuf {
+        let size = std::mem::size_of::<i32>() + elements.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(
+            &i32::try_from(size)
+                .expect("test document size should fit into i32")
+                .to_le_bytes(),
+        );
+        for element in elements {
+            bytes.extend_from_slice(element);
+        }
+        bytes.push(0);
+
+        RawDocumentBuf::from_bytes(bytes).expect("test document should be valid raw BSON")
     }
 
     #[test]
@@ -1195,6 +1278,155 @@ mod tests {
         let error = request_message_size(false, &header)
             .expect_err("oversized pre-auth message should be rejected");
         assert_eq!(error.error_code(), crate::error::ErrorCode::InvalidLength);
+    }
+
+    #[test]
+    fn parse_cmd_payload_ignores_invalid_database_hint_type() {
+        let doc = rawdoc! {
+            "find": "users",
+            "$db": 7_i32,
+        };
+
+        parse_cmd(&doc, None, true, true).expect_err("strict parsing should reject invalid $db");
+        let preview =
+            parse_cmd_payload(&doc, None).expect("preview parsing should preserve identity");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), None);
+    }
+
+    #[test]
+    fn parse_request_payload_op_msg_command_only_uses_byte_preview() {
+        let doc = rawdoc! {
+            "find": "users",
+            "$db": "myapp",
+            "maxTimeMS": "not a number",
+        };
+        let msg = make_op_msg(&doc);
+        let mut requires_response = true;
+
+        let preview = parse_request_payload(&msg, &mut requires_response)
+            .expect("payload parsing should ignore invalid strict metadata");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), Some("myapp"));
+        assert_eq!(preview.document().as_bytes(), doc.as_bytes());
+        assert!(requires_response);
+    }
+
+    #[test]
+    fn parse_request_payload_keeps_identity_when_later_field_is_malformed() {
+        let doc = raw_document_from_elements(&[
+            string_element("find", "users"),
+            string_element("$db", "myapp"),
+            unsupported_element("malformed"),
+        ]);
+        let msg = make_op_msg(&doc);
+        let mut requires_response = true;
+
+        parse_request(&msg, &mut requires_response, true, true)
+            .expect_err("strict parsing should reject malformed trailing field");
+        let preview = parse_request_payload(&msg, &mut requires_response)
+            .expect("preview parsing should preserve recovered identity");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), Some("myapp"));
+    }
+
+    #[test]
+    fn parse_request_payload_takes_db_hint_from_first_db_field_only() {
+        let doc = raw_document_from_elements(&[
+            string_element("find", "users"),
+            bool_element("$db", true),
+            string_element("$db", "later"),
+        ]);
+        let msg = make_op_msg(&doc);
+        let mut requires_response = true;
+
+        let preview = parse_request_payload(&msg, &mut requires_response)
+            .expect("preview parsing should succeed");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), None);
+    }
+
+    #[test]
+    fn parse_request_payload_recovers_identity_when_first_value_is_malformed() {
+        let doc = raw_document_from_elements(&[
+            unsupported_element("find"),
+            string_element("$db", "myapp"),
+        ]);
+        let msg = make_op_msg(&doc);
+        let mut requires_response = true;
+
+        parse_request(&msg, &mut requires_response, true, true)
+            .expect_err("strict parsing should reject malformed first field");
+        let preview = parse_request_payload(&msg, &mut requires_response)
+            .expect("preview parsing should recover identity from the first field name");
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(preview.db_hint(), None);
+    }
+
+    #[test]
+    fn parse_request_payload_preserves_document_extra_section() {
+        let command = doc! { "find": "users", "$db": "myapp" };
+        let extra = doc! { "cursor": { "batchSize": 10_i32 } };
+        let command_section = build_document_section(&command);
+        let extra_section = build_document_section(&extra);
+        let (header, body) =
+            build_op_msg_parts_with_sections(&[command_section, extra_section], 10);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let preview = parse_request_payload(&msg, &mut requires_response).unwrap();
+
+        assert_eq!(preview.request_type(), RequestType::Find);
+        assert_eq!(
+            preview.extra().unwrap(),
+            build_raw_document(&extra).as_bytes()
+        );
+    }
+
+    #[test]
+    fn parse_request_payload_accepts_sequence_before_command_document() {
+        let command = doc! { "insert": "users", "$db": "myapp" };
+        let documents = vec![doc! { "_id": 1_i32 }, doc! { "_id": 2_i32 }];
+        let sequence_section = build_document_sequence_section("documents", &documents);
+        let command_section = build_document_section(&command);
+        let (header, body) =
+            build_op_msg_parts_with_sections(&[sequence_section, command_section], 11);
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        let preview = parse_request_payload(&msg, &mut requires_response).unwrap();
+
+        assert_eq!(preview.request_type(), RequestType::Insert);
+        assert_eq!(preview.extra().unwrap(), raw_documents_bytes(&documents));
+    }
+
+    #[test]
+    fn parse_request_payload_more_to_come_too_many_sections_updates_requires_response() {
+        let command = doc! { "find": "users", "$db": "myapp" };
+        let extra_one = doc! { "cursor": { "batchSize": 10_i32 } };
+        let extra_two = doc! { "extra": true };
+        let command_section = build_document_section(&command);
+        let extra_one_section = build_document_section(&extra_one);
+        let extra_two_section = build_document_section(&extra_two);
+        let (header, body) = build_op_msg_parts_with_sections_and_flags(
+            &[command_section, extra_one_section, extra_two_section],
+            12,
+            MessageFlags::MORE_TO_COME.bits(),
+        );
+        let msg = make_op_msg_from_body(body, header.request_id());
+        let mut requires_response = true;
+
+        parse_request_payload(&msg, &mut requires_response).unwrap_err();
+
+        assert!(
+            !requires_response,
+            "moreToCome must be captured before preview section-count validation fails"
+        );
     }
 
     #[test]

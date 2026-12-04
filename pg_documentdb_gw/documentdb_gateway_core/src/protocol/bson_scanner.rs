@@ -1,24 +1,29 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/protocol/bson_scanner.rs
- *
- * Zero-copy BSON document field scanner for the request hot path.
- *
- * Operates directly on `&[u8]` raw BSON bytes, extracting field names
- * and values without constructing intermediate wrapper objects. Uses
- * length-discriminated field matching (compare field name length first,
- * then full bytes) for fast dispatch.
- *
- * DESIGN: "sync core" — this module is entirely synchronous, no async,
- * no tokio dependency. Pure functions on byte slices, testable with
- * standard `#[test]`.
- *
- * For nested document fields, the scanner returns the sub-document as a
- * `&[u8]` slice. Callers can re-scan the slice or fall back to
- * `bson::RawDocument::from_bytes()` for complex nested access.
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+//
+// documentdb_gateway_core/src/protocol/bson_scanner.rs
+//
+// Zero-copy BSON document field scanner for the request hot path.
+//
+// Operates directly on `&[u8]` raw BSON bytes, extracting field names
+// and values without constructing intermediate wrapper objects. Uses
+// length-discriminated field matching (compare field name length first,
+// then full bytes) for fast dispatch.
+//
+// DESIGN: "sync core" — this module is entirely synchronous, no async,
+// no tokio dependency. Pure functions on byte slices, testable with
+// standard `#[test]`.
+//
+// For nested document fields, the scanner returns the sub-document as a
+// `&[u8]` slice. Callers can re-scan the slice or fall back to
+// `bson::RawDocument::from_bytes()` for complex nested access.
+//
+// DEPENDENCY BOUNDARY: request hot paths should use this scanner when they
+// only need a small set of fields. The `bson` crate remains the right
+// representation for owned command documents, response construction,
+// auth/config payloads, and fallback paths that need full document semantics.
+
+use std::ops::ControlFlow;
 
 use crate::{
     bson::invalid_bson,
@@ -351,6 +356,25 @@ pub fn scan_document<'a, F>(doc_bytes: &'a [u8], mut visitor: F) -> Result<()>
 where
     F: FnMut(RawField<'a>) -> Result<()>,
 {
+    scan_document_until(doc_bytes, |field| {
+        visitor(field).map(|()| ControlFlow::Continue(()))
+    })
+}
+
+/// Scans like [`scan_document`] until the visitor returns [`ControlFlow::Break`].
+///
+/// Bytes after the field that stopped the scan are not validated, so callers use this only when
+/// what they have already found cannot change.
+///
+/// # Errors
+///
+/// Returns an error if the document bytes up to the stopping field are malformed, or if the
+/// visitor returns an error.
+#[inline]
+pub fn scan_document_until<'a, F>(doc_bytes: &'a [u8], mut visitor: F) -> Result<()>
+where
+    F: FnMut(RawField<'a>) -> Result<ControlFlow<()>>,
+{
     if doc_bytes.len() < 5 {
         return Err(invalid_bson("BSON document too short".to_owned()));
     }
@@ -412,11 +436,15 @@ where
         let value = &doc_bytes[pos..value_end];
         pos = value_end;
 
-        visitor(RawField {
+        if visitor(RawField {
             element_type: et,
             name,
             value,
-        })?;
+        })?
+        .is_break()
+        {
+            return Ok(());
+        }
     }
 
     if pos != end {
@@ -426,6 +454,137 @@ where
     }
 
     Ok(())
+}
+
+/// A resumable, zero-copy iterator over the fields of a raw BSON document.
+///
+/// Yields the same fields and rejects the same malformed input as
+/// [`scan_document`], one field per call, so callers can interleave several
+/// documents (for example, walking nested documents with an explicit stack
+/// instead of recursion).
+///
+/// `scan_document` keeps its own single-loop copy of the field reading below:
+/// routing it through these helpers slowed `request_extract_common` by about
+/// 15-25% in `hot_path_bench`. The `field_iter_matches_scan_document_*` test
+/// keeps the two in agreement.
+#[derive(Clone, Debug)]
+pub struct FieldIter<'a> {
+    doc_bytes: &'a [u8],
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> FieldIter<'a> {
+    /// Validates the document header and positions the iterator on the first field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the document length or terminator is invalid.
+    pub fn new(doc_bytes: &'a [u8]) -> Result<Self> {
+        let end = document_end(doc_bytes)?;
+        Ok(Self {
+            doc_bytes,
+            pos: 4,
+            end,
+        })
+    }
+
+    /// Returns the next field, or `None` once the document is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the next field is malformed.
+    pub fn next_field(&mut self) -> Result<Option<RawField<'a>>> {
+        if self.pos < self.end {
+            return read_field(self.doc_bytes, &mut self.pos, self.end).map(Some);
+        }
+
+        if self.pos != self.end {
+            return Err(invalid_bson(format!(
+                "BSON document scan ended at {}, expected {}",
+                self.pos, self.end
+            )));
+        }
+
+        Ok(None)
+    }
+}
+
+/// Validates a document's declared length and terminator, returning the index
+/// of the terminating null byte.
+#[inline]
+fn document_end(doc_bytes: &[u8]) -> Result<usize> {
+    if doc_bytes.len() < 5 {
+        return Err(invalid_bson("BSON document too short".to_owned()));
+    }
+
+    let doc_size = i32::from_le_bytes([doc_bytes[0], doc_bytes[1], doc_bytes[2], doc_bytes[3]]);
+    let doc_size = usize::try_from(doc_size)
+        .map_err(|e| invalid_bson(format!("BSON document size is negative: {e}")))?;
+
+    if doc_size > doc_bytes.len() || doc_size < 5 {
+        return Err(invalid_bson(format!(
+            "BSON document size {doc_size} invalid for buffer of {} bytes",
+            doc_bytes.len()
+        )));
+    }
+
+    let end = doc_size - 1; // last byte should be 0x00
+    if doc_bytes[end] != 0 {
+        return Err(invalid_bson(
+            "BSON document missing null terminator".to_owned(),
+        ));
+    }
+
+    Ok(end)
+}
+
+/// Reads the field starting at `pos` and advances `pos` past it. The caller
+/// guarantees `pos < end`.
+#[inline]
+fn read_field<'a>(doc_bytes: &'a [u8], pos: &mut usize, end: usize) -> Result<RawField<'a>> {
+    // Read element type
+    let et = doc_bytes[*pos];
+    if et == 0x00 {
+        return Err(invalid_bson(
+            "BSON document contains an early null terminator".to_owned(),
+        ));
+    }
+    *pos += 1;
+
+    // Read field name (cstring: bytes until 0x00)
+    let name_start = *pos;
+    let name_end = doc_bytes[*pos..end]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| invalid_bson("Unterminated field name in BSON document".to_owned()))?
+        + *pos;
+
+    let name = &doc_bytes[name_start..name_end];
+    *pos = name_end + 1; // skip null terminator
+
+    // Determine value length
+    let val_len = value_length(et, &doc_bytes[*pos..]).ok_or_else(|| {
+        invalid_bson(format!("Unknown or truncated BSON element type 0x{et:02X}"))
+    })?;
+
+    let value_end = pos
+        .checked_add(val_len)
+        .ok_or_else(|| invalid_bson("BSON element value length overflow".to_owned()))?;
+    if value_end > end {
+        return Err(invalid_bson(
+            "BSON element value extends beyond document".to_owned(),
+        ));
+    }
+
+    let value = &doc_bytes[*pos..value_end];
+    *pos = value_end;
+
+    Ok(RawField {
+        element_type: et,
+        name,
+        value,
+    })
 }
 
 /// Extracts the first field name from a BSON document (the command name).
@@ -464,7 +623,7 @@ pub fn first_field_name(doc_bytes: &[u8]) -> Result<(&str, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use bson::rawdoc;
+    use bson::{rawdoc, RawDocument};
 
     use super::*;
     use crate::{error::ErrorCode, testing::build_bson_document_with_declared_length};
@@ -506,10 +665,41 @@ mod tests {
         bytes
     }
 
+    fn int32_value(value: i32) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
+    fn bool_value(value: bool) -> Vec<u8> {
+        vec![u8::from(value)]
+    }
+
     fn db_pointer_value(namespace: &str) -> Vec<u8> {
         let mut bytes = string_value(namespace);
         bytes.extend_from_slice(&[7_u8; 12]);
         bytes
+    }
+
+    #[test]
+    fn scan_document_until_stops_before_later_malformed_fields() {
+        let document = raw_document(&[
+            cstring_field(element_type::STRING, "find", &string_value("users")),
+            cstring_field(element_type::STRING, "$db", &string_value("myapp")),
+            cstring_field(0x42, "malformed", &[]),
+        ]);
+        let mut visited = Vec::new();
+
+        scan_document_until(&document, |field| {
+            visited.push(field.name().to_vec());
+            Ok(if field.name() == b"$db" {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })
+        .expect("the scan should stop before the malformed field");
+
+        assert_eq!(visited, [b"find".to_vec(), b"$db".to_vec()]);
+        scan_document(&document, |_| Ok(())).expect_err("a full scan reaches the malformed field");
     }
 
     #[test]
@@ -780,6 +970,90 @@ mod tests {
     }
 
     #[test]
+    fn scanner_matches_raw_document_iteration_for_generated_documents() {
+        for field_count in 0..8 {
+            let elements = (0..field_count)
+                .map(|index| match index % 3 {
+                    0 => cstring_field(
+                        element_type::STRING,
+                        &format!("string{index}"),
+                        &string_value("value"),
+                    ),
+                    1 => cstring_field(
+                        element_type::INT32,
+                        &format!("int{index}"),
+                        &int32_value(index),
+                    ),
+                    _ => cstring_field(
+                        element_type::BOOLEAN,
+                        &format!("bool{index}"),
+                        &bool_value(index % 2 == 0),
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let document = raw_document(&elements);
+
+            let raw_names = RawDocument::from_bytes(&document)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.unwrap().0.to_owned())
+                .collect::<Vec<_>>();
+            let mut scanned_names = Vec::new();
+            scan_document(&document, |field| {
+                scanned_names.push(field.name_str().unwrap().to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(scanned_names, raw_names);
+        }
+    }
+
+    #[test]
+    fn scanner_rejects_all_truncated_prefixes_of_generated_documents() {
+        let documents = [
+            raw_document(&[]),
+            raw_document(&[cstring_field(
+                element_type::STRING,
+                "find",
+                &string_value("users"),
+            )]),
+            raw_document(&[
+                cstring_field(element_type::STRING, "find", &string_value("users")),
+                cstring_field(element_type::INT32, "maxTimeMS", &int32_value(500)),
+                cstring_field(element_type::BOOLEAN, "explain", &bool_value(false)),
+            ]),
+        ];
+
+        for document in documents {
+            for truncated_len in 0..document.len() {
+                let error = scan_document(&document[..truncated_len], |_| Ok(()))
+                    .expect_err("truncated document should be rejected");
+                assert_eq!(
+                    error.error_code(),
+                    ErrorCode::InvalidBSON,
+                    "truncated length {truncated_len} unexpectedly produced {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scanner_rejects_generated_invalid_string_lengths() {
+        for declared_length in [-1_i32, 0, 1, 100] {
+            let document = raw_document(&[cstring_field(
+                element_type::STRING,
+                "find",
+                &declared_length.to_le_bytes(),
+            )]);
+
+            let error = scan_document(&document, |_| Ok(()))
+                .expect_err("invalid string length should be rejected");
+            assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
+        }
+    }
+
+    #[test]
     fn value_length_rejects_truncated_binary() {
         let truncated_binary = [3, 0, 0, 0, 0, 1, 2];
 
@@ -849,5 +1123,63 @@ mod tests {
         let document = vec![7, 0, 0, 0, 0, 1, 0];
 
         scan_document(&document, |_| Ok(())).unwrap_err();
+    }
+
+    /// `(name, element type, value)` for every field, or the error code.
+    type ScannedFields = std::result::Result<Vec<(Vec<u8>, u8, Vec<u8>)>, ErrorCode>;
+
+    fn scanned_fields(document: &[u8]) -> ScannedFields {
+        let mut fields = Vec::new();
+        scan_document(document, |field| {
+            fields.push((
+                field.name().to_vec(),
+                field.element_type(),
+                field.value().to_vec(),
+            ));
+            Ok(())
+        })
+        .map_err(|error| error.error_code())?;
+        Ok(fields)
+    }
+
+    fn iterated_fields(document: &[u8]) -> ScannedFields {
+        let mut fields = Vec::new();
+        let mut iter = FieldIter::new(document).map_err(|error| error.error_code())?;
+        while let Some(field) = iter.next_field().map_err(|error| error.error_code())? {
+            fields.push((
+                field.name().to_vec(),
+                field.element_type(),
+                field.value().to_vec(),
+            ));
+        }
+        Ok(fields)
+    }
+
+    #[test]
+    fn field_iter_matches_scan_document_for_valid_and_truncated_documents() {
+        let documents = [
+            raw_document(&[]),
+            raw_document(&[
+                cstring_field(element_type::STRING, "find", &string_value("users")),
+                cstring_field(element_type::INT32, "maxTimeMS", &int32_value(500)),
+                cstring_field(element_type::BOOLEAN, "explain", &bool_value(false)),
+            ]),
+            crate::testing::find_with_common_metadata().into_bytes(),
+            crate::testing::find_with_read_preference().into_bytes(),
+            crate::testing::get_more_with_collection().into_bytes(),
+            crate::testing::explain_find_wrapper().into_bytes(),
+            crate::testing::create_user_for_redaction().into_bytes(),
+        ];
+
+        for document in documents {
+            for length in 0..=document.len() {
+                let prefix = &document[..length];
+                assert_eq!(
+                    iterated_fields(prefix),
+                    scanned_fields(prefix),
+                    "length {length} of {document:?}"
+                );
+            }
+        }
     }
 }

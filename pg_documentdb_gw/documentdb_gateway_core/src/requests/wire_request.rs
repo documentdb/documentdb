@@ -161,6 +161,10 @@ enum WireRequestBodyStorage<'a> {
 }
 
 /// Byte storage for the command document and any bulk payload bytes.
+///
+/// Borrowed requests point directly into the original frame. Synthesized legacy commands use
+/// `RawDocumentBuf` rather than `Bytes`: it validates the outer document once, owns the exact
+/// command bytes, and still provides infallible `&RawDocument` access without repeated parsing.
 #[derive(Debug)]
 struct WireRequestBody<'a> {
     storage: WireRequestBodyStorage<'a>,
@@ -178,6 +182,10 @@ impl<'a> WireRequestBody<'a> {
 
 impl WireRequestBody<'static> {
     /// Creates body storage from an owned command document and optional bulk payload bytes.
+    ///
+    /// This is used only after legacy adapters have already built a normalized command document.
+    /// Keeping `RawDocumentBuf` here preserves the `document()` accessor contract while avoiding a
+    /// self-referential owned-bytes representation.
     #[must_use]
     const fn owned_command(command: RawDocumentBuf, extra: Option<Bytes>) -> Self {
         Self {
@@ -993,5 +1001,51 @@ mod tests {
         assert_eq!(observation.collection(), None);
         assert_eq!(observation.collection_or_empty(), "");
         assert_eq!(observation.document_bytes(), command.as_bytes());
+    }
+
+    #[test]
+    fn observation_user_management_check_uses_parsed_request_type() {
+        let create_user_request = WireRequest::from_owned_command_document(
+            RequestType::CreateUser,
+            RequestExecutionMode::Normal,
+            None,
+            rawdoc! {
+                "createUser": "alice",
+                "$db": "admin",
+            },
+            None,
+        )
+        .expect("common fields should parse");
+        let update_user_request = WireRequest::from_owned_command_document(
+            RequestType::UpdateUser,
+            RequestExecutionMode::Normal,
+            None,
+            rawdoc! {
+                "updateUser": "alice",
+                "$db": "admin",
+            },
+            None,
+        )
+        .expect("common fields should parse");
+        let explain_wrapper_request = WireRequest::from_owned_command_document(
+            RequestType::Explain,
+            RequestExecutionMode::ExplainWrapper {
+                target_type: RequestType::CreateUser,
+            },
+            None,
+            rawdoc! {
+                "explain": { "createUser": "alice" },
+                "$db": "admin",
+            },
+            None,
+        )
+        .expect("common fields should parse");
+
+        assert!(RequestObservation::strict(&create_user_request).is_create_or_update_user());
+        assert!(RequestObservation::strict(&update_user_request).is_create_or_update_user());
+        assert!(
+            !RequestObservation::strict(&explain_wrapper_request).is_create_or_update_user(),
+            "an explain wrapper reports the explain request type, not its target"
+        );
     }
 }

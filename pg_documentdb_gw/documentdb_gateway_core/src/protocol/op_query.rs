@@ -52,6 +52,12 @@ enum CommandBody<'a> {
     Owned(RawDocumentBuf),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DatabaseField<'a> {
+    present: bool,
+    value: Option<&'a str>,
+}
+
 /// Parse an `OP_QUERY` message using `Buf` for efficient in-memory reads.
 ///
 /// # Errors
@@ -94,7 +100,9 @@ pub(crate) fn parse_query_payload(message: &[u8]) -> Result<RequestPreview<'_>> 
     if command.collection_name == "$cmd" {
         return match normalize_command(&command, WrapperReadPreference::Omit)? {
             CommandBody::Borrowed(document) => {
-                let database_name = document.get_str("$db").unwrap_or(command.database_name);
+                let database_name = database_field(document)
+                    .value
+                    .unwrap_or(command.database_name);
                 reader::parse_cmd_payload_with_db(document, None, database_name)
             }
             CommandBody::Owned(document) => reader::parse_cmd_buf_payload(document),
@@ -164,6 +172,23 @@ fn has_field(document: &RawDocument, name: &str) -> bool {
     matches!(document.get(name), Ok(Some(_)))
 }
 
+fn database_field(query: &RawDocument) -> DatabaseField<'_> {
+    let mut database_field = DatabaseField::default();
+
+    let _ = bson_scanner::scan_document(query.as_bytes(), |field| {
+        if !database_field.present && field.name() == b"$db" {
+            database_field = DatabaseField {
+                present: true,
+                value: field.as_str(),
+            };
+        }
+
+        Ok(())
+    });
+
+    database_field
+}
+
 /// Produces the command to parse, unwrapping a legacy `$query` wrapper and adding the
 /// namespace database when the command does not name one.
 fn normalize_command<'a>(
@@ -185,7 +210,7 @@ fn normalize_command<'a>(
             None => (query.document, None),
         };
 
-    let database_name = (!has_field(document, "$db")).then_some(query.database_name);
+    let database_name = (!database_field(document).present).then_some(query.database_name);
     if database_name.is_none() && read_preference.is_none() {
         return Ok(CommandBody::Borrowed(document));
     }
@@ -292,6 +317,8 @@ fn build_command(
     }
     bson_writer::end_document(&mut body, doc_start)?;
 
+    // `RawDocumentBuf` is the owned byte store for normalized commands. It validates the outer
+    // document once and then dereferences to `RawDocument` without per-access validation.
     RawDocumentBuf::from_bytes(body).map_err(|e| {
         DocumentDBError::internal_error(format!(
             "Failed to construct normalized OP_QUERY command: {e}"
@@ -317,6 +344,56 @@ mod tests {
         msg.put_u32_le(1); // numberToReturn
         msg.extend_from_slice(command);
         msg
+    }
+
+    fn bool_element(field_name: &str, value: bool) -> Vec<u8> {
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 1);
+        element.push(0x08);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.push(u8::from(value));
+        element
+    }
+
+    fn int32_element(field_name: &str, value: i32) -> Vec<u8> {
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + std::mem::size_of::<i32>());
+        element.push(0x10);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.extend_from_slice(&value.to_le_bytes());
+        element
+    }
+
+    fn string_element(field_name: &str, value: &str) -> Vec<u8> {
+        let string_len = value.len() + 1;
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 4 + string_len);
+        element.push(0x02);
+        element.extend_from_slice(field_name.as_bytes());
+        element.push(0);
+        element.extend_from_slice(
+            &i32::try_from(string_len)
+                .expect("test string length should fit into i32")
+                .to_le_bytes(),
+        );
+        element.extend_from_slice(value.as_bytes());
+        element.push(0);
+        element
+    }
+
+    fn raw_document_from_elements(elements: &[Vec<u8>]) -> RawDocumentBuf {
+        let size = std::mem::size_of::<i32>() + elements.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(
+            &i32::try_from(size)
+                .expect("test document size should fit into i32")
+                .to_le_bytes(),
+        );
+        for element in elements {
+            bytes.extend_from_slice(element);
+        }
+        bytes.push(0);
+
+        RawDocumentBuf::from_bytes(bytes).expect("test document should be valid raw BSON")
     }
 
     #[test]
@@ -486,6 +563,20 @@ mod tests {
 
         assert_eq!(request.db_hint(), Some("fromBody"));
         assert_eq!(request.document().get_str("$db").unwrap(), "fromBody");
+    }
+
+    #[test]
+    fn op_query_payload_invalid_first_db_uses_namespace_hint() {
+        let command = raw_document_from_elements(&[
+            int32_element("ping", 1),
+            bool_element("$db", true),
+            string_element("$db", "ignoredBodyDb"),
+        ]);
+        let msg = build_op_query_message("wiredb.$cmd", command.as_bytes());
+
+        let request = parse_query_payload(&msg).expect("should parse OP_QUERY payload");
+
+        assert_eq!(request.db_hint(), Some("wiredb"));
     }
 
     #[test]
