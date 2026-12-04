@@ -232,6 +232,7 @@ const ContinuationFieldNames ContinuationFields =
 	.ResumeToken = { .string = "rt", .length = sizeof("rt") - 1 },
 	.ResumeTokenData = { .string = "_data", .length = sizeof("_data") - 1 },
 	.SecondaryIndex = { .string = "six", .length = sizeof("six") - 1 },
+	.ShardKeyValue = { .string = "sh", .length = sizeof("sh") - 1 },
 	.StreamingQuery = { .string = "qc", .length = sizeof("qc") - 1 },
 	.TableName = { .string = "table_name", .length = sizeof("table_name") - 1 },
 	.TailableQuery = { .string = "qt", .length = sizeof("qt") - 1 },

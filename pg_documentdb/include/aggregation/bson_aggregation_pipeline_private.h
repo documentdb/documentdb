@@ -193,6 +193,14 @@ typedef struct AggregationPipelineBuildContext
 	 */
 	bool allowShardBaseTable;
 
+	/*
+	 * Receiver-local physical relation selected by remote cursor routing.
+	 * Honored only for sharded collections with allowShardBaseTable; logical
+	 * shard-key and collation metadata must remain intact when substituting the
+	 * base relation.
+	 */
+	Oid tableShardOidOverride;
+
 	/* *********************************************************************
 	 * Cursor Fields
 	 * *********************************************************************

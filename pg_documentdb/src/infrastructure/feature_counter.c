@@ -379,6 +379,8 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	/* Feature Mapping region - Cursor types */
 	[FEATURE_CURSOR_CAN_USE_FAST_BITMAP] = "cursor_can_use_fast_bitmap",
 	[FEATURE_CURSOR_CAN_USE_PRIMARY_KEY_SCAN] = "cursor_can_use_primary_key_scan",
+	[FEATURE_CURSOR_TOPOLOGY_DYNAMIC_SHARD_KEY_EQUALITY] =
+		"cursor_dynamic_shard_key_equality",
 	[FEATURE_CURSOR_TOPOLOGY_GENERAL_SHARDED] = "cursor_sharded",
 	[FEATURE_CURSOR_TOPOLOGY_LOCAL_UNSHARDED] = "cursor_local_unsharded",
 	[FEATURE_CURSOR_TOPOLOGY_REMOTE_UNSHARDED] = "cursor_remote_unsharded",
