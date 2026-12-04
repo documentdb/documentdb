@@ -32,33 +32,44 @@ use crate::{
     responses::{PgResponse, Response},
 };
 
-/// Returns whether a backend `connectionStatus` response reports the
-/// cluster-wide `killAnySession` privilege for the authenticated caller.
-///
-/// The response is parsed minimally: only the
-/// `authInfo.authenticatedUserPrivileges` actions are inspected, and any
-/// missing or unexpected shape is treated as "privilege absent".
-#[must_use]
-fn response_grants_kill_any_session(response: &RawDocument) -> bool {
-    let Ok(Some(RawBsonRef::Document(auth_info))) = response.get("authInfo") else {
-        return false;
+/// Reads a cluster-wide privilege without duplicating role membership rules.
+fn response_grants_cluster_action(response: &RawDocument, required_action: &str) -> Result<bool> {
+    let invalid_response = || {
+        crate::error::DocumentDBError::internal_error(
+            "Unable to resolve termination privileges.".to_owned(),
+        )
     };
-    let Ok(Some(RawBsonRef::Array(privileges))) = auth_info.get("authenticatedUserPrivileges")
-    else {
-        return false;
-    };
-
-    privileges.into_iter().any(|privilege| {
-        let Ok(RawBsonRef::Document(privilege)) = privilege else {
-            return false;
+    let privileges = response
+        .get_document("authInfo")
+        .map_err(|_error| invalid_response())?
+        .get_array("authenticatedUserPrivileges")
+        .map_err(|_error| invalid_response())?;
+    for privilege in privileges {
+        let privilege = privilege.map_err(|_error| invalid_response())?;
+        let privilege = privilege.as_document().ok_or_else(invalid_response)?;
+        let resource = privilege
+            .get_document("resource")
+            .map_err(|_error| invalid_response())?;
+        let is_cluster = match resource
+            .get("cluster")
+            .map_err(|_error| invalid_response())?
+        {
+            Some(RawBsonRef::Boolean(value)) => value,
+            None => false,
+            Some(_) => return Err(invalid_response()),
         };
-        let Ok(Some(RawBsonRef::Array(actions))) = privilege.get("actions") else {
-            return false;
-        };
-        actions
-            .into_iter()
-            .any(|action| matches!(action, Ok(RawBsonRef::String("killAnySession"))))
-    })
+        let actions = privilege
+            .get_array("actions")
+            .map_err(|_error| invalid_response())?;
+        for action in actions {
+            let action = action.map_err(|_error| invalid_response())?;
+            let action = action.as_str().ok_or_else(invalid_response)?;
+            if is_cluster && action == required_action {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Builds the privileged `connectionStatus` request used to resolve the
@@ -596,9 +607,22 @@ pub trait PgDataClient: Send + Sync {
         let response = self
             .execute_privileged_connection_status(request_context, connection_context)
             .await?;
-        Ok(response_grants_kill_any_session(
-            response.as_raw_document()?,
-        ))
+        response_grants_cluster_action(response.as_raw_document()?, "killAnySession")
+    }
+
+    /// Resolves the caller's cluster-wide `killAnyCursor` privilege from the backend.
+    ///
+    /// # Errors
+    /// Returns an error if privilege lookup fails or its response is malformed.
+    async fn caller_holds_kill_any_cursor(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<bool> {
+        let response = self
+            .execute_privileged_connection_status(request_context, connection_context)
+            .await?;
+        response_grants_cluster_action(response.as_raw_document()?, "killAnyCursor")
     }
 
     /// Runs `connectionStatus` with `showPrivileges` enabled and returns the
@@ -786,6 +810,53 @@ pub fn bounded_by_deadline(requested_ms: Option<u64>, deadline: Option<Instant>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_privilege_requires_the_cluster_resource_and_exact_action() {
+        for (resource, action, expected) in [
+            (rawdoc! { "cluster": true }, "killAnyCursor", true),
+            (rawdoc! { "cluster": false }, "killAnyCursor", false),
+            (
+                rawdoc! { "db": "", "collection": "" },
+                "killAnyCursor",
+                false,
+            ),
+            (rawdoc! { "cluster": true }, "killAnySession", false),
+        ] {
+            let response = rawdoc! {
+                "ok": 1.0,
+                "authInfo": {
+                    "authenticatedUserPrivileges": [
+                        { "resource": resource, "actions": [action] }
+                    ]
+                }
+            };
+            assert_eq!(
+                response_grants_cluster_action(&response, "killAnyCursor").unwrap(),
+                expected
+            );
+            assert_eq!(
+                response_grants_cluster_action(&response, "killAnySession").unwrap(),
+                action == "killAnySession"
+            );
+        }
+        let response = rawdoc! { "authInfo": { "authenticatedUserPrivileges": [] } };
+        assert!(!response_grants_cluster_action(&response, "killAnyCursor").unwrap());
+        response_grants_cluster_action(&rawdoc! { "ok": 1.0 }, "killAnyCursor")
+            .expect_err("missing privileges must fail");
+        response_grants_cluster_action(
+            &rawdoc! { "authInfo": { "authenticatedUserPrivileges": "invalid" } },
+            "killAnyCursor",
+        )
+        .expect_err("invalid privilege arrays must fail");
+        response_grants_cluster_action(
+            &rawdoc! { "authInfo": { "authenticatedUserPrivileges": [
+                { "resource": { "cluster": "true" }, "actions": ["killAnyCursor"] }
+            ] } },
+            "killAnyCursor",
+        )
+        .expect_err("invalid cluster resources must fail");
+    }
 
     fn deadline_in(seconds: u64) -> Instant {
         Instant::now() + Duration::from_secs(seconds)
