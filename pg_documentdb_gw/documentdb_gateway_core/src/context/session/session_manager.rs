@@ -236,11 +236,11 @@ impl SessionManager {
                 // failure is reported against its transaction. One task each so
                 // a slow connection does not hold up the rest.
                 let mut aborts = JoinSet::new();
-                for mut expired_transaction in expired_transactions {
+                for (session, mut expired_transaction) in expired_transactions {
                     let transaction_number = expired_transaction.transaction_number;
                     let _ = session_manager
                         .cursors
-                        .invalidate_cursors_by_transaction(transaction_number);
+                        .invalidate_cursors_by_transaction(&session, transaction_number);
 
                     aborts.spawn(async move {
                         if let Err(e) = expired_transaction.abort().await {
