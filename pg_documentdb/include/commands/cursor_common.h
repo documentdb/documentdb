@@ -42,6 +42,9 @@ typedef struct ContinuationFieldNames
 	StringView ResumeToken;
 	StringView ResumeTokenData;
 	StringView SecondaryIndex;
+
+	/* Optional signed routing hash ("sh") in the remote sharded envelope. */
+	StringView ShardKeyValue;
 	StringView StreamingQuery;
 	StringView TableName;
 	StringView TailableQuery;

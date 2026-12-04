@@ -92,6 +92,9 @@ typedef enum CursorTopology
 	CursorTopology_Unknown = 0,
 	CursorTopology_LocalUnsharded,
 	CursorTopology_RemoteUnsharded,
+
+	/* Single-shard worker dispatch, distinct from legacy equality cursors below. */
+	CursorTopology_DynamicShardKeyEquality,
 	CursorTopology_ShardedWithShardKeyEquality,
 	CursorTopology_ShardedWithInOnShardKey,
 	CursorTopology_GeneralSharded,
@@ -175,6 +178,15 @@ typedef struct
 	 * Top-level find skip tracked while planning.
 	 */
 	int64_t streamingSkip;
+
+	/*
+	 * Physical shard OID injected by the receiving worker's planner. For sharded
+	 * finds and aggregations, reapply on first-page and getMore query generation
+	 * to avoid planning the distributed relation again. Never serialize this
+	 * node-local identity into the outer continuation; unsharded collections and
+	 * InvalidOid retain ordinary collection/shard lookup.
+	 */
+	Oid shardOidOverride;
 } QueryData;
 
 
@@ -225,6 +237,12 @@ AggregationQueryPlan * ParseAggregationQueryAndLookupCollection(text *database,
 																MongoCollection **
 																outCollection);
 Query * ApplyParsedAggregationQuery(AggregationQueryPlan *plan);
+bool ShouldDispatchShardedRemoteAggregationFirstPage(AggregationQueryPlan *plan,
+													 int64_t *shardKeyValue);
+bool TryGetShardKeyValueForAggregationCursor(AggregationQueryPlan *plan,
+											 int64_t *shardKeyValue);
+void SetShardOidOverrideForAggregatePlan(AggregationQueryPlan *plan, Oid shardOid);
+void SetShardOidOverrideForFindPlan(FindQueryPlan *plan, Oid shardOid);
 
 int64_t ParseGetMore(text **databaseName, pgbson *getMoreSpec, QueryData *queryData, bool
 					 setStatementTimeout, bool isTailableCursor);
@@ -252,6 +270,9 @@ void ParseInputForNGroupAccumulators(const bson_value_t *inputDocument,
 									 bson_value_t *input,
 									 bson_value_t *elementsToFetch,
 									 const char *opName);
+bool ShouldDispatchShardedRemoteFindFirstPage(FindQueryPlan *plan,
+											  int64_t *shardKeyValue);
+bool TryGetShardKeyValueForFindCursor(FindQueryPlan *plan, int64_t *shardKeyValue);
 
 extern int DefaultCursorFirstPageBatchSize;
 
