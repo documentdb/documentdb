@@ -19,6 +19,17 @@ ADO_PIPELINE = next(
     ),
     None,
 )
+PR_INTEGRATION_ADO_PIPELINE = next(
+    (
+        parent / ".pipelines/templates/oss_documentdb_external_pr_integration_pipeline.yml"
+        for parent in WORKFLOW.parents
+        if (
+            parent
+            / ".pipelines/templates/oss_documentdb_external_pr_integration_pipeline.yml"
+        ).is_file()
+    ),
+    None,
+)
 MALICIOUS_BRANCH = 'x";printf${IFS}%s${IFS}"$MS_WEBHOOK_SECRET";#'
 APP_TOKEN_ACTION_SHA = "bcd2ba49218906704ab6c1aa796996da409d3eb1"
 
@@ -35,6 +46,26 @@ def write_executable(path: Path, content: str) -> None:
 
 
 class InternalCiTriggerTests(unittest.TestCase):
+    def run_command_step(
+        self,
+        command: str,
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        script = workflow_step("Validate test command")["run"]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "github-output"
+            env = os.environ.copy()
+            env["COMMENT_BODY"] = command
+            env["GITHUB_OUTPUT"] = str(output_path)
+            result = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail\n{script}"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            outputs = output_path.read_text() if output_path.exists() else ""
+            return result, outputs
+
     def run_pr_details_step(
         self, pr_data: dict[str, object]
     ) -> tuple[subprocess.CompletedProcess[str], str]:
@@ -140,6 +171,54 @@ class InternalCiTriggerTests(unittest.TestCase):
                 self.assertIn("commit_sha=" + "a" * 40 + "\n", outputs)
                 self.assertIn("pr_author=contributor-login\n", outputs)
 
+    def test_accepts_only_the_four_supported_commands(self):
+        expected = {
+            "/test": (
+                "test_mode=oss\n",
+                "force=false\n",
+                "status_context=ms-internal-ci/oss-jstests\n",
+                "webhook_action=created\n",
+            ),
+            "/test force": (
+                "test_mode=oss\n",
+                "force=true\n",
+                "status_context=ms-internal-ci/oss-jstests\n",
+                "webhook_action=created\n",
+            ),
+            "/test integration": (
+                "test_mode=integration\n",
+                "force=false\n",
+                "status_context=ms-internal-ci/pr-integration\n",
+                "webhook_action=pr_integration_requested\n",
+            ),
+            "/test integration force": (
+                "test_mode=integration\n",
+                "force=true\n",
+                "status_context=ms-internal-ci/pr-integration\n",
+                "webhook_action=pr_integration_requested\n",
+            ),
+        }
+        for command, fragments in expected.items():
+            with self.subTest(command=command):
+                result, outputs = self.run_command_step(command)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for fragment in fragments:
+                    self.assertIn(fragment, outputs)
+
+        for command in (
+            "/test ",
+            " /test",
+            "/test integration ",
+            "/test force integration",
+            "/test integration force now",
+            "/test arbitrary",
+        ):
+            with self.subTest(command=command):
+                result, outputs = self.run_command_step(command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(outputs, "")
+                self.assertIn("Unsupported internal CI command", result.stdout)
+
     def test_rejects_deleted_fork(self):
         result, _ = self.run_pr_details_step(
             {
@@ -218,6 +297,16 @@ class InternalCiTriggerTests(unittest.TestCase):
         self.assertNotIn("MS_ORG_READ_TOKEN", WORKFLOW.read_text())
         self.assertNotIn("MS_ORG_MEMBERSHIP", WORKFLOW.read_text())
 
+    def test_pr_comment_reaction_uses_write_scoped_workflow_token(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        job = workflow["jobs"]["trigger-internal-ci"]
+
+        self.assertEqual(job["permissions"]["pull-requests"], "write")
+        self.assertEqual(
+            workflow_step("React to comment")["env"]["GH_TOKEN"],
+            "${{ github.token }}",
+        )
+
     def test_authorization_checks_target_the_comment_author(self):
         # Both gates must authorize the commenter, never the attacker-controlled
         # pull request author.
@@ -280,10 +369,11 @@ class InternalCiTriggerTests(unittest.TestCase):
 
             env = os.environ.copy()
             env["PATH"] = f"{bin_path}{os.pathsep}{env['PATH']}"
-            env["COMMENT_BODY"] = "/test"
+            env["FORCE"] = "false"
             env["GITHUB_OUTPUT"] = str(output_path)
             env["PR_NUMBER"] = "42"
             env["REPOSITORY"] = "documentdb/documentdb"
+            env["TEST_MODE"] = "oss"
             result = subprocess.run(
                 ["bash", "-c", f"set -euo pipefail\n{script}"],
                 env=env,
@@ -294,6 +384,18 @@ class InternalCiTriggerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("skip=true\n", output_path.read_text())
             self.assertIn("explanatory PR comment could not be posted", result.stdout)
+
+    def test_path_filter_uses_only_validated_mode_and_force_outputs(self):
+        step = workflow_step("Path filter - skip if only irrelevant files changed")
+
+        self.assertEqual(step["env"]["FORCE"], "${{ steps.command.outputs.force }}")
+        self.assertEqual(
+            step["env"]["TEST_MODE"],
+            "${{ steps.command.outputs.test_mode }}",
+        )
+        self.assertNotIn("COMMENT_BODY", step["env"])
+        self.assertNotIn("grep -qiE", step["run"])
+        self.assertIn("/test integration force", step["run"])
 
     def test_fork_payload_keeps_canonical_repository_as_trust_target(self):
         script = workflow_step("POST webhook to ADO")["run"]
@@ -338,7 +440,11 @@ class InternalCiTriggerTests(unittest.TestCase):
             env["PR_NUMBER"] = "42"
             env["REPOSITORY"] = "documentdb/documentdb"
             env["SOURCE_BRANCH"] = MALICIOUS_BRANCH
+            env["STATUS_CONTEXT"] = "ms-internal-ci/pr-integration"
+            env["TEST_MODE"] = "integration"
             env["TRIGGERER"] = "maintainer-login"
+            env["TRIGGERER_ID"] = "24680"
+            env["WEBHOOK_ACTION"] = "pr_integration_requested"
             result = subprocess.run(
                 ["bash", "-c", f"set -euo pipefail\n{script}"],
                 env=env,
@@ -364,7 +470,11 @@ class InternalCiTriggerTests(unittest.TestCase):
         )
         self.assertEqual(payload["pull_request"]["user"]["login"], "contributor-login")
         self.assertEqual(payload["comment"]["user"]["login"], "maintainer-login")
+        self.assertEqual(payload["comment"]["user"]["id"], 24680)
         self.assertEqual(payload["triggerer"], "maintainer-login")
+        self.assertEqual(payload["triggerer_id"], 24680)
+        self.assertEqual(payload["test_mode"], "integration")
+        self.assertEqual(payload["action"], "pr_integration_requested")
 
     def test_pr_metadata_is_not_interpolated_into_secret_bearing_script(self):
         step = workflow_step("POST webhook to ADO")
@@ -384,21 +494,59 @@ class InternalCiTriggerTests(unittest.TestCase):
                 self.assertEqual(env[name], expression)
                 self.assertNotIn(expression, script)
 
+    def test_pending_and_error_status_use_the_mode_specific_context(self):
+        pending = workflow_step("Set pending commit status")
+        webhook = workflow_step("POST webhook to ADO")
+
+        expected = "${{ steps.command.outputs.status_context }}"
+        self.assertEqual(pending["env"]["STATUS_CONTEXT"], expected)
+        self.assertEqual(webhook["env"]["STATUS_CONTEXT"], expected)
+        self.assertIn('-f context="$STATUS_CONTEXT"', pending["run"])
+        self.assertIn('-f context="$STATUS_CONTEXT"', webhook["run"])
+        self.assertNotIn(
+            "-f context='ms-internal-ci/oss-jstests'",
+            webhook["run"],
+        )
+
+    def test_signed_payload_uses_validated_mode_and_numeric_triggerer_id(self):
+        webhook = workflow_step("POST webhook to ADO")
+
+        self.assertEqual(
+            webhook["env"]["TEST_MODE"],
+            "${{ steps.command.outputs.test_mode }}",
+        )
+        self.assertEqual(
+            webhook["env"]["TRIGGERER_ID"],
+            "${{ github.event.comment.user.id }}",
+        )
+        self.assertEqual(
+            webhook["env"]["WEBHOOK_ACTION"],
+            "${{ steps.command.outputs.webhook_action }}",
+        )
+        self.assertIn("--arg action \"$WEBHOOK_ACTION\"", webhook["run"])
+        self.assertIn("test_mode: $test_mode", webhook["run"])
+        self.assertIn("triggerer_id: ($triggerer_id | tonumber)", webhook["run"])
+
     @unittest.skipUnless(ADO_PIPELINE, "ADO pipeline is not present in the OSS mirror")
     def test_ado_uses_base_repository_and_logs_fork_separately(self):
-        pipeline = ADO_PIPELINE.read_text()
+        pipelines = [ADO_PIPELINE.read_text()]
+        if PR_INTEGRATION_ADO_PIPELINE:
+            pipelines.append(PR_INTEGRATION_ADO_PIPELINE.read_text())
 
-        self.assertIn(
-            "value: ${{ parameters.webhookPayload.repository.full_name }}",
-            pipeline,
-        )
-        self.assertIn(
-            "value: ${{ parameters.webhookPayload.pull_request.head.repo.full_name }}",
-            pipeline,
-        )
-        self.assertIn("GH_REPO: $(ghRepo)", pipeline)
-        self.assertIn("PR_HEAD_REPO: $(prHeadRepo)", pipeline)
-        self.assertNotIn("udsmicrosoft/documentdb", pipeline)
+        for pipeline in pipelines:
+            with self.subTest(pipeline=pipeline[:80]):
+                self.assertIn(
+                    "value: ${{ parameters.webhookPayload.repository.full_name }}",
+                    pipeline,
+                )
+                self.assertIn(
+                    "value: "
+                    "${{ parameters.webhookPayload.pull_request.head.repo.full_name }}",
+                    pipeline,
+                )
+                self.assertIn("GH_REPO: $(ghRepo)", pipeline)
+                self.assertIn("PR_HEAD_REPO: $(prHeadRepo)", pipeline)
+                self.assertNotIn("udsmicrosoft/documentdb", pipeline)
 
 
 if __name__ == "__main__":
