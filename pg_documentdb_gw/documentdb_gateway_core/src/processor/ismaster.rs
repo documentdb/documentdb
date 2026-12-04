@@ -65,7 +65,7 @@ pub fn process(
                 "Client metadata cannot be mutated".to_owned(),
             ));
         }
-        connection_context.client_information = Some(client.to_raw_document_buf());
+        connection_context.set_client_information(client.to_raw_document_buf());
     }
 
     let server_name = connection_context.tls_server_name();
@@ -493,6 +493,61 @@ mod tests {
                 Bson::String("SCRAM-SHA-256".to_owned()),
                 Bson::String("TEST".to_owned()),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_formats_user_agent_once_and_rejects_new_client_metadata() {
+        let dynamic_configuration: Arc<dyn DynamicConfiguration> =
+            Arc::new(TestDynamicConfiguration::default());
+        let mut connection_context =
+            test_connection_context(false, Arc::clone(&dynamic_configuration), None).await;
+        let hello = |application: &str| {
+            WireRequest::from_owned_command_document(
+                RequestType::Hello,
+                RequestExecutionMode::Normal,
+                None,
+                build_raw_document(&doc! {
+                    "hello": 1_i32,
+                    "client": {
+                        "application": { "name": application },
+                        "driver": { "name": "driver", "version": "1.0" },
+                        "os": { "type": "Linux" },
+                    },
+                    "$db": "admin",
+                }),
+                None,
+            )
+            .expect("handshake request should have valid common fields")
+        };
+        let request_tracker = RequestTracker::new();
+
+        let first = hello("app");
+        process(
+            &RequestContext::new("activity-first-hello", &first, &request_tracker),
+            "isWritablePrimary",
+            &mut connection_context,
+            &dynamic_configuration,
+        )
+        .expect("first handshake should succeed");
+
+        assert_eq!(
+            connection_context.user_agent(),
+            r#"["app","driver","1.0","Linux",null,null,null]"#
+        );
+
+        let second = hello("other-app");
+        let error = process(
+            &RequestContext::new("activity-second-hello", &second, &request_tracker),
+            "isWritablePrimary",
+            &mut connection_context,
+            &dynamic_configuration,
+        )
+        .expect_err("client metadata cannot change");
+        assert_eq!(error.error_code(), ErrorCode::ClientMetadataCannotBeMutated);
+        assert_eq!(
+            connection_context.user_agent(),
+            r#"["app","driver","1.0","Linux",null,null,null]"#
         );
     }
 }

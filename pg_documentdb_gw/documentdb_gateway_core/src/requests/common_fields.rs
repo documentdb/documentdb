@@ -18,6 +18,7 @@ use crate::{
 };
 
 /// Returns the BSON field names that hold the collection name for a given request type.
+#[cfg(test)]
 const fn collection_fields_for(request_type: RequestType) -> &'static [&'static str] {
     match request_type {
         RequestType::Aggregate => &["aggregate"],
@@ -53,6 +54,54 @@ const fn collection_fields_for(request_type: RequestType) -> &'static [&'static 
     }
 }
 
+/// Byte-level equivalent of [`collection_fields_for`] used on the request hot path.
+#[inline]
+fn collection_field_matches(request_type: RequestType, field_name: &[u8]) -> bool {
+    match request_type {
+        RequestType::Aggregate => field_name == b"aggregate",
+        RequestType::CollMod => field_name == b"collMod",
+        RequestType::CollStats => field_name == b"collStats",
+        RequestType::Compact => field_name == b"compact",
+        RequestType::Count => field_name == b"count",
+        RequestType::Create => field_name == b"create",
+        RequestType::CreateIndex => field_name == b"createIndex",
+        RequestType::CreateIndexes => field_name == b"createIndexes",
+        RequestType::CreateSearchIndexes => field_name == b"createSearchIndexes",
+        RequestType::Delete => field_name == b"delete",
+        RequestType::Distinct => field_name == b"distinct",
+        RequestType::Drop => field_name == b"drop",
+        RequestType::DropIndexes => matches!(
+            field_name,
+            b"dropIndexes" | b"dropindexes" | b"deleteIndexes" | b"deleteindexes"
+        ),
+        RequestType::Find => field_name == b"find",
+        RequestType::FindAndModify => field_name == b"findAndModify",
+        RequestType::GetMore => field_name == b"collection",
+        RequestType::Insert => field_name == b"insert",
+        RequestType::ListIndexes => matches!(field_name, b"listIndexes" | b"listindexes"),
+        RequestType::ReIndex => matches!(field_name, b"reIndex" | b"reindex"),
+        RequestType::RenameCollection => field_name == b"renameCollection",
+        RequestType::ReshardCollection => {
+            matches!(field_name, b"reshardCollection" | b"reshardcollection")
+        }
+        RequestType::ShardCollection => {
+            matches!(field_name, b"shardCollection" | b"shardcollection")
+        }
+        RequestType::UnshardCollection => {
+            matches!(field_name, b"unshardCollection" | b"unshardcollection")
+        }
+        RequestType::Update => field_name == b"update",
+        _ => false,
+    }
+}
+
+#[inline]
+fn field_name_str<'a>(field: &RawField<'a>) -> Result<&'a str> {
+    field
+        .name_str()
+        .ok_or_else(|| DocumentDBError::bad_value("BSON field name is not valid UTF-8".to_owned()))
+}
+
 /// Legacy permissive mapping of a readConcern `level` string, used when readConcern
 /// validation is disabled. The match is case-insensitive and an unknown or empty value
 /// leaves the read concern unspecified, restoring the behavior that preceded strict
@@ -79,25 +128,13 @@ pub fn extract_info_from_document(
     read_concern_validation: bool,
     write_concern_validation: bool,
 ) -> Result<RequestInfo<'_>> {
-    let mut request_info = RequestInfo::builder();
-    let collection_field = collection_fields_for(request_type);
-
-    bson_scanner::scan_document(document.as_bytes(), |field| {
-        let key = field.name_str().ok_or_else(|| {
-            DocumentDBError::bad_value("BSON field name is not valid UTF-8".to_owned())
-        })?;
-        extract_common_field(
-            &mut request_info,
-            key,
-            &field,
-            collection_field,
-            request_type,
-            read_concern_validation,
-            write_concern_validation,
-        )
-    })?;
-
-    request_info.build()
+    let mut extractor = CommonFieldExtractor::new(
+        request_type,
+        read_concern_validation,
+        write_concern_validation,
+    );
+    bson_scanner::scan_document(document.as_bytes(), |field| extractor.extract_field(&field))?;
+    extractor.finish()
 }
 
 /// Extracts the command type and common metadata from a command document in one scan.
@@ -111,180 +148,222 @@ pub fn extract_request_type_and_info_from_document(
     read_concern_validation: bool,
     write_concern_validation: bool,
 ) -> Result<(RequestType, RequestInfo<'_>)> {
-    let mut request_info = RequestInfo::builder();
-    let mut request_type = None;
+    let mut extractor = None;
 
     bson_scanner::scan_document(document.as_bytes(), |field| {
-        let key = field.name_str().ok_or_else(|| {
-            DocumentDBError::bad_value("BSON field name is not valid UTF-8".to_owned())
-        })?;
-
-        let current_request_type = if let Some(request_type) = request_type {
-            request_type
+        let extractor = if let Some(extractor) = extractor.as_mut() {
+            extractor
         } else {
-            let parsed_type = RequestType::from_str(key)?;
-            request_type = Some(parsed_type);
-            parsed_type
+            let parsed_type = RequestType::from_str(field_name_str(&field)?)?;
+            extractor.insert(CommonFieldExtractor::new(
+                parsed_type,
+                read_concern_validation,
+                write_concern_validation,
+            ))
         };
 
-        extract_common_field(
-            &mut request_info,
-            key,
-            &field,
-            collection_fields_for(current_request_type),
-            current_request_type,
-            read_concern_validation,
-            write_concern_validation,
-        )
+        extractor.extract_field(&field)
     })?;
 
-    let request_type =
-        request_type.ok_or_else(|| DocumentDBError::bad_value("Empty BSON document".to_owned()))?;
+    let extractor =
+        extractor.ok_or_else(|| DocumentDBError::bad_value("Empty BSON document".to_owned()))?;
+    let request_type = extractor.request_type;
 
-    Ok((request_type, request_info.build()?))
+    Ok((request_type, extractor.finish()?))
 }
 
-#[expect(clippy::too_many_lines, reason = "complex field extraction logic")]
-fn extract_common_field<'a>(
-    request_info: &mut RequestInfoBuilder<'a>,
-    key: &'a str,
-    field: &RawField<'a>,
-    collection_field: &[&str],
+/// Dispatches recognized top-level fields on their raw name bytes while scanning a command.
+#[derive(Debug)]
+struct CommonFieldExtractor<'a> {
     request_type: RequestType,
     read_concern_validation: bool,
     write_concern_validation: bool,
-) -> Result<()> {
-    match key {
-        "$db" => {
-            let db = field.as_str().ok_or_else(|| {
-                DocumentDBError::bad_value(format!(
-                    "Expected $db to be a string but got element type 0x{:02X}",
-                    field.element_type()
-                ))
-            })?;
+    request_info: RequestInfoBuilder<'a>,
+}
 
-            request_info.db(db);
-        }
-        "maxTimeMS" => {
-            let max_time_ms = field.to_i64().ok_or_else(|| {
-                DocumentDBError::documentdb_error(
-                    ErrorCode::TypeMismatch,
-                    "maxTimeMS must be a numeric type".to_owned(),
-                )
-            })?;
-
-            request_info.max_time_ms(max_time_ms);
-        }
-        "lsid" => {
-            // Nested document — use scanner recursively for binary extraction
-            let doc_bytes = field.as_embedded_document_bytes().ok_or_else(|| {
-                DocumentDBError::bad_value(format!(
-                    "Expected lsid to be a document but got element type 0x{:02X}",
-                    field.element_type()
-                ))
-            })?;
-
-            let mut seen_id = false;
-            bson_scanner::scan_document(doc_bytes, |inner_field| {
-                if inner_field.name() == b"id" {
-                    if seen_id {
-                        return Ok(());
-                    }
-                    seen_id = true;
-
-                    let Some((_subtype, data)) = inner_field.as_binary_data() else {
-                        return Err(DocumentDBError::bad_value(format!(
-                            "Expected lsid.id to be binary but got element type 0x{:02X}",
-                            inner_field.element_type()
-                        )));
-                    };
-
-                    request_info.lsid(data.into());
-                }
-                Ok(())
-            })?;
-
-            if !seen_id {
-                return Err(DocumentDBError::bad_value(
-                    "lsid document missing 'id' binary field".to_owned(),
-                ));
-            }
-        }
-        "txnNumber" => {
-            let txn_number = field.as_i64().ok_or_else(|| {
-                DocumentDBError::bad_value(format!(
-                    "Expected txnNumber to be an i64 but got element type 0x{:02X}",
-                    field.element_type()
-                ))
-            })?;
-
-            request_info.transaction_number(txn_number);
-        }
-        "autocommit" => {
-            let auto_commit = field.as_bool().ok_or_else(|| {
-                DocumentDBError::bad_value(format!(
-                    "Expected autocommit to be a bool but got element type 0x{:02X}",
-                    field.element_type()
-                ))
-            })?;
-
-            request_info.auto_commit(auto_commit);
-        }
-        "startTransaction" => {
-            let start_transaction = field.as_bool().ok_or_else(|| {
-                DocumentDBError::bad_value(format!(
-                    "Expected startTransaction to be a bool but got element type 0x{:02X}",
-                    field.element_type()
-                ))
-            })?;
-
-            request_info.start_transaction(start_transaction);
-        }
-        "readConcern" => {
-            let read_concern = extract_read_concern(field, read_concern_validation, request_type)?;
-            request_info.read_concern(read_concern);
-        }
-        "writeConcern" => {
-            if write_concern_validation {
-                write_concern::validate(field)?;
-            }
-        }
-        "$readPreference" => {
-            request_info
-                .read_preference(ReadPreference::parse(field.as_embedded_document_bytes())?);
-        }
-        "comment" => {
-            if let Some(comment) = field.as_str() {
-                request_info.comment(comment);
-            }
-        }
-        "explain" => {
-            request_info.explain(field.as_bool().unwrap_or(false));
-        }
-        key if collection_field.contains(&key) => {
-            // Collection field extraction
-            let collection = if collection_field[0] == "aggregate" {
-                Some(if field.is_numeric() {
-                    ""
-                } else {
-                    field.as_str().ok_or_else(|| {
-                        DocumentDBError::bad_value(format!(
-                            "Failed to parse aggregate key; expected string or numeric but got element type 0x{:02X}",
-                            field.element_type()
-                        ))
-                    })?
-                })
-            } else {
-                field.as_str()
-            };
-
-            request_info.collection(collection);
-        }
-        _ => {
-            // Unknown fields are not part of the common request metadata.
+impl<'a> CommonFieldExtractor<'a> {
+    fn new(
+        request_type: RequestType,
+        read_concern_validation: bool,
+        write_concern_validation: bool,
+    ) -> Self {
+        Self {
+            request_type,
+            read_concern_validation,
+            write_concern_validation,
+            request_info: RequestInfo::builder(),
         }
     }
-    Ok(())
+
+    fn finish(self) -> Result<RequestInfo<'a>> {
+        self.request_info.build()
+    }
+
+    #[inline]
+    fn extract_field(&mut self, field: &RawField<'a>) -> Result<()> {
+        match field.name() {
+            b"$db" => self.extract_database(field)?,
+            b"maxTimeMS" => self.extract_max_time_ms(field)?,
+            b"lsid" => self.extract_lsid(field)?,
+            b"txnNumber" => self.extract_transaction_number(field)?,
+            b"autocommit" => self.extract_auto_commit(field)?,
+            b"startTransaction" => self.extract_start_transaction(field)?,
+            b"readConcern" => {
+                let read_concern =
+                    extract_read_concern(field, self.read_concern_validation, self.request_type)?;
+                self.request_info.read_concern(read_concern);
+            }
+            b"writeConcern" => {
+                if self.write_concern_validation {
+                    write_concern::validate(field)?;
+                }
+            }
+            b"$readPreference" => {
+                self.request_info
+                    .read_preference(ReadPreference::parse(field.as_embedded_document_bytes())?);
+            }
+            b"comment" => {
+                if let Some(comment) = field.as_str() {
+                    self.request_info.comment(comment);
+                }
+            }
+            b"explain" => {
+                self.request_info.explain(field.as_bool().unwrap_or(false));
+            }
+            name if collection_field_matches(self.request_type, name) => {
+                self.extract_collection(field)?;
+            }
+            _ => {
+                // Unknown fields are not common metadata, but their names must still be UTF-8.
+                field_name_str(field)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_database(&mut self, field: &RawField<'a>) -> Result<()> {
+        let db = field.as_str().ok_or_else(|| {
+            DocumentDBError::bad_value(format!(
+                "Expected $db to be a string but got element type 0x{:02X}",
+                field.element_type()
+            ))
+        })?;
+
+        self.request_info.db(db);
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_max_time_ms(&mut self, field: &RawField<'_>) -> Result<()> {
+        let max_time_ms = field.to_i64().ok_or_else(|| {
+            DocumentDBError::documentdb_error(
+                ErrorCode::TypeMismatch,
+                "maxTimeMS must be a numeric type".to_owned(),
+            )
+        })?;
+
+        self.request_info.max_time_ms(max_time_ms);
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_lsid(&mut self, field: &RawField<'a>) -> Result<()> {
+        let doc_bytes = field.as_embedded_document_bytes().ok_or_else(|| {
+            DocumentDBError::bad_value(format!(
+                "Expected lsid to be a document but got element type 0x{:02X}",
+                field.element_type()
+            ))
+        })?;
+
+        let mut seen_id = false;
+        bson_scanner::scan_document(doc_bytes, |inner_field| {
+            if inner_field.name() == b"id" {
+                if seen_id {
+                    return Ok(());
+                }
+                seen_id = true;
+
+                let Some((_subtype, data)) = inner_field.as_binary_data() else {
+                    return Err(DocumentDBError::bad_value(format!(
+                        "Expected lsid.id to be binary but got element type 0x{:02X}",
+                        inner_field.element_type()
+                    )));
+                };
+
+                self.request_info.lsid(data.into());
+            }
+            Ok(())
+        })?;
+
+        if !seen_id {
+            return Err(DocumentDBError::bad_value(
+                "lsid document missing 'id' binary field".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_transaction_number(&mut self, field: &RawField<'_>) -> Result<()> {
+        let txn_number = field.as_i64().ok_or_else(|| {
+            DocumentDBError::bad_value(format!(
+                "Expected txnNumber to be an i64 but got element type 0x{:02X}",
+                field.element_type()
+            ))
+        })?;
+
+        self.request_info.transaction_number(txn_number);
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_auto_commit(&mut self, field: &RawField<'_>) -> Result<()> {
+        let auto_commit = field.as_bool().ok_or_else(|| {
+            DocumentDBError::bad_value(format!(
+                "Expected autocommit to be a bool but got element type 0x{:02X}",
+                field.element_type()
+            ))
+        })?;
+
+        self.request_info.auto_commit(auto_commit);
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_start_transaction(&mut self, field: &RawField<'_>) -> Result<()> {
+        let start_transaction = field.as_bool().ok_or_else(|| {
+            DocumentDBError::bad_value(format!(
+                "Expected startTransaction to be a bool but got element type 0x{:02X}",
+                field.element_type()
+            ))
+        })?;
+
+        self.request_info.start_transaction(start_transaction);
+        Ok(())
+    }
+
+    #[inline]
+    fn extract_collection(&mut self, field: &RawField<'a>) -> Result<()> {
+        let collection = if self.request_type == RequestType::Aggregate {
+            Some(if field.is_numeric() {
+                ""
+            } else {
+                field.as_str().ok_or_else(|| {
+                    DocumentDBError::bad_value(format!(
+                        "Failed to parse aggregate key; expected string or numeric but got element type 0x{:02X}",
+                        field.element_type()
+                    ))
+                })?
+            })
+        } else {
+            field.as_str()
+        };
+
+        self.request_info.collection(collection);
+        Ok(())
+    }
 }
 
 fn extract_read_concern(
@@ -339,11 +418,17 @@ fn extract_read_concern(
 
 #[cfg(test)]
 mod tests {
-    use bson::{doc, rawdoc, RawDocumentBuf};
+    use bson::{doc, rawdoc, spec::BinarySubtype, Binary, RawDocumentBuf};
     use tokio_postgres::IsolationLevel;
 
     use super::*;
-    use crate::requests::{info::StrictRequestInfo, Request};
+    use crate::{
+        requests::{info::StrictRequestInfo, Request},
+        testing::{
+            create_user_for_redaction, explain_find_wrapper, find_with_common_metadata,
+            find_with_read_preference, get_more_with_collection,
+        },
+    };
 
     #[test]
     fn null_read_concern_is_unspecified_with_validation_on_or_off() {
@@ -460,6 +545,38 @@ mod tests {
             .expect("test document should serialize to RawDocumentBuf")
     }
 
+    fn string_element(field_name: &[u8], value: &str) -> Vec<u8> {
+        let string_len = value.len() + 1;
+        let mut element = Vec::with_capacity(1 + field_name.len() + 1 + 4 + string_len);
+        element.push(0x02);
+        element.extend_from_slice(field_name);
+        element.push(0);
+        element.extend_from_slice(
+            &i32::try_from(string_len)
+                .expect("test string length should fit into i32")
+                .to_le_bytes(),
+        );
+        element.extend_from_slice(value.as_bytes());
+        element.push(0);
+        element
+    }
+
+    fn raw_document_from_elements(elements: &[Vec<u8>]) -> RawDocumentBuf {
+        let size = std::mem::size_of::<i32>() + elements.iter().map(Vec::len).sum::<usize>() + 1;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(
+            &i32::try_from(size)
+                .expect("test document size should fit into i32")
+                .to_le_bytes(),
+        );
+        for element in elements {
+            bytes.extend_from_slice(element);
+        }
+        bytes.push(0);
+
+        RawDocumentBuf::from_bytes(bytes).expect("test document should be valid raw BSON")
+    }
+
     #[test]
     fn get_more_extracts_collection_name() {
         let doc = doc! {
@@ -562,6 +679,139 @@ mod tests {
         );
         assert_eq!(info.db().expect("db should be present"), "testdb");
         assert_eq!(info.max_time_ms, Some(500));
+    }
+
+    #[test]
+    fn max_time_ms_accepts_double_with_truncation() {
+        let doc = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "maxTimeMS": 500.9_f64,
+        };
+
+        let (_request_type, info) = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect("numeric maxTimeMS should parse");
+
+        assert_eq!(info.max_time_ms, Some(500));
+    }
+
+    #[test]
+    fn transaction_number_rejects_int32() {
+        let doc = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "lsid": { "id": Binary { subtype: BinarySubtype::Uuid, bytes: vec![7_u8; 16] } },
+            "txnNumber": 42_i32,
+        };
+
+        let error = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect_err("txnNumber should require an i64");
+
+        assert_eq!(error.error_code(), ErrorCode::BadValue);
+    }
+
+    #[test]
+    fn non_bool_explain_does_not_enable_explain_mode() {
+        let doc = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "explain": "yes",
+        };
+
+        let (_request_type, info) = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect("non-bool explain should not reject the request");
+        let strict_info = crate::requests::info::StrictRequestInfo::try_from_info(info)
+            .expect("test request has database metadata");
+
+        assert!(!strict_info.is_explain());
+    }
+
+    #[test]
+    fn invalid_read_preference_still_rejects_request() {
+        let doc = rawdoc! {
+            "find": "orders",
+            "$db": "testdb",
+            "$readPreference": { "hedge": { "enabled": false } },
+        };
+
+        let error = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect_err("invalid read preference should reject the request");
+
+        assert_eq!(error.error_code(), ErrorCode::FailedToParse);
+    }
+
+    #[test]
+    fn unknown_non_utf8_top_level_field_still_rejects_request() {
+        let doc = raw_document_from_elements(&[
+            string_element(b"find", "orders"),
+            string_element(b"$db", "testdb"),
+            string_element(&[0xFF], "ignored"),
+        ]);
+
+        let error = extract_request_type_and_info_from_document(&doc, true, true)
+            .expect_err("non-UTF-8 top-level field names should remain invalid");
+
+        assert_eq!(error.error_code(), ErrorCode::BadValue);
+    }
+
+    #[test]
+    fn corpus_find_common_metadata_matches_expected_fields() {
+        let doc = find_with_common_metadata();
+
+        let (request_type, info) =
+            extract_request_type_and_info_from_document(doc.as_ref(), true, true).unwrap();
+
+        assert_eq!(request_type, RequestType::Find);
+        assert_eq!(info.db().unwrap(), "app");
+        assert_eq!(info.collection().unwrap(), "users");
+        assert_eq!(info.max_time_ms, Some(5000));
+        assert!(info.transaction_info.is_some());
+        assert!(info.lsid.is_some());
+    }
+
+    #[test]
+    fn corpus_read_preference_metadata_parses() {
+        let doc = find_with_read_preference();
+
+        let (request_type, info) =
+            extract_request_type_and_info_from_document(doc.as_ref(), true, true).unwrap();
+
+        assert_eq!(request_type, RequestType::Find);
+        assert_eq!(info.db().unwrap(), "app");
+        assert_eq!(info.collection().unwrap(), "users");
+    }
+
+    #[test]
+    fn corpus_get_more_uses_collection_field() {
+        let doc = get_more_with_collection();
+
+        let (request_type, info) =
+            extract_request_type_and_info_from_document(doc.as_ref(), true, true).unwrap();
+
+        assert_eq!(request_type, RequestType::GetMore);
+        assert_eq!(info.collection().unwrap(), "users");
+    }
+
+    #[test]
+    fn corpus_explain_wrapper_keeps_strict_database_metadata() {
+        let doc = explain_find_wrapper();
+
+        let (request_type, info) =
+            extract_request_type_and_info_from_document(doc.as_ref(), true, true).unwrap();
+
+        assert_eq!(request_type, RequestType::Explain);
+        assert_eq!(info.db().unwrap(), "app");
+    }
+
+    #[test]
+    fn corpus_create_user_preserves_identity_for_redaction() {
+        let doc = create_user_for_redaction();
+
+        let (request_type, info) =
+            extract_request_type_and_info_from_document(doc.as_ref(), true, true).unwrap();
+
+        assert_eq!(request_type, RequestType::CreateUser);
+        assert_eq!(info.db().unwrap(), "admin");
     }
 
     #[test]
@@ -710,6 +960,52 @@ mod tests {
                         (None, false) | (Some(IsolationLevel::RepeatableRead), true)
                     ),
                     "validation={enabled}, fields={first:?}/{second:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_collection_field_matching_agrees_with_field_table() {
+        for request_type in [
+            RequestType::Aggregate,
+            RequestType::CollMod,
+            RequestType::CollStats,
+            RequestType::Compact,
+            RequestType::Count,
+            RequestType::Create,
+            RequestType::CreateIndex,
+            RequestType::CreateIndexes,
+            RequestType::CreateSearchIndexes,
+            RequestType::Delete,
+            RequestType::Distinct,
+            RequestType::Drop,
+            RequestType::DropIndexes,
+            RequestType::Find,
+            RequestType::FindAndModify,
+            RequestType::GetMore,
+            RequestType::Insert,
+            RequestType::ListIndexes,
+            RequestType::ReIndex,
+            RequestType::RenameCollection,
+            RequestType::ReshardCollection,
+            RequestType::ShardCollection,
+            RequestType::UnshardCollection,
+            RequestType::Update,
+            RequestType::Ping,
+        ] {
+            let fields = collection_fields_for(request_type);
+            for field in fields {
+                assert!(
+                    collection_field_matches(request_type, field.as_bytes()),
+                    "{request_type:?} should match {field}"
+                );
+            }
+            for candidate in ["find", "collection", "dropindexes", "listindexes", "ping"] {
+                assert_eq!(
+                    collection_field_matches(request_type, candidate.as_bytes()),
+                    fields.contains(&candidate),
+                    "{request_type:?} / {candidate}"
                 );
             }
         }

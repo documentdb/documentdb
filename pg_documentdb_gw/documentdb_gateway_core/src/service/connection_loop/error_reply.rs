@@ -16,7 +16,7 @@ use crate::{
     requests::{request_tracker::RequestTracker, RequestIntervalKind, RequestObservation},
     responses::{self, error_to_raw_document_buf},
     service::connection_loop::response_policy::ResponsePolicy,
-    telemetry::{self, client_info},
+    telemetry,
 };
 
 #[expect(
@@ -80,7 +80,7 @@ where
             &collection,
             request_tracker,
             activity_id,
-            &client_info::parse_client_info(connection_context.client_information.as_ref()),
+            connection_context.user_agent(),
         );
     }
 

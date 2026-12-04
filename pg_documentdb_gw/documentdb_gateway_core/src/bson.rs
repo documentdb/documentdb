@@ -6,9 +6,7 @@
  *-------------------------------------------------------------------------
  */
 
-use std::io::Cursor;
-
-use bson::{Decimal128, RawBsonRef, RawDocument};
+use bson::{Decimal128, RawBsonRef};
 
 use crate::error::{DocumentDBError, ErrorCode};
 
@@ -18,82 +16,6 @@ use crate::error::{DocumentDBError, ErrorCode};
 #[cold]
 pub(crate) fn invalid_bson(message: String) -> DocumentDBError {
     DocumentDBError::documentdb_error(ErrorCode::InvalidBSON, message)
-}
-
-fn invalid_document_cursor_position(error: impl std::fmt::Display) -> DocumentDBError {
-    invalid_bson(format!("BSON document cursor position is invalid: {error}"))
-}
-
-fn negative_document_size(error: impl std::fmt::Display) -> DocumentDBError {
-    invalid_bson(format!("BSON document size is negative: {error}"))
-}
-
-fn undersized_document_size(length: usize) -> DocumentDBError {
-    invalid_bson(format!(
-        "BSON document size {length} is smaller than the minimum document size"
-    ))
-}
-
-fn document_size_exceeds_remaining(length: usize, remaining: usize) -> DocumentDBError {
-    invalid_bson(format!(
-        "BSON document size {length} exceeds remaining buffer {remaining}"
-    ))
-}
-
-fn document_cursor_position_exceeds_buffer(
-    position: usize,
-    buffer_length: usize,
-) -> DocumentDBError {
-    invalid_bson(format!(
-        "BSON document cursor position {position} exceeds buffer length {buffer_length}"
-    ))
-}
-
-fn truncated_document_size(remaining: usize) -> DocumentDBError {
-    invalid_bson(format!(
-        "BSON document length field needs 4 bytes, but only {remaining} remain"
-    ))
-}
-
-/// Read a document's raw BSON bytes from the provided reader.
-///
-/// This validates the outer BSON document length before slicing the message buffer. Field-level
-/// validation is intentionally left to `protocol::bson_scanner` and `RawDocument` accessors.
-///
-/// # Errors
-/// Returns error if the operation fails.
-pub fn read_document_bytes<'a>(
-    cursor: &mut Cursor<&'a [u8]>,
-) -> Result<(&'a RawDocument, usize), DocumentDBError> {
-    let position = usize::try_from(cursor.position()).map_err(invalid_document_cursor_position)?;
-    let buffer = *cursor.get_ref();
-    if position > buffer.len() {
-        return Err(document_cursor_position_exceeds_buffer(
-            position,
-            buffer.len(),
-        ));
-    }
-
-    let data = &buffer[position..];
-    let Some(length_bytes) = data.first_chunk::<4>() else {
-        return Err(truncated_document_size(data.len()));
-    };
-    let length =
-        usize::try_from(i32::from_le_bytes(*length_bytes)).map_err(negative_document_size)?;
-
-    if length < 5 {
-        return Err(undersized_document_size(length));
-    }
-
-    if length > data.len() {
-        return Err(document_size_exceeds_remaining(length, data.len()));
-    }
-
-    let doc = RawDocument::from_bytes(&data[..length])
-        .map_err(|error| invalid_bson(format!("BSON document is malformed: {error}")))?;
-    cursor
-        .set_position(u64::try_from(position + length).map_err(invalid_document_cursor_position)?);
-    Ok((doc, length))
 }
 
 /// Converts a BSON [`Decimal128`] to `f64` by parsing its decimal string
@@ -161,8 +83,6 @@ pub fn convert_to_bool(bson: RawBsonRef) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use bson::rawdoc;
-
     use super::*;
 
     #[test]
@@ -212,64 +132,5 @@ mod tests {
             let value = form.parse::<Decimal128>().expect("valid decimal");
             assert!(!decimal128_is_zero(value), "{form} should be non-zero");
         }
-    }
-
-    use crate::testing::build_bson_document_with_declared_length;
-
-    #[test]
-    fn read_document_bytes_rejects_negative_length() {
-        let bytes = build_bson_document_with_declared_length(-1, &[]);
-        let mut cursor = Cursor::new(bytes.as_slice());
-
-        let error =
-            read_document_bytes(&mut cursor).expect_err("negative length should be rejected");
-        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
-    }
-
-    #[test]
-    fn read_document_bytes_rejects_undersized_length() {
-        let bytes = build_bson_document_with_declared_length(4, &[]);
-        let mut cursor = Cursor::new(bytes.as_slice());
-
-        let error =
-            read_document_bytes(&mut cursor).expect_err("undersized length should be rejected");
-        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
-    }
-
-    #[test]
-    fn read_document_bytes_rejects_length_beyond_buffer() {
-        let bytes = build_bson_document_with_declared_length(100, &[0]);
-        let mut cursor = Cursor::new(bytes.as_slice());
-
-        let error =
-            read_document_bytes(&mut cursor).expect_err("oversized document should be rejected");
-        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
-    }
-
-    #[test]
-    fn read_document_bytes_rejects_cursor_position_beyond_buffer() {
-        let bytes = 5_i32.to_le_bytes();
-        let mut cursor = Cursor::new(bytes.as_slice());
-        cursor.set_position(u64::try_from(usize::MAX).expect("usize max should fit in u64"));
-
-        let error =
-            read_document_bytes(&mut cursor).expect_err("cursor past buffer should be rejected");
-        assert_eq!(error.error_code(), ErrorCode::InvalidBSON);
-    }
-
-    #[test]
-    fn read_document_bytes_reads_valid_document() {
-        let document = rawdoc! { "ok": 1_i32 };
-        let bytes = document.as_bytes();
-        let mut cursor = Cursor::new(bytes);
-
-        let (raw, length) = read_document_bytes(&mut cursor).expect("document should parse");
-
-        assert_eq!(raw.get_i32("ok").unwrap(), 1);
-        assert_eq!(length, bytes.len());
-        assert_eq!(
-            cursor.position(),
-            u64::try_from(bytes.len()).expect("test length should fit")
-        );
     }
 }

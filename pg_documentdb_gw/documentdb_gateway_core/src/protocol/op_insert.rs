@@ -85,6 +85,8 @@ fn build_insert_command(
     bson_writer::append_bson_string(&mut body, "$db", db);
     bson_writer::end_document(&mut body, doc_start)?;
 
+    // Keep the normalized command as `RawDocumentBuf`: it owns the assembled bytes and preserves
+    // infallible `RawDocument` access for request processing.
     RawDocumentBuf::from_bytes(body).map_err(|e| {
         DocumentDBError::internal_error(format!("Failed to construct insert command: {e}"))
     })
@@ -179,6 +181,46 @@ mod tests {
 
         assert_eq!(request.db_hint(), Some("mydb"));
         assert_eq!(request.document().get_str("$db").unwrap(), "mydb");
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "testing legacy OP_INSERT path")]
+    fn parse_insert_handles_bulk_batch_sizes() {
+        for count in [1, 10, 100] {
+            let docs = make_docs_bytes(count);
+            let mut request_bytes = Vec::new();
+            request_bytes.extend_from_slice(&0_i32.to_le_bytes());
+            request_bytes.extend_from_slice(b"mydb.mycoll\0");
+            request_bytes.extend_from_slice(&docs);
+            let message =
+                RequestMessage::new(bytes::Bytes::from(request_bytes), OpCode::Insert, 1, 0);
+
+            let request = parse_insert(&message).expect("bulk insert should parse");
+            let document_count = request
+                .document()
+                .get_array("documents")
+                .expect("documents array should be present")
+                .into_iter()
+                .count();
+
+            assert_eq!(document_count, count);
+        }
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "testing legacy OP_INSERT path")]
+    fn parse_insert_rejects_malformed_document_lengths() {
+        let mut bad_document = Vec::new();
+        bad_document.extend_from_slice(&100_i32.to_le_bytes());
+        bad_document.extend_from_slice(&[0_u8; 6]);
+
+        let mut request_bytes = Vec::new();
+        request_bytes.extend_from_slice(&0_i32.to_le_bytes());
+        request_bytes.extend_from_slice(b"mydb.mycoll\0");
+        request_bytes.extend_from_slice(&bad_document);
+        let message = RequestMessage::new(bytes::Bytes::from(request_bytes), OpCode::Insert, 1, 0);
+
+        parse_insert(&message).expect_err("malformed document length should be rejected");
     }
 
     #[test]
