@@ -19,7 +19,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use nacelle::{
     codec::MessageDecoder,
     core::{pipeline::ConnectionInfo, NacelleBody, NacelleError, NacelleResourceLimitReason},
-    tcp::{DecodedMessage, DecodedRequest, FrameBuffer, Protocol},
+    tcp::{DecodedRequest, FrameBuffer, Protocol, TcpCompletion},
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -71,6 +71,7 @@ impl std::error::Error for GatewayDecodeError {}
 #[derive(Debug, Clone)]
 pub(super) struct GatewayWireRequest {
     header: Header,
+    is_one_way: bool,
     decode_error: Option<GatewayDecodeError>,
     read_request_start: Instant,
 }
@@ -80,6 +81,12 @@ impl GatewayWireRequest {
     #[must_use]
     pub(super) const fn header(&self) -> Header {
         self.header
+    }
+
+    /// Returns whether processing must complete without a response.
+    #[must_use]
+    pub(super) const fn is_one_way(&self) -> bool {
+        self.is_one_way
     }
 
     /// Returns a deferred decoding error, if the request head was malformed.
@@ -96,7 +103,10 @@ impl GatewayWireRequest {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct GatewayErrorContext(Option<Header>);
+pub(super) struct GatewayErrorContext {
+    header: Option<Header>,
+    is_one_way: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct GatewayRequestDecoder {
@@ -116,7 +126,7 @@ impl GatewayRequestDecoder {
 }
 
 impl MessageDecoder for GatewayRequestDecoder {
-    type Message = DecodedMessage<GatewayWireRequest, GatewayWireRequest>;
+    type Message = DecodedRequest<GatewayWireRequest>;
     type Error = NacelleError;
 
     fn decode(
@@ -203,19 +213,15 @@ impl MessageDecoder for GatewayRequestDecoder {
 
         self.read_request_start = None;
         input.advance(Header::LENGTH);
-        let decoded = DecodedRequest {
+        Ok(Some(DecodedRequest {
             request: GatewayWireRequest {
                 header,
+                is_one_way,
                 decode_error: None,
                 read_request_start,
             },
             body_len: message_len - Header::LENGTH,
-        };
-        if is_one_way {
-            Ok(Some(DecodedMessage::OneWay(decoded)))
-        } else {
-            Ok(Some(DecodedMessage::Request(decoded)))
-        }
+        }))
     }
 }
 
@@ -224,16 +230,17 @@ fn decode_error_request(
     header: Header,
     decode_error: GatewayDecodeError,
     read_request_start: Instant,
-) -> DecodedMessage<GatewayWireRequest, GatewayWireRequest> {
+) -> DecodedRequest<GatewayWireRequest> {
     input.advance(Header::LENGTH);
-    DecodedMessage::Request(DecodedRequest {
+    DecodedRequest {
         request: GatewayWireRequest {
             header,
+            is_one_way: false,
             decode_error: Some(decode_error),
             read_request_start,
         },
         body_len: 0,
-    })
+    }
 }
 
 #[derive(Clone)]
@@ -287,12 +294,11 @@ impl GatewayWireProtocol {
 
 impl Protocol for GatewayWireProtocol {
     type Request = GatewayWireRequest;
-    type OneWayRequest = GatewayWireRequest;
     type Response = Bytes;
     type ConnectionState = GatewayConnectionState;
     type Decoder = GatewayRequestDecoder;
     type ErrorContext = GatewayErrorContext;
-    type ResponseContext = Header;
+    type ResponseContext = ();
 
     fn decoder(&self, max_frame_len: usize) -> Self::Decoder {
         GatewayRequestDecoder::new(max_frame_len)
@@ -317,10 +323,6 @@ impl Protocol for GatewayWireProtocol {
         Header::LENGTH + body_len
     }
 
-    fn one_way_wire_bytes(&self, _request: &Self::OneWayRequest, body_len: usize) -> usize {
-        Header::LENGTH + body_len
-    }
-
     fn max_request_body_bytes(
         &self,
         _request: &Self::Request,
@@ -335,19 +337,7 @@ impl Protocol for GatewayWireProtocol {
         }
     }
 
-    fn max_one_way_body_bytes(
-        &self,
-        request: &Self::OneWayRequest,
-        connection: &ConnectionInfo,
-        state: &Self::ConnectionState,
-        default_limit: usize,
-    ) -> usize {
-        self.max_request_body_bytes(request, connection, state, default_limit)
-    }
-
-    fn response_context(&self, req: &GatewayWireRequest) -> Self::ResponseContext {
-        req.header()
-    }
+    fn response_context(&self, _req: &GatewayWireRequest) -> Self::ResponseContext {}
 
     fn error_context(&self, req: &GatewayWireRequest) -> Self::ErrorContext {
         let header = match req.header().op_code() {
@@ -358,7 +348,10 @@ impl Protocol for GatewayWireProtocol {
             OpCode::Msg | OpCode::Query => Some(req.header()),
             _ => None,
         };
-        GatewayErrorContext(header)
+        GatewayErrorContext {
+            header,
+            is_one_way: req.is_one_way(),
+        }
     }
 
     fn apply_response(&self, _context: &mut Self::ResponseContext, _response: &Self::Response) {}
@@ -397,21 +390,29 @@ impl Protocol for GatewayWireProtocol {
         Ok(())
     }
 
-    fn encode_error(
+    fn error_response(
         &self,
         context: Option<&Self::ErrorContext>,
         error: &NacelleError,
-        dst: &mut FrameBuffer<'_>,
-    ) -> std::result::Result<(), NacelleError> {
-        if matches!(error, NacelleError::ConnectionClosed) {
-            return Ok(());
+    ) -> Option<TcpCompletion<Self::Response, Self::ResponseContext>> {
+        if matches!(error, NacelleError::ConnectionClosed)
+            || context.is_some_and(|context| context.is_one_way)
+        {
+            return None;
         }
         let error = documentdb_error_from_runtime_error(error);
         let response = error_to_raw_document_buf(&error, "");
-        match context.and_then(|context| context.0.as_ref()) {
-            Some(header) => append_wire_response(header, response.as_bytes(), dst),
-            None => append_op_msg_response(0, response.as_bytes(), dst),
+        let mut bytes = BytesMut::new();
+        let mut dst = FrameBuffer::new(&mut bytes, gateway_max_frame_len());
+        let encoded = match context.and_then(|context| context.header.as_ref()) {
+            Some(header) => append_wire_response(header, response.as_bytes(), &mut dst),
+            None => append_op_msg_response(0, response.as_bytes(), &mut dst),
+        };
+        if let Err(error) = encoded {
+            tracing::warn!("Failed to encode gateway runtime error response: {error}.");
+            return None;
         }
+        Some(TcpCompletion::new(bytes.freeze(), ()))
     }
 }
 

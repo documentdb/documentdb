@@ -16,7 +16,7 @@ use nacelle::{
     core::{
         pipeline::ConnectionInfo, NacelleConnectionMeta, NacelleError, NacelleResourceLimitReason,
     },
-    tcp::{DecodedMessage, FrameBuffer, Protocol},
+    tcp::{FrameBuffer, Protocol},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -107,11 +107,9 @@ fn protocol_decodes_wire_header_and_leaves_body() {
         .decode(&mut buffer)
         .expect("decode should succeed")
         .expect("complete header should decode");
-    let request_head = match decoded_message {
-        DecodedMessage::Request(request_head) => request_head,
-        DecodedMessage::OneWay(_) => panic!("normal logout should require a response"),
-    };
+    let request_head = decoded_message;
 
+    assert!(!request_head.request.is_one_way());
     assert_eq!(request_head.request.header().request_id(), 42);
     assert_eq!(request_head.request.header().op_code(), OpCode::Msg);
     assert_eq!(request_head.body_len, buffer.len());
@@ -164,10 +162,9 @@ fn protocol_decoder_routes_short_op_msg_without_consuming_following_bytes() {
         .decode(&mut buffer)
         .expect("malformed head should route through a request error")
         .expect("malformed head should produce an error request");
-    let DecodedMessage::Request(request) = decoded_message else {
-        panic!("malformed head must require an error response");
-    };
+    let request = decoded_message;
 
+    assert!(!request.request.is_one_way());
     assert!(matches!(
         request.request.decode_error(),
         Some(GatewayDecodeError::BadValue(_))
@@ -188,7 +185,7 @@ fn protocol_decoder_classifies_more_to_come_as_one_way() {
         .expect("decode should succeed")
         .expect("complete message head should decode");
 
-    assert!(matches!(decoded_message, DecodedMessage::OneWay(_)));
+    assert!(decoded_message.request.is_one_way());
 }
 
 #[test]

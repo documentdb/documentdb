@@ -15,12 +15,12 @@ use std::sync::Arc;
 use nacelle::{
     core::{NacelleError, NacelleLimits, NacelleRuntimeState, NacelleTelemetry},
     tcp::{
-        connection::serve_serial_stream_without_connection_limit, NacelleTcpConfig,
-        NacelleTcpLimits, TcpRequestBodyMode,
+        connection::serve_serial_stream, NacelleTcpConfig, NacelleTcpLimits, SerialHandlerAdapter,
+        TcpRequestBodyMode,
     },
 };
 use tokio::{
-    io::{AsyncReadExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, DuplexStream},
     net::TcpStream,
 };
 use tokio_util::sync::CancellationToken;
@@ -73,11 +73,14 @@ pub(super) fn start_serial_test_connection_with_tls(
 ) {
     let runtime_state = NacelleRuntimeState::new(
         NacelleLimits::default()
-            .with_max_connections(8)
             .with_max_in_flight_requests(8)
             .with_max_request_body_bytes(TEST_MAX_FRAME_LEN)
             .with_max_response_body_bytes(TEST_MAX_FRAME_LEN),
     );
+    runtime_state
+        .control()
+        .set_max_connections(Some(8))
+        .expect("test connection limit should be valid");
     let config = NacelleTcpConfig::default()
         .with_max_frame_len(TEST_MAX_FRAME_LEN)
         .with_request_body_mode(TcpRequestBodyMode::Streaming);
@@ -91,18 +94,18 @@ pub(super) fn start_serial_test_connection_with_tls(
         .for_connection(uuid::Uuid::new_v4(), server_certificate_thumbprint, None),
     );
     let (client, mut server) = tokio::io::duplex(64 * 1024);
-    let handler = Arc::new(GatewayRuntimeHandler::<DocumentDBDataClient, _>::new(
-        DefaultRequestRouter {},
-    ));
+    let handler = Arc::new(SerialHandlerAdapter(GatewayRuntimeHandler::<
+        DocumentDBDataClient,
+        _,
+    >::new(DefaultRequestRouter {})));
     let mut connection_meta = nacelle::core::NacelleConnectionMeta::tcp(None, None);
     if let Some(tls_meta) = tls_meta {
         connection_meta = connection_meta.with_tls(tls_meta);
     }
     let server_task = tokio::spawn(async move {
-        Box::pin(serve_serial_stream_without_connection_limit(
+        Box::pin(serve_serial_stream(
             &mut server,
             protocol,
-            Arc::clone(&handler),
             handler,
             config,
             NacelleTelemetry::default(),
@@ -116,7 +119,9 @@ pub(super) fn start_serial_test_connection_with_tls(
 }
 
 /// Reads one complete wire response from the test connection.
-pub(super) async fn read_wire_response(client: &mut DuplexStream) -> Vec<u8> {
+pub(in crate::runtime::v2) async fn read_wire_response(
+    client: &mut (impl AsyncRead + Unpin),
+) -> Vec<u8> {
     let mut response_length = [0_u8; std::mem::size_of::<i32>()];
     client
         .read_exact(&mut response_length)
@@ -138,7 +143,7 @@ pub(super) async fn read_wire_response(client: &mut DuplexStream) -> Vec<u8> {
 }
 
 /// Builds an `OP_MSG` request containing the test logout command.
-pub(super) fn build_op_msg_request(request_id: i32, flags: u32) -> Vec<u8> {
+pub(in crate::runtime::v2) fn build_op_msg_request(request_id: i32, flags: u32) -> Vec<u8> {
     build_op_msg_request_with_document(&bson::doc! { "logout": 1 }, request_id, flags)
 }
 

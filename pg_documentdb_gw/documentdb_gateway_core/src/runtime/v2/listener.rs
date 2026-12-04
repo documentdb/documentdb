@@ -12,7 +12,10 @@
 
 use std::{net::IpAddr, pin::Pin, time::Duration};
 
-use nacelle::core::{NacelleConnectionMeta, NacelleConnectionTlsMeta, TrackedPermit};
+use nacelle::{
+    core::{NacelleConnectionMeta, NacelleConnectionTlsMeta, NacelleError},
+    tcp::TcpConnectionAdmission,
+};
 use openssl::ssl::{NameType, Ssl};
 use tokio::{
     net::{TcpStream, UnixListener, UnixStream},
@@ -108,12 +111,45 @@ fn openssl_tls_meta(ssl: &openssl::ssl::SslRef) -> NacelleConnectionTlsMeta {
     metadata
 }
 
+async fn accept_tls_stream(
+    tcp_stream: TcpStream,
+    service_context: &ServiceContext,
+    connection_id: Uuid,
+    ip_address: IpAddr,
+    connection_log: &mut ConnectionLog,
+) -> Result<SslStream<TcpStream>> {
+    let acceptor = service_context.tls_provider().tls_acceptor();
+    let ssl = Ssl::new(acceptor.context())?;
+    let mut tls_stream = SslStream::new(ssl, tcp_stream)?;
+    let handshake_result = tokio::time::timeout(
+        Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+        SslStream::accept(Pin::new(&mut tls_stream)),
+    )
+    .await;
+    connection_log.record_tls(tls_stream.ssl());
+    let connection_activity_id = connection_id.to_string();
+    handshake_result.map_err(|_elapsed| {
+        tracing::error!(
+            activity_id = connection_activity_id.as_str(),
+            "Failed to create TLS connection: SSL handshake timed out. - Connection Id {connection_id}, client IP {ip_address}"
+        );
+        DocumentDBError::internal_error("SSL handshake timed out.".to_owned())
+    })?
+    .map_err(|error| {
+        tracing::error!(
+            activity_id = connection_activity_id.as_str(),
+            "Failed to create TLS connection: {error:?}. - Connection Id {connection_id}, client IP {ip_address}"
+        );
+        DocumentDBError::internal_error(format!("SSL handshake failed: {error:?}."))
+    })?;
+    Ok(tls_stream)
+}
+
 async fn serve_tcp_connection<T, R>(
     runtime: GatewayRuntime<T, R>,
     tcp_stream: TcpStream,
     peer_address: std::net::SocketAddr,
-    listener: &'static str,
-    _connection_permit: TrackedPermit,
+    admission: TcpConnectionAdmission,
 ) where
     T: PgDataClient + 'static,
     R: RequestRouter<T> + Send + 'static,
@@ -128,7 +164,7 @@ async fn serve_tcp_connection<T, R>(
         runtime,
         tcp_stream,
         peer_address,
-        listener,
+        admission,
         connection_id,
         &mut connection_log,
     )
@@ -140,7 +176,7 @@ async fn serve_tcp_stream<T, R>(
     runtime: GatewayRuntime<T, R>,
     tcp_stream: TcpStream,
     peer_address: std::net::SocketAddr,
-    listener: &'static str,
+    admission: TcpConnectionAdmission,
     connection_id: Uuid,
     connection_log: &mut ConnectionLog,
 ) -> Result<()>
@@ -153,15 +189,18 @@ where
         IpAddr::V6(ipv6) => ipv6.to_ipv4_mapped().map_or(IpAddr::V6(ipv6), IpAddr::V4),
         ip_address @ IpAddr::V4(_) => ip_address,
     };
-    apply_tcp_options(&tcp_stream)?;
-    let local_address = tcp_stream.local_addr().ok();
-    let use_tls = runtime
-        .service_context()
-        .setup_configuration()
-        .enforce_tls()
-        || detect_tls_handshake(&tcp_stream, connection_id).await?;
-    let connection =
-        NacelleConnectionMeta::tcp(Some(peer_address), local_address).with_listener(listener);
+    let service_context = runtime.service_context();
+    let ((tcp_stream, use_tls), admission) = admission
+        .setup(async move {
+            apply_tcp_options(&tcp_stream)?;
+            let use_tls = service_context.setup_configuration().enforce_tls()
+                || detect_tls_handshake(&tcp_stream, connection_id)
+                    .await
+                    .map_err(NacelleError::handler)?;
+            Ok((tcp_stream, use_tls))
+        })
+        .await
+        .map_err(|error| wire::error_to_documentdb(&error))?;
     tracing::debug!(
         activity_id = connection_activity_id.as_str(),
         "Accepted new TCP connection - Connection Id {connection_id}, client IP {}",
@@ -169,30 +208,21 @@ where
     );
 
     if use_tls {
-        let acceptor = runtime.service_context().tls_provider().tls_acceptor();
-        let ssl = Ssl::new(acceptor.context())?;
-        let mut tls_stream = SslStream::new(ssl, tcp_stream)?;
-        let handshake_result = tokio::time::timeout(
-            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-            SslStream::accept(Pin::new(&mut tls_stream)),
-        )
-        .await;
-        connection_log.record_tls(tls_stream.ssl());
-        handshake_result.map_err(|_elapsed| {
-            tracing::error!(
-                activity_id = connection_activity_id.as_str(),
-                "Failed to create TLS connection: SSL handshake timed out. - Connection Id {connection_id}, client IP {ip_address}"
-            );
-            DocumentDBError::internal_error("SSL handshake timed out.".to_owned())
-        })?
-        .map_err(|error| {
-            tracing::error!(
-                activity_id = connection_activity_id.as_str(),
-                "Failed to create TLS connection: {error:?}. - Connection Id {connection_id}, client IP {ip_address}"
-            );
-            DocumentDBError::internal_error(format!("SSL handshake failed: {error:?}."))
-        })?;
-        let connection = connection.with_tls(openssl_tls_meta(tls_stream.ssl()));
+        let (tls_stream, admission) = admission
+            .setup(async move {
+                accept_tls_stream(
+                    tcp_stream,
+                    service_context,
+                    connection_id,
+                    ip_address,
+                    connection_log,
+                )
+                .await
+                .map_err(NacelleError::handler)
+            })
+            .await
+            .map_err(|error| wire::error_to_documentdb(&error))?;
+        let admission = admission.with_tls(openssl_tls_meta(tls_stream.ssl()));
         let server_certificate_thumbprint = tls_stream
             .ssl()
             .certificate()
@@ -210,7 +240,7 @@ where
         runtime
             .serve(
                 tls_stream,
-                connection,
+                admission,
                 connection_id,
                 server_certificate_thumbprint,
                 tls_server_name,
@@ -224,7 +254,7 @@ where
             ip_address
         );
         runtime
-            .serve(tcp_stream, connection, connection_id, None, None)
+            .serve(tcp_stream, admission, connection_id, None, None)
             .await
             .map_err(|error| wire::error_to_documentdb(&error))?;
     }
@@ -254,8 +284,7 @@ pub(super) fn create_unix_socket_listener(path: &str, permissions: u32) -> Resul
 async fn serve_unix_connection<T, R>(
     runtime: GatewayRuntime<T, R>,
     unix_stream: UnixStream,
-    path: String,
-    _connection_permit: TrackedPermit,
+    admission: TcpConnectionAdmission,
 ) where
     T: PgDataClient + 'static,
     R: RequestRouter<T> + Send + 'static,
@@ -268,14 +297,12 @@ async fn serve_unix_connection<T, R>(
         activity_id = connection_activity_id.as_str(),
         "New Unix socket connection established"
     );
-    let connection =
-        NacelleConnectionMeta::unix_socket(Some(path.into())).with_listener("gateway-unix");
     tracing::info!(
         activity_id = connection_activity_id.as_str(),
         "Unix socket connection established - Connection Id {connection_id}"
     );
     let result = runtime
-        .serve(unix_stream, connection, connection_id, None, None)
+        .serve(unix_stream, admission, connection_id, None, None)
         .await
         .map_err(|error| wire::error_to_documentdb(&error));
     connection_log.finish(&result);
@@ -291,14 +318,15 @@ fn spawn_tcp_connection<T, R>(
     T: PgDataClient + 'static,
     R: RequestRouter<T> + Send + 'static,
 {
-    match runtime.acquire_connection(Some(peer.ip())) {
-        Ok(permit) => {
+    let connection =
+        NacelleConnectionMeta::tcp(Some(peer), stream.local_addr().ok()).with_listener(listener);
+    match runtime.admit_connection(connection) {
+        Ok(admission) => {
             tasks.spawn(serve_tcp_connection(
                 runtime.clone(),
                 stream,
                 peer,
-                listener,
-                permit,
+                admission,
             ));
         }
         Err(error) => runtime.record_connection_rejection("tcp", &error),
@@ -386,7 +414,8 @@ where
         telemetry.as_deref(),
     );
     let runtime =
-        GatewayRuntime::<T, R>::new(service_context, telemetry, request_router, token.clone());
+        GatewayRuntime::<T, R>::new(service_context, telemetry, request_router, token.clone())
+            .map_err(|error| wire::error_to_documentdb(&error))?;
     let mut connections = JoinSet::new();
 
     loop {
@@ -430,11 +459,13 @@ where
             }, if unix_listener.is_some() => {
                 match result {
                     Ok((stream, _)) => {
-                        match runtime.acquire_connection(None) {
-                            Ok(permit) => {
-                                let path = unix_socket_path.clone().unwrap_or_default();
+                        let connection = NacelleConnectionMeta::unix_socket(
+                            unix_socket_path.as_ref().map(Into::into),
+                        ).with_listener("gateway-unix");
+                        match runtime.admit_connection(connection) {
+                            Ok(admission) => {
                                 connections.spawn(serve_unix_connection(
-                                    runtime.clone(), stream, path, permit,
+                                    runtime.clone(), stream, admission,
                                 ));
                             }
                             Err(error) => {
@@ -465,28 +496,99 @@ where
 mod tests {
     use std::sync::Arc;
 
-    use openssl::ssl::{SslConnector, SslMethod};
-    use tokio::net::TcpListener;
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::prelude::*;
 
     use super::*;
     use crate::{
         postgres::DocumentDBDataClient,
+        runtime::v2::tests::support::{build_op_msg_request, read_wire_response},
         service::DefaultRequestRouter,
         testing::{logs::LogCapture, test_connection_context, TestDynamicConfiguration},
     };
 
     #[tokio::test]
-    async fn connection_logs_cover_tcp_setup_failure_and_unix_eof() {
-        let context =
-            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
-                .await;
+    async fn tls_setup_transfers_one_admission_into_serving() {
+        let configuration = TestDynamicConfiguration::default();
+        configuration.set_u64("gateway_max_client_connections", 1);
+        configuration.set_u64("gateway_max_client_connection_per_second", 1);
+        let context = test_connection_context(false, Arc::new(configuration), None).await;
         let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
             context.service_context.as_ref().clone(),
             None,
             DefaultRequestRouter {},
             CancellationToken::new(),
+        )
+        .expect("runtime configuration");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("local address"))
+            .await
+            .expect("connect");
+        let (stream, peer) = listener.accept().await.expect("accept");
+        let admission = runtime
+            .admit_connection(
+                NacelleConnectionMeta::tcp(Some(peer), stream.local_addr().ok())
+                    .with_listener("gateway-ipv4"),
+            )
+            .expect("admit before TLS setup");
+        let capture = LogCapture::new("documentdb_gateway_core::runtime::connection_log");
+        let server = tokio::spawn(
+            serve_tcp_connection(runtime, stream, peer, admission)
+                .with_subscriber(tracing_subscriber::registry().with(capture.clone())),
         );
+
+        let mut connector =
+            SslConnector::builder(SslMethod::tls_client()).expect("client TLS builder");
+        connector.set_verify(SslVerifyMode::NONE);
+        let ssl = connector
+            .build()
+            .configure()
+            .expect("client TLS configuration")
+            .into_ssl("handoff.example.com")
+            .expect("client SSL");
+        let mut client = SslStream::new(ssl, client).expect("TLS client");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            Pin::new(&mut client)
+                .connect()
+                .await
+                .expect("TLS handshake");
+            client
+                .write_all(&build_op_msg_request(1, 0))
+                .await
+                .expect("write request");
+            assert!(!read_wire_response(&mut client).await.is_empty());
+            client.shutdown().await.expect("TLS shutdown");
+        })
+        .await
+        .expect("TLS setup and serving should complete");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server should close")
+            .expect("server should join");
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].fields["close_reason"], "completed");
+        assert_eq!(
+            events[0].fields["host_name_from_sni"],
+            "handoff.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_logs_cover_tcp_setup_failure_and_unix_eof() {
+        let configuration = TestDynamicConfiguration::default();
+        configuration.set_u64("gateway_max_client_connections", 1);
+        let context = test_connection_context(false, Arc::new(configuration), None).await;
+        let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
+            context.service_context.as_ref().clone(),
+            None,
+            DefaultRequestRouter {},
+            CancellationToken::new(),
+        )
+        .expect("runtime configuration");
         let capture = LogCapture::new("documentdb_gateway_core::runtime::connection_log");
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
@@ -512,10 +614,12 @@ mod tests {
                     runtime.clone(),
                     stream,
                     peer,
-                    "gateway-ipv4",
                     runtime
-                        .acquire_connection(Some(peer.ip()))
-                        .expect("TCP permit"),
+                        .admit_connection(
+                            NacelleConnectionMeta::tcp(Some(peer), None)
+                                .with_listener("gateway-ipv4"),
+                        )
+                        .expect("TCP admission"),
                 ),
             ),
             tokio::time::timeout(Duration::from_secs(5), Pin::new(&mut client).connect())
@@ -535,8 +639,12 @@ mod tests {
             serve_unix_connection(
                 runtime.clone(),
                 server,
-                "test.sock".to_owned(),
-                runtime.acquire_connection(None).expect("Unix permit"),
+                runtime
+                    .admit_connection(
+                        NacelleConnectionMeta::unix_socket(Some("test.sock".into()))
+                            .with_listener("gateway-unix"),
+                    )
+                    .expect("Unix admission"),
             ),
         )
         .await

@@ -20,10 +20,6 @@ Retained files match that upstream snapshot without content changes. The only
 omitted upstream tracked file is `.vscode/settings.json`. There are no local
 crate source or manifest patches.
 
-Gateway consumers remain pinned to the previous `0.3.3` source revision,
-`d3430cfb3ca76cc8304c0d606db3689636fc45d9`, until their runtime adapters support
-the `0.4.0-rc.2` API. The retained workspace is not yet selected by consumers.
-
 This is a selected source snapshot, not a tracking checkout. Package versions
 do not replace the pinned commit as the source identity. Provenance is recorded
 in [FORK_METADATA.toml](FORK_METADATA.toml), not per-crate `UPSTREAM_COMMIT` files.
