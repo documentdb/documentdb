@@ -655,34 +655,27 @@ CalculateIVFSearchParamBson(bytea *indexOptions, Cardinality indexRows,
 	}
 	else
 	{
-		if (EnableVectorCalculateDefaultSearchParameter)
+		/* nProbes < 10000 rows: numLists */
+		if (indexRows < VECTOR_SEARCH_SMALL_COLLECTION_ROWS)
 		{
-			/* nProbes < 10000 rows: numLists */
-			if (indexRows < VECTOR_SEARCH_SMALL_COLLECTION_ROWS)
-			{
-				defaultNumProbes = numLists;
-			}
-			else
-			{
-				/* >= 10000 rows: we calculate nProbes based on estimated rowsPerCluster
-				 * To make sure we don't scan too many rows */
-				double rowsPerCluster = indexRows / numLists;
-				defaultNumProbes = ceil(VECTOR_SEARCH_SMALL_COLLECTION_ROWS /
-										rowsPerCluster);
-				if (defaultNumProbes > numLists)
-				{
-					defaultNumProbes = numLists;
-				}
-
-				if (defaultNumProbes < 1)
-				{
-					defaultNumProbes = 1;
-				}
-			}
+			defaultNumProbes = numLists;
 		}
 		else
 		{
-			defaultNumProbes = IVFFLAT_DEFAULT_NPROBES;
+			/* >= 10000 rows: we calculate nProbes based on estimated rowsPerCluster
+			 * To make sure we don't scan too many rows */
+			double rowsPerCluster = indexRows / numLists;
+			defaultNumProbes = ceil(VECTOR_SEARCH_SMALL_COLLECTION_ROWS /
+									rowsPerCluster);
+			if (defaultNumProbes > numLists)
+			{
+				defaultNumProbes = numLists;
+			}
+
+			if (defaultNumProbes < 1)
+			{
+				defaultNumProbes = 1;
+			}
 		}
 	}
 
@@ -740,16 +733,9 @@ CalculateHNSWSearchParamBson(bytea *indexOptions, Cardinality indexRows,
 	}
 	else
 	{
-		if (EnableVectorCalculateDefaultSearchParameter)
+		if (indexRows < VECTOR_SEARCH_SMALL_COLLECTION_ROWS)
 		{
-			if (indexRows < VECTOR_SEARCH_SMALL_COLLECTION_ROWS)
-			{
-				defaultEfSearch = efConstruction;
-			}
-			else
-			{
-				defaultEfSearch = HNSW_DEFAULT_EF_SEARCH;
-			}
+			defaultEfSearch = efConstruction;
 		}
 		else
 		{

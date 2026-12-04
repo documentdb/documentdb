@@ -4186,13 +4186,6 @@ ParseCosmosSearchOptionsDoc(const bson_iter_t *indexDefDocIter)
 
 			if (StringViewEqualsCString(&str, "half"))
 			{
-				if (!EnableVectorCompressionHalf)
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-									errmsg(
-										"Compression type 'half' is not enabled.")));
-				}
-
 				/* check if the half vector type is supported, older versions of
 				 * pgvector do not support half vector type */
 				if (!IsPgvectorHalfVectorAvailable())
@@ -4210,12 +4203,6 @@ ParseCosmosSearchOptionsDoc(const bson_iter_t *indexDefDocIter)
 			}
 			else if (StringViewEqualsCString(&str, "pq"))
 			{
-				if (!EnableVectorCompressionPQ)
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
-									errmsg(
-										"Compression type 'pq' is not enabled.")));
-				}
 				ReportFeatureUsage(FEATURE_CREATE_INDEX_VECTOR_COMPRESSION_PQ);
 				cosmosSearchOptions->commonOptions.compressionType =
 					VectorIndexCompressionType_PQ;

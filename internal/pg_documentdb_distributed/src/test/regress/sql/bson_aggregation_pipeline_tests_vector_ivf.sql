@@ -206,20 +206,6 @@ SET LOCAL documentdb.enableVectorPreFilter = on;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
 ROLLBACK;
 
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-ROLLBACK;
-
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-ROLLBACK;
-
 -- more than 10000 and less than 1M documents, nProbes = 10000/(numOfRows/numlist) = 10000/(10150/150) = 148
 -- generate 9000 documents and insert into collection
 select vector_ivf_test.batch_insert_testing_vector_documents('aggregation_pipeline_ivf_nprobes', 1151, 9000, 2000);
@@ -230,20 +216,6 @@ SET LOCAL citus.enable_local_execution TO off;
 SET LOCAL enable_seqscan to off;
 SET LOCAL documentdb.enableVectorPreFilter = on;
 SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-ROLLBACK;
-
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
-SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
-ROLLBACK;
-
-BEGIN;
-SET LOCAL enable_seqscan to off;
-SET LOCAL documentdb.enableVectorPreFilter = on;
-SET LOCAL documentdb.enableVectorCalculateDefaultSearchParam = off;
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('vector_ivf_db', '{ "aggregate": "aggregation_pipeline_ivf_nprobes", "pipeline": [ { "$search": { "cosmosSearch": { "k": 5, "path": "v", "vector": [ 3.0, 4.9, 1.0 ] }  } } ], "cursor": {} }');
 ROLLBACK;
 
@@ -1091,11 +1063,7 @@ SELECT drop_collection('vector_ivf_db','aggregation_pipeline_vector_ivf_exact');
 SELECT documentdb_api.create_collection('vector_ivf_db', 'aggregation_pipeline_ivf_halfvec');
 
 -- error cases, create index 
-SET documentdb.enableVectorCompressionHalf = off;
-SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 3, "compression": "half" } } ] }', true);
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 3, "compression": "none" } } ] }', true);
-
-SET documentdb.enableVectorCompressionHalf = on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 2001, "compression": "binary" } } ] }', true);
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 2001, "compression": "scalar" } } ] }', true);
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_halfvec", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 2001, "compression": 123 } } ] }', true);
@@ -1322,14 +1290,9 @@ SELECT documentdb_api.drop_collection('vector_ivf_db','aggregation_pipeline_ivf_
 SELECT documentdb_api.create_collection('vector_ivf_db', 'aggregation_pipeline_ivf_pq');
 
 -- error cases, create index
-SET documentdb.enableVectorCompressionPQ = off;
-SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 3, "compression": "pq" } } ] }', true);
-
-SET documentdb.enableVectorCompressionPQ = on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 4000, "compression": "pq" } } ] }', true);
 SELECT documentdb_api_internal.create_indexes_non_concurrently('vector_ivf_db', '{ "createIndexes": "aggregation_pipeline_ivf_pq", "indexes": [ { "key": { "v": "cosmosSearch" }, "name": "foo_1", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 16, "similarity": "L2", "dimensions": 2000, "compression": "pq" } } ] }', true);
 
-SET documentdb.enableVectorCompressionPQ = off;
 SELECT documentdb_api.drop_collection('vector_ivf_db', 'aggregation_pipeline_ivf_pq');
 
 -- Test relcache invalidation of vector index expressions during planning

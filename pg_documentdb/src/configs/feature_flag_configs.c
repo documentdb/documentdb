@@ -133,37 +133,23 @@ bool EnableCollectionOwnerAclCheck = DEFAULT_ENABLE_COLLECTION_OWNER_ACL_CHECK;
  * SECTION: Vector Search flags
  */
 
-/* GUC to enable HNSW index type and query for vector search. */
-/* Added in v0.108, enabled in v0.108, Unknown stabilization time */
+/* Long term feature flag - GUC to enable HNSW index type and query for vector search. */
+/* Added in v0.108, enabled in v0.108, retire after v999.999 */
 #define DEFAULT_ENABLE_VECTOR_HNSW_INDEX true
 bool EnableVectorHNSWIndex = DEFAULT_ENABLE_VECTOR_HNSW_INDEX;
 
-/* GUC to enable vector pre-filtering feature for vector search. */
-/* Added in v0.108, enabled in v0.108, Unknown stabilization time */
+/* Long term feature flag - GUC to enable vector pre-filtering feature for vector search. */
+/* Added in v0.108, enabled in v0.108, retire after v999.999 */
 #define DEFAULT_ENABLE_VECTOR_PRE_FILTER true
 bool EnableVectorPreFilter = DEFAULT_ENABLE_VECTOR_PRE_FILTER;
 
-/* Added in v0.108, Pending stabilization */
+/* Added in v0.108, Pending stabilization, enabled in v1.10 */
 #define DEFAULT_ENABLE_VECTOR_PRE_FILTER_V2 false
 bool EnableVectorPreFilterV2 = DEFAULT_ENABLE_VECTOR_PRE_FILTER_V2;
 
-/* Added in v0.108, Pending stabilization */
+/* Added in v0.108, Pending stabilization, enabled in v1.10 */
 #define DEFAULT_ENABLE_VECTOR_FORCE_INDEX_PUSHDOWN false
 bool EnableVectorForceIndexPushdown = DEFAULT_ENABLE_VECTOR_FORCE_INDEX_PUSHDOWN;
-
-/* GUC to enable vector compression for vector search. */
-/* Added in v0.108, enabled in v0.108, Unknown stabilization time */
-#define DEFAULT_ENABLE_VECTOR_COMPRESSION_HALF true
-bool EnableVectorCompressionHalf = DEFAULT_ENABLE_VECTOR_COMPRESSION_HALF;
-
-/* Added in v0.108, enabled in v0.108, Unknown stabilization time */
-#define DEFAULT_ENABLE_VECTOR_COMPRESSION_PQ true
-bool EnableVectorCompressionPQ = DEFAULT_ENABLE_VECTOR_COMPRESSION_PQ;
-
-/* Added in v0.108, enabled in v0.108, Unknown stabilization time */
-#define DEFAULT_ENABLE_VECTOR_CALCULATE_DEFAULT_SEARCH_PARAM true
-bool EnableVectorCalculateDefaultSearchParameter =
-	DEFAULT_ENABLE_VECTOR_CALCULATE_DEFAULT_SEARCH_PARAM;
 
 /*
  * SECTION: Indexing feature flags
@@ -309,7 +295,7 @@ bool EnableElemMatchSelectivityFromStats =
 bool EnablePlannerStatisticsNewCollections =
 	DEFAULT_ENABLE_PLANNER_STATISTICS_NEW_COLLECTIONS;
 
-/* Added in v0.111, Pending stabilization */
+/* Added in v0.111, Pending stabilization, enable in v1.10 */
 #define DEFAULT_ENABLE_EXTENDED_INDEXES false
 bool EnableExtendedIndexes = DEFAULT_ENABLE_EXTENDED_INDEXES;
 
@@ -766,28 +752,6 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		gettext_noop(
 			"Enables ensuring that vector index queries are always pushed to the vector index."),
 		NULL, &EnableVectorForceIndexPushdown, DEFAULT_ENABLE_VECTOR_FORCE_INDEX_PUSHDOWN,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enableVectorCompressionHalf", newGucPrefix),
-		gettext_noop(
-			"Enables support for vector index compression half"),
-		NULL, &EnableVectorCompressionHalf, DEFAULT_ENABLE_VECTOR_COMPRESSION_HALF,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enableVectorCompressionPQ", newGucPrefix),
-		gettext_noop(
-			"Enables support for vector index compression product quantization"),
-		NULL, &EnableVectorCompressionPQ, DEFAULT_ENABLE_VECTOR_COMPRESSION_PQ,
-		PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enableVectorCalculateDefaultSearchParam", newGucPrefix),
-		gettext_noop(
-			"Enables support for vector index default search parameter calculation"),
-		NULL, &EnableVectorCalculateDefaultSearchParameter,
-		DEFAULT_ENABLE_VECTOR_CALCULATE_DEFAULT_SEARCH_PARAM,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
