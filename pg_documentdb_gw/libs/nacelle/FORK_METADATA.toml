@@ -12,11 +12,6 @@ source_policy = "Pinned upstream workspace under crates/ with no crate source or
 excluded_upstream_paths = [".vscode/settings.json"]
 license = "MIT"
 
-[consumer_migration]
-upstream_commit = "d3430cfb3ca76cc8304c0d606db3689636fc45d9"
-version = "0.3.3"
-reason = "Retain the previous consumer API until runtime adapters support the retained workspace"
-
 [validation]
 scope = "Changes to retained crate source, manifests, or dependency wiring"
 # Relative to the directory containing this metadata file.

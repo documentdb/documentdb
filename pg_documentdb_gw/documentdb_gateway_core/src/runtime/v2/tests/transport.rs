@@ -10,13 +10,17 @@
 
 //! Tests serial transport request processing and error framing.
 
-use nacelle::core::NacelleError;
+use std::time::Duration;
+
+use nacelle::core::{NacelleError, NacelleResourceLimitReason};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::ErrorCode,
-    protocol::{header::Header, opcode::OpCode, MAX_MESSAGE_SIZE_BYTES},
+    protocol::{
+        header::Header, opcode::OpCode, MAX_MESSAGE_SIZE_BYTES, MAX_PRE_AUTH_MESSAGE_SIZE_BYTES,
+    },
     runtime::v2::{
         protocol as runtime_protocol,
         tests::support::{
@@ -82,6 +86,89 @@ async fn serial_transport_skips_one_way_response_and_processes_next_request() {
         .expect("server connection should close cleanly");
 }
 
+#[expect(deprecated, reason = "OP_INSERT is a one-way legacy operation")]
+#[tokio::test]
+async fn serial_transport_closes_silently_after_one_way_body_limit() {
+    let service_context = test_service_context(TestDynamicConfiguration::default()).await;
+    for (op_code, flags) in [
+        (OpCode::Msg, runtime_protocol::more_to_come_flag()),
+        (OpCode::Insert, 0),
+    ] {
+        let (mut client, server_task) =
+            start_serial_test_connection(service_context.clone(), CancellationToken::new());
+        Header::new(
+            Header::LENGTH_I32 + MAX_PRE_AUTH_MESSAGE_SIZE_BYTES + 1,
+            103,
+            0,
+            op_code,
+        )
+        .expect("oversized pre-authentication header should remain structurally valid")
+        .write_to(&mut client)
+        .await
+        .expect("test header should write");
+        client
+            .write_all(&flags.to_le_bytes())
+            .await
+            .expect("test flags should write");
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("body limit should terminate the connection")
+                .expect("server task should join"),
+            Err(NacelleError::ResourceLimit(
+                NacelleResourceLimitReason::RequestBodyBytes
+            ))
+        ));
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("closed connection should reach EOF");
+        assert!(response.is_empty(), "unexpected reply to {op_code:?}");
+    }
+}
+
+#[expect(deprecated, reason = "OP_INSERT is a one-way legacy operation")]
+#[tokio::test]
+async fn serial_transport_closes_silently_after_one_way_truncated_body() {
+    let service_context = test_service_context(TestDynamicConfiguration::default()).await;
+    for (op_code, flags) in [
+        (OpCode::Msg, runtime_protocol::more_to_come_flag()),
+        (OpCode::Insert, 0),
+    ] {
+        let (mut client, server_task) =
+            start_serial_test_connection(service_context.clone(), CancellationToken::new());
+        Header::new(Header::LENGTH_I32 + 8, 104, 0, op_code)
+            .expect("truncated test header should remain structurally valid")
+            .write_to(&mut client)
+            .await
+            .expect("test header should write");
+        client
+            .write_all(&flags.to_le_bytes())
+            .await
+            .expect("test flags should write");
+        client
+            .shutdown()
+            .await
+            .expect("truncated test request should half-close");
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("truncated body should terminate the connection")
+                .expect("server task should join"),
+            Err(NacelleError::UnexpectedEof)
+        ));
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("closed connection should reach EOF");
+        assert!(response.is_empty(), "unexpected reply to {op_code:?}");
+    }
+}
+
 #[tokio::test]
 async fn serial_transport_keeps_connection_open_after_request_processing_error() {
     let service_context = test_service_context(TestDynamicConfiguration::default()).await;
@@ -143,6 +230,66 @@ async fn serial_transport_frames_truncated_body_error_before_close() {
         .expect("error response document should decode");
     assert_eq!(error_document.get_i32("code"), Ok(1));
 
+    assert!(matches!(
+        server_task.await.expect("server task should join"),
+        Err(NacelleError::UnexpectedEof)
+    ));
+}
+
+#[expect(
+    deprecated,
+    reason = "OP_QUERY remains supported for legacy handshake clients"
+)]
+#[tokio::test]
+async fn serial_transport_frames_legacy_query_error_before_close() {
+    let service_context = test_service_context(TestDynamicConfiguration::default()).await;
+    let (mut client, server_task) =
+        start_serial_test_connection(service_context, CancellationToken::new());
+    let mut request = Vec::new();
+    request.extend_from_slice(&(-1_i32).to_le_bytes());
+    request.extend_from_slice(&102_i32.to_le_bytes());
+    request.extend_from_slice(&0_i32.to_le_bytes());
+    request.extend_from_slice(&(OpCode::Query as i32).to_le_bytes());
+    client
+        .write_all(&request)
+        .await
+        .expect("malformed query should write");
+
+    let response = read_wire_response(&mut client).await;
+    let header = decode_header(&response).expect("error response header should decode");
+    assert_eq!(header.response_to(), 102);
+    assert_eq!(header.op_code(), OpCode::Reply);
+    let document =
+        bson::Document::from_reader(&response[crate::protocol::OP_REPLY_PREFIX_LENGTH..])
+            .expect("legacy error response should contain a document");
+    assert_error_response(&document, ErrorCode::BadValue);
+    assert!(matches!(
+        server_task.await.expect("server task should join"),
+        Err(NacelleError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
+async fn serial_transport_frames_error_without_a_decoded_header() {
+    let service_context = test_service_context(TestDynamicConfiguration::default()).await;
+    let (mut client, server_task) =
+        start_serial_test_connection(service_context, CancellationToken::new());
+    client
+        .write_all(&[1, 2, 3])
+        .await
+        .expect("partial head should write");
+    client
+        .shutdown()
+        .await
+        .expect("partial head should half-close");
+
+    let response = read_wire_response(&mut client).await;
+    let header = decode_header(&response).expect("error response header should decode");
+    assert_eq!(header.response_to(), 0);
+    assert_eq!(header.op_code(), OpCode::Msg);
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..])
+        .expect("error response should contain a document");
+    assert_error_response(&document, ErrorCode::InternalError);
     assert!(matches!(
         server_task.await.expect("server task should join"),
         Err(NacelleError::UnexpectedEof)

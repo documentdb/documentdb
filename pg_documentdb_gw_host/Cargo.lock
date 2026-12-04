@@ -869,7 +869,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1015,8 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "nacelle"
-version = "0.3.3"
-source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.4.0-rc.2"
 dependencies = [
  "bytes",
  "nacelle-codec",
@@ -1028,8 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "nacelle-codec"
-version = "0.3.3"
-source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.4.0-rc.2"
 dependencies = [
  "bytes",
  "tokio",
@@ -1037,12 +1035,12 @@ dependencies = [
 
 [[package]]
 name = "nacelle-core"
-version = "0.3.3"
-source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.4.0-rc.2"
 dependencies = [
  "bytes",
  "futures-core",
  "metrics",
+ "pin-project-lite",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1050,8 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "nacelle-openssl"
-version = "0.3.3"
-source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.4.0-rc.2"
 dependencies = [
  "nacelle-core",
  "openssl",
@@ -1060,14 +1057,14 @@ dependencies = [
 
 [[package]]
 name = "nacelle-tcp"
-version = "0.3.3"
-source = "git+https://github.com/microsoft/nacelle?rev=d3430cfb3ca76cc8304c0d606db3689636fc45d9#d3430cfb3ca76cc8304c0d606db3689636fc45d9"
+version = "0.4.0-rc.2"
 dependencies = [
  "bytes",
  "nacelle-codec",
  "nacelle-core",
  "nacelle-openssl",
  "openssl",
+ "pin-project-lite",
  "socket2",
  "tokio",
  "tokio-openssl",
@@ -1090,7 +1087,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1368,9 +1365,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.16"
+version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "pin-utils"
@@ -2479,7 +2476,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
