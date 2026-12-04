@@ -327,7 +327,7 @@ $cmd$);
    indexBounds: ["items.id": ["A", "A"], "items.city": (MinKey, MaxKey), "items.role": ["", { }), "profile.city": (MinKey, MaxKey), "profile.age": (MinKey, MaxKey)], ["items.id": ["A", "A"], "items.city": (MinKey, MaxKey), "items.role": [{ "$regularExpression" : { "pattern" : "^CUSTOMER$", "options" : "i" } }, { "$regularExpression" : { "pattern" : "^CUSTOMER$", "options" : "i" } }], "profile.city": (MinKey, MaxKey), "profile.age": (MinKey, MaxKey)]
    innerScanLoops: 1 loops
    scanType: regular
-   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 1), (isInequality: true, estimatedEntryCount: 0), (isInequality: false, estimatedEntryCount: 0)]
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 1), (isInequality: true, estimatedEntryCount: 0)]
    ->  Index Scan using idx_items_profile on documents_29201 collection (actual rows=1 loops=1)
          Index Cond: ((document @<> '{ "items.id" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "A", "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson) AND (document @<> '{ "items.role" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "9" }, "value" : { "$regularExpression" : { "pattern" : "^CUSTOMER$", "options" : "i" } }, "isTopLevel" : false, "hasMultiSegmentSubpath" : false, "rctBoundsPlanApplied" : true } ] } }'::bson))
          Filter: (document @#? '{ "items" : { "id" : "A", "role" : { "$regularExpression" : { "pattern" : "^CUSTOMER$", "options" : "i" } } } }'::bson)
