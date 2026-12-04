@@ -20,17 +20,49 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write # Required for reactions on PR comments.
       statuses: write
     steps:
       - name: Validate test command
+        id: command
         env:
           COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          if [[ ! "$COMMENT_BODY" =~ ^/test([[:space:]]+force)?[[:space:]]*$ ]]; then
-            echo "::error::Unsupported internal CI command. Use /test or /test force."
-            exit 1
-          fi
+          case "$COMMENT_BODY" in
+            /test)
+              test_mode=oss
+              force=false
+              status_context=ms-internal-ci/oss-jstests
+              webhook_action=created
+              ;;
+            "/test force")
+              test_mode=oss
+              force=true
+              status_context=ms-internal-ci/oss-jstests
+              webhook_action=created
+              ;;
+            "/test integration")
+              test_mode=integration
+              force=false
+              status_context=ms-internal-ci/pr-integration
+              webhook_action=pr_integration_requested
+              ;;
+            "/test integration force")
+              test_mode=integration
+              force=true
+              status_context=ms-internal-ci/pr-integration
+              webhook_action=pr_integration_requested
+              ;;
+            *)
+              echo "::error::Unsupported internal CI command. Use /test, /test force, /test integration, or /test integration force."
+              exit 1
+              ;;
+          esac
+
+          echo "test_mode=$test_mode" >> "$GITHUB_OUTPUT"
+          echo "force=$force" >> "$GITHUB_OUTPUT"
+          echo "status_context=$status_context" >> "$GITHUB_OUTPUT"
+          echo "webhook_action=$webhook_action" >> "$GITHUB_OUTPUT"
 
       - name: Check repository permission
         env:
@@ -136,13 +168,14 @@ jobs:
       - name: Path filter - skip if only irrelevant files changed
         id: pathfilter
         env:
+          FORCE: ${{ steps.command.outputs.force }}
           GH_TOKEN: ${{ github.token }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           REPOSITORY: ${{ github.repository }}
+          TEST_MODE: ${{ steps.command.outputs.test_mode }}
         run: |
-          if echo "$COMMENT_BODY" | grep -qiE '^/test[[:space:]]+force\b'; then
-            echo "Path filter bypassed via '/test force'"
+          if [[ "$FORCE" == "true" ]]; then
+            echo "Path filter bypassed by the validated force command"
             echo "skip=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -197,8 +230,12 @@ jobs:
             echo "All changed files match ignore patterns; skipping internal CI"
             echo "skip=true" >> "$GITHUB_OUTPUT"
 
+            FORCE_COMMAND="/test force"
+            if [[ "$TEST_MODE" == "integration" ]]; then
+              FORCE_COMMAND="/test integration force"
+            fi
             if ! gh api "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" \
-                -f body="Internal CI skipped: PR only touches docs/CI/license files. Use \`/test force\` to override." \
+                -f body="Internal CI skipped: PR only touches docs/CI/license files. Use \`${FORCE_COMMAND}\` to override." \
                 --silent; then
               echo "::warning::Internal CI was skipped, but the explanatory PR comment could not be posted"
             fi
@@ -212,11 +249,12 @@ jobs:
           COMMIT_SHA: ${{ steps.pr.outputs.commit_sha }}
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
+          STATUS_CONTEXT: ${{ steps.command.outputs.status_context }}
         run: |
           gh api "repos/${REPOSITORY}/statuses/${COMMIT_SHA}" \
             -f state='pending' \
             -f description='Internal CI triggered, waiting for results...' \
-            -f context='ms-internal-ci/oss-jstests' \
+            -f context="$STATUS_CONTEXT" \
             --silent
 
       - name: POST webhook to ADO
@@ -234,15 +272,31 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           REPOSITORY: ${{ github.repository }}
           SOURCE_BRANCH: ${{ steps.pr.outputs.source_branch }}
+          STATUS_CONTEXT: ${{ steps.command.outputs.status_context }}
+          TEST_MODE: ${{ steps.command.outputs.test_mode }}
           TRIGGERER: ${{ github.event.comment.user.login }}
+          TRIGGERER_ID: ${{ github.event.comment.user.id }}
+          WEBHOOK_ACTION: ${{ steps.command.outputs.webhook_action }}
         run: |
+          case "${TEST_MODE}:${WEBHOOK_ACTION}" in
+            oss:created|integration:pr_integration_requested)
+              ;;
+            *)
+              echo "::error::Validated test mode and webhook action are inconsistent"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$TRIGGERER_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Triggerer GitHub ID is invalid"
+            exit 1
+          fi
           if [[ -z "${MS_WEBHOOK_SECRET:-}" ]]; then
             echo "::error::MS_WEBHOOK_SECRET secret is required to trigger ADO"
             exit 1
           fi
 
           PAYLOAD=$(jq -n \
-            --arg action "created" \
+            --arg action "$WEBHOOK_ACTION" \
             --arg pr_number "$PR_NUMBER" \
             --arg sha "$COMMIT_SHA" \
             --arg branch "$SOURCE_BRANCH" \
@@ -250,20 +304,25 @@ jobs:
             --arg base_branch "$BASE_BRANCH" \
             --arg repo "$REPOSITORY" \
             --arg pr_author "$PR_AUTHOR" \
+            --arg test_mode "$TEST_MODE" \
             --arg triggerer "$TRIGGERER" \
+            --arg triggerer_id "$TRIGGERER_ID" \
             --arg comment_id "$COMMENT_ID" \
             --arg comment_url "$COMMENT_URL" \
             --arg comment_created_at "$COMMENT_CREATED_AT" \
             '{
               action: $action,
               number: ($pr_number | tonumber),
+              test_mode: $test_mode,
               triggerer: $triggerer,
+              triggerer_id: ($triggerer_id | tonumber),
               comment: {
                 id: ($comment_id | tonumber),
                 html_url: $comment_url,
                 created_at: $comment_created_at,
                 user: {
-                  login: $triggerer
+                  login: $triggerer,
+                  id: ($triggerer_id | tonumber)
                 }
               },
               issue: {
@@ -313,7 +372,7 @@ jobs:
             gh api "repos/${REPOSITORY}/statuses/${COMMIT_SHA}" \
               -f state='error' \
               -f description='Failed to trigger internal CI pipeline' \
-              -f context='ms-internal-ci/oss-jstests' \
+              -f context="$STATUS_CONTEXT" \
               --silent
             exit 1
           fi
