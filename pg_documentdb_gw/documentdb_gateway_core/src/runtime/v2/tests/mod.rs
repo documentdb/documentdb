@@ -13,5 +13,5 @@
 mod body;
 mod connection;
 mod protocol;
-mod support;
+pub(super) mod support;
 mod transport;

@@ -27,7 +27,7 @@ use bytes::{Bytes, BytesMut};
 use nacelle::{
     codec::{MessageDecoder, MessageReader},
     core::NacelleBody,
-    tcp::{DecodedMessage, FrameBuffer},
+    tcp::FrameBuffer,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -164,9 +164,7 @@ impl BufferedRequestReader {
                 .expect("benchmark request should not time out")
                 .expect("benchmark frame should read")
                 .expect("benchmark frame should be complete");
-        let body_len = match decoded_message {
-            DecodedMessage::Request(request) | DecodedMessage::OneWay(request) => request.body_len,
-        };
+        let body_len = decoded_message.body_len;
         assert!(
             self.message_reader.buffer().len() >= body_len,
             "benchmark frame body must fit in the configured read buffer"
@@ -264,7 +262,5 @@ pub fn decode_request_frame(input: &mut BytesMut, max_frame_len: usize) -> usize
         .decode(input)
         .expect("benchmark frame should decode")
         .expect("benchmark frame should be complete");
-    match decoded_message {
-        DecodedMessage::Request(request) | DecodedMessage::OneWay(request) => request.body_len,
-    }
+    decoded_message.body_len
 }

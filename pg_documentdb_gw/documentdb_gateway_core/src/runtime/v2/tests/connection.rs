@@ -15,30 +15,255 @@ use std::sync::{
     Arc,
 };
 
-use nacelle::core::NacelleRequestMetricsConfig;
-use tokio::{io::AsyncWriteExt, task::JoinSet};
+use nacelle::core::{
+    NacelleConfigurationError, NacelleConnectionMeta, NacelleError, NacelleRequestMetrics,
+    NacelleResourceLimitReason,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
-use crate::runtime::v2::{
-    connection::gateway_request_metrics,
-    listener::{create_unix_socket_listener, detect_tls_handshake, drain_completed_connections},
-    tests::support::connected_tcp_pair,
+use crate::{
+    postgres::DocumentDBDataClient,
+    runtime::v2::{
+        connection::{gateway_telemetry_config, GatewayRuntime},
+        listener::{
+            create_unix_socket_listener, detect_tls_handshake, drain_completed_connections,
+        },
+        tests::support::{
+            build_op_msg_request, connected_tcp_pair, read_wire_response, test_service_context,
+            TestDynamicConfiguration,
+        },
+    },
+    service::DefaultRequestRouter,
 };
 
 #[test]
 fn request_metrics_follow_gateway_telemetry_setting() {
     for enabled in [false, true] {
+        let config = gateway_telemetry_config(enabled);
         assert_eq!(
-            gateway_request_metrics(enabled),
-            NacelleRequestMetricsConfig {
-                started: enabled,
-                completed: enabled,
-                in_flight: enabled,
-                duration_ms: false,
-                byte_counts: enabled,
+            config.request_metrics,
+            if enabled {
+                NacelleRequestMetrics::CountersAndBytes
+            } else {
+                NacelleRequestMetrics::Off
             }
         );
+        assert_eq!(config.diagnostics.request_in_flight, enabled);
+        assert!(!config.diagnostics.request_duration);
+        assert!(!config.diagnostics.tcp_phase_duration);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_admission_preserves_global_rate_and_setup_capacity() {
+    let configuration = TestDynamicConfiguration::default();
+    configuration.set_u64("gateway_max_client_connections", 1);
+    configuration.set_u64("gateway_max_client_connection_per_second", 2);
+    let context = test_service_context(configuration).await;
+    let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
+        context,
+        None,
+        DefaultRequestRouter {},
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("runtime should configure");
+    let first = runtime
+        .admit_connection(NacelleConnectionMeta::tcp(
+            Some("127.0.0.1:1234".parse().expect("test peer")),
+            None,
+        ))
+        .expect("first connection should enter setup");
+    assert!(matches!(
+        runtime
+            .clone()
+            .admit_connection(NacelleConnectionMeta::unix_socket(None)),
+        Err(NacelleError::ResourceLimit(
+            NacelleResourceLimitReason::Connections
+        ))
+    ));
+    drop(first);
+    assert!(matches!(
+        runtime.admit_connection(NacelleConnectionMeta::tcp(
+            Some("[::1]:1234".parse().expect("another test peer")),
+            None,
+        )),
+        Err(NacelleError::ResourceLimit(
+            NacelleResourceLimitReason::ConnectionRate
+        ))
+    ));
+
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    drop(
+        runtime
+            .admit_connection(NacelleConnectionMeta::unix_socket(None))
+            .expect("a new rate window should admit"),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_admits_one_connection_at_the_configured_limit() {
+    let configuration = TestDynamicConfiguration::default();
+    configuration.set_u64("gateway_max_client_connections", 1);
+    configuration.set_u64("gateway_max_client_connection_per_second", 2);
+    let context = test_service_context(configuration).await;
+    let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
+        context,
+        None,
+        DefaultRequestRouter {},
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("runtime should configure");
+    let admission = runtime
+        .admit_connection(NacelleConnectionMeta::tcp(None, None))
+        .expect("connection should reserve capacity before serving");
+    let (mut client, server) = tokio::io::duplex(1024);
+    let serving_runtime = runtime.clone();
+    let server_task = tokio::spawn(async move {
+        let serving = serving_runtime.serve(server, admission, Uuid::new_v4(), None, None);
+        let future_bytes = std::mem::size_of_val(&serving);
+        assert!(
+            future_bytes < 16 * 1024,
+            "gateway serving future exceeds the inline budget: {future_bytes} bytes"
+        );
+        serving.await
+    });
+    client
+        .write_all(&build_op_msg_request(1, 0))
+        .await
+        .expect("request should write");
+    assert!(!read_wire_response(&mut client).await.is_empty());
+
+    assert!(matches!(
+        runtime.admit_connection(NacelleConnectionMeta::tcp(None, None)),
+        Err(NacelleError::ResourceLimit(
+            NacelleResourceLimitReason::Connections
+        ))
+    ));
+    drop(client);
+    server_task
+        .await
+        .expect("server should join")
+        .expect("connection should close");
+
+    let (peer, server) = tokio::io::duplex(1024);
+    drop(peer);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let admission = runtime
+        .admit_connection(NacelleConnectionMeta::tcp(None, None))
+        .expect("closed connections should release capacity");
+    runtime
+        .serve(server, admission, Uuid::new_v4(), None, None)
+        .await
+        .expect("closed connections should release capacity");
+}
+
+#[tokio::test]
+async fn runtime_setup_failure_and_cancellation_release_connection_capacity() {
+    let configuration = TestDynamicConfiguration::default();
+    configuration.set_u64("gateway_max_client_connections", 1);
+    let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
+        test_service_context(configuration).await,
+        None,
+        DefaultRequestRouter {},
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("runtime should configure");
+
+    for fail in [false, true] {
+        let admission = runtime
+            .admit_connection(NacelleConnectionMeta::tcp(None, None))
+            .expect("setup should reserve capacity");
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut setup = Box::pin(admission.setup(async move {
+            let _server = server;
+            if fail {
+                Err(NacelleError::ConnectionClosed)
+            } else {
+                std::future::pending::<std::result::Result<(), NacelleError>>().await
+            }
+        }));
+        if fail {
+            assert!(matches!(setup.await, Err(NacelleError::ConnectionClosed)));
+        } else {
+            assert!(std::future::poll_fn(|context| {
+                std::task::Poll::Ready(std::future::Future::poll(setup.as_mut(), context))
+            })
+            .await
+            .is_pending());
+            assert!(matches!(
+                runtime.admit_connection(NacelleConnectionMeta::unix_socket(None)),
+                Err(NacelleError::ResourceLimit(
+                    NacelleResourceLimitReason::Connections
+                ))
+            ));
+            drop(setup);
+        }
+        assert_eq!(
+            client
+                .read(&mut [0_u8])
+                .await
+                .expect("cancelled setup should close I/O"),
+            0
+        );
+        drop(
+            runtime
+                .admit_connection(NacelleConnectionMeta::unix_socket(None))
+                .expect("finished setup should release capacity"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtime_rejects_another_runtimes_admission_and_releases_capacity() {
+    let configuration = TestDynamicConfiguration::default();
+    configuration.set_u64("gateway_max_client_connections", 1);
+    let context = test_service_context(configuration).await;
+    let origin = GatewayRuntime::<DocumentDBDataClient, _>::new(
+        context.clone(),
+        None,
+        DefaultRequestRouter {},
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("origin should configure");
+    let target = GatewayRuntime::<DocumentDBDataClient, _>::new(
+        context,
+        None,
+        DefaultRequestRouter {},
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .expect("target should configure");
+    let admission = origin
+        .admit_connection(NacelleConnectionMeta::tcp(None, None))
+        .expect("origin should admit");
+    let (mut client, server) = tokio::io::duplex(1024);
+    client
+        .write_all(&build_op_msg_request(1, 0))
+        .await
+        .expect("request should write");
+    assert!(matches!(
+        target
+            .serve(server, admission, Uuid::new_v4(), None, None)
+            .await,
+        Err(NacelleError::Configuration(
+            NacelleConfigurationError::ConnectionAdmissionRuntime
+        ))
+    ));
+    assert_eq!(
+        client
+            .read(&mut [0_u8])
+            .await
+            .expect("rejected handoff should close I/O"),
+        0
+    );
+    drop(
+        origin
+            .admit_connection(NacelleConnectionMeta::tcp(None, None))
+            .expect("rejected handoff should release origin capacity"),
+    );
 }
 
 #[tokio::test]

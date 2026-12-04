@@ -10,16 +10,17 @@
 
 //! Owns connection admission, serial serving, and bounded writer shutdown.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use nacelle::{
     core::{
-        NacelleConnectionMeta, NacelleError, NacelleLimits, NacelleRequestMetricsConfig,
-        NacelleRuntimeState, NacelleTelemetry, NacelleTransport, TrackedPermit,
+        NacelleConnectionLimits, NacelleConnectionMeta, NacelleError, NacelleLimits,
+        NacelleRequestMetrics, NacelleRuntimeState, NacelleTelemetry, NacelleTelemetryConfig,
+        NacelleTelemetryDiagnostics, NacelleTransport,
     },
     tcp::{
-        connection::serve_serial_stream_without_connection_limit, NacelleTcpConfig,
-        NacelleTcpLimits, ResponseWritePolicy, TcpRequestBodyMode,
+        connection::serve_serial_stream_with_admission, NacelleTcpConfig, NacelleTcpLimits,
+        ResponseWritePolicy, SerialHandlerAdapter, TcpConnectionAdmission, TcpRequestBodyMode,
     },
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -41,7 +42,7 @@ const CONNECTION_WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct GatewayRuntime<T, R> {
     protocol: Arc<GatewayWireProtocol>,
-    handler: Arc<GatewayRuntimeHandler<T, R>>,
+    handler: Arc<SerialHandlerAdapter<GatewayRuntimeHandler<T, R>>>,
     config: NacelleTcpConfig,
     telemetry: NacelleTelemetry,
     runtime_state: NacelleRuntimeState,
@@ -67,30 +68,59 @@ where
     R: RequestRouter<T> + Send + 'static,
 {
     /// Creates the shared runtime used by all gateway listeners.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured connection limits cannot be installed.
     pub(super) fn new(
         service_context: ServiceContext,
         telemetry_provider: Option<Box<dyn TelemetryProvider>>,
         request_router: R,
         shutdown_token: CancellationToken,
-    ) -> Self {
-        let runtime_state = NacelleRuntimeState::new(gateway_limits(&service_context));
+    ) -> std::result::Result<Self, NacelleError> {
+        let configuration = service_context.dynamic_configuration();
+        let max_connections = configuration.gateway_max_client_connections().max(1);
+        let max_connections_per_second = configuration
+            .gateway_max_client_connection_per_second()
+            .max(1);
+        let runtime_state = NacelleRuntimeState::new_with_connection_limits(
+            gateway_limits(&service_context),
+            NacelleConnectionLimits {
+                max_connections: (max_connections != usize::MAX).then_some(max_connections),
+                max_connections_per_second: (max_connections_per_second != usize::MAX)
+                    .then_some(max_connections_per_second),
+            },
+        )?;
         let telemetry = gateway_tcp_telemetry(&service_context);
         telemetry.register_runtime_state(runtime_state.clone());
         let config = gateway_tcp_config(&service_context);
-        Self {
+        Ok(Self {
             protocol: Arc::new(GatewayWireProtocol::new(
                 service_context.clone(),
                 telemetry_provider,
                 shutdown_token,
                 config.response_buffer_capacity,
             )),
-            handler: Arc::new(GatewayRuntimeHandler::new(request_router)),
+            handler: Arc::new(SerialHandlerAdapter(GatewayRuntimeHandler::new(
+                request_router,
+            ))),
             config,
             telemetry,
             runtime_state,
             service_context,
-        }
+        })
+    }
+
+    /// Reserves connection capacity and rate budget before transport setup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a resource-limit error when connection admission is denied.
+    pub(super) fn admit_connection(
+        &self,
+        connection: NacelleConnectionMeta,
+    ) -> std::result::Result<TcpConnectionAdmission, NacelleError> {
+        TcpConnectionAdmission::new(&self.runtime_state, &self.telemetry, connection)
     }
 
     /// Serves one admitted connection and shuts down its writer after serving ends.
@@ -101,7 +131,7 @@ where
     pub(super) async fn serve<IO>(
         &self,
         mut io: IO,
-        connection: NacelleConnectionMeta,
+        admission: TcpConnectionAdmission,
         connection_id: Uuid,
         server_certificate_thumbprint: Option<String>,
         tls_server_name: Option<String>,
@@ -109,7 +139,7 @@ where
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        serve_serial_stream_without_connection_limit(
+        serve_serial_stream_with_admission(
             &mut io,
             Arc::new(self.protocol.for_connection(
                 connection_id,
@@ -117,26 +147,13 @@ where
                 tls_server_name,
             )),
             Arc::clone(&self.handler),
-            Arc::clone(&self.handler),
             self.config.clone(),
             self.telemetry.clone(),
             self.runtime_state.clone(),
             gateway_tcp_limits(&self.service_context),
-            connection,
+            admission,
         )
         .await
-    }
-
-    /// Acquires a tracked connection permit for the peer or local transport.
-    ///
-    /// # Errors
-    ///
-    /// Returns a resource-limit error when connection admission is denied.
-    pub(super) fn acquire_connection(
-        &self,
-        _peer_ip: Option<IpAddr>,
-    ) -> std::result::Result<TrackedPermit, NacelleError> {
-        self.runtime_state.acquire_connection_tracked()
     }
 
     /// Records that connection admission rejected a peer.
@@ -177,13 +194,7 @@ fn gateway_limits(service_context: &ServiceContext) -> NacelleLimits {
         .dynamic_configuration()
         .gateway_max_client_connections();
 
-    let max_client_connections_per_second = service_context
-        .dynamic_configuration()
-        .gateway_max_client_connection_per_second();
-
     NacelleLimits::default()
-        .with_max_connections(max_client_connections)
-        .with_max_connections_per_second(max_client_connections_per_second)
         .with_max_in_flight_requests(max_client_connections)
         .with_max_streaming_tasks(max_client_connections)
         .with_max_request_body_bytes(max_frame_len)
@@ -204,18 +215,23 @@ fn gateway_tcp_limits(service_context: &ServiceContext) -> NacelleTcpLimits {
 }
 
 fn gateway_tcp_telemetry(service_context: &ServiceContext) -> NacelleTelemetry {
-    NacelleTelemetry::new().with_request_metrics(gateway_request_metrics(
+    NacelleTelemetry::new().with_config(gateway_telemetry_config(
         service_context.request_metrics_enabled(),
     ))
 }
 
 /// Returns the request metrics controlled by gateway telemetry configuration.
-pub(super) const fn gateway_request_metrics(enabled: bool) -> NacelleRequestMetricsConfig {
-    NacelleRequestMetricsConfig {
-        started: enabled,
-        completed: enabled,
-        in_flight: enabled,
-        duration_ms: false,
-        byte_counts: enabled,
+pub(super) fn gateway_telemetry_config(enabled: bool) -> NacelleTelemetryConfig {
+    NacelleTelemetryConfig {
+        request_metrics: if enabled {
+            NacelleRequestMetrics::CountersAndBytes
+        } else {
+            NacelleRequestMetrics::Off
+        },
+        diagnostics: NacelleTelemetryDiagnostics {
+            request_in_flight: enabled,
+            ..NacelleTelemetryDiagnostics::default()
+        },
+        ..NacelleTelemetryConfig::default()
     }
 }

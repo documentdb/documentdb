@@ -14,11 +14,8 @@ use std::marker::PhantomData;
 
 use bytes::Bytes;
 use nacelle::{
-    core::{pipeline::Completed, NacelleBody, NacelleError},
-    tcp::{
-        SerialTcpHandler, SerialTcpOneWayContext, SerialTcpOneWayHandler, SerialTcpRequestContext,
-        TcpHandlerCompletion,
-    },
+    core::{NacelleBody, NacelleError},
+    tcp::{SerialTcpHandler, SerialTcpRequestContext, TcpHandlerCompletion},
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -93,7 +90,7 @@ pub(super) struct GatewayRuntimeHandler<T, R> {
 }
 
 impl<T, R> GatewayRuntimeHandler<T, R> {
-    /// Creates a required-response gateway handler.
+    /// Creates the serial gateway request handler.
     #[must_use]
     pub(super) const fn new(request_router: R) -> Self {
         Self {
@@ -124,6 +121,7 @@ where
             return Err(NacelleError::protocol(error));
         }
         let header = context.request().head.header();
+        let is_one_way = context.request().head.is_one_way();
         let read_request_start = context.request().head.read_request_start();
         let body = std::mem::replace(&mut context.request_mut().body, NacelleBody::empty());
         let response_chunk_size = context.connection().state.response_chunk_size;
@@ -133,60 +131,28 @@ where
             body,
             read_request_start,
             response_chunk_size,
-            gateway_max_frame_len(),
+            if is_one_way {
+                0
+            } else {
+                gateway_max_frame_len()
+            },
             &self.request_router,
         )
         .await?;
+        if is_one_way {
+            if !response.is_empty() {
+                return Err(NacelleError::InvalidFrame(
+                    "one-way gateway request produced a response",
+                ));
+            }
+            return Ok(context.complete());
+        }
         if response.is_empty() {
             return Err(NacelleError::InvalidFrame(
                 "required-response gateway request produced no response",
             ));
         }
         context.respond(response).await
-    }
-}
-
-impl<T, R> SerialTcpOneWayHandler<GatewayWireProtocol> for GatewayRuntimeHandler<T, R>
-where
-    T: PgDataClient + 'static,
-    R: RequestRouter<T> + Send + 'static,
-{
-    async fn call<'connection>(
-        &'connection self,
-        mut context: SerialTcpOneWayContext<'connection, GatewayWireProtocol>,
-    ) -> std::result::Result<Completed, NacelleError> {
-        if context.connection().state.should_close_for_shutdown()
-            || context
-                .connection()
-                .state
-                .should_close_after_graceful_closure()
-        {
-            return Err(NacelleError::ConnectionClosed);
-        }
-        if let Some(error) = context.request().head.decode_error() {
-            return Err(NacelleError::protocol(error));
-        }
-        let header = context.request().head.header();
-        let read_request_start = context.request().head.read_request_start();
-        let body = std::mem::replace(&mut context.request_mut().body, NacelleBody::empty());
-        let response_chunk_size = context.connection().state.response_chunk_size;
-        if !process_request::<T, R>(
-            &mut context.connection_mut().state,
-            header,
-            body,
-            read_request_start,
-            response_chunk_size,
-            0,
-            &self.request_router,
-        )
-        .await?
-        .is_empty()
-        {
-            return Err(NacelleError::InvalidFrame(
-                "one-way gateway request produced a response",
-            ));
-        }
-        Ok(context.complete())
     }
 }
 
