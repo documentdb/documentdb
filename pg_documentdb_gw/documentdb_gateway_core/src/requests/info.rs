@@ -77,9 +77,9 @@ impl<'a> StrictRequestInfo<'a> {
     /// # Errors
     /// Returns an error if `$db` is not set.
     pub(crate) fn try_from_info(info: RequestInfo<'a>) -> Result<Self> {
-        let db = info.db.ok_or(DocumentDBError::bad_value(
-            "Expected $db to be present".to_owned(),
-        ))?;
+        let db = info
+            .db
+            .ok_or_else(|| DocumentDBError::bad_value("Expected $db to be present".to_owned()))?;
 
         Ok(Self {
             max_time_ms: info.max_time_ms,
@@ -119,12 +119,12 @@ impl<'a> StrictRequestInfo<'a> {
     /// # Errors
     /// Returns error if the collection is not set.
     pub(crate) fn collection(&self) -> Result<&str> {
-        self.collection
-            .as_deref()
-            .ok_or(DocumentDBError::documentdb_error(
+        self.collection.as_deref().ok_or_else(|| {
+            DocumentDBError::documentdb_error(
                 ErrorCode::InvalidNamespace,
                 "Invalid namespace".to_owned(),
-            ))
+            )
+        })
     }
 
     #[must_use]

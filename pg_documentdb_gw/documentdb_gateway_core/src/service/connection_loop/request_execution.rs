@@ -18,7 +18,7 @@ use crate::{
     requests::{RequestIntervalKind, RequestObservation},
     responses,
     service::connection_loop::{response_policy::ResponsePolicy, routing::RequestRouter},
-    telemetry::{self, client_info},
+    telemetry,
 };
 
 pub(super) async fn handle_request<T, R, W>(
@@ -94,7 +94,7 @@ where
             collection,
             request_context.tracker,
             request_context.activity_id,
-            &client_info::parse_client_info(connection_context.client_information.as_ref()),
+            connection_context.user_agent(),
         );
     }
 

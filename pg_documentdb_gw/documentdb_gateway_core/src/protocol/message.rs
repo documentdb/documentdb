@@ -12,9 +12,8 @@ use ::bson::RawDocument;
 use bitflags::bitflags;
 
 use crate::{
-    bson,
     error::DocumentDBError,
-    protocol::{parse_error, util::SyncLittleEndianRead},
+    protocol::{parse_error, raw_document, util::SyncLittleEndianRead},
 };
 
 #[derive(Debug)]
@@ -297,7 +296,7 @@ impl<'a> MessageSection<'a> {
         let payload_type = reader.read_u8_sync()?;
 
         if payload_type == 0 {
-            let (doc, _) = bson::read_document_bytes(reader)?;
+            let (doc, _) = raw_document::read_document_bytes(reader)?;
 
             return Ok(MessageSection::Document(doc));
         }

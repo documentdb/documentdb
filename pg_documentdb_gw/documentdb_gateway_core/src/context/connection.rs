@@ -27,7 +27,7 @@ use crate::{
     postgres::conn_mgmt::{Connection, PgPoolSettings},
     security::principal::Principal,
     service::TlsProvider,
-    telemetry::TelemetryProvider,
+    telemetry::{client_info, TelemetryProvider},
 };
 
 #[derive(Debug)]
@@ -54,6 +54,9 @@ pub struct ConnectionContext {
     last_cert_rotation_check: Option<Instant>,
     /// Set once a graceful closure has been sent so the loop closes after the response.
     close_after_response: bool,
+    /// Telemetry user agent formatted from `client_information` by
+    /// `set_client_information`, so requests do not re-parse the handshake.
+    user_agent: String,
 }
 
 impl ConnectionContext {
@@ -94,6 +97,7 @@ impl ConnectionContext {
             service_context: Arc::new(service_context),
             requires_response: true,
             client_information: None,
+            user_agent: String::new(),
             transaction: None,
             telemetry_provider,
             ip_address,
@@ -392,6 +396,20 @@ impl ConnectionContext {
     #[must_use]
     pub fn transport_protocol(&self) -> &str {
         &self.transport_protocol
+    }
+
+    /// Records the handshake client metadata and formats the telemetry user
+    /// agent from it once.
+    pub fn set_client_information(&mut self, client_information: RawDocumentBuf) {
+        self.user_agent = client_info::parse_client_info(Some(&client_information));
+        self.client_information = Some(client_information);
+    }
+
+    /// Returns the telemetry user agent recorded by `set_client_information`,
+    /// or an empty string before the handshake supplied client metadata.
+    #[must_use]
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 
     /// Returns `true` if request metrics are enabled for this connection.

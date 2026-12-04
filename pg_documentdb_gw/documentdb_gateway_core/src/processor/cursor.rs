@@ -119,16 +119,14 @@ fn extract_get_more_cursor_id_legacy(request: &WireRequest) -> Result<i64> {
     let mut id = None;
     request.extract_fields(|k, v| {
         if k == "getMore" {
-            id = Some(v.as_i64().ok_or(DocumentDBError::bad_value(
-                "getMore value should be an i64".to_owned(),
-            ))?);
+            id = Some(v.as_i64().ok_or_else(|| {
+                DocumentDBError::bad_value("getMore value should be an i64".to_owned())
+            })?);
         }
         Ok(())
     })?;
 
-    id.ok_or(DocumentDBError::bad_value(
-        "getMore not present in document".to_owned(),
-    ))
+    id.ok_or_else(|| DocumentDBError::bad_value("getMore not present in document".to_owned()))
 }
 
 /// Validates the getMore `batchSize` argument. Only numeric types (int32,
@@ -335,20 +333,22 @@ pub async fn process_kill_cursors(
     let cursors = request
         .document()
         .get("cursors")?
-        .ok_or(DocumentDBError::bad_value(
-            "cursors was missing in killCursors request".to_owned(),
-        ))?
+        .ok_or_else(|| {
+            DocumentDBError::bad_value("cursors was missing in killCursors request".to_owned())
+        })?
         .as_array()
-        .ok_or(DocumentDBError::documentdb_error(
-            ErrorCode::TypeMismatch,
-            "killCursors cursors should be an array".to_owned(),
-        ))?;
+        .ok_or_else(|| {
+            DocumentDBError::documentdb_error(
+                ErrorCode::TypeMismatch,
+                "killCursors cursors should be an array".to_owned(),
+            )
+        })?;
 
     let mut cursor_ids = Vec::new();
     for value in cursors {
-        let cursor = value?.as_i64().ok_or(DocumentDBError::bad_value(
-            "Cursor was not a valid i64".to_owned(),
-        ))?;
+        let cursor = value?
+            .as_i64()
+            .ok_or_else(|| DocumentDBError::bad_value("Cursor was not a valid i64".to_owned()))?;
         cursor_ids.push(cursor);
     }
 
@@ -583,13 +583,14 @@ pub async fn process_get_more(
         .transaction_info()
         .map(|t| &t.transaction_number);
 
-    let cursor_ref =
-        connection_context
-            .get_cursor_ref(id, caller)
-            .ok_or(DocumentDBError::documentdb_error(
+    let cursor_ref = connection_context
+        .get_cursor_ref(id, caller)
+        .ok_or_else(|| {
+            DocumentDBError::documentdb_error(
                 ErrorCode::CursorNotFound,
                 "Cursor not found in server".to_owned(),
-            ))?;
+            )
+        })?;
 
     // Validate Get More Request
     validate_get_more_request(
@@ -608,12 +609,12 @@ pub async fn process_get_more(
         transaction_number,
         cursor_timeout,
         ..
-    } = connection_context
-        .get_cursor(id, caller)
-        .ok_or(DocumentDBError::documentdb_error(
+    } = connection_context.get_cursor(id, caller).ok_or_else(|| {
+        DocumentDBError::documentdb_error(
             ErrorCode::CursorNotFound,
             "Cursor not found in server".to_owned(),
-        ))?;
+        )
+    })?;
 
     let results = pg_data_client
         .execute_cursor_get_more(

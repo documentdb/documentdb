@@ -22,6 +22,8 @@ mod op_msg;
 mod pool;
 mod postgres_row;
 #[cfg(test)]
+mod request_corpus;
+#[cfg(test)]
 mod request_documents;
 #[cfg(test)]
 pub mod telemetry;
@@ -46,6 +48,11 @@ pub use op_msg::{
 #[cfg(test)]
 pub use pool::{test_connection_pool, test_setup_configuration};
 pub use postgres_row::test_postgres_row;
+#[cfg(test)]
+pub use request_corpus::{
+    create_user_for_redaction, explain_find_wrapper, find_with_common_metadata,
+    find_with_read_preference, get_more_with_collection,
+};
 #[cfg(test)]
 pub use request_documents::{
     invalid_transaction_find_document, logout_document, malformed_sasl_start_document,

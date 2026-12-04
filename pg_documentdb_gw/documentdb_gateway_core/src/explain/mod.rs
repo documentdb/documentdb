@@ -9,7 +9,7 @@
 use core::f64;
 use std::{cmp::Ordering, collections::HashMap, str::FromStr, sync::LazyLock};
 
-use bson::{rawdoc, DateTime, Document, RawArrayBuf, RawBson, RawDocumentBuf};
+use bson::{rawdoc, DateTime, RawArrayBuf, RawBson, RawDocumentBuf};
 use model::{
     DistributedJob, DistributedQueryPlan, DistributedSubPlan, ExplainPlan, ExplainWorker,
     IndexCost, IndexDetails, PostgresExplain, VectorSearchParams,
@@ -19,7 +19,7 @@ use crate::{
     context::{ConnectionContext, RequestContext},
     error::{DocumentDBError, Result},
     postgres::{PgDataClient, QueryCatalog},
-    protocol::OK_SUCCEEDED,
+    protocol::{bson_text, OK_SUCCEEDED},
     requests::{ExplainTarget, RequestType},
     responses::{RawResponse, Response},
 };
@@ -28,6 +28,8 @@ mod model;
 mod query_diagnostics;
 
 static MAX_EXPLAIN_BSON_COMMAND_LENGTH: usize = 100 * 1024;
+const EXPLAIN_COMMAND_ECHO_PREFIX: &str = "db.runCommand({explain: ";
+const EXPLAIN_COMMAND_ECHO_SUFFIX: &str = "})";
 
 type AggregationStage = (
     &'static str,
@@ -237,18 +239,10 @@ async fn run_explain(
             explain.append("explainVersion", 2.0);
             explain.append("currentDateTime", DateTime::now());
 
-            let command_str = format!(
-                "db.runCommand({{explain: {}}})",
-                Document::try_from(target.document())?
-                    .to_string()
-                    .replace('\"', "'")
+            explain.append(
+                "command",
+                explain_command_echo(target.document().as_bytes())?,
             );
-            if command_str.len() > MAX_EXPLAIN_BSON_COMMAND_LENGTH {
-                let truncate_at = command_str.floor_char_boundary(MAX_EXPLAIN_BSON_COMMAND_LENGTH);
-                explain.append("command", &command_str[..truncate_at]);
-            } else {
-                explain.append("command", command_str);
-            }
 
             if let Some(planning_time) = planning_time {
                 if planning_time != 0.0 {
@@ -1737,6 +1731,38 @@ fn truncated_string_array(values: &[String]) -> RawArrayBuf {
     arr
 }
 
+/// Builds the explain `command` echo, `db.runCommand({explain: <target>})` with
+/// double quotes replaced by single quotes, cut to
+/// `MAX_EXPLAIN_BSON_COMMAND_LENGTH` bytes on a character boundary.
+///
+/// Only the part of the target that can appear in the echo is rendered, so a
+/// large or deeply nested target allocates no more than the echo it produces.
+fn explain_command_echo(target: &[u8]) -> Result<String> {
+    let budget = MAX_EXPLAIN_BSON_COMMAND_LENGTH - EXPLAIN_COMMAND_ECHO_PREFIX.len();
+    let (target_text, truncated) = bson_text::render_bounded_document(target, budget)
+        .map_err(|error| {
+            DocumentDBError::internal_error(format!(
+                "Failed to render the explain command: {}",
+                error.error_message_user()
+            ))
+        })?
+        .into_parts();
+
+    let mut echo = String::with_capacity(
+        EXPLAIN_COMMAND_ECHO_PREFIX.len() + target_text.len() + EXPLAIN_COMMAND_ECHO_SUFFIX.len(),
+    );
+    echo.push_str(EXPLAIN_COMMAND_ECHO_PREFIX);
+    echo.push_str(&target_text.replace('"', "'"));
+    if !truncated {
+        echo.push_str(EXPLAIN_COMMAND_ECHO_SUFFIX);
+        if echo.len() > MAX_EXPLAIN_BSON_COMMAND_LENGTH {
+            let truncate_at = echo.floor_char_boundary(MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+            echo.truncate(truncate_at);
+        }
+    }
+    Ok(echo)
+}
+
 fn limited_array_from_contents(
     contents: Vec<(&'static str, Option<String>, RawDocumentBuf)>,
 ) -> RawArrayBuf {
@@ -1749,11 +1775,13 @@ fn limited_array_from_contents(
             RawBson::from("...")
         } else if value_len > MAX_EXPLAIN_BSON_COMMAND_LENGTH {
             accumulated_length += MAX_EXPLAIN_BSON_COMMAND_LENGTH;
-            RawBson::from(format!(
-                "{}...",
-                &value.to_document().unwrap_or_default().to_string()
-                    [0..MAX_EXPLAIN_BSON_COMMAND_LENGTH]
-            ))
+            let text = bson_text::render_bounded_document(
+                value.as_bytes(),
+                MAX_EXPLAIN_BSON_COMMAND_LENGTH,
+            )
+            .map(|rendered| rendered.into_parts().0)
+            .unwrap_or_default();
+            RawBson::from(format!("{text}..."))
         } else {
             accumulated_length += value_len;
             let mut value_iter = value.as_ref().iter();
@@ -2363,6 +2391,110 @@ mod tests {
 
     use super::*;
     use crate::postgres::create_query_catalog;
+
+    /// The echo the previous implementation built from an owned document.
+    fn previous_command_echo(target: &bson::Document) -> String {
+        let command_str = format!(
+            "db.runCommand({{explain: {}}})",
+            target.to_string().replace('"', "'")
+        );
+        let truncate_at = command_str.floor_char_boundary(MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+        command_str[..truncate_at].to_owned()
+    }
+
+    #[test]
+    fn explain_command_echo_matches_previous_output() {
+        let long_string = "\u{e9}".repeat(MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+        let targets = [
+            bson::doc! { "find": "users", "filter": { "name": "alice", "tags": ["a", 1_i32] } },
+            bson::doc! { "find": "users", "filter": { "name": &long_string } },
+            bson::doc! {
+                "find": "users",
+                "filter": { "name": "x".repeat(MAX_EXPLAIN_BSON_COMMAND_LENGTH - 50) },
+            },
+        ];
+
+        for target in targets {
+            let bytes = RawDocumentBuf::from_document(&target).expect("target should serialize");
+
+            let echo = explain_command_echo(bytes.as_bytes()).expect("echo should render");
+
+            assert_eq!(echo, previous_command_echo(&target));
+            assert!(echo.len() <= MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+        }
+    }
+
+    #[test]
+    fn explain_command_echo_bounds_deeply_nested_targets() {
+        let depth = 1_000_000_usize;
+        let mut bytes = Vec::with_capacity(depth * 8 + 5);
+        for level in 0..depth {
+            let length = i32::try_from(5 + 8 * (depth - level)).expect("length fits");
+            bytes.extend_from_slice(&length.to_le_bytes());
+            bytes.extend_from_slice(&[0x04, b'0', 0]);
+        }
+        bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+        bytes.extend(std::iter::repeat_n(0_u8, depth));
+
+        let echo = explain_command_echo(&bytes).expect("echo should render");
+
+        assert_eq!(echo.len(), MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+    }
+
+    #[test]
+    fn explain_command_echo_reports_malformed_targets_as_internal_errors() {
+        let error = explain_command_echo(&[5, 0, 0, 0, 1]).expect_err("malformed target");
+
+        assert_eq!(error.error_code(), crate::error::ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn limited_array_renders_large_values_without_slicing_characters() {
+        // The previous fixed byte slice panicked when it landed inside a
+        // multi-byte character.
+        let value = RawDocumentBuf::from_document(&bson::doc! {
+            "bound": "\u{e9}".repeat(MAX_EXPLAIN_BSON_COMMAND_LENGTH),
+        })
+        .expect("value should serialize");
+
+        let array = limited_array_from_contents(vec![("expr", None, value)]);
+
+        let rendered = array
+            .into_iter()
+            .next()
+            .expect("array should have an entry")
+            .expect("entry should be valid");
+        let text = rendered
+            .as_document()
+            .and_then(|entry| entry.get_str("expr").ok())
+            .expect("entry should hold the rendered text");
+        assert!(text.ends_with("..."));
+        assert!(text.len() <= MAX_EXPLAIN_BSON_COMMAND_LENGTH + 3);
+    }
+
+    #[test]
+    fn limited_array_renders_large_values_whose_text_is_shorter_than_their_bytes() {
+        // A long integer list is larger than the limit as BSON but shorter as
+        // text, so the previous fixed byte slice ran past the end of the text.
+        let numbers: Vec<i32> = (0..12_000).collect();
+        let value = RawDocumentBuf::from_document(&bson::doc! { "bound": numbers })
+            .expect("value should serialize");
+        assert!(value.as_bytes().len() > MAX_EXPLAIN_BSON_COMMAND_LENGTH);
+
+        let array = limited_array_from_contents(vec![("expr", None, value)]);
+
+        let rendered = array
+            .into_iter()
+            .next()
+            .expect("array should have an entry")
+            .expect("entry should be valid");
+        let text = rendered
+            .as_document()
+            .and_then(|entry| entry.get_str("expr").ok())
+            .expect("entry should hold the rendered text");
+        assert!(text.starts_with("{ \"bound\": [0, 1, 2"), "{text}");
+        assert!(text.len() <= MAX_EXPLAIN_BSON_COMMAND_LENGTH + 3);
+    }
 
     /// Helper that builds a minimal [`ExplainPlan`] with the given `node_type`.
     fn plan_with_node_type(node_type: &str) -> ExplainPlan {
