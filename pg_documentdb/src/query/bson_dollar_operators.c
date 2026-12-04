@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/query/bson_dollar_operators.c
  *
@@ -109,6 +110,13 @@ typedef struct BsonDollarInQueryState
 	/* ICU standard colation string. See AggregationPipelineBuildContext for more details. */
 	const char *collationString;
 } BsonDollarInQueryState;
+
+typedef struct BsonOrderByIndexQueryState
+{
+	BsonGinCompositePathOptions *options;
+	CompositeTermGenerationState *termGenerationState;
+	StringView collationString;
+} BsonOrderByIndexQueryState;
 
 /* State for comparison operations order by traversal */
 typedef struct TraverseOrderByValidateState
@@ -286,7 +294,6 @@ typedef struct
 
 typedef bool (*IsQueryFilterNullFunc)(const TraverseValidateState *state);
 extern bool EnableCollation;
-extern bool EnableExistentialNullArrayMatch;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -428,6 +435,8 @@ static bool DollarRangeVisitArrayField(pgbsonelement *element, const
 static Datum BsonOrderbyCore(pgbson *leftBson, pgbson *rightBson, const
 							 char *collationString, bool validateSort,
 							 const CustomOrderByOptions options);
+static void PopulateOrderByIndexState(BsonOrderByIndexQueryState *state,
+									  FunctionCallInfo fcinfo);
 static bool TraverseBsonAndProcessQueryResult(Datum documentDatum, const
 											  TraverseBsonExecutionFuncs *execFuncs,
 											  const char *filterPath,
@@ -596,6 +605,7 @@ PG_FUNCTION_INFO_V1(bson_dollar_not_gte);
 PG_FUNCTION_INFO_V1(bson_dollar_not_lt);
 PG_FUNCTION_INFO_V1(bson_dollar_not_lte);
 PG_FUNCTION_INFO_V1(bson_dollar_fullscan);
+PG_FUNCTION_INFO_V1(bson_indexopt_scan);
 PG_FUNCTION_INFO_V1(bson_dollar_distinct_exists);
 PG_FUNCTION_INFO_V1(bson_dollar_index_hint);
 
@@ -1285,6 +1295,16 @@ bson_dollar_not_gte(PG_FUNCTION_ARGS)
 }
 
 
+/* This function is a plan-only function to do planning strategies around indexoptinfo during the support
+ * function, i.e, telling posgres the index can support index only scan so that the native planner considers it.
+ */
+Datum
+bson_indexopt_scan(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(true);
+}
+
+
 Datum
 bson_dollar_fullscan(PG_FUNCTION_ARGS)
 {
@@ -1676,7 +1696,7 @@ bson_dollar_nin(PG_FUNCTION_ARGS)
 	PgbsonInitIterator(document, &documentIterator);
 
 	const TraverseBsonExecutionFuncs *execFuncs = &CompareExecutionFuncs;
-	if (EnableExistentialNullArrayMatch && state.hasNull)
+	if (state.hasNull)
 	{
 		/* $nin with null: existential null semantics, same as $in. */
 		state.traverseState.compareResult = CompareResult_Mismatch;
@@ -1961,27 +1981,38 @@ static Datum
 RunOrderByOnIndexCore(PG_FUNCTION_ARGS, bool isReverse)
 {
 	pgbson *document = PG_GETARG_PGBSON_PACKED(0);
-	pgbson *sortSpec = PG_GETARG_PGBSON_PACKED(1);
-	StringView collationStringView = { 0 };
+	int argPositions[2] = { 1, 2 };
+	int numArgs = PG_NARGS() > 2 ? 2 : 1;
+	BsonOrderByIndexQueryState *queryState = NULL;
+	BsonOrderByIndexQueryState localState = { 0 };
 
-	if (EnableCollation && PG_NARGS() > 2 && !PG_ARGISNULL(2))
+	SetCachedFunctionStateMultiArgs(queryState, BsonOrderByIndexQueryState,
+									argPositions, numArgs, PopulateOrderByIndexState,
+									fcinfo);
+	if (queryState == NULL)
 	{
-		/* TODO: Remove alloc here */
-		text *collationText = PG_GETARG_TEXT_PP(2);
-		collationStringView.string = text_to_cstring(collationText);
-		collationStringView.length = VARSIZE_ANY_EXHDR(collationText);
+		PopulateOrderByIndexState(&localState, fcinfo);
+		queryState = &localState;
 	}
 
+	StringView collationStringView = queryState->collationString;
 	uint32_t numTerms = 0;
-	Datum *terms = GenerateCompositeTermsFromIndexSpec(document, sortSpec, &numTerms,
-													   &collationStringView);
-
-	PG_FREE_IF_COPY(document, 0);
-	PG_FREE_IF_COPY(sortSpec, 1);
+	Datum *terms = GenerateCompositeTermsFromOptions(document,
+													 queryState->termGenerationState,
+													 &numTerms);
 
 	if (numTerms == 0)
 	{
-		PG_RETURN_NULL();
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"expected at least one index term for sort key generation")));
+	}
+
+	PG_FREE_IF_COPY(document, 0);
+	if (queryState == &localState)
+	{
+		pfree(localState.termGenerationState);
+		pfree(localState.options);
 	}
 
 	Datum selectedDatum = terms[0];
@@ -2014,13 +2045,22 @@ RunOrderByOnIndexCore(PG_FUNCTION_ARGS, bool isReverse)
 		}
 	}
 
-	pfree(terms);
+	if (terms != NULL)
+	{
+		pfree(terms);
+	}
+
 	if (collationStringView.string != NULL)
 	{
 		selectedDatum =
 			PointerGetDatum(FormCollatedIndexTerm(DatumGetByteaP(selectedDatum),
 												  collationStringView.string,
 												  collationStringView.length));
+	}
+
+	if (localState.collationString.string != NULL)
+	{
+		pfree((void *) localState.collationString.string);
 	}
 
 	PG_RETURN_DATUM(selectedDatum);
@@ -2955,6 +2995,24 @@ CompareModOperator(const bson_value_t *srcVal, const bson_value_t *modArrVal)
 /* --------------------------------------------------------- */
 /* Helpers */
 /* --------------------------------------------------------- */
+
+static void
+PopulateOrderByIndexState(BsonOrderByIndexQueryState *state, FunctionCallInfo fcinfo)
+{
+	pgbson *sortSpec = PG_GETARG_PGBSON_PACKED(1);
+	if (EnableCollation && PG_NARGS() > 2 && !PG_ARGISNULL(2))
+	{
+		text *collationText = PG_GETARG_TEXT_PP(2);
+		state->collationString.string = text_to_cstring(collationText);
+		state->collationString.length = VARSIZE_ANY_EXHDR(collationText);
+		PG_FREE_IF_COPY(collationText, 2);
+	}
+
+	state->options = BuildCompositeOptionsFromIndexSpec(sortSpec,
+														&state->collationString);
+	state->termGenerationState = PrepareCompositeTermGeneration(state->options);
+	PG_FREE_IF_COPY(sortSpec, 1);
+}
 
 
 /*
@@ -4031,7 +4089,7 @@ BsonDollarInCore(PG_FUNCTION_ARGS, bool hasObjectIdArg)
 	IsQueryFilterNullFunc queryNullFunc = IsQueryFilterNullForDollarIn;
 
 	const TraverseBsonExecutionFuncs *execFuncs = &CompareExecutionFuncs;
-	if (EnableExistentialNullArrayMatch && state.hasNull)
+	if (state.hasNull)
 	{
 		/*
 		 * $in with null: seed Mismatch so a null/missing path (PathNotFound) is
@@ -4435,9 +4493,8 @@ CompareVisitTopLevelFieldForNulls(pgbsonelement *element, const
 		return false;
 	}
 
-	/* Preserve a PathNotFound latched from an earlier array position. When the GUC is enabled. */
-	if (!EnableExistentialNullArrayMatch ||
-		validateState->compareResult != CompareResult_PathNotFound)
+	/* Preserve a PathNotFound latched from an earlier array position. */
+	if (validateState->compareResult != CompareResult_PathNotFound)
 	{
 		validateState->compareResult = CompareResult_Mismatch;
 	}
@@ -4501,14 +4558,9 @@ CompareSetTraverseResultForNulls(void *state, TraverseBsonResult traverseResult)
 			 * already latched by another array position, since null-equality is existential across
 			 * implicitly traversed positions (PathNotFound wins over Mismatch). This runs before the
 			 * array's document-element scan, so an element that genuinely lacks the field can still
-			 * re-establish PathNotFound and match. When the feature is disabled, retain the legacy
-			 * behavior of treating it as a missing path.
+			 * re-establish PathNotFound and match.
 			 */
-			if (!EnableExistentialNullArrayMatch)
-			{
-				validateState->compareResult = CompareResult_PathNotFound;
-			}
-			else if (validateState->compareResult != CompareResult_PathNotFound)
+			if (validateState->compareResult != CompareResult_PathNotFound)
 			{
 				validateState->compareResult = CompareResult_Mismatch;
 			}

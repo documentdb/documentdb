@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * src/bson/bson_expr_eval.c
  *
@@ -21,9 +23,6 @@
 #include "query/query_operator.h"
 #include "utils/documentdb_errors.h"
 #include "metadata/metadata_cache.h"
-
-extern bool EnablePullNestedArrayEqFix;
-
 
 /* --------------------------------------------------------- */
 /* Data-types */
@@ -273,26 +272,9 @@ EvalExpressionAgainstArrayGetAllMatchingIndices(ExprEvalState *evalState,
 		 * inner Binary). Only recurse into the nested array if the whole-value check
 		 * fails.
 		 */
-		bool matched;
-		if (EnablePullNestedArrayEqFix)
-		{
-			matched = EvalBooleanExpressionAgainstValue(evalState,
-														&(element.bsonValue),
-														shouldRecurseIfArray);
-		}
-		else
-		{
-			if (shouldRecurseIfArray && element.bsonValue.value_type == BSON_TYPE_ARRAY)
-			{
-				matched = DatumGetBool(EvalBooleanExpressionAgainstArray(evalState,
-																		 &(element.
-																		   bsonValue)));
-			}
-			else
-			{
-				matched = DatumGetBool(ExpressionEval(evalState, &element));
-			}
-		}
+		bool matched = EvalBooleanExpressionAgainstValue(evalState,
+														 &(element.bsonValue),
+														 shouldRecurseIfArray);
 		if (matched)
 		{
 			matchingIndices = lappend_int(matchingIndices, index);
@@ -342,12 +324,14 @@ GetExpressionEvalState(const bson_value_t *expression, MemoryContext memoryConte
  */
 ExprEvalState *
 GetExpressionEvalStateForBsonInput(const bson_value_t *expression, MemoryContext
-								   memoryContext, bool hasOperatorRestrictions)
+								   memoryContext, bool hasOperatorRestrictions,
+								   const char *collationString)
 {
 	MemoryContext originalMemoryContext = MemoryContextSwitchTo(memoryContext);
 	BsonQueryOperatorContext context = { 0 };
 	BsonQueryOperatorContextCommonBuilder(&context);
 	context.hasOperatorRestrictions = hasOperatorRestrictions;
+	context.collationString = collationString;
 	Expr *expr = CreateQualForBsonExpression(expression, NULL, &context);
 	ExprEvalState *evalState = CreateEvalStateFromExpr(expr, BsonTypeId());
 	MemoryContextSwitchTo(originalMemoryContext);
@@ -379,10 +363,11 @@ GetExpressionEvalStateWithCollation(const bson_value_t *expression, MemoryContex
  */
 ExprEvalState *
 GetExpressionEvalStateForArrayFilter(const bson_value_t *expression,
-									 MemoryContext memoryContext)
+									 MemoryContext memoryContext,
+									 const char *collationString)
 {
 	MemoryContext originalMemoryContext = MemoryContextSwitchTo(memoryContext);
-	Expr *expr = CreateQualForBsonValueExpression(expression, NULL, true);
+	Expr *expr = CreateQualForBsonValueExpression(expression, collationString, true);
 	ExprEvalState *evalState = CreateEvalStateFromExpr(expr, INTERNALOID);
 	MemoryContextSwitchTo(originalMemoryContext);
 	return evalState;

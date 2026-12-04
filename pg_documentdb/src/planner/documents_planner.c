@@ -52,11 +52,15 @@
 #include "opclass/bson_text_gin.h"
 #include "aggregation/bson_aggregation_pipeline.h"
 #include "aggregation/bson_query_common.h"
+#include "commands/update.h"
+#include "commands/write_commands.h"
 #include "utils/query_utils.h"
 #include "utils/guc_utils.h"
 #include "utils/docdb_make_funcs.h"
+#include "utils/string_view.h"
 #include "collation/collation.h"
 #include "api_hooks.h"
+#include "api_hooks_def.h"
 #include "query/bson_compare.h"
 #include "planner/documents_custom_planner.h"
 #include "index_am/index_am_utils.h"
@@ -109,6 +113,9 @@ typedef struct DocumentDbQueryFlagsState
 
 	/* The current depth (intermediate state during walking) */
 	int queryDepth;
+
+	/* the bound parameters for the given request context */
+	ParamListInfo boundParams;
 } DocumentDbQueryFlagsState;
 
 static bool DocumentDbQueryFlagsWalker(Node *node, DocumentDbQueryFlagsState *queryFlags);
@@ -124,15 +131,20 @@ static bool HasUnresolvedExternParamsWalker(Node *expression, ParamListInfo boun
 static bool IsRTEShardForDocumentDbCollection(RangeTblEntry *rte,
 											  bool *isDocumentDbDataNamespace,
 											  uint64 *collectionId);
-static bool ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
-										RangeTblEntry *rte);
+static bool ProcessWorkerDispatchQuery(PlannerInfo *root, RelOptInfo *rel, Index rti,
+									   RangeTblEntry *rte, bool
+									   isShardQuery);
 static Query * ExpandAggregationFunction(Query *node, ParamListInfo boundParams,
-										 PlannedStmt **plan, int *cursorOptions);
-static Query * ExpandNestedAggregationFunction(Query *node, ParamListInfo boundParams);
+										 PlannedStmt **plan, int *cursorOptions,
+										 int *queryFlags);
+static Query * ExpandNestedAggregationFunction(Query *node,
+											   DocumentDbQueryFlagsState *state);
 
 static void ForceExcludeNonIndexPaths(PlannerInfo *root, RelOptInfo *rel,
 									  Index rti, RangeTblEntry *rte);
 static List * AugmentBaseRestrictInfo(PlannerInfo *root, RelOptInfo *rel);
+static void PatchOrderByMetaWithTextIndexData(PlannerInfo *root, Index baseRteIndex,
+											  QueryTextIndexData *textIndexData);
 static void ExtensionPostParseAnalyzeHookCore(ParseState *pstate, Query *query,
 											  const JumbleState *jstate);
 
@@ -146,15 +158,9 @@ extern bool EnableCursorsOnAggregationQueryRewrite;
 extern bool EnableCompositeParallelIndexScan;
 extern bool ForceParallelScanIfAvailable;
 extern bool EnableExtendedIndexes;
-extern bool EnableDynamicCursors;
-extern bool EnableDistinctCustomScan;
-extern bool EnableGroupByDistinctScan;
-extern bool EnableDistinctScanForGroupFirst;
-extern bool EnableDollarSampleReservoirScan;
 extern bool EnableMergeSortForInPrefix;
-extern bool EnableDynamicCursorFastStartupScan;
-extern bool EnablePartialFilterEvalOnPlanner;
 extern bool EnableRumIndexOnlyScanProjectionWrapper;
+extern bool EnableSupportObjectIdFunctionPfePushdown;
 
 planner_hook_type ExtensionPreviousPlannerHook = NULL;
 set_rel_pathlist_hook_type ExtensionPreviousSetRelPathlistHook = NULL;
@@ -277,7 +283,7 @@ DocumentDBApiPlanner(Query *parse, const char *queryString, int cursorOptions,
 		if (queryFlags & HAS_AGGREGATION_FUNCTION)
 		{
 			parse = (Query *) ExpandAggregationFunction(parse, boundParams, &plan,
-														&cursorOptions);
+														&cursorOptions, &queryFlags);
 			if (plan != NULL)
 			{
 				return plan;
@@ -286,7 +292,11 @@ DocumentDBApiPlanner(Query *parse, const char *queryString, int cursorOptions,
 
 		if (queryFlags & HAS_NESTED_AGGREGATION_FUNCTION)
 		{
-			parse = (Query *) ExpandNestedAggregationFunction(parse, boundParams);
+			DocumentDbQueryFlagsState innerState = { 0 };
+			innerState.documentDbQueryFlags = queryFlags;
+			innerState.boundParams = boundParams;
+			parse = (Query *) ExpandNestedAggregationFunction(parse, &innerState);
+			queryFlags = innerState.documentDbQueryFlags;
 		}
 
 		/* replace the @@ operators and inject shard_key_value filters */
@@ -512,6 +522,131 @@ InMatchIsEquvalentTo(ScalarArrayOpExpr *opExpr, const bson_value_t *arrayValue)
 }
 
 
+/*
+ * Fills the placeholder index options and TSQuery arguments of a
+ * bson_orderby_meta order by with the values resolved from the matched text
+ * index. HandleSort emits a $meta:"textScore" sort as
+ * bson_orderby_meta(document, NULL, NULL) because the text index options and
+ * TSQuery are only known once the text index is chosen during planning.
+ *
+ * Both the sort target entry and the equivalence-class copy that backs the sort
+ * pathkey must be patched: the equivalence class stores a copyObject of the
+ * order by expression (see get_eclass_for_sort_expr), so patching only the
+ * target entry would make the two diverge and cause create_plan to append a
+ * duplicate sort column.
+ */
+static bool
+PatchOrderByMetaFuncExprArgs(Expr *expr, Oid orderByMetaFuncId, Index baseRteIndex,
+							 QueryTextIndexData *textIndexData)
+{
+	if (expr != NULL && IsA(expr, RelabelType))
+	{
+		expr = ((RelabelType *) expr)->arg;
+	}
+
+	if (expr == NULL || !IsA(expr, FuncExpr))
+	{
+		return false;
+	}
+
+	FuncExpr *funcExpr = (FuncExpr *) expr;
+	if (funcExpr->funcid != orderByMetaFuncId ||
+		list_length(funcExpr->args) != 3)
+	{
+		return false;
+	}
+
+	/*
+	 * The first argument is the document being scored. Only patch this
+	 * bson_orderby_meta if that argument is a Var referencing the current base
+	 * relation (the text-indexed table this hook invocation is planning). This
+	 * guards against patching an unrelated bson_orderby_meta that happens to
+	 * appear in the same target list or equivalence class (for example a
+	 * document sourced from a different range table entry), which would
+	 * incorrectly attach this relation's text index options and TSQuery to it.
+	 */
+	Node *documentArg = (Node *) linitial(funcExpr->args);
+	if (documentArg != NULL && IsA(documentArg, RelabelType))
+	{
+		documentArg = (Node *) ((RelabelType *) documentArg)->arg;
+	}
+
+	if (documentArg == NULL || !IsA(documentArg, Var))
+	{
+		return false;
+	}
+
+	Var *documentVar = (Var *) documentArg;
+	if ((Index) documentVar->varno != baseRteIndex || documentVar->varlevelsup != 0)
+	{
+		return false;
+	}
+
+	Const *indexOptionsConst = makeConst(BYTEAOID, -1, InvalidOid, -1,
+										 PointerGetDatum(textIndexData->indexOptions),
+										 false, false);
+	Const *queryConst = makeConst(TSQUERYOID, -1, InvalidOid, -1,
+								  textIndexData->query, false, false);
+
+	funcExpr->args = list_make3(linitial(funcExpr->args), indexOptionsConst,
+								queryConst);
+	return true;
+}
+
+
+static void
+PatchOrderByMetaWithTextIndexData(PlannerInfo *root, Index baseRteIndex,
+								  QueryTextIndexData *textIndexData)
+{
+	Oid orderByMetaFuncId = BsonOrderByMetaFunctionOid();
+	if (orderByMetaFuncId == InvalidOid)
+	{
+		return;
+	}
+
+	Query *query = root->parse;
+	bool patched = false;
+
+	/*
+	 * Patch any bson_orderby_meta in the query target list. On a single node the
+	 * function appears as the $meta:"textScore" sort target entry. On a sharded
+	 * query the sort is performed on the coordinator, so the per-shard query
+	 * projects bson_orderby_meta as a pulled-up target list column with no local
+	 * ORDER BY clause. Walking the target list (a superset of the sort target
+	 * entries) covers both shapes so the placeholder arguments are always filled.
+	 */
+	ListCell *tleCell;
+	foreach(tleCell, query->targetList)
+	{
+		TargetEntry *entry = (TargetEntry *) lfirst(tleCell);
+		if (PatchOrderByMetaFuncExprArgs(entry->expr, orderByMetaFuncId, baseRteIndex,
+										 textIndexData))
+		{
+			patched = true;
+		}
+	}
+
+	if (!patched)
+	{
+		return;
+	}
+
+	/* Keep the equivalence-class copies that back the sort pathkeys in sync. */
+	ListCell *ecCell;
+	foreach(ecCell, root->eq_classes)
+	{
+		EquivalenceClass *eqClass = (EquivalenceClass *) lfirst(ecCell);
+		ListCell *emCell;
+		foreach(emCell, eqClass->ec_members)
+		{
+			EquivalenceMember *eqMember = (EquivalenceMember *) lfirst(emCell);
+			PatchOrderByMetaFuncExprArgs(eqMember->em_expr, orderByMetaFuncId,
+										 baseRteIndex, textIndexData);
+		}
+	}
+}
+
+
 static void
 ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 							 RangeTblEntry *rte)
@@ -523,16 +658,11 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 
 	if (!isDocumentDbDataNamespace)
 	{
-		/* Skip looking for queries not pertaining to documentdb data tables */
 		return;
 	}
 
-	if (!isShardQuery)
-	{
-		return;
-	}
-
-	if (ProcessWorkerWriteQueryPath(root, rel, rti, rte))
+	if (ProcessWorkerDispatchQuery(root, rel, rti, rte, isShardQuery) ||
+		!isShardQuery)
 	{
 		return;
 	}
@@ -600,11 +730,12 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 															&indexContext);
 
 	/*
-	 * Replace all function operators that haven't been transformed in indexed
-	 * paths into OpExpr clauses.
+	 * In set_rel_pathlist_hook, rewrite rel->pathlist and trim marker-derived
+	 * IndexClauses in rel->partial_pathlist before orderby/index-only checks.
 	 */
 	ReplaceExtensionFunctionOperatorsInPaths(root, rel, rel->pathlist, PARENTTYPE_NONE,
 											 &indexContext);
+	ReplaceExtensionFunctionOperatorsInPartialPaths(rel->partial_pathlist);
 
 	ConsiderIndexOrderByPushdownForId(root, rel, rte, rti, &indexContext);
 
@@ -636,11 +767,7 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 		}
 	}
 
-	if (EnableDistinctCustomScan || EnableGroupByDistinctScan ||
-		EnableDistinctScanForGroupFirst)
-	{
-		AddDistinctCustomScanWrapper(root, rel, rte);
-	}
+	AddDistinctCustomScanWrapper(root, rel, rte);
 
 	/* For vector, text search inject custom scan path to track lifetime of
 	 * $meta/ivfprobes.
@@ -657,6 +784,15 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 		if (textIndexData != NULL && textIndexData->indexOptions != NULL &&
 			textIndexData->query != (Datum) 0)
 		{
+			/* A $meta:"textScore" sort compiled to a bson_orderby_meta order by
+			 * carries placeholder index options and TSQuery arguments; now that
+			 * the text index is resolved, patch those arguments with the real
+			 * values so the sort does not depend on process-global query state. */
+			if (EnableSkipUseQueryTextData)
+			{
+				PatchOrderByMetaWithTextIndexData(root, rti, textIndexData);
+			}
+
 			AddExtensionQueryScanForTextQuery(root, rel, rte, textIndexData);
 		}
 	}
@@ -681,7 +817,7 @@ ExtensionRelPathlistHookCore(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	}
 
 	/* Wrap paths with ReservoirSample CustomPath (must happen after all path transforms) */
-	if (EnableDollarSampleReservoirScan && indexContext.reservoirSampleExpr != NULL)
+	if (indexContext.reservoirSampleExpr != NULL)
 	{
 		AddReservoirSampleCustomPath(root, rel, indexContext.reservoirSampleExpr);
 	}
@@ -970,8 +1106,7 @@ ExtensionGetRelationInfoHookCore(PlannerInfo *root, Oid relationObjectId,
 				firstIndex->amcanparallel = true;
 			}
 
-			if (EnablePartialFilterEvalOnPlanner &&
-				list_length(firstIndex->indpred) > 0)
+			if (list_length(firstIndex->indpred) > 0)
 			{
 				pfeIndexes = lappend(pfeIndexes, firstIndex);
 			}
@@ -979,8 +1114,7 @@ ExtensionGetRelationInfoHookCore(PlannerInfo *root, Oid relationObjectId,
 	}
 
 
-	if (EnablePartialFilterEvalOnPlanner &&
-		list_length(pfeIndexes) > 0)
+	if (list_length(pfeIndexes) > 0)
 	{
 		/* Create a temporary memory context for this */
 		MemoryContext tempContext = AllocSetContextCreate(CurrentMemoryContext,
@@ -1079,6 +1213,9 @@ IsAggregationFunction(Oid funcId)
 	return funcId == ApiCatalogAggregationPipelineFunctionId() ||
 		   funcId == ApiCatalogAggregationFindFunctionId() ||
 		   funcId == ApiCatalogAggregationCountFunctionId() ||
+		   funcId == ApiCatalogAggregationUpdateFunctionId() ||
+		   funcId == ApiCatalogAggregationDeleteFunctionId() ||
+		   funcId == ApiCatalogAggregationFindAndModifyFunctionId() ||
 		   funcId == ApiCatalogAggregationDistinctFunctionId() ||
 		   funcId == ApiCatalogAggregationGetMoreFunctionId();
 }
@@ -1720,8 +1857,8 @@ HasUnresolvedExternParamsWalker(Node *expression, ParamListInfo boundParams)
 
 
 /*
- * Returns true if the relation of RTE pointed to
- * is a DocumentDB table base collection. e.g.
+ * Returns true for collection shards eligible for the relation hook.
+ * Data relations must follow the collection naming convention, e.g.
  * for ApiDataSchemaName.documents_1 -> false (if sharding is enabled)
  * but
  * ApiDataSchemaName.documents_1_1034 -> true
@@ -1761,6 +1898,7 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
 		bool validateShardTableName = true;
 		bool isValid = CheckRelNameValidity(relNameStr, collectionId,
 											validateShardTableName);
+
 		ReleaseSysCache(tp);
 		return isValid;
 	}
@@ -1770,7 +1908,7 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
 
 
 /*
- * For Insert/Update/Delete queries, we can't use create_distributed_function
+ * For worker dispatch queries, we can't use create_distributed_function
  * directly since that needs a single colocation group. Consequently, we use
  * a special query - where we write the query as
  *
@@ -1798,8 +1936,8 @@ IsRTEShardForDocumentDbCollection(RangeTblEntry *rte, bool *isDocumentDbDataName
  * exactly once even when the shard is empty (so count returns 0).
  */
 static bool
-ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
-							RangeTblEntry *rte)
+ProcessWorkerDispatchQuery(PlannerInfo *root, RelOptInfo *rel, Index rti,
+						   RangeTblEntry *rte, bool isShardQuery)
 {
 	if (list_length(root->processed_tlist) != 1)
 	{
@@ -1820,6 +1958,31 @@ ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	{
 		return false;
 	}
+
+	if (!isShardQuery)
+	{
+		if (CoordinatorRoutingTableName == NULL ||
+			funcExpr->funcid != CommandNodeWorkerFunctionOid())
+		{
+			return false;
+		}
+
+		/* The routing anchor is a data relation, but not a collection. */
+		const char *relationName = get_rel_name(rte->relid);
+		size_t routingNameLength = strlen(CoordinatorRoutingTableName);
+		if (strncmp(relationName, CoordinatorRoutingTableName,
+					routingNameLength) != 0)
+		{
+			return false;
+		}
+
+		StringView relationNameView = CreateStringViewFromString(relationName);
+		if (!IsShardTableForRelation(&relationNameView, routingNameLength))
+		{
+			return false;
+		}
+	}
+
 	if (node_worker_stmt_rewrite_hook &&
 		node_worker_stmt_rewrite_hook(root, rel, rti, rte, entry))
 	{
@@ -1877,7 +2040,7 @@ ProcessWorkerWriteQueryPath(PlannerInfo *root, RelOptInfo *rel, Index rti,
  * query, replaces it with the post-processed query.
  */
 static Node *
-MutateQueryAggregatorFunction(Node *node, ParamListInfo boundParams)
+MutateQueryAggregatorFunction(Node *node, DocumentDbQueryFlagsState *state)
 {
 	if (node == NULL)
 	{
@@ -1900,25 +2063,27 @@ MutateQueryAggregatorFunction(Node *node, ParamListInfo boundParams)
 				{
 					PlannedStmt *stmt = NULL;
 					int cursorOptions = 0;
-					return (Node *) ExpandAggregationFunction(query, boundParams, &stmt,
-															  &cursorOptions);
+					return (Node *) ExpandAggregationFunction(query, state->boundParams,
+															  &stmt,
+															  &cursorOptions,
+															  &state->documentDbQueryFlags);
 				}
 			}
 		}
 
 		return (Node *) query_tree_mutator((Query *) node, MutateQueryAggregatorFunction,
-										   boundParams, QTW_DONT_COPY_QUERY |
+										   state, QTW_DONT_COPY_QUERY |
 										   QTW_EXAMINE_RTES_BEFORE);
 	}
 
-	return expression_tree_mutator(node, MutateQueryAggregatorFunction, boundParams);
+	return expression_tree_mutator(node, MutateQueryAggregatorFunction, state);
 }
 
 
 static Query *
-ExpandNestedAggregationFunction(Query *query, ParamListInfo boundParams)
+ExpandNestedAggregationFunction(Query *query, DocumentDbQueryFlagsState *state)
 {
-	return query_tree_mutator(query, MutateQueryAggregatorFunction, boundParams,
+	return query_tree_mutator(query, MutateQueryAggregatorFunction, state,
 							  QTW_DONT_COPY_QUERY | QTW_EXAMINE_RTES_BEFORE);
 }
 
@@ -1930,7 +2095,7 @@ ExpandNestedAggregationFunction(Query *query, ParamListInfo boundParams)
  */
 static Query *
 ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt **plan,
-						  int *cursorOptions)
+						  int *cursorOptions, int *queryFlags)
 {
 	/* Top level validations - these are right now during development */
 	*plan = NULL;
@@ -2076,14 +2241,9 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 	{
 		queryData.cursorStateConst = PgbsonInitEmpty();
 		queryData.isAggregationQueryCursorRewrite = true;
-		if (EnableDynamicCursors)
+		if (ShouldEnableDynamicCursors())
 		{
 			cursorParams = CursorParamKind_Dynamic;
-			if (EnableDynamicCursorFastStartupScan)
-			{
-				/* ensure that in this path, the plan follows what cursors do */
-				*cursorOptions = GetDynamicCursorCursorOptions();
-			}
 		}
 	}
 
@@ -2110,6 +2270,28 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 										pipeline,
 										setStatementTimeout);
 	}
+	else if (aggregationFunc->funcid == ApiCatalogAggregationUpdateFunctionId())
+	{
+		/* Force eval the query match code path */
+		*queryFlags = *queryFlags | HAS_QUERY_MATCH_FUNCTION;
+		finalQuery = GenerateUpdateQuery(databaseName,
+										 pipeline,
+										 setStatementTimeout);
+	}
+	else if (aggregationFunc->funcid == ApiCatalogAggregationDeleteFunctionId())
+	{
+		/* Force eval the query match code path */
+		*queryFlags = *queryFlags | HAS_QUERY_MATCH_FUNCTION;
+		finalQuery = GenerateDeleteQuery(databaseName,
+										 pipeline,
+										 setStatementTimeout);
+	}
+	else if (aggregationFunc->funcid == ApiCatalogAggregationFindAndModifyFunctionId())
+	{
+		finalQuery = GenerateFindAndModifyQuery(databaseName,
+												pipeline,
+												setStatementTimeout);
+	}
 	else if (aggregationFunc->funcid == ApiCatalogAggregationDistinctFunctionId())
 	{
 		finalQuery = GenerateDistinctQuery(databaseName,
@@ -2128,12 +2310,20 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 		finalQuery = GenerateGetMoreQuery(databaseName,
 										  pipeline, DatumGetPgBson(
 											  thirdConst->constvalue),
-										  &queryData, setStatementTimeout);
+										  setStatementTimeout);
 	}
 	else
 	{
 		ereport(ERROR, (errmsg(
 							"Unrecognized pipeline functionid provided. This is unexpected")));
+	}
+
+	if (EnableCursorsOnAggregationQueryRewrite &&
+		queryData.cursorKind == QueryCursorType_Dynamic)
+	{
+		/* ensure that in this path, the plan follows what cursors do */
+		bool allowFastPlan = !queryData.requiresDynamicFetchAllCursor;
+		*cursorOptions = GetDynamicCursorCursorOptions(allowFastPlan);
 	}
 
 	if (queryData.cursorKind == QueryCursorType_PointRead)
@@ -2146,7 +2336,7 @@ ExpandAggregationFunction(Query *query, ParamListInfo boundParams, PlannedStmt *
 															  &isDocumentDbDataNamespace,
 															  &collectionId);
 
-		if (!isShardQuery)
+		if (!isShardQuery || !isDocumentDbDataNamespace)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
 							errmsg(
@@ -2268,6 +2458,53 @@ ForceExcludeNonIndexPaths(PlannerInfo *root, RelOptInfo *rel,
 }
 
 
+static OpExpr *
+GetBsonIndexBoundsOperatorForObjectId(Oid funcOid, Expr *documentArg, Const *queryArg)
+{
+	Oid operatorId = InvalidOid;
+	Oid opfuncId = InvalidOid;
+	if (funcOid == BsonEqualMatchObjectIdRuntimeFunctionId())
+	{
+		operatorId = BsonIndexBoundsEqualOperatorId();
+		opfuncId = BsonIndexBoundsEqualOperatorFuncId();
+	}
+	else if (funcOid == BsonGreaterThanMatchObjectIdRuntimeFunctionId())
+	{
+		operatorId = BsonIndexBoundsGreaterThanOperatorId();
+		opfuncId = BsonIndexBoundsGreaterThanOperatorFuncId();
+	}
+	else if (funcOid == BsonGreaterThanEqualMatchObjectIdRuntimeFunctionId())
+	{
+		operatorId = BsonIndexBoundsGreaterThanEqualOperatorId();
+		opfuncId = BsonIndexBoundsGreaterThanEqualOperatorFuncId();
+	}
+	else if (funcOid == BsonLessThanMatchObjectIdRuntimeFunctionId())
+	{
+		operatorId = BsonIndexBoundsLessThanOperatorId();
+		opfuncId = BsonIndexBoundsLessThanOperatorFuncId();
+	}
+	else if (funcOid == BsonLessThanEqualMatchObjectIdRuntimeFunctionId())
+	{
+		operatorId = BsonIndexBoundsLessThanEqualOperatorId();
+		opfuncId = BsonIndexBoundsLessThanEqualOperatorFuncId();
+	}
+	else
+	{
+		return NULL;
+	}
+
+	Const *bsonIndexBoundsConst = copyObject(queryArg);
+	bsonIndexBoundsConst->consttype = BsonIndexBoundsTypeId();
+
+	OpExpr *opExpr = (OpExpr *) make_opclause(operatorId, BOOLOID, false,
+											  documentArg, (Expr *) bsonIndexBoundsConst,
+											  InvalidOid, InvalidOid);
+	opExpr->opfuncid = opfuncId;
+
+	return opExpr;
+}
+
+
 static Node *
 AugmentBaseRestrictInfoCore(Node *node, void *context)
 {
@@ -2282,22 +2519,29 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 	{
 		/* For $in, we want to track for PFE as a scalar array operator */
 		FuncExpr *func = (FuncExpr *) node;
-		if (list_length(func->args) < 2)
+		uint32_t argCount = list_length(func->args);
+
+		bool enableObjectIdPfePushdown = EnableSupportObjectIdFunctionPfePushdown &&
+										 IsClusterVersionAtleast(DocDB_V0, 112, 1);
+		if (argCount != 2 &&
+			(!enableObjectIdPfePushdown || argCount != 3))
 		{
 			return node;
 		}
 
-		Expr *firstArg = linitial(func->args);
-		Expr *secondArg = lsecond(func->args);
-		if (!IsA(secondArg, Const))
+		Expr *documentArg = linitial(func->args);
+		Expr *queryArg = argCount == 2 ? lsecond(func->args) : lthird(func->args);
+		if (!IsA(queryArg, Const))
 		{
 			return node;
 		}
 
-		if (func->funcid == BsonInMatchFunctionId())
+		if (func->funcid == BsonInMatchFunctionId() ||
+			(enableObjectIdPfePushdown &&
+			 func->funcid == BsonInObjectIdMatchFunctionId()))
 		{
-			Const *secondConst = (Const *) secondArg;
-			pgbson *inBson = DatumGetPgBson(secondConst->constvalue);
+			Const *queryConst = (Const *) queryArg;
+			pgbson *inBson = DatumGetPgBson(queryConst->constvalue);
 
 			pgbsonelement inElement;
 			const char *collation = PgbsonToSinglePgbsonElementWithCollation(inBson,
@@ -2307,7 +2551,7 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 			bson_iter_t arrayIterator;
 			BsonValueInitIterator(&inElement.bsonValue, &arrayIterator);
 
-			Expr *expr = CreateScalarArrayOpExprForInWithBsonIndexBounds(firstArg,
+			Expr *expr = CreateScalarArrayOpExprForInWithBsonIndexBounds(documentArg,
 																		 inElement.path,
 																		 collation,
 																		 &arrayIterator);
@@ -2316,10 +2560,12 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 				return (Node *) expr;
 			}
 		}
-		else if (func->funcid == BsonRegexMatchFunctionId())
+		else if (func->funcid == BsonRegexMatchFunctionId() ||
+				 (enableObjectIdPfePushdown &&
+				  func->funcid == BsonRegexObjectIdMatchFunctionId()))
 		{
-			Const *secondConst = (Const *) secondArg;
-			pgbson *regexBson = DatumGetPgBson(secondConst->constvalue);
+			Const *queryConst = (Const *) queryArg;
+			pgbson *regexBson = DatumGetPgBson(queryConst->constvalue);
 
 			pgbsonelement regexElement;
 			PgbsonToSinglePgbsonElementWithCollation(regexBson, &regexElement);
@@ -2343,8 +2589,17 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 
 			OpExpr *stringGte = (OpExpr *) make_opclause(
 				BsonGreaterThanEqualMatchRuntimeOperatorId(), BOOLOID, false,
-				firstArg, (Expr *) stringMinConst, InvalidOid, InvalidOid);
+				documentArg, (Expr *) stringMinConst, InvalidOid, InvalidOid);
 			stringGte->opfuncid = BsonGreaterThanEqualMatchRuntimeFunctionId();
+
+			/*
+			 * Stored _id values cannot have the regex BSON type, so the string
+			 * lower bound is the complete type implication for _id.
+			 */
+			if (func->funcid == BsonRegexObjectIdMatchFunctionId())
+			{
+				return (Node *) stringGte;
+			}
 
 			/* Build regex lower bound using GetLowerBound */
 			bson_value_t regexLower = GetLowerBound(BSON_TYPE_REGEX);
@@ -2358,11 +2613,22 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 
 			OpExpr *regexGte = (OpExpr *) make_opclause(
 				BsonGreaterThanEqualMatchRuntimeOperatorId(), BOOLOID, false,
-				firstArg, (Expr *) regexMinConst, InvalidOid, InvalidOid);
+				documentArg, (Expr *) regexMinConst, InvalidOid, InvalidOid);
 			regexGte->opfuncid = BsonGreaterThanEqualMatchRuntimeFunctionId();
 
 			/* Build OR expression: string_gte OR regex_gte */
 			return (Node *) make_orclause(list_make2(stringGte, regexGte));
+		}
+
+		if (enableObjectIdPfePushdown)
+		{
+			OpExpr *opExpr = GetBsonIndexBoundsOperatorForObjectId(func->funcid,
+																   documentArg,
+																   (Const *) queryArg);
+			if (opExpr != NULL)
+			{
+				return (Node *) opExpr;
+			}
 		}
 	}
 
@@ -2373,6 +2639,16 @@ AugmentBaseRestrictInfoCore(Node *node, void *context)
 static List *
 AugmentBaseRestrictInfo(PlannerInfo *root, RelOptInfo *rel)
 {
+	/*
+	 * Not every caller plans a parsed query: plan_cluster_use_sort() builds a
+	 * bare Query without a jointree to cost a CLUSTER. There are no quals to
+	 * augment then, so no partial index predicate can be implied.
+	 */
+	if (root->parse->jointree == NULL)
+	{
+		return NIL;
+	}
+
 	List *clauselist = make_ands_implicit((Expr *) root->parse->jointree->quals);
 
 	/* This function is a placeholder for the actual implementation */
@@ -2475,6 +2751,44 @@ CheckQueryForCollatedGroup(Query *query)
 
 
 static bool
+IsCollatedDistinctClause(Expr *node)
+{
+	if (!IsA(node, FuncExpr))
+	{
+		return false;
+	}
+
+	FuncExpr *funcExpr = (FuncExpr *) node;
+	if (funcExpr->funcid != BsonDistinctUnwindWithCollationFunctionOid() ||
+		list_length(funcExpr->args) != 3)
+	{
+		return false;
+	}
+
+	Expr *collationArg = lthird(funcExpr->args);
+	return IsA(collationArg, Const) && !((Const *) collationArg)->constisnull;
+}
+
+
+static void
+CheckQueryForCollatedDistinct(Query *query)
+{
+	ListCell *cell;
+	foreach(cell, query->distinctClause)
+	{
+		SortGroupClause *sgc = (SortGroupClause *) lfirst(cell);
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, query->targetList);
+		if (IsCollatedDistinctClause(tle->expr))
+		{
+			sgc->eqop = BsonOrderyByEqOperatorId();
+			sgc->sortop = BsonOrderyByLtOperatorId();
+			sgc->hashable = false;
+		}
+	}
+}
+
+
+static bool
 CollationQueryTreeWalker(Node *node, void *context)
 {
 	if (node == NULL)
@@ -2488,6 +2802,10 @@ CollationQueryTreeWalker(Node *node, void *context)
 		if (childQuery->groupClause != NIL)
 		{
 			CheckQueryForCollatedGroup(childQuery);
+		}
+		if (childQuery->distinctClause != NIL)
+		{
+			CheckQueryForCollatedDistinct(childQuery);
 		}
 
 		return query_tree_walker((Query *) node, CollationQueryTreeWalker, NULL, 0);
@@ -2509,6 +2827,10 @@ ExtensionPostParseAnalyzeHookCore(ParseState *pstate, Query *query,
 	if (query->groupClause != NIL)
 	{
 		CheckQueryForCollatedGroup(query);
+	}
+	if (query->distinctClause != NIL)
+	{
+		CheckQueryForCollatedDistinct(query);
 	}
 
 	query_tree_walker(query, CollationQueryTreeWalker, NULL, QTW_DONT_COPY_QUERY);

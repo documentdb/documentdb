@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/create_collection_view.c
  *
@@ -27,6 +28,7 @@
 #include "utils/error_utils.h"
 #include "utils/feature_counter.h"
 #include "utils/version_utils.h"
+#include "collation/collation.h"
 
 /*
  * The parsed/processed specification for a
@@ -66,6 +68,9 @@ typedef struct CreateSpec
 
 	/* Whether or not the collection has stats enabled */
 	bool statsEnabled;
+
+	/* Non-simple collation document to store as the collection default. */
+	bson_value_t collation;
 } CreateSpec;
 
 static const StringView SystemPrefix = { .string = "system.", .length = 7 };
@@ -90,6 +95,7 @@ PG_FUNCTION_INFO_V1(command_create_collection_view);
 extern bool EnableSchemaValidation;
 extern bool EnablePreImages;
 extern bool SkipFailOnCollation;
+extern bool EnableCollationWithCreateCollection;
 
 /*
  * command_create_collection_view represents the wire
@@ -132,7 +138,33 @@ command_create_collection_view(PG_FUNCTION_ARGS)
 	{
 		/* It's a collection: create it */
 		ReportFeatureUsage(FEATURE_COMMAND_CREATE_COLLECTION);
-		CreateCollection(databaseDatum, createDatum);
+		bool canUseLibPq = false;
+		bool created;
+		if (createDefinition->collation.value_type != BSON_TYPE_EOD)
+		{
+			pgbson_writer writer;
+			PgbsonWriterInit(&writer);
+			PgbsonWriterAppendValue(&writer, "collation", 9,
+									&createDefinition->collation);
+			created = CreateCollectionWithOptions(databaseDatum, createDatum,
+												  PgbsonWriterGetPgbson(&writer));
+		}
+		else
+		{
+			created = CreateCollection(databaseDatum, createDatum, canUseLibPq);
+		}
+		if (!created)
+		{
+			/* Recheck a concurrent winner's options before accepting a no-op. */
+			collection = GetMongoCollectionOrViewByNameDatum(databaseDatum, createDatum,
+															 AccessShareLock);
+			if (collection == NULL)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg("Collection not found after creation")));
+			}
+			ValidateCollectionOptionsEquivalent(createDefinition, collection);
+		}
 
 		if (hasSchemaValidationSpec)
 		{
@@ -243,11 +275,13 @@ DecomposeViewDefinition(pgbson *viewSpec, ViewDefinition *viewDefinition)
 
 /*
  * Validates the "idIndex" field of a create() specification.
- * Today we only support { "_id": 1, name: "_id_", "v": 2 }
+ * Extracts an explicit collation for comparison after parsing the collection default.
  */
 static void
-ValidateIdIndexDocument(const bson_value_t *idIndexDocument)
+ValidateIdIndexDocument(const bson_value_t *idIndexDocument,
+						bson_value_t *idIndexCollation)
 {
+	idIndexCollation->value_type = BSON_TYPE_EOD;
 	bson_iter_t idIterator;
 	BsonValueInitIterator(idIndexDocument, &idIterator);
 
@@ -289,6 +323,12 @@ ValidateIdIndexDocument(const bson_value_t *idIndexDocument)
 		{
 			/* The specified namespace will be ignored. */
 		}
+		else if (strcmp(key, "collation") == 0)
+		{
+			EnsureTopLevelFieldType("create.idIndex.collation", &idIterator,
+									BSON_TYPE_DOCUMENT);
+			*idIndexCollation = *bson_iter_value(&idIterator);
+		}
 		else
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDINDEXSPECIFICATIONOPTION),
@@ -311,6 +351,8 @@ ParseCreateSpec(Datum *databaseDatum, pgbson *createSpec, bool *hasSchemaValidat
 	PgbsonInitIterator(createSpec, &createIter);
 
 	CreateSpec *spec = palloc0(sizeof(CreateSpec));
+	bool hasExplicitCollation = false;
+	bson_value_t idIndexCollation = { 0 };
 	while (bson_iter_next(&createIter))
 	{
 		const char *key = bson_iter_key(&createIter);
@@ -425,7 +467,7 @@ ParseCreateSpec(Datum *databaseDatum, pgbson *createSpec, bool *hasSchemaValidat
 			}
 
 			/* Validate that it is of the right format */
-			ValidateIdIndexDocument(&spec->idIndex);
+			ValidateIdIndexDocument(&spec->idIndex, &idIndexCollation);
 		}
 		else if (strcmp(key, "size") == 0 || strcmp(key, "max") == 0)
 		{
@@ -456,11 +498,32 @@ ParseCreateSpec(Datum *databaseDatum, pgbson *createSpec, bool *hasSchemaValidat
 		else if (strcmp(key, "collation") == 0)
 		{
 			ReportFeatureUsage(FEATURE_COLLATION_CREATE_COLLECTION);
-			if (!SkipFailOnCollation)
+			if (EnableCollation && EnableCollationWithCreateCollection &&
+				IsCreateCollectionWithOptionsSchemaSupported())
 			{
+				EnsureTopLevelFieldType("collation", &createIter, BSON_TYPE_DOCUMENT);
+				const bson_value_t *value = bson_iter_value(&createIter);
+				char collationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
+				ParseAndGetCollationString(value, collationString);
+				hasExplicitCollation = true;
+				spec->collation.value_type = BSON_TYPE_EOD;
+				if (IsCollationValid(collationString))
+				{
+					spec->collation = *value;
+				}
+			}
+			else if (!SkipFailOnCollation)
+			{
+				if (!IsCreateCollectionWithOptionsSchemaSupported())
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+									errmsg("Collation is currently not supported")));
+				}
+
 				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
 								errmsg(
-									"Collation is currently not supported")));
+									"Collation support for collection creation is disabled. "
+									"Enable it to use 'create.collation'.")));
 			}
 		}
 		else if (strcmp(key, "writeConcern") == 0)
@@ -512,6 +575,28 @@ ParseCreateSpec(Datum *databaseDatum, pgbson *createSpec, bool *hasSchemaValidat
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
 						errmsg("'viewOn' and 'idIndex' cannot both be specified")));
+	}
+	if (spec->viewOn != NULL && hasExplicitCollation)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+						errmsg("Collation is not supported for views")));
+	}
+
+	if (idIndexCollation.value_type != BSON_TYPE_EOD)
+	{
+		char idIndexCollationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
+		char collectionCollationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
+		ParseAndGetCollationString(&idIndexCollation, idIndexCollationString);
+		if (spec->collation.value_type != BSON_TYPE_EOD)
+		{
+			ParseAndGetCollationString(&spec->collation, collectionCollationString);
+		}
+		if (strcmp(idIndexCollationString, collectionCollationString) != 0)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"'idIndex' must have the same collation as the collection.")));
+		}
 	}
 
 	if (*hasSchemaValidationSpec)
@@ -699,6 +784,23 @@ ValidateCollectionOptionsEquivalent(CreateSpec *createDefinition,
 								collection->name.databaseName,
 								collection->name.collectionName,
 								PgbsonToJsonForLogging(collection->viewDefinition))));
+		}
+	}
+
+	if (EnableCollation)
+	{
+		char collationString[MAX_ICU_COLLATION_LENGTH] = { 0 };
+		if (createDefinition->collation.value_type != BSON_TYPE_EOD)
+		{
+			ParseAndGetCollationString(&createDefinition->collation, collationString);
+		}
+		if (strcmp(collationString, collection->options.collationString) != 0)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_NAMESPACEEXISTS),
+							errmsg(
+								"Namespace %s.%s already exists with a different collation",
+								collection->name.databaseName,
+								collection->name.collectionName)));
 		}
 	}
 
@@ -1042,7 +1144,12 @@ CheckForViewCyclesAndDepth(Datum databaseDatum, const char *viewName, const
 		}
 		else
 		{
-			/* Found a base collection - stop */
+			if (collection->options.collationString[0] != '\0')
+			{
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg(
+									"Views referencing a collection with a non-simple default collation are not supported")));
+			}
 			break;
 		}
 	}

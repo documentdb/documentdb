@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET search_path TO documentdb_core, documentdb_api, documentdb_api_internal, public;
 SET documentdb.next_collection_id TO 25708000;
 SET documentdb.next_collection_index_id TO 25708000;
@@ -238,18 +241,7 @@ SELECT * FROM aggregate_cursor_first_page('testdb', '{ "aggregate": "agg_source"
 SELECT documentdb_api.drop_collection('testdb', 'agg_source');
 
 -- ===================================================================
--- 19. Flag-off behaviour: gate disengaged for config/local reserved names
--- ===================================================================
-SET documentdb.enableNewNamespaceValidation TO off;
--- Reserved names should now be allowed because the gate is off.
-SELECT documentdb_api.create_collection('local', 'oplog.rs');
-SELECT documentdb_api.drop_collection('local', 'oplog.rs');
-SELECT documentdb_api.create_collection('config', 'locks');
-SELECT documentdb_api.drop_collection('config', 'locks');
-RESET documentdb.enableNewNamespaceValidation;
-
--- ===================================================================
--- 20. create_indexes_non_concurrently on reserved namespaces should fail
+-- 19. create_indexes_non_concurrently on reserved namespaces should fail
 --     (covers the second of three createIndexes entry points; the third
 --      entry point is the utility-hook CALL path -- exercised in
 --      production via the gateway, not reachable from regress.)
@@ -266,7 +258,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('config', '{"crea
 SELECT documentdb_api_internal.create_indexes_non_concurrently('local', '{"createIndexes": "oplog.rs", "indexes": [{"key": {"a": 1}, "name": "nci_idx_5"}]}');
 
 -- ===================================================================
--- 21. Error-precedence edge case: empty indexes:[] on a reserved
+-- 20. Error-precedence edge case: empty indexes:[] on a reserved
 --     namespace must throw IllegalOperation BEFORE the parser throws
 --     BadValue. Covered for both reachable entry points.
 -- ===================================================================
@@ -280,39 +272,17 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('config', '{"crea
 SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexes": "non_reserved_user_coll", "indexes": []}');
 
 -- ===================================================================
--- 22. GUC-off behavior for createIndexes: fallback blocks ALL admin
---     and config createIndexes (matches legacy gateway pre-check
---     behavior so that turning the GUC off is a clean revert).
--- ===================================================================
-SET documentdb.enableNewNamespaceValidation TO off;
-
--- With GUC off, createIndexes on ANY config/admin collection is blocked
--- by the fallback (regardless of whether the name is reserved).
-SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexes": "transactions", "indexes": []}');
-SELECT documentdb_api_internal.create_indexes_non_concurrently('config', '{"createIndexes": "chunks", "indexes": []}');
-SELECT * FROM documentdb_api.create_indexes_background('config', '{"createIndexes": "guc_off_user_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_1"}]}');
-SELECT documentdb_api_internal.create_indexes_non_concurrently('admin', '{"createIndexes": "user_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_2"}]}');
-
--- With GUC off, createIndexes on a normal database still works.
-SELECT documentdb_api.create_collection('testdb', 'guc_off_normal_coll');
-SELECT * FROM documentdb_api.create_indexes_background('testdb', '{"createIndexes": "guc_off_normal_coll", "indexes": [{"key": {"a": 1}, "name": "guc_off_idx_3"}]}');
-SELECT documentdb_api.drop_collection('testdb', 'guc_off_normal_coll');
-
--- ===================================================================
--- 23. We should always allow drop on system collection and config and chunks collections for compat
+-- 21. We should always allow drop on system collection and config and chunks collections for compat
 -- ===================================================================
 
 SELECT documentdb_api.drop_collection('db', 'system.collection');
 SELECT documentdb_api.drop_collection('db', 'system.views');
 SELECT documentdb_api.drop_collection('config', 'chunks');
 
-BEGIN;
-SET LOCAL documentdb.enableNewNamespaceValidation TO off;
-SELECT documentdb_api.create_collection('config','chunks');
-SELECT documentdb_api.drop_collection('config', 'chunks');
-ROLLBACK;
-
-
+-- Keep one reserved-namespace opt-out case while the flag remains available.
+SET documentdb.enableNewNamespaceValidation TO off;
+SELECT documentdb_api.create_collection('local', 'startup_log');
 RESET documentdb.enableNewNamespaceValidation;
+SELECT documentdb_api.drop_collection('local', 'startup_log');
 
-
+RESET search_path;

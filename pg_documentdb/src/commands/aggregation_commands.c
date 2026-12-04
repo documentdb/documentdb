@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/aggregation_cursors.c
  *
@@ -26,22 +28,18 @@
 #include <utils/feature_counter.h>
 #include "utils/version_utils.h"
 #include <io/bson_core.h>
+#include <commands/cursor_common.h>
 #include <commands/cursor_private.h>
 #include "commands/parse_error.h"
 #include <aggregation/bson_aggregation_pipeline.h>
 #include "aggregation/aggregation_commands.h"
 #include "infrastructure/cursor_store.h"
 #include <utils/query_utils.h>
-#include <utils/guc_utils.h>
 #include "metadata/collection.h"
 #include "api_hooks.h"
 
 
-extern bool UseFileBasedPersistedCursors;
-extern bool EnableDynamicCursors;
-extern bool EnableTailableCursorMaxAwaitTime;
 extern int DefaultTailableCursorMaxAwaitTimeMs;
-extern bool EnablePGPrngCursorId;
 extern bool ReportParallelPlanInCursorContinuation;
 
 /* --------------------------------------------------------- */
@@ -52,6 +50,8 @@ extern bool ReportParallelPlanInCursorContinuation;
 static const int64_t CursorAcceptableBitsMask = 0x1FFFFFFFFFFFFF;
 
 static const int64_t NoMaxAwaitTimeMs = 0;
+
+static const char CursorNameFormat[] = "cursor_" INT64_FORMAT;
 
 static uint32_t current_cursor_count = 0;
 
@@ -185,6 +185,16 @@ typedef struct
 	 * Tracked across getMore pages for diagnostic purposes.
 	 */
 	int32_t numIterations;
+
+	/*
+	 * Remaining top-level find limit parsed from "lim"; zero means untracked.
+	 */
+	int64_t remainingLimit;
+
+	/*
+	 * Whether any dynamic streaming cursor page has returned a row.
+	 */
+	bool hasFetchedRows;
 } QueryGetMoreInfo;
 
 typedef struct LocalFirstPageResult
@@ -202,10 +212,12 @@ typedef struct LocalFirstPageResult
 static void ParseGetMoreSpec(text **database, pgbson *getMoreSpec, pgbson *cursorSpec,
 							 QueryGetMoreInfo *getMoreInfo, bool setStatementTimeout);
 
+static void AppendCollationToContinuation(pgbson_writer *writer,
+										  QueryKind queryKind,
+										  const QueryData *queryData);
 static pgbson * BuildStreamingContinuationDocument(HTAB *cursorMap, pgbson *querySpec,
 												   int64_t cursorId, QueryKind queryKind,
-												   TimeSystemVariables *
-												   timeSystemVariables,
+												   const QueryData *queryData,
 												   int numIterations);
 static pgbson * BuildTailableContinuationDocument(pgbson *continuationDoc,
 												  pgbson *querySpec,
@@ -219,8 +231,9 @@ static pgbson * BuildDynamicStreamingContinuationDocument(int64_t cursorId, Quer
 														  pgbson *querySpec, int
 														  numIterations,
 														  pgbson *continuationDoc,
-														  TimeSystemVariables *
-														  timeSystemVariables);
+														  int64_t remainingLimit,
+														  bool hasFetchedRows,
+														  const QueryData *queryData);
 
 static pgbson * BuildPersistedContinuationDocument(const char *cursorName, int64_t
 												   cursorId, QueryKind queryKind,
@@ -247,6 +260,9 @@ static Datum HandleLocalFirstPageRequest(text *database, pgbson *querySpec,
 static bool CanDispatchRemoteUnshardedFirstPage(MongoCollection *collection);
 
 static int64_t GenerateCursorId(int64_t inputValue);
+
+inline static const char * FormatCursorName(StringInfo cursorStringInfo, int64_t
+											cursorId);
 
 static void ReportCursorTopologyFeatureUsage(CursorTopology topology);
 
@@ -290,8 +306,7 @@ static pgbson * BuildRemoteCursorContinuationDocument(int64_t cursorId,
 													  int numIterations,
 													  pgbson *workerContinuation,
 													  Oid distributedTableOid,
-													  TimeSystemVariables *
-													  timeSystemVariables);
+													  const QueryData *queryData);
 
 
 /* --------------------------------------------------------- */
@@ -338,7 +353,8 @@ command_aggregate_cursor_first_page(PG_FUNCTION_ARGS)
 inline static bool
 CanDispatchRemoteUnshardedFirstPage(MongoCollection *collection)
 {
-	return EnableDynamicCursors && collection != NULL && collection->isShardRemote &&
+	return ShouldEnableDynamicCursors() && collection != NULL &&
+		   collection->isShardRemote &&
 		   collection->shardKey == NULL && IsClusterVersionAtleast(DocDB_V0, 112, 2);
 }
 
@@ -349,7 +365,8 @@ aggregate_cursor_first_page(text *database, pgbson *aggregationSpec,
 {
 	ReportFeatureUsage(FEATURE_COMMAND_AGG_CURSOR_FIRST_PAGE);
 
-	CursorParamKind cursorParamKind = EnableDynamicCursors ? CursorParamKind_Dynamic :
+	CursorParamKind cursorParamKind = ShouldEnableDynamicCursors() ?
+									  CursorParamKind_Dynamic :
 									  CursorParamKind_Streaming;
 	bool setStatementTimeout = true;
 	QueryData queryData = GenerateFirstPageQueryData();
@@ -411,7 +428,8 @@ find_cursor_first_page(text *database, pgbson *findSpec, int64_t cursorId)
 
 	/* Parse the find spec for the purposes of query execution */
 	QueryData queryData = GenerateFirstPageQueryData();
-	CursorParamKind cursorParams = EnableDynamicCursors ? CursorParamKind_Dynamic :
+	CursorParamKind cursorParams = ShouldEnableDynamicCursors() ?
+								   CursorParamKind_Dynamic :
 								   CursorParamKind_Streaming;
 	bool setStatementTimeout = true;
 
@@ -590,16 +608,16 @@ command_cursor_get_more(PG_FUNCTION_ARGS)
  * special (re-dispatch / post-batch resume token) and are handled inline by the
  * coordinator rather than here.
  *
- * useFileBasedCursors selects whether file-based persisted cursors are allowed:
- * the session GUC on the coordinator, the coordinator-supplied option on the
- * worker (whose session GUC is not authoritative). isWorker selects the
- * worker-specific getMore feature counters.
+ * useFileBasedCursors selects whether new file-based persisted cursors are
+ * allowed by the session or worker request. An existing "qf" continuation is
+ * authoritative for getMore because its file was already created by the first
+ * page. isWorker selects the worker-specific getMore feature counters.
  */
 static pgbson *
 DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 							QueryGetMoreInfo *getMoreInfo,
 							pgbson_array_writer *arrayWriter,
-							uint32_t accumulatedSize, bool useFileBasedCursors,
+							uint32_t accumulatedSize,
 							bool isWorker, bool *queryFullyDrained)
 {
 	pgbson *continuationDoc = NULL;
@@ -616,6 +634,7 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 
 			int numIterations = 0;
 			bool hasParallelPlan = false;
+			bool useFileBasedCursors = true;
 			getMoreInfo->cursorFileState = DrainPersistedFileCursor(
 				getMoreInfo->cursorName, getMoreInfo->queryData.batchSize,
 				&numIterations, accumulatedSize, arrayWriter,
@@ -652,6 +671,15 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 			queryData.timeSystemVariables =
 				getMoreInfo->queryData.timeSystemVariables;
 
+			queryData.hasCapturedCollation =
+				getMoreInfo->queryData.hasCapturedCollation;
+			if (queryData.hasCapturedCollation)
+			{
+				memcpy(queryData.collationString,
+					   getMoreInfo->queryData.collationString,
+					   sizeof(queryData.collationString));
+			}
+
 			bool setStatementTimeout = false;
 			Query *query = GenerateCursorQueryForKind(
 				database, getMoreInfo->querySpec, &queryData,
@@ -671,7 +699,7 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 							  BuildStreamingContinuationDocument(
 				cursorMap, getMoreInfo->querySpec, getMoreInfo->cursorId,
 				getMoreInfo->queryKind,
-				&getMoreInfo->queryData.timeSystemVariables, numIterations);
+				&queryData, numIterations);
 			hash_destroy(cursorMap);
 			break;
 		}
@@ -682,6 +710,17 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 			queryData.timeSystemVariables =
 				getMoreInfo->queryData.timeSystemVariables;
 			queryData.cursorStateConst = getMoreInfo->dynamicCursorState;
+			queryData.streamingLimit = getMoreInfo->remainingLimit;
+			queryData.hasFetchedRows = getMoreInfo->hasFetchedRows;
+
+			queryData.hasCapturedCollation =
+				getMoreInfo->queryData.hasCapturedCollation;
+			if (queryData.hasCapturedCollation)
+			{
+				memcpy(queryData.collationString,
+					   getMoreInfo->queryData.collationString,
+					   sizeof(queryData.collationString));
+			}
 
 			bool setStatementTimeout = false;
 			Query *query = GenerateCursorQueryForKind(
@@ -690,8 +729,14 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 				setStatementTimeout);
 
 			bool isDynamicStreaming = false;
+			bool allowOffsetLimitNode =
+				queryData.streamingLimit > 0 || queryData.streamingSkip > 0;
+			bool allowFastPlan = !queryData.requiresDynamicFetchAllCursor;
 			QueryCursorPlanResult *planResult =
-				PlanDynamicQueryAndDetermineCursorType(query, &isDynamicStreaming);
+				PlanDynamicQueryAndDetermineCursorType(
+					query, allowOffsetLimitNode,
+					allowFastPlan,
+					&isDynamicStreaming);
 			if (!isDynamicStreaming)
 			{
 				ereport(ERROR, (errmsg(
@@ -710,9 +755,16 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 			}
 
 			pgbson *sourceDoc = getMoreInfo->dynamicCursorState;
+			int64 numRowsFetched = 0;
 			pgbson *innerDoc = DrainDynamicStreamingCursor(
 				planResult, getMoreInfo->queryData.batchSize, sourceDoc,
-				arrayWriter, accumulatedSize);
+				arrayWriter, accumulatedSize, &numRowsFetched);
+
+			bool hasFetchedRows = getMoreInfo->hasFetchedRows || numRowsFetched > 0;
+
+			/* -1 is untracked; 0 is exhausted; positive values continue. */
+			int64 remainingNext = getMoreInfo->remainingLimit > 0 ?
+								  getMoreInfo->remainingLimit - numRowsFetched : -1;
 
 			if (innerDoc == NULL)
 			{
@@ -724,8 +776,8 @@ DrainLocalCursorGetMorePage(text *database, pgbson *cursorSpec,
 				*queryFullyDrained = false;
 				continuationDoc = BuildDynamicStreamingContinuationDocument(
 					getMoreInfo->cursorId, getMoreInfo->queryKind,
-					getMoreInfo->querySpec, 1, innerDoc,
-					&getMoreInfo->queryData.timeSystemVariables);
+					getMoreInfo->querySpec, 1, innerDoc, remainingNext,
+					hasFetchedRows, &queryData);
 			}
 			break;
 		}
@@ -789,8 +841,7 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 			bool isWorker = false;
 			continuationDoc = DrainLocalCursorGetMorePage(
 				database, cursorSpec, &getMoreInfo, &arrayWriter,
-				accumulatedSize, UseFileBasedPersistedCursors, isWorker,
-				&queryFullyDrained);
+				accumulatedSize, isWorker, &queryFullyDrained);
 			break;
 		}
 
@@ -838,7 +889,7 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 					getMoreInfo.numIterations + 1,
 					page.continuation,
 					getMoreInfo.distributedTableOid,
-					&getMoreInfo.queryData.timeSystemVariables);
+					&getMoreInfo.queryData);
 			}
 
 			return FormCursorResultDatum(page.pageBson, remoteContinuation, false,
@@ -865,7 +916,8 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 			/* Extract the continuation sub-document from the full cursorSpec */
 			pgbson *tailableCursorSpec = NULL;
 			bson_iter_t cursorSpecIter;
-			if (PgbsonInitIteratorAtPath(cursorSpec, "continuation",
+			if (PgbsonInitIteratorAtPath(cursorSpec,
+										 ContinuationFields.Continuation.string,
 										 &cursorSpecIter))
 			{
 				tailableCursorSpec = PgbsonInitFromDocumentBsonValue(
@@ -894,35 +946,26 @@ aggregation_cursor_get_more(text *database, pgbson *getMoreSpec,
 			 * so the gateway knows how long to poll.
 			 * When data is present (numIterations > 0), we leave it at 0
 			 * so the gateway returns the response immediately.
-			 *
-			 * When EnableTailableCursorMaxAwaitTime is off, we force the hint to
-			 * 0 so the gateway polling loop never engages — even if a v2 caller
-			 * provided a column for it in the result tuple.
 			 */
-			if (!EnableTailableCursorMaxAwaitTime)
+			maxAwaitTimeMS = getMoreInfo.queryData.maxAwaitTimeMS;
+			if (numIterations > 0)
 			{
+				/* Data returned, so no need to wait */
 				maxAwaitTimeMS = NoMaxAwaitTimeMs;
 			}
-			else
+			else if (maxAwaitTimeMS <= 0)
 			{
-				maxAwaitTimeMS = getMoreInfo.queryData.maxAwaitTimeMS;
-				if (numIterations > 0)
-				{
-					/* Data returned, so no need to wait */
-					maxAwaitTimeMS = NoMaxAwaitTimeMs;
-				}
-				else if (maxAwaitTimeMS <= 0)
-				{
-					/* Empty batch, wait for default if not specified */
-					maxAwaitTimeMS = DefaultTailableCursorMaxAwaitTimeMs;
-				}
+				/* Empty batch, wait for default if not specified */
+				maxAwaitTimeMS = DefaultTailableCursorMaxAwaitTimeMs;
 			}
 			break;
 		}
 
 		default:
 		{
-			Assert(false);
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Unsupported cursor kind %d for getMore",
+								   (int) getMoreInfo.cursorKind)));
 			pg_unreachable();
 		}
 	}
@@ -1021,7 +1064,7 @@ inline static const char *
 FormatCursorName(StringInfo cursorStringInfo, int64_t cursorId)
 {
 	resetStringInfo(cursorStringInfo);
-	appendStringInfo(cursorStringInfo, "cursor_%ld", cursorId);
+	appendStringInfo(cursorStringInfo, CursorNameFormat, cursorId);
 	return cursorStringInfo->data;
 }
 
@@ -1032,11 +1075,6 @@ delete_cursors(ArrayType *cursorArray)
 	Datum *cursorIds;
 	bool *nulls;
 	int nelems;
-	if (!UseFileBasedPersistedCursors)
-	{
-		return PointerGetDatum(PgbsonInitEmpty());
-	}
-
 	deconstruct_array(cursorArray, INT8OID, sizeof(int64_t), true, TYPALIGN_INT,
 					  &cursorIds, &nulls, &nelems);
 
@@ -1050,6 +1088,7 @@ delete_cursors(ArrayType *cursorArray)
 
 		int64_t cursorId = DatumGetInt64(cursorIds[i]);
 		const char *cursorName = FormatCursorName(cursorStringInfo, cursorId);
+		ReportFeatureUsage(FEATURE_COMMAND_KILL_CURSORS);
 		DeleteCursorFile(cursorName);
 	}
 
@@ -1059,7 +1098,7 @@ delete_cursors(ArrayType *cursorArray)
 
 Query *
 GenerateGetMoreQuery(text *database, pgbson *getMoreSpec, pgbson *continuationSpec,
-					 QueryData *queryData, bool setStatementTimeout)
+					 bool setStatementTimeout)
 {
 	QueryGetMoreInfo getMoreInfo = { 0 };
 	ParseGetMoreSpec(&database, getMoreSpec, continuationSpec, &getMoreInfo,
@@ -1099,10 +1138,21 @@ GenerateGetMoreQuery(text *database, pgbson *getMoreSpec, pgbson *continuationSp
 			queryData.timeSystemVariables =
 				getMoreInfo.queryData.timeSystemVariables;
 			queryData.cursorStateConst = workerSpec;
+			queryData.streamingLimit = getMoreInfo.remainingLimit;
+			queryData.hasFetchedRows = getMoreInfo.hasFetchedRows;
+
+			queryData.hasCapturedCollation =
+				getMoreInfo.queryData.hasCapturedCollation;
+			if (queryData.hasCapturedCollation)
+			{
+				memcpy(queryData.collationString,
+					   getMoreInfo.queryData.collationString,
+					   sizeof(queryData.collationString));
+			}
+
 			query = GenerateCursorQueryForKind(database, getMoreInfo.querySpec,
 											   &queryData, getMoreInfo.queryKind,
 											   cursorParamKind, setStatementTimeout);
-
 			return query;
 		}
 
@@ -1178,7 +1228,8 @@ HandlePersistentCursorCore(int64_t *cursorId, QueryCursorPlanResult *planResult,
 	int32_t numIterations = 0;
 
 	/*
-	 * isHoldCursor indicates the cursor must outlive the current transaction.
+	 * isHoldCursor indicates that the cursor must outlive
+	 * the current transaction.
 	 * IsInTransactionBlock() is true only inside an explicit BEGIN...COMMIT
 	 * block, where the cursor lives within that transaction and a later getMore
 	 * runs in the same transaction. Outside such a block (the common case) each
@@ -1194,6 +1245,13 @@ HandlePersistentCursorCore(int64_t *cursorId, QueryCursorPlanResult *planResult,
 	 * client-facing cursor id. Such files must therefore be named after that id
 	 * (and not after a backend-local id), otherwise killCursors cannot locate
 	 * the file to remove it.
+	 *
+	 * Inside an explicit transaction, the transaction already pins the
+	 * connection and its portal can serve getMore. A cursor file would provide
+	 * no connection-release benefit, would eagerly drain the query even if the
+	 * client never calls getMore, and would require transaction-aware cleanup
+	 * on commit or abort. Reserve file cursors for results that must survive the
+	 * transaction boundary.
 	 */
 	bool useHoldFileCursor = isHoldCursor && useFileBasedCursors;
 
@@ -1342,7 +1400,7 @@ HandleRemoteUnshardedFirstPage(text *database, pgbson *querySpec, int64_t cursor
 		continuationDoc = BuildRemoteCursorContinuationDocument(
 			cursorId, queryKind, querySpec, 1,
 			page.continuation, collection->relationId,
-			&queryData->timeSystemVariables);
+			queryData);
 	}
 	else
 	{
@@ -1441,8 +1499,7 @@ HandleLocalFirstPageRequestCore(text *database, pgbson *querySpec, int64_t curso
 				cursorId = GenerateCursorId(cursorId);
 				continuationDoc = BuildStreamingContinuationDocument(cursorMap, querySpec,
 																	 cursorId, queryKind,
-																	 &queryData->
-																	 timeSystemVariables,
+																	 queryData,
 																	 numIterations);
 			}
 
@@ -1457,7 +1514,8 @@ HandleLocalFirstPageRequestCore(text *database, pgbson *querySpec, int64_t curso
 			bool isTopLevel = true;
 			bool isHoldCursor = !IsInTransactionBlock(isTopLevel);
 			QueryCursorPlanResult *planResult = PlanForcedPersistentQuery(query,
-																		  isHoldCursor);
+																		  isHoldCursor,
+																		  useFileBasedPersistentCursors);
 			continuationDoc = HandlePersistentCursorCore(&cursorId, planResult,
 														 &queryFullyDrained,
 														 &persistConnection, queryData,
@@ -1497,8 +1555,11 @@ HandleLocalFirstPageRequestCore(text *database, pgbson *querySpec, int64_t curso
 			 * To do this, we first plan the query and get the streaming state.
 			 */
 			bool isDynamicStreaming = false;
+			bool allowOffsetLimitNode =
+				queryData->streamingLimit > 0 || queryData->streamingSkip > 0;
+			bool allowFastPlan = !queryData->requiresDynamicFetchAllCursor;
 			QueryCursorPlanResult *planResult = PlanDynamicQueryAndDetermineCursorType(
-				query, &isDynamicStreaming);
+				query, allowOffsetLimitNode, allowFastPlan, &isDynamicStreaming);
 
 			if (isDynamicStreaming)
 			{
@@ -1506,10 +1567,17 @@ HandleLocalFirstPageRequestCore(text *database, pgbson *querySpec, int64_t curso
 				persistConnection = false;
 
 				pgbson *sourceDoc = PgbsonInitEmpty();
+				int64 numRowsFetched = 0;
 				pgbson *innerDoc = DrainDynamicStreamingCursor(planResult,
 															   queryData->batchSize,
 															   sourceDoc, &arrayWriter,
-															   accumulatedSize);
+															   accumulatedSize,
+															   &numRowsFetched);
+				bool hasFetchedRows = numRowsFetched > 0;
+
+				/* -1 is untracked; 0 is exhausted; positive values continue. */
+				int64 remainingNext = queryData->streamingLimit > 0 ?
+									  queryData->streamingLimit - numRowsFetched : -1;
 
 				if (innerDoc == NULL)
 				{
@@ -1524,7 +1592,8 @@ HandleLocalFirstPageRequestCore(text *database, pgbson *querySpec, int64_t curso
 					continuationDoc =
 						BuildDynamicStreamingContinuationDocument(
 							cursorId, queryKind, querySpec, numIterations,
-							innerDoc, &queryData->timeSystemVariables);
+							innerDoc, remainingNext, hasFetchedRows,
+							queryData);
 				}
 			}
 			else
@@ -1576,7 +1645,8 @@ HandleLocalFirstPageRequest(text *database, pgbson *querySpec, int64_t cursorId,
 	LocalFirstPageResult firstPageResult =
 		HandleLocalFirstPageRequestCore(database, querySpec, cursorId, queryData,
 										queryKind, query,
-										UseFileBasedPersistedCursors);
+										ShouldUseFileBasedPersistedCursor(
+											queryData->cursorKind));
 	return FormFinalCursorResultTuple(firstPageResult.resultDocument,
 									  firstPageResult.continuationDoc,
 									  firstPageResult.persistConnection,
@@ -1631,36 +1701,64 @@ ReportCursorTopologyFeatureUsage(CursorTopology topology)
 }
 
 
+static void
+AppendCollationToContinuation(pgbson_writer *writer, QueryKind queryKind,
+							  const QueryData *queryData)
+{
+	Assert(queryData != NULL);
+	bool supportsCollation = queryKind == QueryKind_Find ||
+							 queryKind == QueryKind_Aggregate;
+	Assert(!queryData->hasCapturedCollation || supportsCollation);
+
+	if (supportsCollation && queryData->hasCapturedCollation)
+	{
+		PgbsonWriterAppendUtf8(writer, ContinuationFields.Collation.string,
+							   ContinuationFields.Collation.length,
+							   queryData->collationString);
+	}
+}
+
+
 /*
  * Serializes a cursor document that can be reused by getMore for a streaming query.
  */
 static pgbson *
 BuildStreamingContinuationDocument(HTAB *cursorMap, pgbson *querySpec, int64_t cursorId,
 								   QueryKind queryKind,
-								   TimeSystemVariables *timeSystemVariables, int
-								   numIterations)
+								   const QueryData *queryData, int numIterations)
 {
+	Assert(queryData != NULL);
+
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, false);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, false);
 
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
 
 	/* Add the original query spec so that getMore can reuse it */
 	/* For streaming cursor, save the query with "qc" key. */
-	PgbsonWriterAppendDocument(&writer, "qc", 2, querySpec);
+	PgbsonWriterAppendDocument(&writer, ContinuationFields.StreamingQuery.string,
+							   ContinuationFields.StreamingQuery.length, querySpec);
 
+	AppendCollationToContinuation(&writer, queryKind, queryData);
 	SerializeContinuationsToWriter(&writer, cursorMap);
 
 	/* In the response add the number of iterations (used in tests) */
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
 	/* Add time system variables accordingly */
-	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
-		BSON_TYPE_EOD)
+	const TimeSystemVariables *timeSystemVariables =
+		&queryData->timeSystemVariables;
+	if (timeSystemVariables->nowValue.value_type != BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -1679,14 +1777,18 @@ BuildTailableContinuationDocument(pgbson *continuationDoc, pgbson *querySpec,
 {
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, false);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, false);
 
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
 
 	/* Add the original query spec so that getMore can reuse it */
 	/* For tailable cursor, save the query with "qt" to differentiate from streaming query. */
-	PgbsonWriterAppendDocument(&writer, "qt", 2, querySpec);
+	PgbsonWriterAppendDocument(&writer, ContinuationFields.TailableQuery.string,
+							   ContinuationFields.TailableQuery.length, querySpec);
 
 	/*
 	 * continuationDoc may be NULL when the underlying tailable pipeline
@@ -1694,17 +1796,22 @@ BuildTailableContinuationDocument(pgbson *continuationDoc, pgbson *querySpec,
 	 */
 	if (continuationDoc != NULL)
 	{
-		PgbsonWriterAppendDocument(&writer, "continuation", 12, continuationDoc);
+		PgbsonWriterAppendDocument(&writer, ContinuationFields.Continuation.string,
+								   ContinuationFields.Continuation.length,
+								   continuationDoc);
 	}
 
 	/* In the response add the number of iterations (used in tests) */
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
 	/* Add time system variables accordingly */
 	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
 		BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -1715,29 +1822,65 @@ static pgbson *
 BuildDynamicStreamingContinuationDocument(int64_t cursorId, QueryKind queryKind,
 										  pgbson *querySpec, int numIterations,
 										  pgbson *continuationDoc,
-										  TimeSystemVariables *timeSystemVariables)
+										  int64_t remainingLimit,
+										  bool hasFetchedRows,
+										  const QueryData *queryData)
 {
+	Assert(queryData != NULL);
+
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, false);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, false);
 
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
 
 	/* Add the original query spec so that getMore can reuse it */
 	/* For dynamic streaming cursor, save the query with "qd" key. */
-	PgbsonWriterAppendDocument(&writer, "qd", 2, querySpec);
+	PgbsonWriterAppendDocument(&writer, ContinuationFields.DynamicQuery.string,
+							   ContinuationFields.DynamicQuery.length, querySpec);
 
-	PgbsonWriterAppendDocument(&writer, "dc", 2, continuationDoc);
+	AppendCollationToContinuation(&writer, queryKind, queryData);
+	PgbsonWriterAppendDocument(&writer, ContinuationFields.DynamicCursorState.string,
+							   ContinuationFields.DynamicCursorState.length,
+							   continuationDoc);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.HasFetchedRows.string,
+						   ContinuationFields.HasFetchedRows.length, hasFetchedRows);
+
+	/*
+	 * Store a positive remaining count in "lim". -1 is untracked; callers must
+	 * close the cursor instead of serializing an exhausted value of zero.
+	 */
+	if (remainingLimit > 0)
+	{
+		PgbsonWriterAppendInt64(&writer, ContinuationFields.RemainingLimit.string,
+								ContinuationFields.RemainingLimit.length, remainingLimit);
+	}
+	else if (remainingLimit != -1)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Cannot serialize invalid dynamic cursor limit " INT64_FORMAT
+							".",
+							remainingLimit)));
+		pg_unreachable();
+	}
 
 	/* In the response add the number of iterations (used in tests) */
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
 	/* Add time system variables accordingly */
-	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
-		BSON_TYPE_EOD)
+	const TimeSystemVariables *timeSystemVariables =
+		&queryData->timeSystemVariables;
+	if (timeSystemVariables->nowValue.value_type != BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -1755,33 +1898,42 @@ BuildPersistedFileContinuationDocument(const char *cursorName, int64_t
 {
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, true);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, true);
 
 	/* Add the original query spec so that getMore can reuse it */
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
-	PgbsonWriterAppendUtf8(&writer, "qn", 2, cursorName);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
+	PgbsonWriterAppendUtf8(&writer, ContinuationFields.CursorName.string,
+						   ContinuationFields.CursorName.length, cursorName);
 
 	bson_value_t continuationValue;
 	continuationValue.value_type = BSON_TYPE_BINARY;
 	continuationValue.value.v_binary.subtype = BSON_SUBTYPE_BINARY;
 	continuationValue.value.v_binary.data = (uint8_t *) continuationState;
 	continuationValue.value.v_binary.data_len = VARSIZE(continuationState);
-	PgbsonWriterAppendValue(&writer, "qf", 2, &continuationValue);
+	PgbsonWriterAppendValue(&writer, ContinuationFields.FileState.string,
+							ContinuationFields.FileState.length, &continuationValue);
 
 	/* In the response add the number of iterations (used in tests) */
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
 	/* Add time system variables accordingly */
 	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
 		BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	if (hasParallelPlan)
 	{
-		PgbsonWriterAppendBool(&writer, "pp", 2, true);
+		PgbsonWriterAppendBool(&writer, ContinuationFields.HasParallelPlan.string,
+							   ContinuationFields.HasParallelPlan.length, true);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -1798,26 +1950,34 @@ BuildPersistedContinuationDocument(const char *cursorName, int64_t cursorId, Que
 {
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, true);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, true);
 
 	/* Add the original query spec so that getMore can reuse it */
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
-	PgbsonWriterAppendUtf8(&writer, "qn", 2, cursorName);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
+	PgbsonWriterAppendUtf8(&writer, ContinuationFields.CursorName.string,
+						   ContinuationFields.CursorName.length, cursorName);
 
 	/* In the response add the number of iterations (used in tests) */
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
 	/* Add time system variables accordingly */
 	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
 		BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	if (hasParallelPlan)
 	{
-		PgbsonWriterAppendBool(&writer, "pp", 2, true);
+		PgbsonWriterAppendBool(&writer, ContinuationFields.HasParallelPlan.string,
+							   ContinuationFields.HasParallelPlan.length, true);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -1987,12 +2147,74 @@ ParseCursorInputSpec(pgbson *cursorSpec, QueryGetMoreInfo *getMoreInfo)
 				continue;
 			}
 
+			/* cl: Effective collation retained when the cursor started */
+			case 'c':
+			{
+				if (pathKey[1] == 'l' && pathKey[2] == '\0')
+				{
+					strlcpy(getMoreInfo->queryData.collationString,
+							bson_iter_utf8(&cursorSpecIter, NULL),
+							sizeof(getMoreInfo->queryData.collationString));
+					getMoreInfo->queryData.hasCapturedCollation = true;
+				}
+				continue;
+			}
+
+			/* hasFetchedRows: whether a prior page returned any rows */
+			case 'h':
+			{
+				if (strcmp(pathKey, ContinuationFields.HasFetchedRows.string) == 0)
+				{
+					const bson_value_t *hasFetchedRowsValue =
+						bson_iter_value(&cursorSpecIter);
+					if (hasFetchedRowsValue->value_type != BSON_TYPE_BOOL)
+					{
+						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+										errmsg(
+											"Cannot resume dynamic cursor with invalid hasFetchedRows state.")));
+						pg_unreachable();
+					}
+
+					getMoreInfo->hasFetchedRows =
+						hasFetchedRowsValue->value.v_bool;
+				}
+				continue;
+			}
+
 			/* numIters — page iteration counter stored in the continuation */
 			case 'n':
 			{
-				if (strncmp(pathKey, "numIters", 8) == 0 && pathKey[8] == '\0')
+				if (strncmp(pathKey, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length) == 0 &&
+					pathKey[ContinuationFields.NumIterations.length] == '\0')
 				{
 					getMoreInfo->numIterations = bson_iter_int32(&cursorSpecIter);
+				}
+				continue;
+			}
+
+			/* lim — remaining streamable limit tracked across getMore pages */
+			case 'l':
+			{
+				if (strncmp(pathKey, ContinuationFields.RemainingLimit.string,
+							ContinuationFields.RemainingLimit.length) == 0 &&
+					pathKey[ContinuationFields.RemainingLimit.length] == '\0')
+				{
+					const bson_value_t *remainingLimitValue =
+						bson_iter_value(&cursorSpecIter);
+
+					if (getMoreInfo->remainingLimit > 0 ||
+						remainingLimitValue->value_type != BSON_TYPE_INT64 ||
+						remainingLimitValue->value.v_int64 <= 0)
+					{
+						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+										errmsg(
+											"Cannot resume dynamic cursor with invalid remaining limit state.")));
+						pg_unreachable();
+					}
+
+					getMoreInfo->remainingLimit =
+						remainingLimitValue->value.v_int64;
 				}
 				continue;
 			}
@@ -2015,6 +2237,18 @@ ParseCursorInputSpec(pgbson *cursorSpec, QueryGetMoreInfo *getMoreInfo)
 			}
 		}
 	}
+
+	if (getMoreInfo->remainingLimit > 0 &&
+		(getMoreInfo->cursorKind != CursorKind_DynamicStreaming ||
+		 getMoreInfo->queryKind != QueryKind_Find ||
+		 getMoreInfo->querySpec == NULL ||
+		 getMoreInfo->dynamicCursorState == NULL))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Cannot resume dynamic cursor with invalid remaining limit state.")));
+		pg_unreachable();
+	}
 }
 
 
@@ -2034,6 +2268,7 @@ ParseGetMoreSpec(text **databaseName, pgbson *getMoreSpec, pgbson *cursorSpec,
 	bool isTailableCursor = (getMoreInfo->cursorKind == CursorKind_Tailable);
 	int64_t cursorId = ParseGetMore(databaseName, getMoreSpec, &getMoreInfo->queryData,
 									setStatementTimeout, isTailableCursor);
+
 	if (cursorId != getMoreInfo->cursorId)
 	{
 		ereport(ERROR, (errmsg(
@@ -2063,24 +2298,7 @@ GenerateCursorId(int64_t inputValue)
 	 * fast non-cryptographic PRNG is sufficient instead of expensive
 	 * pg_strong_random() which provides cryptographic unpredictability
 	 * guarantees.	 */
-	int64_t cursorId;
-	if (EnablePGPrngCursorId)
-	{
-		cursorId = (int64_t) pg_prng_uint64(&pg_global_prng_state);
-	}
-	else
-	{
-		char cursorBuffer[8];
-
-		/* This is the same logic UUID generation uses */
-		if (!pg_strong_random(cursorBuffer, 8))
-		{
-			ereport(ERROR, (errmsg(
-								"Failed to create a unique identifier for the cursor")));
-		}
-
-		cursorId = *(int64_t *) cursorBuffer;
-	}
+	int64_t cursorId = (int64_t) pg_prng_uint64(&pg_global_prng_state);
 
 	return (cursorId & CursorAcceptableBitsMask);
 }
@@ -2099,32 +2317,46 @@ BuildRemoteCursorContinuationDocument(int64_t cursorId, QueryKind queryKind,
 									  pgbson *querySpec, int numIterations,
 									  pgbson *workerContinuation,
 									  Oid distributedTableOid,
-									  TimeSystemVariables *timeSystemVariables)
+									  const QueryData *queryData)
 {
+	Assert(queryData != NULL);
+
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
-	PgbsonWriterAppendInt64(&writer, "qi", 2, cursorId);
-	PgbsonWriterAppendBool(&writer, "qp", 2, false);
-	PgbsonWriterAppendInt32(&writer, "qk", 2, (int) queryKind);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.CursorId.string,
+							ContinuationFields.CursorId.length, cursorId);
+	PgbsonWriterAppendBool(&writer, ContinuationFields.Persisted.string,
+						   ContinuationFields.Persisted.length, false);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.QueryKind.string,
+							ContinuationFields.QueryKind.length, (int) queryKind);
 
 	/* "qr" carries the query spec and signals a remote dynamic cursor. */
-	PgbsonWriterAppendDocument(&writer, "qr", 2, querySpec);
+	PgbsonWriterAppendDocument(&writer, ContinuationFields.RemoteQuery.string,
+							   ContinuationFields.RemoteQuery.length, querySpec);
 
 	/* Opaque worker continuation, stored verbatim and passed straight back. */
 	if (workerContinuation != NULL)
 	{
-		PgbsonWriterAppendDocument(&writer, "wc", 2, workerContinuation);
+		PgbsonWriterAppendDocument(&writer, ContinuationFields.WorkerContinuation.string,
+								   ContinuationFields.WorkerContinuation.length,
+								   workerContinuation);
 	}
 
 	/* Distributed table OID for routing on getMore. */
-	PgbsonWriterAppendInt64(&writer, "dr", 2, (int64_t) distributedTableOid);
+	PgbsonWriterAppendInt64(&writer, ContinuationFields.DistributedTableOid.string,
+							ContinuationFields.DistributedTableOid.length,
+							(int64_t) distributedTableOid);
 
-	PgbsonWriterAppendInt32(&writer, "numIters", 8, numIterations);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.NumIterations.string,
+							ContinuationFields.NumIterations.length, numIterations);
 
-	if (timeSystemVariables != NULL && timeSystemVariables->nowValue.value_type !=
-		BSON_TYPE_EOD)
+	const TimeSystemVariables *timeSystemVariables =
+		&queryData->timeSystemVariables;
+	if (timeSystemVariables->nowValue.value_type != BSON_TYPE_EOD)
 	{
-		PgbsonWriterAppendValue(&writer, "sn", 2, &timeSystemVariables->nowValue);
+		PgbsonWriterAppendValue(&writer, ContinuationFields.NowValue.string,
+								ContinuationFields.NowValue.length,
+								&timeSystemVariables->nowValue);
 	}
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -2376,7 +2608,7 @@ FormCursorResultDatum(pgbson *cursorPage, pgbson *continuation,
  *   $4 - continuation (bson, empty for first page; a local cursor spec on getMore)
  *   $5 - query kind (int4: 1=find, 2=aggregate)
  *   $6 - extra options bag (bson, nullable; { "p_use_file_based_cursor": bool,
- *        "p_batch_size": int })
+ *        "p_batch_size": int, "p_namespace": string })
  *
  * Why the batch size is threaded in p_extra rather than read solely from the
  * query spec: the spec only yields a batch size on the paths that re-parse it.
@@ -2430,7 +2662,7 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 	 *   "p_namespace": the "<database>.<collection>" cursor-page namespace,
 	 *     computed once by the coordinator from the collection metadata.
 	 */
-	bool useFileBasedCursor = true;
+	bool useFileBasedCursorOnRemote = true;
 	int32 extraBatchSize = INT_MAX;
 	const char *namespaceName = NULL;
 	if (!PG_ARGISNULL(5))
@@ -2439,7 +2671,7 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 		bson_iter_t extraIter;
 		if (PgbsonInitIteratorAtPath(extra, "p_use_file_based_cursor", &extraIter))
 		{
-			useFileBasedCursor = BsonValueAsBool(bson_iter_value(&extraIter));
+			useFileBasedCursorOnRemote = BsonValueAsBool(bson_iter_value(&extraIter));
 		}
 		if (PgbsonInitIteratorAtPath(extra, "p_batch_size", &extraIter))
 		{
@@ -2536,7 +2768,7 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 		bool drained = false;
 		continuationOut = DrainLocalCursorGetMorePage(
 			database, continuation, &workerGetMore, &batchArrayWriter,
-			accumulatedSize, useFileBasedCursor, isWorker, &drained);
+			accumulatedSize, isWorker, &drained);
 		if (!drained)
 		{
 			/* Non-zero signals the coordinator that the cursor has more data. */
@@ -2575,11 +2807,10 @@ command_cursor_dynamic_drain_page(PG_FUNCTION_ARGS)
 													 setStatementTimeout);
 
 		int64_t cursorId = 0;
-		bool useFileBasedPersistentCursors = useFileBasedCursor;
 		LocalFirstPageResult firstPageResult =
 			HandleLocalFirstPageRequestCore(database, querySpec, cursorId,
 											&queryData, queryKind, dynQuery,
-											useFileBasedPersistentCursors);
+											useFileBasedCursorOnRemote);
 		pageBson = firstPageResult.resultDocument;
 		continuationOut = firstPageResult.continuationDoc;
 		if (continuationOut != NULL)

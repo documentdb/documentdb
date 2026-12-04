@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/commands/users.c
  *
@@ -8,7 +9,9 @@
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include "catalog/pg_authid.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "utils/documentdb_errors.h"
 #include "utils/query_utils.h"
 #include "utils/documentdb_errors.h"
@@ -21,14 +24,49 @@
 #include <common/scram-common.h>
 #include "api_hooks_def.h"
 #include "users.h"
+#include "aggregation/aggregation_commands.h"
+#include "roles.h"
 #include "api_hooks.h"
 #include "utils/hashset_utils.h"
 #include "miscadmin.h"
 #include "utils/list_utils.h"
 #include "utils/string_view.h"
 #include "utils/role_utils.h"
+#include "utils/version_utils.h"
+#include "utils/date_utils.h"
+#include "utils/datetime.h"
+#include "utils/timestamp.h"
 
 #define SCRAM_MAX_SALT_LEN 64
+
+/*
+ * PostgreSQL 16 and later automatically records a role membership for the role
+ * that runs CREATE ROLE when that role is not a superuser. The membership
+ * carries ADMIN OPTION but neither INHERIT nor SET, so it only lets the creator
+ * administer the new role and confers none of its privileges. Reporting it
+ * would make every role an administrator defines look like a role they hold, so
+ * the user listings below count a membership only when the member actually has
+ * the privileges of the role.
+ *
+ * A membership confers the role when its privileges are inherited or when the
+ * member may assume the role with SET ROLE. PostgreSQL 16 and later record those
+ * properties directly on pg_auth_members, which avoids making the result
+ * depend on the privileges of the caller evaluating pg_has_role. The automatic
+ * creator membership has neither option, so it remains excluded.
+ *
+ * PostgreSQL 15 records no automatic membership, so every recorded membership
+ * is an explicit grant that confers the role. It also has no SET privilege
+ * string, which makes a grant to a NOINHERIT member indistinguishable from one
+ * that confers nothing. Testing USAGE there would hide those memberships
+ * without excluding anything, so PostgreSQL 15 keeps the plain membership test.
+ */
+#if PG_VERSION_NUM >= 160000
+#define MEMBERSHIP_CONFERS_ROLE_CLAUSE \
+	" AND (am.inherit_option OR am.set_option) "
+#else
+#define MEMBERSHIP_CONFERS_ROLE_CLAUSE \
+	" AND pg_has_role(child.rolname, parent.rolname, 'MEMBER') "
+#endif
 
 /* GUC to enable user crud operations */
 extern bool EnableUserCrud;
@@ -39,7 +77,7 @@ extern int ScramDefaultSaltLen;
 /* GUC that controls the max number of users allowed*/
 extern int MaxUserLimit;
 
-/* GUC that controls whether we use username/password validation*/
+/* GUC that controls whether we use password validation*/
 extern bool EnableUsernamePasswordConstraints;
 
 /* GUC that controls whether the usersInfo command returns privileges*/
@@ -51,14 +89,15 @@ extern bool IsNativeAuthEnabled;
 /* GUC that controls whether the DB admin check is enabled*/
 extern bool EnableUsersAdminDBCheck;
 
-/* GUC that controls whether readWriteAnyDatabase can be assigned on its own */
-extern bool EnableReadWriteAnyDatabaseRoleEnforcement;
+extern bool EnableUserPasswordExpiration;
 
 PG_FUNCTION_INFO_V1(documentdb_extension_create_user);
 PG_FUNCTION_INFO_V1(documentdb_extension_drop_user);
 PG_FUNCTION_INFO_V1(documentdb_extension_update_user);
 PG_FUNCTION_INFO_V1(documentdb_extension_get_users);
 PG_FUNCTION_INFO_V1(command_connection_status);
+PG_FUNCTION_INFO_V1(command_grant_roles_to_user);
+PG_FUNCTION_INFO_V1(command_revoke_roles_from_user);
 
 /* Flag enum of built-in roles; values are bitmask flags that can be OR'd together */
 enum DocumentDB_BuiltInRoles
@@ -77,6 +116,9 @@ typedef struct
 	/* "pwd" field */
 	const char *pwd;
 
+	bool hasValidUntil;
+	TimestampTz validUntil;
+
 	/* "roles" field */
 	bson_value_t roles;
 
@@ -92,6 +134,8 @@ typedef struct
 	 */
 	char *pgRole;
 
+	bool hasCustomRole;
+
 	/* principalType */
 	char *principalType;
 
@@ -106,6 +150,9 @@ typedef struct
 
 	/* "pwd" field */
 	const char *pwd;
+
+	bool hasValidUntil;
+	TimestampTz validUntil;
 } UpdateUserSpec;
 
 typedef struct
@@ -116,6 +163,31 @@ typedef struct
 } GetUserSpec;
 
 /*
+ * GrantRolesToUserSpec holds the parsed grantRolesToUser command parameters.
+ */
+typedef struct
+{
+	/* Name of the user receiving the roles */
+	const char *userName;
+
+	/* Set of role names to grant to the user */
+	HTAB *grantedRoles;
+} GrantRolesToUserSpec;
+
+/*
+ * RevokeRolesFromUserSpec holds the parsed revokeRolesFromUser command
+ * parameters.
+ */
+typedef struct
+{
+	/* Name of the user losing the roles */
+	const char *userName;
+
+	/* Set of role names to revoke from the user */
+	HTAB *revokedRoles;
+} RevokeRolesFromUserSpec;
+
+/*
  * Hash entry structure for user roles.
  */
 typedef struct UserRoleHashEntry
@@ -123,8 +195,13 @@ typedef struct UserRoleHashEntry
 	char *user;
 	HTAB *roles;
 	bool isExternal;
+	bool hasValidUntil;
+	int64 validUntilMillis;
 } UserRoleHashEntry;
 
+static TimestampTz ParsePasswordValidUntil(bson_iter_t *iter);
+static void AppendPasswordValidUntil(StringInfo command, const char *userName,
+									 TimestampTz validUntil);
 static void ParseCreateUserSpec(pgbson *createUserSpec, CreateUserSpec *spec);
 static void CreateNativeUser(const CreateUserSpec *createUserSpec);
 static char * ParseDropUserSpec(pgbson *dropSpec);
@@ -136,21 +213,54 @@ static bool ParseConnectionStatusSpec(pgbson *connectionStatusSpec);
 
 static bool IsCallingUserExternal(void);
 static char * PrehashPassword(const char *password);
-static char * ValidateAndObtainUserRole(const bson_value_t *rolesDocument);
-static Datum GetSingleUserInfo(const char *userName, bool returnDocuments);
+static char * ValidateAndObtainUserRole(const bson_value_t *rolesDocument,
+										bool *hasCustomRole);
+static Datum GetSingleUserInfo(const char *userName, bool returnDocuments,
+							   bool validateReservedNames);
 static Datum GetAllUsersInfo(void);
 static void ParseUsersInfoDocument(const bson_value_t *usersInfoBson, GetUserSpec *spec);
 static void WriteSingleUserDocument(UserRoleHashEntry *userEntry, bool showPrivileges,
 									pgbson_array_writer *userArrayWriter);
-static void WriteMultipleRoles(HTAB *rolesTable, pgbson_array_writer *roleArrayWriter);
-static void WriteRoles(const char *parentRole,
-					   pgbson_array_writer *roleArrayWriter);
-static HTAB * BuildUserRoleEntryTable(Datum *userDatums, int userCount);
+static void WriteCustomData(const UserRoleHashEntry *userEntry,
+							pgbson_writer *userWriter);
+static void WriteMultipleRoles(HTAB *rolesTable,
+							   pgbson_array_writer *roleArrayWriter);
+static void WriteBuiltInRoles(const char *parentRole,
+							  bool *wroteReadWriteAnyDatabase,
+							  pgbson_array_writer *roleArrayWriter);
+static void WriteRoleReference(const char *clientRoleName,
+							   pgbson_array_writer *roleArrayWriter);
+static HTAB * BuildUserRoleEntryTable(Datum *userDatums, int userCount,
+									  bool queryAllUsers,
+									  bool includeMembershipCustomRoles);
+static void AddMembershipRoleToUserEntry(UserRoleHashEntry *userEntry,
+										 pgbson *membership,
+										 bool includeMembershipCustomRoles);
+static void AddCustomRolesFromUsersTable(HTAB *userRolesTable,
+										 UserRoleHashEntry *singleUserEntry,
+										 bool queryAllUsers);
+static bool IsClientVisibleCustomRole(const char *roleName);
+static pgbson * UsersTableQuerySpec(HTAB *userRolesTable,
+									UserRoleHashEntry *singleUserEntry,
+									bool queryAllUsers);
+static void ParseUserTableResponse(HTAB *userRolesTable,
+								   UserRoleHashEntry *singleUserEntry,
+								   Datum responseDatum);
+static UserRoleHashEntry * FindUserRoleEntry(HTAB *userRolesTable,
+											 const char *userName);
+static UserRoleHashEntry * FindOrCreateUserRoleEntry(HTAB *userRolesTable,
+													 const char *userName);
+static void AddRoleToUserEntry(UserRoleHashEntry *userEntry, const char *roleName);
 static void FreeUserRoleEntryTable(HTAB *userRolesTable);
 static HTAB * CreateUserEntryHashSet(void);
 static uint32 UserHashEntryHashFunc(const void *obj, size_t objsize);
 static int UserHashEntryCompareFunc(const void *obj1, const void *obj2,
 									Size objsize);
+static void ParseGrantRolesToUserSpec(pgbson *grantRolesBson,
+									  GrantRolesToUserSpec *grantRolesSpec);
+static void EnsureUserExists(const char *userName);
+static void ParseRevokeRolesFromUserSpec(pgbson *revokeRolesBson,
+										 RevokeRolesFromUserSpec *revokeRolesSpec);
 
 /*
  * Parses a connectionStatus spec, executes the connectionStatus command, and returns the result.
@@ -231,10 +341,12 @@ documentdb_extension_create_user(PG_FUNCTION_ARGS)
 		"JOIN pg_auth_members am ON parent.oid = am.roleid "
 		"JOIN pg_roles child ON am.member = child.oid "
 		"WHERE child.rolcanlogin = true "
-		"  AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s', '%s', '%s');",
+		"  AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s', '%s', '%s') "
+		"  AND NOT pg_catalog.starts_with(child.rolname, '%s');",
 		ApiAdminRole, ApiAdminRoleV2, ApiAdminRoleV3,
 		ApiBgWorkerRole, ApiBgWorkerRoleV3,
-		ApiReplicationRole, ApiSettingsManagerRole);
+		ApiReplicationRole, ApiSettingsManagerRole,
+		API_RBAC_API_ROLE_PREFIX);
 
 	bool readOnly = true;
 	bool isNull = false;
@@ -284,6 +396,9 @@ documentdb_extension_create_user(PG_FUNCTION_ARGS)
 		CreateNativeUser(&createUserSpec);
 	}
 
+	/* CreateUser only supports 1 role */
+	EnsureRoleMembershipLimits(createUserSpec.createUser, 1);
+
 	/* Grant pgRole to user created */
 	readOnly = false;
 	const char *queryGrant = psprintf("GRANT %s TO %s",
@@ -292,7 +407,11 @@ documentdb_extension_create_user(PG_FUNCTION_ARGS)
 
 	ExtensionExecuteQueryViaSPI(queryGrant, readOnly, SPI_OK_UTILITY, &isNull);
 
-	if (strcmp(createUserSpec.pgRole, ApiReadOnlyRole) == 0)
+	/* Only add the Explicit grant if we're under DocDB V1.1 since that is now done via
+	 * the cluster-wide read role in later versions.
+	 */
+	if (strcmp(createUserSpec.pgRole, ApiReadOnlyRole) == 0 &&
+		!IsClusterVersionAtleast(DocDB_V0, 117, 3))
 	{
 		/* This is needed to grant ApiReadOnlyRole */
 		/* read access to all new and existing collections */
@@ -306,6 +425,11 @@ documentdb_extension_create_user(PG_FUNCTION_ARGS)
 		ExtensionExecuteQueryViaSPI(grantReadOnlyPermissions->data, readOnly,
 									SPI_OK_UTILITY,
 									&isNull);
+	}
+
+	if (createUserSpec.hasCustomRole)
+	{
+		ReportFeatureUsage(FEATURE_USER_CREATE_CUSTOM_ROLE);
 	}
 
 	pgbson_writer finalWriter;
@@ -344,19 +468,26 @@ ParseCreateUserSpec(pgbson *createSpec, CreateUserSpec *spec)
 									"'createUser' is a required field.")));
 			}
 
-			if (ContainsReservedPgRoleNamePrefix(spec->createUser) ||
-				IsReservedInternalRoleName(spec->createUser))
+			if (strlen(spec->createUser) != strLength)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"'createUser' field contains invalid UTF-8 characters.")));
+			}
+
+			if (strLength >= NAMEDATALEN)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"The user name is too long. Try a user name shorter than %d characters.",
+									NAMEDATALEN)));
+			}
+
+			if (IsReservedRoleName(spec->createUser))
 			{
 				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
 								errmsg(
 									"Username is reserved, use a different username.")));
-			}
-
-			if (EnableUsernamePasswordConstraints &&
-				!IsUsernameValid(spec->createUser))
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-								errmsg("Invalid username, use a different username.")));
 			}
 
 			userFound = true;
@@ -394,7 +525,7 @@ ParseCreateUserSpec(pgbson *createSpec, CreateUserSpec *spec)
 			}
 
 			/* Check if it's in the right format */
-			spec->pgRole = ValidateAndObtainUserRole(&spec->roles);
+			spec->pgRole = ValidateAndObtainUserRole(&spec->roles, &spec->hasCustomRole);
 			rolesFound = true;
 		}
 		else if (strcmp(key, "$db") == 0 && EnableUsersAdminDBCheck)
@@ -436,6 +567,12 @@ ParseCreateUserSpec(pgbson *createSpec, CreateUserSpec *spec)
 							&customDataIterator);
 						spec->has_identity_provider = true;
 					}
+					else if (strcmp(customDataKey, "validUntil") == 0)
+					{
+						spec->hasValidUntil = true;
+						spec->validUntil = ParsePasswordValidUntil(
+							&customDataIterator);
+					}
 					else
 					{
 						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
@@ -465,6 +602,13 @@ ParseCreateUserSpec(pgbson *createSpec, CreateUserSpec *spec)
 
 	if (spec->has_identity_provider)
 	{
+		if (spec->hasValidUntil)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"Password expiration is not supported for an external identity provider.")));
+		}
+
 		if (!userFound || !rolesFound)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE), errmsg(
@@ -521,9 +665,17 @@ CreateNativeUser(const CreateUserSpec *createUserSpec)
 
 	StringInfo createUserInfo = makeStringInfo();
 	appendStringInfo(createUserInfo,
-					 "CREATE ROLE %s WITH LOGIN PASSWORD %s;",
+					 "CREATE ROLE %s WITH LOGIN PASSWORD %s",
 					 quote_identifier(createUserSpec->createUser),
 					 quote_literal_cstr(PrehashPassword(createUserSpec->pwd)));
+
+	if (createUserSpec->hasValidUntil)
+	{
+		AppendPasswordValidUntil(createUserInfo, createUserSpec->createUser,
+								 createUserSpec->validUntil);
+	}
+
+	appendStringInfoChar(createUserInfo, ';');
 
 	bool readOnly = false;
 	bool isNull = false;
@@ -639,11 +791,23 @@ ParseDropUserSpec(pgbson *dropSpec)
 									"The field 'dropUser' is mandatory.")));
 			}
 
-			if (ContainsReservedPgRoleNamePrefix(dropUser) ||
-				IsReservedInternalRoleName(dropUser))
+			/*
+			 * PostgreSQL truncates identifiers longer than NAMEDATALEN - 1 bytes, so an
+			 * overlong name could otherwise drop an existing user whose name is its prefix.
+			 */
+			if (strLength >= NAMEDATALEN)
 			{
-				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
-								errmsg("The specified user does not exist.")));
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"The user name is too long. Try a user name shorter than %d characters.",
+									NAMEDATALEN)));
+			}
+
+			if (IsReservedRoleName(dropUser))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg("User '%s' is reserved and cannot be dropped.",
+									   dropUser)));
 			}
 		}
 		else if (strcmp(key, "$db") == 0 && EnableUsersAdminDBCheck)
@@ -738,8 +902,18 @@ documentdb_extension_update_user(PG_FUNCTION_ARGS)
 
 	if (PG_ARGISNULL(0))
 	{
-		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-						errmsg("'updateUser' and 'pwd' are required fields.")));
+		if (EnableUserPasswordExpiration)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"'updateUser' and at least one of 'pwd' or 'customData.validUntil' are required.")));
+		}
+		else
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"'updateUser' and 'pwd' are required fields.")));
+		}
 	}
 
 	if (!IsMetadataCoordinator())
@@ -815,11 +989,23 @@ ParseUpdateUserSpec(pgbson *updateSpec, UpdateUserSpec *spec)
 									"'updateUser' is a required field.")));
 			}
 
-			if (ContainsReservedPgRoleNamePrefix(spec->updateUser) ||
-				IsReservedInternalRoleName(spec->updateUser))
+			/*
+			 * PostgreSQL truncates identifiers longer than NAMEDATALEN - 1 bytes, so an
+			 * overlong name could otherwise update an existing user whose name is its prefix.
+			 */
+			if (strLength >= NAMEDATALEN)
 			{
-				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
-								errmsg("The specified user does not exist.")));
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"The user name is too long. Try a user name shorter than %d characters.",
+									NAMEDATALEN)));
+			}
+
+			if (IsReservedRoleName(spec->updateUser))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg("User '%s' is reserved and cannot be modified.",
+									   spec->updateUser)));
 			}
 
 			userFound = true;
@@ -829,6 +1015,37 @@ ParseUpdateUserSpec(pgbson *updateSpec, UpdateUserSpec *spec)
 			EnsureTopLevelFieldType(key, &updateIter, BSON_TYPE_UTF8);
 			uint32_t strLength = 0;
 			spec->pwd = bson_iter_utf8(&updateIter, &strLength);
+		}
+		else if (strcmp(key, "customData") == 0)
+		{
+			const bson_value_t *customDataDocument = bson_iter_value(&updateIter);
+			if (customDataDocument->value_type != BSON_TYPE_DOCUMENT)
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						 errmsg(
+							 "The 'customData' parameter is required to be provided as a BSON document.")));
+			}
+
+			bson_iter_t customDataIterator;
+			BsonValueInitIterator(customDataDocument, &customDataIterator);
+			while (bson_iter_next(&customDataIterator))
+			{
+				const char *customDataKey = bson_iter_key(&customDataIterator);
+				if (strcmp(customDataKey, "validUntil") == 0)
+				{
+					spec->hasValidUntil = true;
+					spec->validUntil = ParsePasswordValidUntil(
+						&customDataIterator);
+				}
+				else
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+									errmsg(
+										"The specified field in customData is not supported: '%s'.",
+										customDataKey)));
+				}
+			}
 		}
 		else if (strcmp(key, "$db") == 0 && EnableUsersAdminDBCheck)
 		{
@@ -898,24 +1115,52 @@ UpdateNativeUser(UpdateUserSpec *spec)
 							"Only native users can create other native users. Authenticate as a built-in native administrative user to perform native user management operations.")));
 	}
 
-	if (spec->pwd == NULL || spec->pwd[0] == '\0')
+	bool hasPasswordUpdate = spec->pwd != NULL;
+	if (!hasPasswordUpdate && !spec->hasValidUntil)
+	{
+		if (EnableUserPasswordExpiration)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"At least one of 'pwd' or 'customData.validUntil' must be specified.")));
+		}
+		else
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"The password field must not be left empty.")));
+		}
+	}
+
+	if (hasPasswordUpdate && spec->pwd[0] == '\0')
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
 						errmsg("The password field must not be left empty.")));
 	}
 
 	/* Verify password meets complexity requirements */
-	if (EnableUsernamePasswordConstraints && !IsPasswordValid(spec->updateUser,
-															  spec->pwd))
+	if (hasPasswordUpdate && EnableUsernamePasswordConstraints &&
+		!IsPasswordValid(spec->updateUser, spec->pwd))
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
 						errmsg("Invalid password, use a different password.")));
 	}
 
 	StringInfo updateUserInfo = makeStringInfo();
-	appendStringInfo(updateUserInfo, "ALTER USER %s WITH PASSWORD %s;", quote_identifier(
-						 spec->updateUser), quote_literal_cstr(PrehashPassword(
-																   spec->pwd)));
+	appendStringInfo(updateUserInfo, "ALTER USER %s WITH",
+					 quote_identifier(spec->updateUser));
+	if (hasPasswordUpdate)
+	{
+		appendStringInfo(updateUserInfo, " PASSWORD %s",
+						 quote_literal_cstr(PrehashPassword(spec->pwd)));
+	}
+
+	if (spec->hasValidUntil)
+	{
+		AppendPasswordValidUntil(updateUserInfo, spec->updateUser, spec->validUntil);
+	}
+
+	appendStringInfoChar(updateUserInfo, ';');
 
 	bool readOnly = false;
 	bool isNull = false;
@@ -926,6 +1171,55 @@ UpdateNativeUser(UpdateUserSpec *spec)
 	PgbsonWriterInit(&finalWriter);
 	PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
 	PG_RETURN_POINTER(PgbsonWriterGetPgbson(&finalWriter));
+}
+
+
+static TimestampTz
+ParsePasswordValidUntil(bson_iter_t *iter)
+{
+	ReportFeatureUsage(FEATURE_USER_PASSWORD_EXPIRATION);
+
+	if (!EnableUserPasswordExpiration)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+						errmsg("Password expiration is not enabled.")));
+	}
+
+	if (BSON_ITER_HOLDS_NULL(iter))
+	{
+		return DT_NOEND;
+	}
+
+	EnsureTopLevelFieldType("customData.validUntil", iter, BSON_TYPE_DATE_TIME);
+	return DatumGetTimestampTz(GetPgTimestampFromUnixEpoch(
+								   bson_iter_date_time(iter)));
+}
+
+
+static void
+AppendPasswordValidUntil(StringInfo command, const char *userName,
+						 TimestampTz validUntil)
+{
+	if (TIMESTAMP_IS_NOEND(validUntil))
+	{
+		appendStringInfoString(command, " VALID UNTIL 'infinity'");
+		return;
+	}
+
+	struct pg_tm tm;
+	fsec_t fractionalSeconds;
+	char timestampString[MAXDATELEN + 1];
+	if (timestamp2tm(validUntil, NULL, &tm, &fractionalSeconds, NULL, NULL) != 0)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg(
+							"The 'customData.validUntil' datetime is outside the supported range.")));
+	}
+	tm.tm_isdst = 0;
+	bool printTimezone = true;
+	EncodeDateTime(&tm, fractionalSeconds, printTimezone, 0, NULL, USE_ISO_DATES,
+				   timestampString);
+	appendStringInfo(command, " VALID UNTIL %s", quote_literal_cstr(timestampString));
 }
 
 
@@ -972,7 +1266,9 @@ documentdb_extension_get_users(PG_FUNCTION_ARGS)
 	else
 	{
 		bool returnDocuments = true;
-		userInfoDatum = GetSingleUserInfo(userName, returnDocuments);
+		bool validateReservedNames = true;
+		userInfoDatum = GetSingleUserInfo(userName, returnDocuments,
+										  validateReservedNames);
 	}
 
 	pgbson_writer finalWriter;
@@ -998,7 +1294,9 @@ documentdb_extension_get_users(PG_FUNCTION_ARGS)
 					  TYPALIGN_INT, &userDatums, &userIsNullMarker,
 					  &userCount);
 
-	HTAB *userRolesTable = BuildUserRoleEntryTable(userDatums, userCount);
+	bool includeMembershipCustomRoles = false;
+	HTAB *userRolesTable = BuildUserRoleEntryTable(userDatums, userCount, showAllUsers,
+												   includeMembershipCustomRoles);
 
 	pgbson_array_writer userArrayWriter;
 	PgbsonWriterStartArray(&finalWriter, "users", 5, &userArrayWriter);
@@ -1154,10 +1452,12 @@ connection_status(pgbson *showPrivilegesSpec)
 	}
 
 	bool noError = true;
-	const char *currentUser = GetUserNameFromId(GetUserId(), noError);
+	char *currentUser = GetUserNameFromId(GetUserId(), noError);
 
-	bool returnDocuments = false;
-	Datum userInfoDatum = GetSingleUserInfo(currentUser, returnDocuments);
+	bool returnDocuments = true;
+	bool validateReservedNames = false;
+	Datum userInfoDatum = GetSingleUserInfo(currentUser, returnDocuments,
+											validateReservedNames);
 
 	if (userInfoDatum == (Datum) 0)
 	{
@@ -1166,12 +1466,31 @@ connection_status(pgbson *showPrivilegesSpec)
 							"Cannot find logged-in user")));
 	}
 
-	const char *parentRole = text_to_cstring(DatumGetTextP(userInfoDatum));
-	if (parentRole == NULL)
+	ArrayType *userArray = DatumGetArrayTypeP(userInfoDatum);
+	Datum *userDatums;
+	bool *userIsNullMarker;
+	int userCount;
+	bool arrayByVal = false;
+	int elementLength = -1;
+	Oid arrayElementType = ARR_ELEMTYPE(userArray);
+	deconstruct_array(userArray, arrayElementType, elementLength, arrayByVal,
+					  TYPALIGN_INT, &userDatums, &userIsNullMarker, &userCount);
+
+	UserRoleHashEntry userEntry = {
+		.user = currentUser
+	};
+	bool includeMembershipCustomRoles = true;
+	for (int i = 0; i < userCount; i++)
 	{
-		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
-						errmsg(
-							"Unable to locate appropriate role for the specified user")));
+		AddMembershipRoleToUserEntry(&userEntry, DatumGetPgBson(userDatums[i]),
+									 includeMembershipCustomRoles);
+	}
+
+	if (IsClusterVersionAtleast(DocDB_V0, 117, 4))
+	{
+		HTAB *userRolesTable = NULL;
+		bool queryAllUsers = false;
+		AddCustomRolesFromUsersTable(userRolesTable, &userEntry, queryAllUsers);
 	}
 
 	/*
@@ -1205,7 +1524,7 @@ connection_status(pgbson *showPrivilegesSpec)
 	pgbson_array_writer roleArrayWriter;
 	PgbsonWriterStartArray(&authInfoWriter, "authenticatedUserRoles", 22,
 						   &roleArrayWriter);
-	WriteRoles(parentRole, &roleArrayWriter);
+	WriteMultipleRoles(userEntry.roles, &roleArrayWriter);
 	PgbsonWriterEndArray(&authInfoWriter, &roleArrayWriter);
 
 	if (showPrivileges)
@@ -1213,7 +1532,7 @@ connection_status(pgbson *showPrivilegesSpec)
 		pgbson_array_writer privilegesArrayWriter;
 		PgbsonWriterStartArray(&authInfoWriter, "authenticatedUserPrivileges", 27,
 							   &privilegesArrayWriter);
-		WritePrivileges(parentRole, &privilegesArrayWriter);
+		WriteMultipleRolePrivileges(userEntry.roles, &privilegesArrayWriter);
 		PgbsonWriterEndArray(&authInfoWriter, &privilegesArrayWriter);
 	}
 
@@ -1221,6 +1540,13 @@ connection_status(pgbson *showPrivilegesSpec)
 
 	PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
 	pgbson *result = PgbsonWriterGetPgbson(&finalWriter);
+
+	if (userEntry.roles != NULL)
+	{
+		hash_destroy(userEntry.roles);
+	}
+	pfree(userDatums);
+	pfree(userIsNullMarker);
 	return PointerGetDatum(result);
 }
 
@@ -1309,9 +1635,10 @@ ParseConnectionStatusSpec(pgbson *connectionStatusSpec)
 
 
 /*
- * This method is mostly copied from pg_be_scram_build_secret in PG. The only substantial change
- * is that we use a default salt length of 28 as opposed to 16 used by PG. This is to ensure
- * compatiblity with drivers that expect a salt length of 28.
+ * This method is mostly copied from pg_be_scram_build_secret in PG. However,
+ * unlike pg_be_scram_build_secret, reject passwords that fail SASLprep so
+ * wire-protocol clients can use the resulting credentials. The default salt
+ * length is 28 rather than 16 for driver compatibility.
  */
 static char *
 PrehashPassword(const char *password)
@@ -1331,15 +1658,31 @@ PrehashPassword(const char *password)
 						errmsg("Salt length value is invalid.")));
 	}
 
-	/*
-	 * Normalize the password with SASLprep.  If that doesn't work, because
-	 * the password isn't valid UTF-8 or contains prohibited characters, just
-	 * proceed with the original password.  (See comments at top of file.)
-	 */
 	rc = pg_saslprep(password, &prep_password);
-	if (rc == SASLPREP_SUCCESS)
+	switch (rc)
 	{
-		password = (const char *) prep_password;
+		case SASLPREP_SUCCESS:
+		{
+			password = (const char *) prep_password;
+			break;
+		}
+
+		case SASLPREP_INVALID_UTF8:
+		case SASLPREP_PROHIBITED:
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"Password contains prohibited characters. Use a different password.")));
+			break;
+		}
+
+		case SASLPREP_OOM:
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"An unexpected internal error has occurred, please try again.")));
+			break;
+		}
 	}
 
 	/* Generate random salt */
@@ -1399,7 +1742,6 @@ WriteSingleUserDocument(UserRoleHashEntry *userEntry, bool showPrivileges,
 						   psprintf("admin.%s", userEntry->user));
 	PgbsonWriterAppendUtf8(&userWriter, "user", 4, userEntry->user);
 	PgbsonWriterAppendUtf8(&userWriter, "db", 2, "admin");
-
 	pgbson_array_writer roleArrayWriter;
 	PgbsonWriterStartArray(&userWriter, "roles", 5,
 						   &roleArrayWriter);
@@ -1415,15 +1757,39 @@ WriteSingleUserDocument(UserRoleHashEntry *userEntry, bool showPrivileges,
 		PgbsonWriterEndArray(&userWriter, &privilegesArrayWriter);
 	}
 
-	if (userEntry->isExternal)
-	{
-		PgbsonWriterAppendDocument(&userWriter, "customData", 10,
-								   GetUserInfoFromExternalIdentityProvider(
-									   userEntry->user));
-	}
+	WriteCustomData(userEntry, &userWriter);
 
 	PgbsonArrayWriterWriteDocument(userArrayWriter, PgbsonWriterGetPgbson(
 									   &userWriter));
+}
+
+
+static void
+WriteCustomData(const UserRoleHashEntry *userEntry, pgbson_writer *userWriter)
+{
+	if (!userEntry->isExternal && !userEntry->hasValidUntil)
+	{
+		return;
+	}
+
+	pgbson_writer customDataWriter;
+	PgbsonWriterStartDocument(userWriter, "customData", 10, &customDataWriter);
+
+	/* These two are mutually exclusive. */
+	if (userEntry->isExternal)
+	{
+		PgbsonWriterConcat(&customDataWriter,
+						   GetUserInfoFromExternalIdentityProvider(userEntry->user));
+	}
+	else if (userEntry->hasValidUntil)
+	{
+		bson_value_t validUntil = {
+			.value_type = BSON_TYPE_DATE_TIME,
+			.value.v_datetime = userEntry->validUntilMillis
+		};
+		PgbsonWriterAppendValue(&customDataWriter, "validUntil", 10, &validUntil);
+	}
+	PgbsonWriterEndDocument(userWriter, &customDataWriter);
 }
 
 
@@ -1435,7 +1801,7 @@ WriteSingleUserDocument(UserRoleHashEntry *userEntry, bool showPrivileges,
  *
  * Accepted built-in role combinations:
  *  1. { "clusterAdmin", "readWriteAnyDatabase" } → ApiAdminRoleV2
- *  2. { "readWriteAnyDatabase" }                 → ApiReadWriteRole
+ *  2. { "readWriteAnyDatabase" }                 → read-write-any-database role
  *  3. { "readAnyDatabase" }                      → ApiReadOnlyRole
  *
  * Any other combination of built-in roles is rejected rather than being
@@ -1443,7 +1809,7 @@ WriteSingleUserDocument(UserRoleHashEntry *userEntry, bool showPrivileges,
  * with any built-in role.
  */
 static char *
-ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
+ValidateAndObtainUserRole(const bson_value_t *rolesDocument, bool *hasCustomRole)
 {
 	bson_iter_t rolesIterator;
 	BsonValueInitIterator(rolesDocument, &rolesIterator);
@@ -1479,26 +1845,39 @@ ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
 					/*This would indicate the ApiAdminRole provided the db is "admin" and there is another role "readWriteAnyDatabase" */
 					userRoles |= DocumentDB_Role_Cluster_Admin;
 				}
-				else if (IsCustomRole(role))
-				{
-					/* For now, we only allow single roles to be assigned */
-					if (customRoleName != NULL)
-					{
-						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-										errmsg(
-											"Only one custom role may be specified.")));
-					}
-					customRoleName = pstrdup(role);
-				}
 				else
 				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_ROLENOTFOUND),
-									errmsg(
-										"The specified value for the role is invalid: '%s'.",
-										role),
-									errdetail_log(
-										"The specified value for the role is invalid: '%s'.",
-										role)));
+					/*
+					 * createRole is gated on 0.116-0, so no custom role can
+					 * exist before then.
+					 */
+					bool isCustomRole = false;
+					if (IsClusterVersionAtleast(DocDB_V0, 116, 0))
+					{
+						isCustomRole = IsCustomRole(role);
+					}
+
+					if (isCustomRole)
+					{
+						/* For now, we only allow single roles to be assigned */
+						if (customRoleName != NULL)
+						{
+							ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+											errmsg(
+												"Only one custom role may be specified.")));
+						}
+						customRoleName = pstrdup(role);
+					}
+					else
+					{
+						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_ROLENOTFOUND),
+										errmsg(
+											"The specified value for the role is invalid: '%s'.",
+											role),
+										errdetail_log(
+											"The specified value for the role is invalid: '%s'.",
+											role)));
+					}
 				}
 			}
 			else if (strcmp(key, "db") == 0 || strcmp(key, "$db") == 0)
@@ -1552,7 +1931,7 @@ ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
 
 		case DocumentDB_Role_ReadWrite_AnyDatabase:
 		{
-			if (!EnableReadWriteAnyDatabaseRoleEnforcement)
+			if (!IsReadWriteAnyDatabaseRoleAvailable())
 			{
 				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_ROLENOTFOUND),
 								errmsg(
@@ -1561,7 +1940,7 @@ ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
 									"Roles specified are invalid. Only readAnyDatabase or readWriteAnyDatabase+clusterAdmin are allowed built-in roles.")));
 			}
 
-			systemRoleName = ApiReadWriteRole;
+			systemRoleName = API_RBAC_READWRITE_ANYDB_ROLE;
 			break;
 		}
 
@@ -1573,8 +1952,7 @@ ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
 
 		default:
 		{
-			/* Covers every unsupported combination of built-in roles. */
-			if (EnableReadWriteAnyDatabaseRoleEnforcement)
+			if (IsReadWriteAnyDatabaseRoleAvailable())
 			{
 				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_ROLENOTFOUND),
 								errmsg(
@@ -1620,6 +1998,7 @@ ValidateAndObtainUserRole(const bson_value_t *rolesDocument)
 							"No role specified.")));
 	}
 
+	*hasCustomRole = customRoleName != NULL;
 	return customRoleName != NULL ? customRoleName : systemRoleName;
 }
 
@@ -1708,6 +2087,8 @@ GetAllUsersInfo(void)
 	const char *cmdStr = FormatSqlQuery(
 		"WITH r AS ("
 		"  SELECT child.rolname::text AS child_role, "
+		"         CASE WHEN isfinite(child.rolvaliduntil) "
+		"              THEN child.rolvaliduntil END AS valid_until, "
 		"         CASE WHEN parent.rolname = '%s' "
 		"              THEN '%s' "
 		"              ELSE parent.rolname::text "
@@ -1716,13 +2097,15 @@ GetAllUsersInfo(void)
 		"  JOIN pg_auth_members am ON parent.oid = am.roleid "
 		"  JOIN pg_roles child ON am.member = child.oid "
 		"  WHERE child.rolcanlogin = true "
-		"    AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s') "
+		MEMBERSHIP_CONFERS_ROLE_CLAUSE
+		"    AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s', '%s', '%s') "
 		") "
 		"SELECT ARRAY_AGG(%s.row_get_bson(r) ORDER BY r.child_role, r.parent_role) "
 		"FROM r;",
 		ApiRootInternalRole, ApiRootRole,
 		ApiAdminRole, ApiAdminRoleV2, ApiBgWorkerRole, ApiReplicationRole,
-		ApiSettingsManagerRole,
+		ApiSettingsManagerRole, API_RBAC_API_COLLECTION_OWNER_ROLE,
+		API_RBAC_API_COLLECTION_CREATE_ROLE,
 		CoreSchemaName);
 
 	bool readOnly = true;
@@ -1737,12 +2120,17 @@ GetAllUsersInfo(void)
  * Returns the user info datum containing the query result.
  */
 static Datum
-GetSingleUserInfo(const char *userName, bool returnDocuments)
+GetSingleUserInfo(const char *userName, bool returnDocuments, bool validateReservedNames)
 {
 	if (userName == NULL)
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
 						errmsg("Username is null")));
+	}
+
+	if (validateReservedNames && IsReservedUserName(userName))
+	{
+		return (Datum) 0;
 	}
 
 	const char *cmdStr;
@@ -1752,6 +2140,8 @@ GetSingleUserInfo(const char *userName, bool returnDocuments)
 		cmdStr = FormatSqlQuery(
 			"WITH r AS ("
 			"  SELECT child.rolname::text AS child_role, "
+			"         CASE WHEN isfinite(child.rolvaliduntil) "
+			"              THEN child.rolvaliduntil END AS valid_until, "
 			"         CASE WHEN parent.rolname = '%s' "
 			"              THEN '%s' "
 			"              ELSE parent.rolname::text "
@@ -1760,14 +2150,16 @@ GetSingleUserInfo(const char *userName, bool returnDocuments)
 			"  JOIN pg_auth_members am ON parent.oid = am.roleid "
 			"  JOIN pg_roles child ON am.member = child.oid "
 			"  WHERE child.rolcanlogin = true "
+			MEMBERSHIP_CONFERS_ROLE_CLAUSE
 			"    AND child.rolname = $1"
-			"    AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s') "
+			"    AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s', '%s', '%s') "
 			") "
 			"SELECT ARRAY_AGG(%s.row_get_bson(r) ORDER BY r.parent_role) "
 			"FROM r;",
 			ApiRootInternalRole, ApiRootRole,
 			ApiAdminRole, ApiAdminRoleV2, ApiBgWorkerRole, ApiReplicationRole,
-			ApiSettingsManagerRole,
+			ApiSettingsManagerRole, API_RBAC_API_COLLECTION_OWNER_ROLE,
+			API_RBAC_API_COLLECTION_CREATE_ROLE,
 			CoreSchemaName);
 	}
 	else
@@ -1781,13 +2173,15 @@ GetSingleUserInfo(const char *userName, bool returnDocuments)
 			"JOIN pg_auth_members am ON parent.oid = am.roleid "
 			"JOIN pg_roles child ON am.member = child.oid "
 			"WHERE child.rolcanlogin = true "
+			MEMBERSHIP_CONFERS_ROLE_CLAUSE
 			"  AND child.rolname = $1 "
-			"  AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s') "
+			"  AND child.rolname NOT IN ('%s', '%s', '%s', '%s', '%s', '%s', '%s') "
 			"ORDER BY parent.rolname "
 			"LIMIT 1;",
 			ApiRootInternalRole, ApiRootRole,
 			ApiAdminRole, ApiAdminRoleV2, ApiBgWorkerRole, ApiReplicationRole,
-			ApiSettingsManagerRole);
+			ApiSettingsManagerRole, API_RBAC_API_COLLECTION_OWNER_ROLE,
+			API_RBAC_API_COLLECTION_CREATE_ROLE);
 	}
 
 	int argCount = 1;
@@ -1827,80 +2221,79 @@ WriteMultipleRoles(HTAB *rolesTable, pgbson_array_writer *roleArrayWriter)
 		return;
 	}
 
+	bool wroteReadWriteAnyDatabase = false;
+
 	HASH_SEQ_STATUS status;
 	StringView *roleEntry;
 	hash_seq_init(&status, rolesTable);
 	while ((roleEntry = hash_seq_search(&status)) != NULL)
 	{
-		WriteRoles(roleEntry->string, roleArrayWriter);
+		if (IS_BUILTIN_ROLE(roleEntry->string))
+		{
+			WriteBuiltInRoles(roleEntry->string, &wroteReadWriteAnyDatabase,
+							  roleArrayWriter);
+		}
+		else
+		{
+			WriteRoleReference(roleEntry->string, roleArrayWriter);
+		}
 	}
 }
 
 
+static void
+WriteRoleReference(const char *clientRoleName, pgbson_array_writer *roleArrayWriter)
+{
+	pgbson_writer roleWriter;
+	PgbsonArrayWriterStartDocument(roleArrayWriter, &roleWriter);
+	PgbsonWriterAppendUtf8(&roleWriter, "role", 4, clientRoleName);
+	PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
+	PgbsonArrayWriterEndDocument(roleArrayWriter, &roleWriter);
+}
+
+
 /*
- * WriteRoles writes role information to a BSON array writer based on the parent role.
+ * WriteBuiltInRoles writes built-in role information based on the parent role.
  * This consolidates the role mapping logic used by both usersInfo and connectionStatus commands.
  */
 static void
-WriteRoles(const char *parentRole, pgbson_array_writer *roleArrayWriter)
+WriteBuiltInRoles(const char *parentRole, bool *wroteReadWriteAnyDatabase,
+				  pgbson_array_writer *roleArrayWriter)
 {
 	if (parentRole == NULL)
 	{
 		return;
 	}
 
-	pgbson_writer roleWriter;
-	PgbsonWriterInit(&roleWriter);
 	if (strcmp(parentRole, ApiReadOnlyRole) == 0)
 	{
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4, "readAnyDatabase");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
+		WriteRoleReference("readAnyDatabase", roleArrayWriter);
 	}
-	else if (strcmp(parentRole, ApiReadWriteRole) == 0)
+	else if (strcmp(parentRole, ApiReadWriteRole) == 0 ||
+			 strcmp(parentRole, API_RBAC_READWRITE_ANYDB_ROLE) == 0)
 	{
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4,
-							   "readWriteAnyDatabase");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
+		if (!*wroteReadWriteAnyDatabase)
+		{
+			WriteRoleReference("readWriteAnyDatabase", roleArrayWriter);
+			*wroteReadWriteAnyDatabase = true;
+		}
 	}
 	else if (strcmp(parentRole, ApiAdminRoleV2) == 0)
 	{
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4,
-							   "readWriteAnyDatabase");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
-		PgbsonWriterInit(&roleWriter);
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4,
-							   "clusterAdmin");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
+		if (!*wroteReadWriteAnyDatabase)
+		{
+			WriteRoleReference("readWriteAnyDatabase", roleArrayWriter);
+			*wroteReadWriteAnyDatabase = true;
+		}
+		WriteRoleReference("clusterAdmin", roleArrayWriter);
 	}
 	else if (strcmp(parentRole, ApiUserAdminRole) == 0)
 	{
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4,
-							   "userAdminAnyDatabase");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
+		WriteRoleReference("userAdminAnyDatabase", roleArrayWriter);
 	}
 	else if (strcmp(parentRole, ApiRootRole) == 0)
 	{
-		PgbsonWriterAppendUtf8(&roleWriter, "role", 4,
-							   "root");
-		PgbsonWriterAppendUtf8(&roleWriter, "db", 2, "admin");
-		PgbsonArrayWriterWriteDocument(roleArrayWriter,
-									   PgbsonWriterGetPgbson(
-										   &roleWriter));
+		WriteRoleReference("root", roleArrayWriter);
 	}
 	else
 	{
@@ -1910,14 +2303,16 @@ WriteRoles(const char *parentRole, pgbson_array_writer *roleArrayWriter)
 
 
 /*
- * BuildUserRoleEntryTable creates and populates a hash table with user role information
- * from the provided user data array.
+ * BuildUserRoleEntryTable creates a hash table keyed by user name. Each value contains
+ * the user's role-name hash set and whether the user has an external identity.
+ * Custom roles come from the caller-filtered catalog when available. Older
+ * versions may optionally use direct memberships for the current user.
  */
 static HTAB *
-BuildUserRoleEntryTable(Datum *userDatums, int userCount)
+BuildUserRoleEntryTable(Datum *userDatums, int userCount, bool queryAllUsers,
+						bool includeMembershipCustomRoles)
 {
 	HTAB *userRolesTable = CreateUserEntryHashSet();
-
 	for (int i = 0; i < userCount; i++)
 	{
 		/* Convert Datum to a bson_t object */
@@ -1925,79 +2320,328 @@ BuildUserRoleEntryTable(Datum *userDatums, int userCount)
 		bson_iter_t getIter;
 		PgbsonInitIterator(bson_doc, &getIter);
 
-		const char *user = NULL;
-
-		/* Initialize iterator */
-		if (bson_iter_find(&getIter, "child_role"))
+		if (!bson_iter_find(&getIter, "child_role"))
 		{
-			if (BSON_ITER_HOLDS_UTF8(&getIter))
-			{
-				user = bson_iter_utf8(&getIter, NULL);
-				bool userFound = false;
-				UserRoleHashEntry searchEntry = {
-					.user = (char *) user,
-				};
-
-				hash_search(userRolesTable,
-							&searchEntry,
-							HASH_FIND,
-							&userFound);
-
-				if (!userFound)
-				{
-					UserRoleHashEntry newEntry = {
-						.user = pstrdup(user),
-						.roles = NULL,
-						.isExternal = IsUserExternal(user)
-					};
-
-					bool entryCreated = false;
-					hash_search(userRolesTable, &newEntry, HASH_ENTER, &entryCreated);
-				}
-			}
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("User role metadata is missing a child role")));
 		}
-		if (bson_iter_find(&getIter, "parent_role"))
+
+		if (!BSON_ITER_HOLDS_UTF8(&getIter))
 		{
-			if (BSON_ITER_HOLDS_UTF8(&getIter))
-			{
-				const char *parentRole = bson_iter_utf8(&getIter, NULL);
-
-				if (!IS_BUILTIN_ROLE(parentRole))
-				{
-					continue;
-				}
-
-				UserRoleHashEntry userSearchEntry = {
-					.user = (char *) user,
-				};
-
-				bool userFound = false;
-				UserRoleHashEntry *userEntry = hash_search(userRolesTable,
-														   &userSearchEntry,
-														   HASH_FIND,
-														   &userFound);
-
-				if (userFound && userEntry != NULL)
-				{
-					if (userEntry->roles == NULL)
-					{
-						userEntry->roles = CreateStringViewHashSet();
-					}
-
-					StringView roleStringView = {
-						.string = (char *) parentRole,
-						.length = strlen(parentRole)
-					};
-
-					bool roleAdded = false;
-					hash_search(userEntry->roles, &roleStringView, HASH_ENTER,
-								&roleAdded);
-				}
-			}
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("User role metadata has an invalid child role")));
 		}
+
+		const char *user = bson_iter_utf8(&getIter, NULL);
+		if (IsReservedUserName(user))
+		{
+			continue;
+		}
+
+		UserRoleHashEntry *userEntry =
+			FindOrCreateUserRoleEntry(userRolesTable, user);
+
+		bson_iter_t validUntilIter;
+		if (PgbsonInitIteratorAtPath(bson_doc, "valid_until", &validUntilIter) &&
+			BSON_ITER_HOLDS_DATE_TIME(&validUntilIter))
+		{
+			userEntry->hasValidUntil = true;
+			userEntry->validUntilMillis = bson_iter_date_time(&validUntilIter);
+		}
+
+		AddMembershipRoleToUserEntry(userEntry, bson_doc, includeMembershipCustomRoles);
+	}
+
+	if (IsClusterVersionAtleast(DocDB_V0, 117, 4))
+	{
+		AddCustomRolesFromUsersTable(userRolesTable, NULL, queryAllUsers);
 	}
 
 	return userRolesTable;
+}
+
+
+static void
+AddMembershipRoleToUserEntry(UserRoleHashEntry *userEntry, pgbson *membership,
+							 bool includeMembershipCustomRoles)
+{
+	bson_iter_t iter;
+	if (!PgbsonInitIteratorAtPath(membership, "parent_role", &iter))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("User role metadata is missing a parent role")));
+	}
+	if (!BSON_ITER_HOLDS_UTF8(&iter))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("User role metadata has an invalid parent role")));
+	}
+
+	const char *parentRole = bson_iter_utf8(&iter, NULL);
+	if (!IS_BUILTIN_ROLE(parentRole))
+	{
+		if (!IsClientVisibleCustomRole(parentRole) ||
+			IsClusterVersionAtleast(DocDB_V0, 117, 4) ||
+			!includeMembershipCustomRoles)
+		{
+			return;
+		}
+	}
+
+	AddRoleToUserEntry(userEntry, parentRole);
+}
+
+
+/*
+ * Filters PostgreSQL defaults and internal helper memberships when custom
+ * roles are read directly from pg_roles on older cluster versions.
+ */
+static bool
+IsClientVisibleCustomRole(const char *roleName)
+{
+	if (strncmp(roleName, "pg_", 3) == 0)
+	{
+		return false;
+	}
+
+	if (IS_SYSTEM_LOGIN_ROLE(roleName) || IS_CUSTOM_RBAC_ROLE(roleName))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * Adds the caller-visible custom roles returned by admin.system.users.
+ */
+static void
+AddCustomRolesFromUsersTable(HTAB *userRolesTable, UserRoleHashEntry *singleUserEntry,
+							 bool queryAllUsers)
+{
+	if (!IsClusterVersionAtleast(DocDB_V0, 116, 0))
+	{
+		return;
+	}
+
+	pgbson *usersTableQuerySpec = UsersTableQuerySpec(userRolesTable, singleUserEntry,
+													  queryAllUsers);
+	Datum responseDatum =
+		find_cursor_first_page(cstring_to_text("admin"), usersTableQuerySpec, 0);
+
+	ParseUserTableResponse(userRolesTable, singleUserEntry, responseDatum);
+}
+
+
+static pgbson *
+UsersTableQuerySpec(HTAB *userRolesTable, UserRoleHashEntry *singleUserEntry,
+					bool queryAllUsers)
+{
+	pgbson_writer findSpecWriter;
+	PgbsonWriterInit(&findSpecWriter);
+	PgbsonWriterAppendUtf8(&findSpecWriter, "find", 4, "system.users");
+	PgbsonWriterAppendInt32(&findSpecWriter, "batchSize", 9, INT_MAX);
+
+	if (!queryAllUsers)
+	{
+		pgbson_writer filterWriter;
+		PgbsonWriterStartDocument(&findSpecWriter, "filter", 6, &filterWriter);
+		pgbson_writer userFilterWriter;
+		PgbsonWriterStartDocument(&filterWriter, "user", 4, &userFilterWriter);
+		pgbson_array_writer requestedUsersWriter;
+		PgbsonWriterStartArray(&userFilterWriter, "$in", 3, &requestedUsersWriter);
+
+		if (singleUserEntry != NULL)
+		{
+			PgbsonArrayWriterWriteUtf8(&requestedUsersWriter, singleUserEntry->user);
+		}
+		else
+		{
+			HASH_SEQ_STATUS userStatus;
+			UserRoleHashEntry *requestedUser;
+			hash_seq_init(&userStatus, userRolesTable);
+			while ((requestedUser = hash_seq_search(&userStatus)) != NULL)
+			{
+				PgbsonArrayWriterWriteUtf8(&requestedUsersWriter, requestedUser->user);
+			}
+		}
+
+		PgbsonWriterEndArray(&userFilterWriter, &requestedUsersWriter);
+		PgbsonWriterEndDocument(&filterWriter, &userFilterWriter);
+		PgbsonWriterEndDocument(&findSpecWriter, &filterWriter);
+	}
+
+	return PgbsonWriterGetPgbson(&findSpecWriter);
+}
+
+
+static void
+ParseUserTableResponse(HTAB *userRolesTable, UserRoleHashEntry *singleUserEntry,
+					   Datum responseDatum)
+{
+	HeapTupleHeader responseTuple = DatumGetHeapTupleHeader(responseDatum);
+	bool cursorPageIsNull = false;
+	Datum cursorPageDatum = GetAttributeByNum(responseTuple, 1, &cursorPageIsNull);
+	if (cursorPageIsNull)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("System users query returned a null cursor page")));
+	}
+
+	pgbson *response = DatumGetPgBson(cursorPageDatum);
+	bson_iter_t firstBatchIterator;
+	if (!PgbsonInitIteratorAtPath(response, "cursor.firstBatch", &firstBatchIterator))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("System users response is missing cursor.firstBatch")));
+	}
+	if (!BSON_ITER_HOLDS_ARRAY(&firstBatchIterator))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"System users response has an invalid cursor.firstBatch")));
+	}
+
+	bson_iter_t documentArrayIterator;
+	bson_iter_recurse(&firstBatchIterator, &documentArrayIterator);
+	while (bson_iter_next(&documentArrayIterator))
+	{
+		if (!BSON_ITER_HOLDS_DOCUMENT(&documentArrayIterator))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"System users response contains an invalid user entry")));
+		}
+
+		bson_iter_t documentIterator;
+		bson_iter_recurse(&documentArrayIterator, &documentIterator);
+		if (!bson_iter_find(&documentIterator, "user"))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("System users response is missing a user name")));
+		}
+		if (!BSON_ITER_HOLDS_UTF8(&documentIterator))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("System users response has an invalid user name")));
+		}
+
+		const char *documentUser = bson_iter_utf8(&documentIterator, NULL);
+		UserRoleHashEntry *userEntry;
+		if (singleUserEntry != NULL)
+		{
+			userEntry = strcmp(singleUserEntry->user, documentUser) == 0 ?
+						singleUserEntry : NULL;
+		}
+		else
+		{
+			userEntry = FindUserRoleEntry(userRolesTable, documentUser);
+		}
+
+		if (userEntry == NULL)
+		{
+			continue;
+		}
+
+		bson_iter_recurse(&documentArrayIterator, &documentIterator);
+		if (!bson_iter_find(&documentIterator, "roles"))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("System users response is missing a roles array")));
+		}
+		if (!BSON_ITER_HOLDS_ARRAY(&documentIterator))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("System users response has an invalid roles array")));
+		}
+
+		bson_iter_t roleArrayIterator;
+		bson_iter_recurse(&documentIterator, &roleArrayIterator);
+		while (bson_iter_next(&roleArrayIterator))
+		{
+			if (!BSON_ITER_HOLDS_DOCUMENT(&roleArrayIterator))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg(
+									"System users response contains an invalid role entry")));
+			}
+
+			bson_iter_t roleDocumentIterator;
+			bson_iter_recurse(&roleArrayIterator, &roleDocumentIterator);
+			if (!bson_iter_find(&roleDocumentIterator, "role"))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg("System users response is missing a role name")));
+			}
+			if (!BSON_ITER_HOLDS_UTF8(&roleDocumentIterator))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg(
+									"System users response has an invalid role name")));
+			}
+
+			const char *roleName = bson_iter_utf8(&roleDocumentIterator, NULL);
+			AddRoleToUserEntry(userEntry, roleName);
+		}
+	}
+}
+
+
+static UserRoleHashEntry *
+FindUserRoleEntry(HTAB *userRolesTable, const char *userName)
+{
+	UserRoleHashEntry searchEntry = {
+		.user = (char *) userName,
+	};
+	bool userFound = false;
+	UserRoleHashEntry *userEntry = hash_search(userRolesTable, &searchEntry,
+											   HASH_FIND, &userFound);
+
+	return userFound ? userEntry : NULL;
+}
+
+
+static UserRoleHashEntry *
+FindOrCreateUserRoleEntry(HTAB *userRolesTable, const char *userName)
+{
+	UserRoleHashEntry *userEntry = FindUserRoleEntry(userRolesTable, userName);
+	if (userEntry != NULL)
+	{
+		return userEntry;
+	}
+
+	UserRoleHashEntry newEntry = {
+		.user = pstrdup(userName),
+		.roles = NULL,
+		.isExternal = IsUserExternal(userName)
+	};
+	bool entryCreated = false;
+	userEntry = hash_search(userRolesTable, &newEntry, HASH_ENTER, &entryCreated);
+
+	return userEntry;
+}
+
+
+static void
+AddRoleToUserEntry(UserRoleHashEntry *userEntry, const char *roleName)
+{
+	if (userEntry->roles == NULL)
+	{
+		userEntry->roles = CreateStringViewHashSet();
+	}
+
+	char *roleNameCopy = pstrdup(roleName);
+	StringView roleStringView = {
+		.string = roleNameCopy,
+		.length = strlen(roleNameCopy)
+	};
+	bool roleFound = false;
+	hash_search(userEntry->roles, &roleStringView, HASH_ENTER, &roleFound);
+	if (roleFound)
+	{
+		pfree(roleNameCopy);
+	}
 }
 
 
@@ -2063,5 +2707,388 @@ FreeUserRoleEntryTable(HTAB *userRolesTable)
 		}
 
 		hash_destroy(userRolesTable);
+	}
+}
+
+
+/*
+ * Parses a grantRolesToUser spec, executes it, and returns the result.
+ */
+Datum
+command_grant_roles_to_user(PG_FUNCTION_ARGS)
+{
+	pgbson *grantRolesSpec = PG_GETARG_PGBSON(0);
+
+	Datum response = grant_roles_to_user(grantRolesSpec);
+
+	PG_RETURN_DATUM(response);
+}
+
+
+/*
+ * grant_roles_to_user implements the core logic for the grantRolesToUser
+ * command, which adds roles to an existing user.
+ */
+Datum
+grant_roles_to_user(pgbson *grantRolesBson)
+{
+	ReportFeatureUsage(FEATURE_ROLE_GRANT_ROLES_TO_USER);
+
+	if (!EnableUserCrud)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+						errmsg("The GrantRolesToUser command is currently unsupported."),
+						errdetail_log(
+							"The GrantRolesToUser command is currently unsupported.")));
+	}
+
+	if (!IsMetadataCoordinator())
+	{
+		StringInfo grantRolesQuery = makeStringInfo();
+		appendStringInfo(grantRolesQuery,
+						 "SELECT %s.grant_roles_to_user(%s::%s.bson)",
+						 ApiSchemaNameV2,
+						 quote_literal_cstr(PgbsonToHexadecimalString(grantRolesBson)),
+						 CoreSchemaNameV2);
+		DistributedRunCommandResult result = RunCommandOnMetadataCoordinator(
+			grantRolesQuery->data);
+
+		if (!result.success)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Grant roles to user operation failed: %s",
+								text_to_cstring(result.response)),
+							errdetail_log(
+								"Grant roles to user operation failed: %s",
+								text_to_cstring(result.response))));
+		}
+
+		pgbson_writer finalWriter;
+		PgbsonWriterInit(&finalWriter);
+		PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
+		return PointerGetDatum(PgbsonWriterGetPgbson(&finalWriter));
+	}
+
+	GrantRolesToUserSpec grantRolesSpec = {
+		.userName = NULL,
+		.grantedRoles = CreateStringViewHashSet()
+	};
+	ParseGrantRolesToUserSpec(grantRolesBson, &grantRolesSpec);
+
+	EnsureUserExists(grantRolesSpec.userName);
+	EnsureRoleMembershipLimits(grantRolesSpec.userName, hash_get_num_entries(
+								   grantRolesSpec.grantedRoles));
+
+	bool allowCustomRoles = true;
+	ValidateAndGrantParentRoles(grantRolesSpec.userName, grantRolesSpec.grantedRoles,
+								allowCustomRoles);
+
+	hash_destroy(grantRolesSpec.grantedRoles);
+
+	pgbson_writer finalWriter;
+	PgbsonWriterInit(&finalWriter);
+	PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
+	return PointerGetDatum(PgbsonWriterGetPgbson(&finalWriter));
+}
+
+
+/*
+ * Parses a revokeRolesFromUser spec, executes it, and returns the result.
+ */
+Datum
+command_revoke_roles_from_user(PG_FUNCTION_ARGS)
+{
+	pgbson *revokeRolesSpec = PG_GETARG_PGBSON(0);
+
+	Datum response = revoke_roles_from_user(revokeRolesSpec);
+
+	PG_RETURN_DATUM(response);
+}
+
+
+/*
+ * revoke_roles_from_user implements the core logic for the revokeRolesFromUser
+ * command, which removes roles from an existing user.
+ */
+Datum
+revoke_roles_from_user(pgbson *revokeRolesBson)
+{
+	ReportFeatureUsage(FEATURE_ROLE_REVOKE_ROLES_FROM_USER);
+
+	if (!EnableUserCrud)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+						errmsg(
+							"The RevokeRolesFromUser command is currently unsupported."),
+						errdetail_log(
+							"The RevokeRolesFromUser command is currently unsupported.")));
+	}
+
+	if (!IsMetadataCoordinator())
+	{
+		StringInfo revokeRolesQuery = makeStringInfo();
+		appendStringInfo(revokeRolesQuery,
+						 "SELECT %s.revoke_roles_from_user(%s::%s.bson)",
+						 ApiSchemaNameV2,
+						 quote_literal_cstr(PgbsonToHexadecimalString(revokeRolesBson)),
+						 CoreSchemaNameV2);
+		DistributedRunCommandResult result = RunCommandOnMetadataCoordinator(
+			revokeRolesQuery->data);
+
+		if (!result.success)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Revoke roles from user operation failed: %s",
+								text_to_cstring(result.response)),
+							errdetail_log(
+								"Revoke roles from user operation failed: %s",
+								text_to_cstring(result.response))));
+		}
+
+		pgbson_writer finalWriter;
+		PgbsonWriterInit(&finalWriter);
+		PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
+		return PointerGetDatum(PgbsonWriterGetPgbson(&finalWriter));
+	}
+
+	RevokeRolesFromUserSpec revokeRolesSpec = {
+		.userName = NULL,
+		.revokedRoles = CreateStringViewHashSet()
+	};
+	ParseRevokeRolesFromUserSpec(revokeRolesBson, &revokeRolesSpec);
+
+	EnsureUserExists(revokeRolesSpec.userName);
+
+	ValidateAndRevokeParentRoles(revokeRolesSpec.userName,
+								 revokeRolesSpec.revokedRoles);
+
+	hash_destroy(revokeRolesSpec.revokedRoles);
+
+	pgbson_writer finalWriter;
+	PgbsonWriterInit(&finalWriter);
+	PgbsonWriterAppendInt32(&finalWriter, "ok", 2, 1);
+	return PointerGetDatum(PgbsonWriterGetPgbson(&finalWriter));
+}
+
+
+/*
+ * ParseRevokeRolesFromUserSpec parses the revokeRolesFromUser command
+ * parameters.
+ */
+static void
+ParseRevokeRolesFromUserSpec(pgbson *revokeRolesBson,
+							 RevokeRolesFromUserSpec *revokeRolesSpec)
+{
+	bson_iter_t revokeRolesIter;
+	PgbsonInitIterator(revokeRolesBson, &revokeRolesIter);
+
+	bool dbFound = false;
+	bool rolesFound = false;
+
+	while (bson_iter_next(&revokeRolesIter))
+	{
+		const char *key = bson_iter_key(&revokeRolesIter);
+
+		if (strcmp(key, "revokeRolesFromUser") == 0)
+		{
+			EnsureTopLevelFieldType(key, &revokeRolesIter, BSON_TYPE_UTF8);
+			uint32_t strLength = 0;
+			revokeRolesSpec->userName = bson_iter_utf8(&revokeRolesIter, &strLength);
+
+			if (strLength == 0)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"The 'revokeRolesFromUser' field must not be left empty.")));
+			}
+
+			if (strLength >= NAMEDATALEN)
+			{
+				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+								errmsg("The specified user does not exist.")));
+			}
+		}
+		else if (strcmp(key, "roles") == 0)
+		{
+			rolesFound = true;
+			ParseParentRolesArray(&revokeRolesIter, revokeRolesSpec->revokedRoles);
+		}
+		else if (strcmp(key, "$db") == 0)
+		{
+			EnsureTopLevelFieldType(key, &revokeRolesIter, BSON_TYPE_UTF8);
+			uint32_t strLength = 0;
+			const char *dbName = bson_iter_utf8(&revokeRolesIter, &strLength);
+			ValidateNamespaceStringForEmbeddedNull(dbName, strLength);
+
+			dbFound = true;
+			if (strcmp(dbName, "admin") != 0)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"RevokeRolesFromUser must be called from 'admin' database.")));
+			}
+		}
+		else if (IsCommonSpecIgnoredField(key))
+		{
+			continue;
+		}
+		else
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg("The specified field '%s' is not supported.", key)));
+		}
+	}
+
+	if (!dbFound)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("The required $db property is missing.")));
+	}
+
+	if (revokeRolesSpec->userName == NULL)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'revokeRolesFromUser' is a required field.")));
+	}
+
+	if (!rolesFound)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'roles' is a required field.")));
+	}
+
+	if (hash_get_num_entries(revokeRolesSpec->revokedRoles) == 0)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'roles' must not be empty.")));
+	}
+}
+
+
+/*
+ * ParseGrantRolesToUserSpec parses the grantRolesToUser command parameters.
+ */
+static void
+ParseGrantRolesToUserSpec(pgbson *grantRolesBson, GrantRolesToUserSpec *grantRolesSpec)
+{
+	bson_iter_t grantRolesIter;
+	PgbsonInitIterator(grantRolesBson, &grantRolesIter);
+
+	bool dbFound = false;
+	bool rolesFound = false;
+
+	while (bson_iter_next(&grantRolesIter))
+	{
+		const char *key = bson_iter_key(&grantRolesIter);
+
+		if (strcmp(key, "grantRolesToUser") == 0)
+		{
+			EnsureTopLevelFieldType(key, &grantRolesIter, BSON_TYPE_UTF8);
+			uint32_t strLength = 0;
+			grantRolesSpec->userName = bson_iter_utf8(&grantRolesIter, &strLength);
+
+			if (strLength == 0)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"The 'grantRolesToUser' field must not be left empty.")));
+			}
+
+			if (strLength >= NAMEDATALEN)
+			{
+				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+								errmsg("The specified user does not exist.")));
+			}
+		}
+		else if (strcmp(key, "roles") == 0)
+		{
+			rolesFound = true;
+			ParseParentRolesArray(&grantRolesIter, grantRolesSpec->grantedRoles);
+		}
+		else if (strcmp(key, "$db") == 0)
+		{
+			EnsureTopLevelFieldType(key, &grantRolesIter, BSON_TYPE_UTF8);
+			uint32_t strLength = 0;
+			const char *dbName = bson_iter_utf8(&grantRolesIter, &strLength);
+			ValidateNamespaceStringForEmbeddedNull(dbName, strLength);
+
+			dbFound = true;
+			if (strcmp(dbName, "admin") != 0)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+								errmsg(
+									"GrantRolesToUser must be called from 'admin' database.")));
+			}
+		}
+		else if (IsCommonSpecIgnoredField(key))
+		{
+			continue;
+		}
+		else
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg("The specified field '%s' is not supported.", key)));
+		}
+	}
+
+	if (!dbFound)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("The required $db property is missing.")));
+	}
+
+	if (grantRolesSpec->userName == NULL)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'grantRolesToUser' is a required field.")));
+	}
+
+	if (!rolesFound)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'roles' is a required field.")));
+	}
+
+	if (hash_get_num_entries(grantRolesSpec->grantedRoles) == 0)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("'roles' must not be empty.")));
+	}
+}
+
+
+/*
+ * EnsureUserExists reports an error unless userName names an existing login
+ * role that the user commands manage.
+ */
+static void
+EnsureUserExists(const char *userName)
+{
+	if (IsReservedRoleName(userName))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+						errmsg("User '%s' is reserved and cannot be modified.",
+							   userName)));
+	}
+
+	const char *query =
+		"SELECT 1 FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) $1 "
+		"AND rolcanlogin";
+
+	int nargs = 1;
+	Oid argTypes[1] = { TEXTOID };
+	Datum argValues[1] = { CStringGetTextDatum(userName) };
+
+	bool readOnly = true;
+	bool isNull = false;
+	ExtensionExecuteQueryWithArgsViaSPI(query, nargs, argTypes, argValues, NULL,
+										readOnly, SPI_OK_SELECT, &isNull);
+
+	if (isNull)
+	{
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+						errmsg("The specified user does not exist.")));
 	}
 }

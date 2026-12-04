@@ -10,6 +10,11 @@
       "const": 2.0,
       "description": "The version of the explain output format. Always 2.0 for DocumentDB."
     },
+    "currentDateTime": {
+      "type": "string",
+      "format": "date-time",
+      "description": "The UTC date and time when the gateway generated the explain response. Encoded as a BSON datetime and represented as an RFC 3339 string in JSON."
+    },
     "command": {
       "type": "string",
       "description": "A shell-style string representation of the explain command that was run, e.g. \"db.runCommand({explain:{'find':'collectionName', ...}})\"."
@@ -59,8 +64,26 @@
       "description": "Standard response status. Always 1.0 on success."
     }
   },
-  "required": ["explainVersion", "command", "ok"],
+  "required": ["explainVersion", "currentDateTime", "command", "ok"],
   "$defs": {
+    "CollectionPlannerStatistics": {
+      "type": "object",
+      "description": "Collection relation statistics reported on the owning query-planner stage when enable_explain_scan_relation_stats is enabled. Preserved when explain wrappers are collapsed and reported independently of namespace reporting. Values of zero and unavailable-count estimates are retained.",
+      "properties": {
+        "estimatedDocumentCount": {
+          "type": "number",
+          "description": "The planner's estimate of the number of documents in the base relation before filtering. This is not an exact live document count or the estimated number of query results; it can be negative when relation statistics are unavailable."
+        },
+        "allVisibleFraction": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "The planner's estimate of the fraction of heap pages marked all-visible in the visibility map. This is a fraction, not a percentage or a fraction of documents matching the query."
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
     "QueryPlanner": {
       "type": "object",
       "description": "Describes the query plan chosen by the planner. Wraps the winning execution plan as a tree of stages.",
@@ -101,6 +124,14 @@
       "type": "object",
       "description": "A single stage in the query planner's winning plan tree. Each stage describes one logical step in query execution.",
       "properties": {
+        "ns": {
+          "type": "string",
+          "description": "The collection namespace in 'db.collection' format for this stage, when supplied by the backend plan."
+        },
+        "collectionPlannerStatistics": {
+          "$ref": "#/$defs/CollectionPlannerStatistics",
+          "description": "Planner statistics for the collection scanned by this stage, before filtering. Present only when the backend reports at least one statistic, including zero values. Also applies to nested and per-shard winning-plan stages; not emitted in executionStats."
+        },
         "stage": {
           "type": "string",
           "description": "The name of the execution stage. Possible values include: 'COLLSCAN' (collection scan), 'IXSCAN' (index scan), 'FETCH' (document fetch after index scan), 'SORT' (in-memory sort), 'LIMIT' (result limit), 'COUNT' (count operation), 'OR' (bitmap OR of index scans), 'AND' (bitmap AND of index scans), 'PROJECTION_DEFAULT' (default projection), 'TEXT_MATCH' (full-text search), 'GEO_NEAR_2D' (2D geo-near), 'GEO_NEAR_2DSPHERE' (2D-sphere geo-near), 'SHARD_MERGE' (merge results from multiple shards), 'SINGLE_SHARD' (query routed to a single shard), 'PARALLEL_MERGE' (merge results from parallel workers — maps from PostgreSQL Gather node), 'PARALLEL_SORT_MERGE' (merge sorted results from parallel workers preserving sort order — maps from PostgreSQL Gather Merge node), 'LOOKUP' (lookup/join), 'EOF' (empty result set / no data), 'SAMPLESCAN' (random sample scan), 'SAMPLESORT' ($sample via sort on random()), 'UNIQUE' (deduplication), 'GROUP' ($group aggregation), 'GROUPSORT' (sort for group), 'COUNT_SCAN' (count via aggregation), 'DISTINCT_SCAN' (distinct scan).",
@@ -120,7 +151,7 @@
         },
         "cursorScanType": {
           "type": "string",
-          "description": "The type of cursor scan used by the streaming or dynamic cursor custom scan. Values include 'streaming' (streaming continuation scan), 'streamingPrimaryKey' (streaming scan using primary key continuation), 'Primary Key Scan', 'Secondary Index Scan', 'Secondary Index Only Scan', 'Secondary Index Bitmap Scan', 'Secondary Index Bitmap AND Scan', 'Secondary Index Bitmap OR Scan', 'TID Range Scan'. Present when the plan uses a cursor-based scan."
+          "description": "The type of cursor scan used by the streaming or dynamic cursor custom scan. Values include 'streaming' (streaming continuation scan), 'streamingPrimaryKey' (streaming scan using primary key continuation), 'streamingSecondaryIndex' (streaming scan using ordered secondary index continuation), 'Primary Key Scan', 'Secondary Index Scan', 'Secondary Index Only Scan', 'Secondary Index Bitmap Scan', 'Secondary Index Bitmap AND Scan', 'Secondary Index Bitmap OR Scan', 'TID Range Scan'. Present when the plan uses a cursor-based scan."
         },
         "direction": {
           "type": "string",
@@ -508,6 +539,14 @@
         "parallelWorkers": {
           "type": "integer",
           "description": "Number of parallel workers launched for this stage. Derived from PostgreSQL's 'Workers Launched'. Omitted if zero."
+        },
+        "actualLoops": {
+          "type": "number",
+          "description": "Number of times this plan stage executed. Derived from PostgreSQL's 'Actual Loops'. Omitted when the stage executed once or not at all."
+        },
+        "stageWorkerCount": {
+          "type": "integer",
+          "description": "Number of workers with execution details in stageWorkerData. Present only when PostgreSQL includes a non-empty Workers array."
         },
         "stageWorkerData": {
           "type": "array",

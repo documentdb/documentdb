@@ -7,6 +7,7 @@
  *-------------------------------------------------------------------------
  */
 #include <postgres.h>
+#include <ctype.h>
 #include <miscadmin.h>
 #include <utils/builtins.h>
 #include <utils/timestamp.h>
@@ -28,14 +29,18 @@
 #include "metadata/collection.h"
 #include "metadata/distributed_oid_cache.h"
 #include "api_hooks_def.h"
+#include "api_hooks.h"
 
 #include "shard_colocation.h"
 #include "distributed_hooks.h"
 
 #include "distributed_index_operations.h"
+#include "distributed_schema_operations.h"
+#include "node_distributed_operations.h"
 
 extern bool UseLocalExecutionShardQueries;
 extern char *ApiDistributedSchemaName;
+extern bool EnableNonBlockingUniqueIndexBuildOnMultiNode;
 
 extern bool ShouldSetupIndexQueueInUdf;
 extern bool EnableMetadataReferenceTableSync;
@@ -47,6 +52,8 @@ extern char *DistributedApplicationNamePrefix;
  */
 #define INVALID_CITUS_INTERNAL_BACKEND_GPID 0
 static uint64 DocumentDBCitusGlobalPid = 0;
+
+static RunOptionalUpgradeDataTables_HookType PrevRunOptionalUpgradeDataTablesHook = NULL;
 
 /*
  * In Citus we query citus_is_coordinator() to get if
@@ -64,12 +71,8 @@ IsMetadataCoordinatorCore(void)
 }
 
 
-/*
- * Returns true if the cluster has been initialized (initialize_cluster has been called).
- * Checks for the presence of initialized_version in the cluster_data metadata table.
- */
 static bool
-IsClusterInitializedCore(void)
+CheckClusterInitializedCore(bool isreadOnly)
 {
 	StringInfoData cmdStr = { 0 };
 	initStringInfo(&cmdStr);
@@ -79,12 +82,23 @@ IsClusterInitializedCore(void)
 					 ExtensionObjectPrefix);
 
 	bool isNull = false;
-	bool readOnly = true;
-	ExtensionExecuteQueryViaSPI(cmdStr.data, readOnly, SPI_OK_SELECT, &isNull);
+	ExtensionExecuteQueryViaSPI(cmdStr.data, isreadOnly, SPI_OK_SELECT, &isNull);
 
 	pfree(cmdStr.data);
 
 	return !isNull;
+}
+
+
+/*
+ * Returns true if the cluster has been initialized (initialize_cluster has been called).
+ * Checks for the presence of initialized_version in the cluster_data metadata table.
+ */
+static bool
+IsClusterInitializedCore(void)
+{
+	bool readOnly = true;
+	return CheckClusterInitializedCore(readOnly);
 }
 
 
@@ -193,6 +207,13 @@ RunMultiValueQueryWithCommutativeWritesCore(const char *query, SPIPlanPtr plan,
 }
 
 
+static void
+AllowCommutativeWritesInCurrentTransactionCore(void)
+{
+	SetGUCLocally("citus.all_modifications_commutative", "true");
+}
+
+
 static Datum
 RunQueryWithSequentialModificationCore(const char *query, int expectedSPIOK, bool *isNull)
 {
@@ -209,10 +230,7 @@ RunQueryWithSequentialModificationCore(const char *query, int expectedSPIOK, boo
 static bool
 IsShardTableForDocumentDbTableCore(const char *relName, const char *numEndPointer)
 {
-	/* It's definitely a documents query - it's a shard query if there's a documents_<num>_<num>
-	 * So treat it as such if there's 2 '_'.
-	 * This is a hack but need to find a better way to recognize
-	 * a worker query.
+	/* The caller validates the relation name and locates its shard suffix.
 	 * Note that this logic is a simpler form of the RelationIsAKnownShard
 	 * function in Citus. However, that function does extract the shard_id
 	 * and does a Scan on the pg_dist table as well to determine if it's really
@@ -224,6 +242,29 @@ IsShardTableForDocumentDbTableCore(const char *relName, const char *numEndPointe
 	 * the inverse lookup if it's not in the cache is not easily done in the query path.
 	 */
 	return numEndPointer != NULL && *numEndPointer == '_';
+}
+
+
+static bool
+IsShardTableForRelationCore(const StringView *relName, size_t logicalNameLength)
+{
+	if (logicalNameLength > relName->length ||
+		relName->length - logicalNameLength < 2 ||
+		relName->string[logicalNameLength] != '_')
+	{
+		return false;
+	}
+
+	for (size_t digitIndex = logicalNameLength + 1;
+		 digitIndex < relName->length; digitIndex++)
+	{
+		if (!isdigit((unsigned char) relName->string[digitIndex]))
+		{
+			return false;
+		}
+	}
+
+	return true;
 }
 
 
@@ -864,18 +905,81 @@ GetEffectiveAggregateFunctionOidCore(Aggref *aggref, Oid *aggregateFunctionOid)
 static bool
 CanBuildNonBlockingUniqueIndexCore(void)
 {
-	bool isNull = false;
-	Datum result = ExtensionExecuteQueryViaSPI(
-		"SELECT COUNT(*)::int4 FROM pg_dist_node where nodecluster = 'default' AND noderole = 'primary' and isactive",
-		true, SPI_OK_SELECT, &isNull);
-
-	if (isNull)
+	if (EnableNonBlockingUniqueIndexBuildOnMultiNode)
 	{
+		return true;
+	}
+
+	return IsSingleNodeCluster();
+}
+
+
+static bool
+ShouldRunOptionalCatalogUpgradesCore(void)
+{
+	bool missingOk = true;
+	if (get_namespace_oid(ApiCatalogSchemaName, missingOk) == InvalidOid)
+	{
+		/* A fresh latest-version install creates the catalog in its final form. */
 		return false;
 	}
 
-	/* Multi-node clusters currently cannot build unique non-blocking indexes */
-	return DatumGetInt32(result) <= 1;
+	/* We run the schema upgrades only in the case of creating a net new cluster, OR bringing up a new node
+	 * in a cluster. In both of these cases the InitializedClusterVersion will be null. So we key off of that
+	 * to run the schema upgrades.
+	 */
+	Oid namespaceOid = get_namespace_oid(ApiDistributedSchemaName, missingOk);
+
+	/* The namespace isn't there yet - we can't have been installed */
+	if (namespaceOid == InvalidOid)
+	{
+		return true;
+	}
+
+	Oid clusterDataTableOid = get_relname_relid(
+		psprintf("%s_cluster_data", ExtensionObjectPrefix), namespaceOid);
+
+	/* The cluster data table isn't there yet - install stuff */
+	if (clusterDataTableOid == InvalidOid)
+	{
+		return true;
+	}
+
+	bool readOnly = false;
+	return !CheckClusterInitializedCore(readOnly);
+}
+
+
+static void
+RunDistributedOptionalUpgradeDataTables(int major, int minor, int patch)
+{
+	bool missingOk = true;
+	Oid namespaceOid = get_namespace_oid(ApiDistributedSchemaName, missingOk);
+	Oid clusterDataTableOid = namespaceOid == InvalidOid
+							  ? InvalidOid
+							  : get_relname_relid(
+		psprintf("%s_cluster_data", ExtensionObjectPrefix), namespaceOid);
+
+	if (major == 1 && minor == 0 && patch == 0 &&
+		clusterDataTableOid != InvalidOid)
+	{
+		/* Ensure that the trigger is created for the versions table */
+		CreateExtensionVersionsTrigger();
+	}
+
+	if (PrevRunOptionalUpgradeDataTablesHook != NULL)
+	{
+		PrevRunOptionalUpgradeDataTablesHook(major, minor, patch);
+	}
+}
+
+
+static MongoCollection *
+GetEmptyMergeSourceCollectionCore(MongoCollection *targetCollection)
+{
+	return GetMongoCollectionByNameDatum(
+		CStringGetTextDatum(targetCollection->name.databaseName),
+		CStringGetTextDatum("system.dbSentinel"), AccessShareLock);
 }
 
 
@@ -887,10 +991,17 @@ InitializeDocumentDBDistributedHooks(void)
 {
 	is_metadata_coordinator_hook = IsMetadataCoordinatorCore;
 	is_cluster_initialized_hook = IsClusterInitializedCore;
+	get_empty_merge_source_collection_hook = GetEmptyMergeSourceCollectionCore;
 	run_command_on_metadata_coordinator_hook = RunCommandOnMetadataCoordinatorCore;
+	execute_transactional_command_on_metadata_coordinator_hook =
+		ExecuteTransactionalCommandOnMetadataCoordinatorCore;
+	execute_admin_write_command_on_all_nodes_hook =
+		ExecuteAdminWriteCommandOnAllNodesCore;
 	run_query_with_commutative_writes_hook = RunQueryWithCommutativeWritesCore;
 	run_multi_value_query_with_commutative_writes_hook =
 		RunMultiValueQueryWithCommutativeWritesCore;
+	allow_commutative_writes_in_current_transaction_hook =
+		AllowCommutativeWritesInCurrentTransactionCore;
 	run_query_with_sequential_modification_mode_hook =
 		RunQueryWithSequentialModificationCore;
 	distribute_postgres_table_hook = DistributePostgresTableCore;
@@ -899,6 +1010,7 @@ InitializeDocumentDBDistributedHooks(void)
 	allow_nested_distribution_in_current_transaction_hook =
 		AllowNestedDistributionInCurrentTransactionCore;
 	is_shard_table_for_documentdb_table_hook = IsShardTableForDocumentDbTableCore;
+	is_shard_table_for_relation_hook = IsShardTableForRelationCore;
 	try_get_shard_name_for_unsharded_collection_hook =
 		TryGetShardNameForUnshardedCollectionCore;
 	get_distributed_application_name_hook = GetDistributedApplicationNameCore;
@@ -906,6 +1018,7 @@ InitializeDocumentDBDistributedHooks(void)
 	DefaultInlineWriteOperations = false;
 	ShouldUpgradeDataTables = false;
 	ShouldSetupIndexQueueInUdf = false;
+	CoordinatorRoutingTableName = "coordinator_routing";
 
 	UpdateColocationHooks();
 
@@ -929,9 +1042,14 @@ InitializeDocumentDBDistributedHooks(void)
 
 	can_build_non_blocking_unique_index_hook = CanBuildNonBlockingUniqueIndexCore;
 
+	should_run_optional_catalog_upgrades_hook = ShouldRunOptionalCatalogUpgradesCore;
+
 	RegisterDistributedExplainStageHook();
 
 	DistributedOperationsQuery =
 		"SELECT * FROM pg_stat_activity LEFT JOIN pg_catalog.get_all_active_transactions() ON process_id = pid JOIN pg_catalog.pg_dist_local_group ON TRUE";
 	DistributedApplicationNamePrefix = "citus_internal";
+
+	PrevRunOptionalUpgradeDataTablesHook = run_optional_upgrade_data_tables_hook;
+	run_optional_upgrade_data_tables_hook = RunDistributedOptionalUpgradeDataTables;
 }

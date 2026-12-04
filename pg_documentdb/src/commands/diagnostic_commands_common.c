@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/diagnostic_commands_common.c
  *
@@ -7,13 +9,16 @@
  */
 #include <math.h>
 #include <postgres.h>
+#include <miscadmin.h>
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <utils/builtins.h>
 #include <nodes/makefuncs.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_proc.h>
 #include <access/xact.h>
+#include <utils/acl.h>
 #include <utils/lsyscache.h>
 
 #include "metadata/collection.h"
@@ -28,6 +33,9 @@
 #include "commands/diagnostic_commands_common.h"
 #include "utils/error_utils.h"
 #include "utils/documentdb_errors.h"
+#include "utils/documentdb_pg_compatibility.h"
+#include "utils/guc_utils.h"
+#include "api_hooks.h"
 
 
 extern bool ForceRunDiagnosticCommandInline;
@@ -100,9 +108,34 @@ command_node_worker(PG_FUNCTION_ARGS)
 						 "Executing command_node_worker on table %s",
 						 tableNameString)));
 
-	/* On a designated table */
+	/* Prefer the portable signature; retain the OID for callers without one. */
+	if (!PG_ARGISNULL(5))
+	{
+		char *functionSignature = text_to_cstring(PG_GETARG_TEXT_P(5));
+		localFunctionOid = DatumGetObjectId(DirectFunctionCall1(regprocedurein,
+																CStringGetDatum(
+																	functionSignature)));
+	}
+
+	/* Direct C invocation bypasses SQL EXECUTE checks, so authorize the resolved target. */
+	AclResult aclResult = PgProcAclCheckCompat(localFunctionOid, GetUserId(),
+											   ACL_EXECUTE);
+	if (aclResult != ACLCHECK_OK)
+	{
+		aclcheck_error(aclResult, OBJECT_FUNCTION, get_func_name(localFunctionOid));
+	}
+
+	/*
+	 * DDL commands commonly dispatch further work from this worker, so nesting
+	 * is part of the node-command contract, not a per-command option. Restore
+	 * prior GUC state on normal return; transaction abort handles errors.
+	 */
+	int gucLevel = NewGUCNestLevel();
+	AllowNestedDistributionInCurrentTransaction();
+
 	Datum result = OidFunctionCall1(localFunctionOid,
 									PointerGetDatum(localFunctionArg));
+	RollbackGUCChange(gucLevel);
 	PG_RETURN_DATUM(result);
 }
 
@@ -247,8 +280,14 @@ RunQueryOnAllServerNodes(const char *commandName, Datum *values, Oid *types,
 					const char *workerError = text_to_cstring(resultText);
 
 					StringView errorView = CreateStringViewFromString(workerError);
+
+					/*
+					 * This text must be the same as the text that Citus writes
+					 * when it cannot connect to a node (citus_tools.c). It is not
+					 * an error message. Do not change it in a message clean-up.
+					 */
 					StringView connectivityView = CreateStringViewFromString(
-						"Unable to establish connection with");
+						"failed to connect to");
 					StringView recoveryErrorView = CreateStringViewFromString(
 						"terminating connection due to conflict with recovery");
 					StringView recoveryCancelErrorView = CreateStringViewFromString(

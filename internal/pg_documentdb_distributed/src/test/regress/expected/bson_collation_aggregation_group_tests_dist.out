@@ -6,7 +6,6 @@ SET citus.next_shard_id TO 257000000;
 SET documentdb.next_collection_id TO 25700000;
 SET documentdb.next_collection_index_id TO 25700000;
 SET documentdb_core.enableCollation TO on;
-SET documentdb.enableNewWithExprAccumulators TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 SET citus.enable_local_execution TO off;
 SELECT documentdb_api.insert_one('db', 'group_collation_dist_test',
@@ -66,6 +65,86 @@ SELECT document FROM bson_aggregation_pipeline('db',
  { "_id" : "Dog", "firstId" : { "$numberInt" : "4" }, "count" : { "$numberInt" : "3" } }
 (2 rows)
 
+-- A collated constant comparison keeps the group key document-dependent.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$category", null ] },
+            "firstId": { "$min": "$_id" },
+            "count": { "$sum": 1 }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+                                        document                                         
+---------------------------------------------------------------------
+ { "_id" : "Cat", "firstId" : { "$numberInt" : "1" }, "count" : { "$numberInt" : "3" } }
+ { "_id" : "Dog", "firstId" : { "$numberInt" : "4" }, "count" : { "$numberInt" : "3" } }
+(2 rows)
+
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$category", null ] },
+            "firstId": { "$min": "$_id" },
+            "count": { "$sum": 1 }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "simple" } }');
+                                        document                                        
+---------------------------------------------------------------------
+ { "_id" : null, "firstId" : { "$numberInt" : "1" }, "count" : { "$numberInt" : "6" } }
+(1 row)
+
+-- A collated constant condition must preserve the document for accumulator input.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "average": { "$avg": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$value", 0 ] } }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+                          document                          
+---------------------------------------------------------------------
+ { "_id" : null, "average" : { "$numberDouble" : "35.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "average": { "$avg": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$value", 0 ] } }
+        } }
+    ], "collation": { "locale": "simple" } }');
+                         document                          
+---------------------------------------------------------------------
+ { "_id" : null, "average" : { "$numberDouble" : "0.0" } }
+(1 row)
+
+-- The same classification applies to accumulators that evaluate their input expression.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "deviation": { "$stdDevPop": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, { "$mod": ["$value", 20] }, 0 ] } }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+                          document                           
+---------------------------------------------------------------------
+ { "_id" : null, "deviation" : { "$numberDouble" : "5.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "deviation": { "$stdDevPop": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, { "$mod": ["$value", 20] }, 0 ] } }
+        } }
+    ], "collation": { "locale": "simple" } }');
+                          document                           
+---------------------------------------------------------------------
+ { "_id" : null, "deviation" : { "$numberDouble" : "0.0" } }
+(1 row)
+
 -- Each string value in the compound key uses the command collation.
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "group_collation_dist_test", "pipeline": [
@@ -83,7 +162,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (2 rows)
 
 -- Decomposed multi-field grouping uses the command collation for every key field.
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 -- This matches the decomposed $sum pipeline used by the true multinode test.
 EXPLAIN (COSTS OFF, VERBOSE ON)
 SELECT document FROM bson_aggregation_pipeline('db',
@@ -95,15 +173,15 @@ SELECT document FROM bson_aggregation_pipeline('db',
         } },
         { "$sort": { "firstId": 1 } }
     ], "collation": { "locale": "en", "strength": 1 } }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 QUERY PLAN
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('category'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'region'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), 'firstId'::text, documentdb_api_internal.bsonminwithexpr(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'total'::text, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : "$value" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)) AS document FROM documentdb_data.documents_25700000_257000001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '25700000'::bigint) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "category" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "region" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text))) agg_stage_1 ORDER BY (documentdb_api_internal.bson_orderby_index(document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
-         Node: host=localhost port=58070 dbname=regression
+         Query: SELECT document FROM (SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_core.bson_repath_and_build('category'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'region'::text, documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), 'firstId'::text, documentdb_api_internal.bsonminwithexpr(collection.document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text), 'total'::text, documentdb_api_internal.bsonsumwithexpr(collection.document, '{ "" : "$value" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)) AS document FROM documentdb_data.documents_25700000_257000001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '25700000'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "category" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "region" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level1" }'::documentdb_core.bson)) GROUP BY (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$category" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : "$region" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, 'en-u-ks-level1'::text))) agg_stage_1 ORDER BY (documentdb_api_internal.bson_orderby_index(document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
+         Node: host=localhost port=59516 dbname=regression
          ->  Sort
                Output: agg_stage_1.document, (documentdb_api_internal.bson_orderby_index(agg_stage_1.document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text))
                Sort Key: (documentdb_api_internal.bson_orderby_index(agg_stage_1.document, '{ "firstId" : { "$numberInt" : "1" } }'::documentdb_core.bson, 'en-u-ks-level1'::text)) NULLS FIRST
@@ -251,6 +329,20 @@ SELECT document FROM bson_aggregation_pipeline('db',
  { "_id" : "DOG", "firstId" : { "$numberInt" : "6" }, "values" : { "$numberInt" : "60" } }
 (6 rows)
 
+-- A remote input preserves original values while deduplicating with collation.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$sort": { "_id": 1 } },
+        { "$group": {
+            "_id": null,
+            "categories": { "$addToSet": "$category" }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+                     document                      
+---------------------------------------------------------------------
+ { "_id" : null, "categories" : [ "Cat", "Dog" ] }
+(1 row)
+
 ROLLBACK;
 -- $push cannot honor a collation, so it is rejected.
 BEGIN;
@@ -341,6 +433,38 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (1 row)
 
 ROLLBACK;
+-- Case variants distributed across shards share a set within each collated group.
+-- Normalize representatives because shard arrival order is unspecified.
+SELECT documentdb_api.shard_collection('db', 'group_collation_dist_test', '{ "_id": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+BEGIN;
+SET local documentdb_core.enableCollation TO on;
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$sort": { "_id": 1 } },
+        { "$group": {
+            "_id": "$category",
+            "firstId": { "$min": "$_id" },
+            "regions": { "$addToSet": "$region" }
+        } },
+        { "$project": {
+            "_id": { "$toLower": "$_id" },
+            "firstId": 1,
+            "regions": { "$map": { "input": "$regions", "as": "region", "in": { "$toLower": "$$region" } } }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+                                    document                                    
+---------------------------------------------------------------------
+ { "_id" : "cat", "firstId" : { "$numberInt" : "1" }, "regions" : [ "north" ] }
+ { "_id" : "dog", "firstId" : { "$numberInt" : "4" }, "regions" : [ "south" ] }
+(2 rows)
+
+ROLLBACK;
 SELECT documentdb_api.drop_collection('db', 'group_collation_dist_test');
  drop_collection 
 ---------------------------------------------------------------------
@@ -349,5 +473,4 @@ SELECT documentdb_api.drop_collection('db', 'group_collation_dist_test');
 
 RESET citus.enable_local_execution;
 RESET documentdb.useLocalExecutionShardQueries;
-RESET documentdb.enableNewWithExprAccumulators;
 RESET documentdb_core.enableCollation;

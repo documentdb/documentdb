@@ -1,10 +1,5 @@
 SET search_path TO documentdb_api, documentdb_core, documentdb_api_catalog, documentdb_api_internal, public;
 
--- enableGroupByDistinctScan is enabled by default starting in v116. Pin it off here
--- so this suite keeps exercising the non-distinct-scan plan shape for accumulator-less
--- $group. Remove this pin when the flag is retired.
-SET documentdb.enableGroupByDistinctScan TO off;
-
 -- Ensure database 'gbstream_db' exists so that the system.dbSentinel collection
 -- does not consume a test collection id when running in standalone mode.
 SELECT documentdb_api.insert_one('gbstream_db', 'setup_sentinel', '{ "_id": 0 }');
@@ -30,15 +25,15 @@ SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 
 -- ===========================================================================
--- Plan shape: with the feature flag OFF the grouping-only $group must NOT be
--- wrapped by the dynamic cursor scan (the GroupAggregate sits directly on the
--- ordered index only scan).
+-- Plan shape: with dynamic cursors off the grouping-only $group must NOT be
+-- wrapped by the dynamic cursor scan. The distinct scan wraps the ordered
+-- index-only scan below GroupAggregate.
 -- ===========================================================================
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enable_group_by_dynamic_streaming TO off;
+SET LOCAL documentdb.enableDynamicCursors TO off;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($Q$
 EXPLAIN (COSTS OFF, VERBOSE ON)
@@ -48,15 +43,13 @@ $Q$);
 ROLLBACK;
 
 -- ===========================================================================
--- Plan shape: with the feature flag ON the grouping-only $group is served by
--- the dynamic cursor scan, producing
---   GroupAggregate -> Custom Scan (DocumentDBApiCursorScan) -> Index Only Scan.
+-- Plan shape: with dynamic cursors on the grouping-only $group is served by
+-- the distinct scan over the dynamic cursor scan and ordered index-only scan.
 -- ===========================================================================
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enable_group_by_dynamic_streaming TO on;
 
 SELECT documentdb_test_helpers.run_explain_and_trim($Q$
 EXPLAIN (COSTS OFF, VERBOSE ON)
@@ -83,7 +76,6 @@ BEGIN
     SET LOCAL enable_seqscan TO off;
     SET LOCAL enable_bitmapscan TO off;
     SET LOCAL enable_hashagg TO off;
-    SET LOCAL documentdb.enable_group_by_dynamic_streaming TO on;
 
     SELECT fp.cursorPage, fp.continuation, fp.persistConnection
     INTO v_cursor_page, v_continuation, v_persist
@@ -135,10 +127,11 @@ DECLARE
     v_cursor_page documentdb_core.bson;
     v_continuation documentdb_core.bson;
     v_persist bool;
+    v_is_file_cursor bool;
     v_ids text := '';
     v_batch text;
 BEGIN
-    EXECUTE FORMAT('SET LOCAL documentdb.enable_group_by_dynamic_streaming TO %s',
+    EXECUTE FORMAT('SET LOCAL documentdb.enableDynamicCursors TO %s',
                    CASE WHEN p_streaming THEN 'on' ELSE 'off' END);
 
     SELECT fp.cursorPage, fp.continuation, fp.persistConnection
@@ -148,11 +141,15 @@ BEGIN
         commandSpec => FORMAT('{ "aggregate": "gstream", "hint": "a_1", "pipeline": [ { "$group": { "_id": "$a" } } ], "cursor": { "batchSize": %s } }', p_batch_size)::documentdb_core.bson,
         cursorId => 79500) fp;
 
-    IF p_streaming AND v_persist THEN
-        RAISE EXCEPTION 'batchSize=%: expected streaming (persistConnection=false)', p_batch_size;
+    v_is_file_cursor := COALESCE(v_continuation::text::jsonb ? 'qf', false);
+
+    IF p_streaming AND (v_persist OR v_is_file_cursor) THEN
+        RAISE EXCEPTION 'batchSize=%: expected streaming cursor', p_batch_size;
     END IF;
-    IF (NOT p_streaming) AND (NOT v_persist) THEN
-        RAISE EXCEPTION 'batchSize=%: expected persisted cursor (persistConnection=true)', p_batch_size;
+    IF (NOT p_streaming) AND v_continuation IS NOT NULL AND
+       NOT (v_persist OR v_is_file_cursor) THEN
+        RAISE EXCEPTION 'batchSize=%: expected held-portal or file-persisted cursor',
+            p_batch_size;
     END IF;
 
     v_batch := bson_dollar_project(v_cursor_page, '{ "x": "$cursor.firstBatch._id" }') ->> 'x';
@@ -238,7 +235,7 @@ DECLARE
     v_continuation documentdb_core.bson;
     v_batch text;
 BEGIN
-    EXECUTE FORMAT('SET LOCAL documentdb.enable_group_by_dynamic_streaming TO %s',
+    EXECUTE FORMAT('SET LOCAL documentdb.enableDynamicCursors TO %s',
                    CASE WHEN p_streaming THEN 'on' ELSE 'off' END);
 
     o_ids := '';

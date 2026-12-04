@@ -1,10 +1,19 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import getpass
 import re
+import secrets
 import shutil
 import shlex
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.parse
 import os
+import pty
 from pathlib import Path
 
 OSS_ROOT = Path(__file__).resolve().parents[3]
@@ -14,6 +23,21 @@ TUNE_SCRIPT = OSS_ROOT / "documentdb-local" / "scripts" / "documentdb-tune.sh"
 GATEWAY_SETUP_SCRIPT = OSS_ROOT / "documentdb-local" / "scripts" / "documentdb-register-gateway.sh"
 GATEWAY_ADMIN_SCRIPT = OSS_ROOT / "documentdb-local" / "scripts" / "documentdb-gateway-admin.sh"
 TOOLS_LIB = OSS_ROOT / "documentdb-local" / "scripts" / "documentdb-tools-lib.sh"
+PASSWORD_RULE = b"one non-empty line of UTF-8 text without control characters"
+PRELOAD_LIB = OSS_ROOT / "scripts" / "preload_libraries.sh"
+
+
+def stage_tools_lib(directory, tools_lib_text=None):
+    """Stage documentdb-tools-lib.sh together with what it actually needs.
+
+    The library takes its required shared_preload_libraries set from the
+    extension-owned preload_libraries.sh, which sits beside it in the tools
+    package, and fails closed rather than inventing defaults.
+    """
+    directory = Path(directory)
+    text = tools_lib_text if tools_lib_text is not None else TOOLS_LIB.read_text(encoding="utf-8")
+    (directory / "documentdb-tools-lib.sh").write_text(text, encoding="utf-8")
+    shutil.copy2(PRELOAD_LIB, directory / "preload_libraries.sh")
 GATEWAY_POSTINST = OSS_ROOT / "documentdb-local" / "maintainer-scripts" / "gateway" / "postinst"
 STANDALONE_BUILD_SCRIPT = OSS_ROOT / "packaging" / "standalone" / "build-standalone-deb.sh"
 BUILD_EXTRA_PACKAGES = OSS_ROOT / "packaging" / "build_extra_packages.sh"
@@ -81,35 +105,27 @@ class DocumentDBSetupTests(unittest.TestCase):
         # install whose only admin failed every login with "Username is
         # invalid" — the gateway blocks the documentdb/citus/pg/
         # internal_role prefixes. Both the flag path and the interactive
-        # prompt must consult the gateway's own policy, in argument
-        # validation, before anything is mutated.
-        lib = (OSS_ROOT / "documentdb-local" / "scripts"
-               / "documentdb-tools-lib.sh").read_text(encoding="utf-8")
-        self.assertIn(
-            "documentdb_validate_gateway_username()",
-            lib,
-            "the shared library must provide the gateway username validator",
-        )
+        # prompt now go through one shared policy, before the dry-run
+        # preview and before anything is mutated.
+        lib = TOOLS_LIB.read_text(encoding="utf-8")
+        self.assertIn("documentdb_validate_gateway_username()", lib)
         self.assertIn("BlockedRolePrefixes", lib)
+        policy = re.search(
+            r"^documentdb_validate_username\(\)\s*\{(?P<body>.*?)^\}",
+            lib,
+            flags=re.DOTALL | re.MULTILINE,
+        )
+        self.assertIsNotNone(policy, "the shared username policy is missing")
+        self.assertIn("documentdb_validate_gateway_username", policy.group("body"),
+                      "the shared policy must keep the gateway's prefix check")
 
         script = SETUP_SCRIPT.read_text(encoding="utf-8")
-        self.assertGreaterEqual(
-            script.count("documentdb_validate_gateway_username"), 2,
-            "both the --admin-user flag path and the interactive prompt "
-            "must validate the username",
-        )
-        match = re.search(
-            r"validate_required_arguments\(\)\s*\{(?P<body>.*?)\n\}",
-            script,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(match)
-        self.assertIn(
-            "documentdb_validate_gateway_username",
-            match.group("body"),
-            "validation must happen in validate_required_arguments, before "
-            "any host mutation",
-        )
+        main = re.search(r"^main\(\)\s*\{(?P<body>.*?)^\}", script,
+                         flags=re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(main)
+        body = main.group("body")
+        self.assertEqual(body.count('documentdb_validate_username "${USERNAME}"'), 1,
+                         "one call covers both the flag and the prompt")
 
         admin = GATEWAY_ADMIN_SCRIPT.read_text(encoding="utf-8")
         create = re.search(
@@ -119,11 +135,11 @@ class DocumentDBSetupTests(unittest.TestCase):
         )
         self.assertIsNotNone(create)
         body = create.group("body")
-        self.assertIn("documentdb_validate_gateway_username", body)
+        self.assertIn("documentdb_validate_username", body)
         # The check must precede the dry-run early return so a preview
         # reports the same refusal an apply would.
         self.assertLess(
-            body.index("documentdb_validate_gateway_username"),
+            body.index("documentdb_validate_username"),
             body.index('"${DRY_RUN}" == "true"'),
             "create-user must validate before the dry-run branch",
         )
@@ -528,6 +544,459 @@ class DocumentDBSetupTests(unittest.TestCase):
             "preflight must reject brownfield adoption when the delegated "
             "tools are missing",
         )
+
+
+class InputValidationContractTests(unittest.TestCase):
+    """One username policy and one password-file contract for every entry
+    point (documentdb/documentdb#731): a name PostgreSQL truncates or
+    reserves, or a password a SCRAM client cannot SASLprep, used to install
+    successfully and leave an admin no client could log in as."""
+
+    REJECTED_USERNAMES = [
+        ("", "is empty or looks like an option"),
+        ("-rf", "is empty or looks like an option"),
+        ("--yes", "is empty or looks like an option"),
+        ("a,b", "contains ',' or '='"),
+        ("a=b", "contains ',' or '='"),
+        ("a" * 64, "is 64 bytes"),
+        ("public", "is reserved by PostgreSQL or DocumentDB"),
+        ("none", "is reserved by PostgreSQL or DocumentDB"),
+        ("root", "is reserved by PostgreSQL or DocumentDB"),
+        ("readWrite", "is reserved by PostgreSQL or DocumentDB"),
+        ("__system", "is reserved by PostgreSQL or DocumentDB"),
+        ("pgadmin", "reserved prefix 'pg'"),
+        ("DocumentDB_x", "reserved prefix 'documentdb'"),
+    ]
+    ACCEPTED_USERNAMES = ["admin", "_admin", "a-b", "Admin_2", "a" * 63,
+                          "public_admin", "nonesuch", "current_user", "Root",
+                          "PUBLIC", "None", "rooter"]
+    # Only setup's interactive prompt refuses these; the backend quotes names.
+    PROMPT_ONLY_REJECTED = ["1admin", "foo.bar", "alice@corp.com", "weird name",
+                            "ad'min", "caf\u00e9"]
+
+    ACCEPTED_PASSWORDS = [
+        (b"ValidPass123!", "ValidPass123!"),
+        (b"ValidPass123!\n", "ValidPass123!"),
+        (b"ValidPass123!\r\n", "ValidPass123!"),
+        (b" sp ace ", " sp ace "),
+        (b"aB3$ :x/'\"\\|@%&*;!Z\n", "aB3$ :x/'\"\\|@%&*;!Z"),
+        # SASLprep beyond controls and UTF-8 validity is the backend's call.
+        ("p\u00e4sswort\n".encode(), "p\u00e4sswort"),
+        ("Valid\U0001f9eaPass123!".encode(), "Valid\U0001f9eaPass123!"),
+        ("Valid\U0010ffffPass".encode(), "Valid\U0010ffffPass"),
+    ]
+    REJECTED_PASSWORDS = [
+        b"",
+        b"\n",
+        b"\r\n",
+        b"ValidPass123!\nsecond",
+        b"ValidPass123!\n\n",
+        b"ValidPass123!\r",
+        b"ValidPass123!\r\r\n",
+        b"Valid\tPass",
+        b"Valid\x1bPass",
+        b"Valid\x7fPass",
+        b"Valid\x00Pass",
+        "Valid\u0085Pass".encode(),
+        "Valid\u009fPass".encode(),
+        b"p\xc3ssword",
+        b"Valid\xed\xa0\x80Pass",
+        b"Valid\xc0\xafPass",
+        b"Valid\xf4\x90\x80\x80Pass",
+        b"Valid\xf8\x88\x80\x80\x80Pass",
+        b"Valid\xfc\x84\x80\x80\x80\x80Pass",
+    ]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.config = self.root / "SetupConfiguration.json"
+        self.config.write_text(
+            '{"BlockedRolePrefixes": ["documentdb", "citus", "pg", "internal_role"]}',
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _bash(self, script, stdin=b"", env=None):
+        return subprocess.run(["bash", "-c", script], input=stdin,
+                              capture_output=True, timeout=30, env=env)
+
+    def _function(self, path, name):
+        match = re.search(rf"^{name}\(\)\s*\{{.*?^\}}", path.read_text(encoding="utf-8"),
+                          flags=re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(match, f"{name} not found in {path.name}")
+        return match.group(0)
+
+    def test_shared_username_policy(self):
+        def validate(function, username):
+            return subprocess.run(
+                ["bash", "-c", f"source {shlex.quote(str(TOOLS_LIB))}; "
+                 f'{function} "$1" "$2"',
+                 "_", username, str(self.config)],
+                capture_output=True, text=True, timeout=30)
+
+        for username, expected in self.REJECTED_USERNAMES:
+            if "prefix" in expected and not shutil.which("jq"):
+                continue
+            with self.subTest(username=username):
+                r = validate("documentdb_validate_username", username)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(expected, r.stderr)
+        for username in self.ACCEPTED_USERNAMES + self.PROMPT_ONLY_REJECTED:
+            with self.subTest(username=username):
+                r = validate("documentdb_validate_username", username)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_entry_points_use_the_username_policy(self):
+        # The full matrix runs once in test_shared_username_policy; this proves
+        # each entry point calls it before its dry-run preview.
+        entry_points = {
+            "setup": ([str(SETUP_SCRIPT), "--admin-user"], "is not allowed"),
+            "create-user": ([str(GATEWAY_ADMIN_SCRIPT), "create-user", "--username"],
+                            "Refusing to create user"),
+        }
+        for name, (argv, refusal) in entry_points.items():
+            def run(username):
+                return subprocess.run(["bash", *argv, username, "--dry-run"],
+                                      stdin=subprocess.DEVNULL, capture_output=True,
+                                      text=True, timeout=30)
+
+            with self.subTest(entry_point=name):
+                r = run("public")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("is reserved by PostgreSQL or DocumentDB", r.stderr)
+                self.assertIn(refusal, r.stderr)
+                self.assertNotIn("[dry-run]", r.stdout + r.stderr)
+                # Only setup's prompt limits the character set.
+                self.assertNotIn(refusal, run("first.last").stderr)
+
+    def test_printed_commands_quote_the_admin_name(self):
+        # --admin-user takes names like first.last, so any shell or URI
+        # character must stay inert in the commands setup prints.
+        name = "x'; touch pwned; echo 'a@b,c"
+        script = (
+            f"{self._function(SETUP_SCRIPT, 'build_rerun_suffix')}\n"
+            'USERNAME="$1"; PASSWORD_FILE=""; PASSWORD_FROM_STDIN=false\n'
+            'eval "set -- $(build_rerun_suffix)"; printf "%s" "$2"\n'
+        )
+        r = subprocess.run(["bash", "-c", script, "_", name], cwd=self.root,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout, name, r.stderr)
+        self.assertFalse((self.root / "pwned").exists())
+
+        body = self._function(SETUP_SCRIPT, "print_completion_message")
+        encode = re.search(r'encoded_user="\$\((?P<cmd>jq [^\n]*)\)"', body)
+        self.assertIsNotNone(encode, "the connect URI must encode the user name")
+        r = subprocess.run(["bash", "-c", f'USERNAME="$1"; {encode.group("cmd")}', "_", name],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), urllib.parse.quote(name, safe="-_.~"))
+
+    def test_setup_option_values_are_checked_at_parse_time(self):
+        cases = [
+            (["--admin-user", "--yes"], "--admin-user requires a value, but got the option '--yes'"),
+            (["--username", "-x"], "--admin-user requires a value, but got the option '-x'"),
+            (["--pg-version", "abc"], "--pg-version requires a single numeric PostgreSQL major"),
+            (["--pg-version", "17.2"], "--pg-version requires a single numeric PostgreSQL major"),
+            (["--pg-version", "018"], "--pg-version requires a single numeric PostgreSQL major"),
+            (["--pg-version", "--yes"], "--pg-version requires a single numeric PostgreSQL major"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                r = subprocess.run(["bash", str(SETUP_SCRIPT), *args, "--dry-run"],
+                                   stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(expected, r.stderr)
+
+    def _setup_password(self, source, data):
+        """Run documentdb-setup's resolve_password against one source."""
+        pw_file = self.root / "pw"
+        pw_file.write_bytes(data)
+        pw_file.chmod(0o600)
+        env = {k: v for k, v in os.environ.items() if k != "DOCUMENTDB_PASSWORD"}
+        file_arg, from_stdin = "", "false"
+        if source == "file":
+            file_arg = str(pw_file)
+        elif source == "stdin":
+            from_stdin = "true"
+        else:
+            env["DOCUMENTDB_PASSWORD"] = data.decode("utf-8", "surrogateescape")
+        script = (
+            f"source {shlex.quote(str(TOOLS_LIB))}\n"
+            'die() { echo "DIE: $*" >&2; exit 1; }\n'
+            "log_warn() { :; }\n"
+            f"{self._function(SETUP_SCRIPT, 'resolve_password')}\n"
+            f"PASSWORD_FILE={shlex.quote(file_arg)}; PASSWORD_FROM_STDIN={from_stdin}\n"
+            'YES=true; PASSWORD=""\n'
+            "resolve_password\n"
+            "printf '%s' \"$PASSWORD\"\n"
+        )
+        return self._bash(script, stdin=data if source == "stdin" else b"", env=env)
+
+    def test_password_contract(self):
+        def read(data):
+            return self._bash(f"source {shlex.quote(str(TOOLS_LIB))}\n"
+                              'documentdb_read_password PW "The password" || exit 1\n'
+                              "printf '%s' \"$PW\"\n", stdin=data)
+
+        for data, expected in self.ACCEPTED_PASSWORDS:
+            with self.subTest(data=data):
+                r = read(data)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.decode(), expected)
+        for data in self.REJECTED_PASSWORDS:
+            with self.subTest(data=data):
+                r = read(data)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(PASSWORD_RULE, r.stderr)
+
+    def test_non_ascii_password_needs_iconv(self):
+        # Without iconv, UTF-8 validity cannot be proven, so non-ASCII fails closed.
+        empty = self.root / "no-iconv"
+        empty.mkdir()
+        script = (f"source {shlex.quote(str(TOOLS_LIB))}\nPATH={shlex.quote(str(empty))}\n"
+                  'documentdb_read_password PW "The password" || exit 1\n')
+        r = self._bash(script, stdin="pässwort".encode())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(PASSWORD_RULE, r.stderr)
+        self.assertEqual(self._bash(script, stdin=b"ValidPass123!").returncode, 0)
+
+    def test_utf8_check_keeps_the_password_out_of_iconv(self):
+        # iconv is the reader's only child; allexport or an inherited export
+        # of its local must not hand it the password.
+        bin_dir = self.root / "iconv-bin"
+        bin_dir.mkdir()
+        env_dump = self.root / "iconv-env"
+        (bin_dir / "iconv").write_text(
+            f'#!/bin/bash\nenv > {env_dump}\nexec {shutil.which("iconv")} "$@"\n', encoding="utf-8")
+        (bin_dir / "iconv").chmod(0o755)
+        script = (f"source {shlex.quote(str(TOOLS_LIB))}\n"
+                  'documentdb_read_password PW "The password" || exit 1\n')
+        for leak in ({"SHELLOPTS": "allexport"}, {"_ddb_raw": "x"}):
+            with self.subTest(**leak):
+                env_dump.unlink(missing_ok=True)
+                r = self._bash(script, stdin="pässwort9A!".encode(),
+                               env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", **leak})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("pässwort9A!".encode(), env_dump.read_bytes())
+
+    def _check_wiring(self, run, sources):
+        # The full matrix runs once in test_password_contract; this proves
+        # each source goes through it.
+        for source in sources:
+            with self.subTest(source=source):
+                r = run(source, b"ValidPass123!\r\n" if source != "env" else b"ValidPass123!")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, b"ValidPass123!")
+                r = run(source, "p\u00e4sswort".encode())
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, "p\u00e4sswort".encode())
+                r = run(source, "Valid\u0085Pass".encode())
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(PASSWORD_RULE, r.stderr)
+
+    def test_setup_password_sources_use_the_contract(self):
+        self._check_wiring(self._setup_password, ("file", "stdin", "env"))
+
+    def test_setup_refuses_password_before_tls_repair(self):
+        # validate_required_arguments repairs TLS file ownership; a refused
+        # password must stop setup before that touches the operator's files.
+        for name in ("cert", "key"):
+            (self.root / name).write_text("x", encoding="utf-8")
+        (self.root / "pw").write_bytes(b"Valid\tPass\n")
+        script = (
+            f"source {shlex.quote(str(TOOLS_LIB))}\n"
+            'die() { echo "DIE: $*" >&2; exit 1; }\n'
+            "log_warn() { :; }; log_info() { :; }\n"
+            'id() { [[ "$*" == "-u documentdb-gateway" ]] || echo 0; }\n'
+            "sudo() { return 1; }; run_as_user() { return 1; }\n"
+            "chown() { touch repaired; }; chmod() { touch repaired; }\n"
+            f"{self._function(SETUP_SCRIPT, 'resolve_password')}\n"
+            f"{self._function(SETUP_SCRIPT, 'validate_required_arguments')}\n"
+            "USERNAME=admin TLS_CERT_FILE=cert TLS_KEY_FILE=key TLS_AUTO_GENERATE=\n"
+            "PASSWORD_FILE=pw PASSWORD_FROM_STDIN=false YES=true PASSWORD=\n"
+            "validate_required_arguments\n"
+        )
+        r = subprocess.run(["bash", "-c", script], cwd=self.root, capture_output=True,
+                           timeout=30, env={k: v for k, v in os.environ.items()
+                                            if k != "DOCUMENTDB_PASSWORD"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(PASSWORD_RULE, r.stderr)
+        self.assertFalse((self.root / "repaired").exists(), r.stderr)
+
+    def _admin_password(self, source, data):
+        """Run documentdb-gateway-admin's resolve_password_to_file."""
+        pw_file = self.root / "pw"
+        pw_file.write_bytes(data)
+        pw_file.chmod(0o600)
+        file_arg = str(pw_file) if source == "file" else ""
+        from_stdin = "true" if source == "stdin" else "false"
+        script = (
+            f"source {shlex.quote(str(TOOLS_LIB))}\n"
+            'die() { echo "DIE: $*" >&2; exit 1; }\n'
+            "log() { :; }\n"
+            f"{self._function(GATEWAY_ADMIN_SCRIPT, 'resolve_password_to_file')}\n"
+            f"PASSWORD_FILE={shlex.quote(file_arg)}; PASSWORD_FROM_STDIN={from_stdin}\n"
+            '_TEMP_FILES=(); PG_OWNER=""\n'
+            "resolve_password_to_file\n"
+            'cat "$RESOLVED_PASSWORD_FILE"; rm -f "$RESOLVED_PASSWORD_FILE"\n'
+        )
+        return self._bash(script, stdin=data if source == "stdin" else b"")
+
+    def test_gateway_admin_password_sources_use_the_contract(self):
+        self._check_wiring(self._admin_password, ("file", "stdin"))
+
+    def test_gateway_admin_keeps_the_password_out_of_child_environments(self):
+        # The real script under an inherited allexport and exports named like
+        # its password locals. The first mktemp after the read stops it there.
+        script = self.root / "ga" / "documentdb-gateway-admin.sh"
+        script.parent.mkdir()
+        shutil.copy(GATEWAY_ADMIN_SCRIPT, script)
+        stage_tools_lib(script.parent)
+        bin_dir = self.root / "ga-bin"
+        bin_dir.mkdir()
+        env_dump = self.root / "mktemp-env"
+        (bin_dir / "mktemp").write_text(f'#!/bin/bash\nenv > {env_dump}\nexit 1\n', encoding="utf-8")
+        (bin_dir / "mktemp").chmod(0o755)
+        for source in ("file", "stdin"):
+            with self.subTest(source=source):
+                env_dump.unlink(missing_ok=True)
+                pw_file = self.root / "ga-pw"
+                pw_file.write_bytes(b"ValidPass123!")
+                pw_file.chmod(0o600)
+                pw_args = (["--password-file", str(pw_file)] if source == "file"
+                           else ["--password-stdin"])
+                r = subprocess.run(
+                    ["bash", str(script), "create-user", "--username", "admin", *pw_args,
+                     "--socket-dir", str(self.root), "--pg-port", "5432",
+                     "--pg-owner", getpass.getuser()],
+                    input=b"ValidPass123!" if source == "stdin" else b"",
+                    capture_output=True, timeout=30,
+                    env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                         "SHELLOPTS": "allexport", "line": "x", "raw": "x"})
+                self.assertIn(b"Cannot create temp file", r.stderr)
+                self.assertNotIn(b"ValidPass123!", env_dump.read_bytes())
+
+    def test_register_gateway_password_stdin_uses_the_contract(self):
+        # The password reaches gateway-admin on its stdin; no file holds it, and
+        # neither an inherited export nor allexport carries it to children.
+        # --restore never uses the password, so it neither reads nor checks it.
+        script = self.root / "rg" / "documentdb-register-gateway.sh"
+        script.parent.mkdir()
+        script.write_text(re.sub(r'(?m)^main "\$@"$', "",
+                                 GATEWAY_SETUP_SCRIPT.read_text(encoding="utf-8")), encoding="utf-8")
+        stage_tools_lib(script.parent)
+        harness = (f"source {shlex.quote(str(script))}\n"
+                   'parse_arguments "$@"\n'
+                   'if [[ -n "${ADMIN_PASSWORD}" ]]; then create_admin_user; fi\n')
+        cases = [(b"ValidPass123!\r\n", b"ValidPass123!", []),
+                 (b"ValidPass123!\nextra", None, []), (b"Valid\x00Pass", None, []),
+                 (b"Valid\tPass", "unread", ["--restore"])]
+        for i, (data, expected, mode) in enumerate(cases):
+            with self.subTest(data=data):
+                case = self.root / f"rg{i}"
+                (case / "bin").mkdir(parents=True)
+                stub = case / "bin" / "documentdb-gateway-admin"
+                stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > {case}/argv\ncat > {case}/stdin\n'
+                                f'printf %s "${{ADMIN_PASSWORD-unset}}" > {case}/env\n', encoding="utf-8")
+                stub.chmod(0o755)
+                r = subprocess.run(
+                    ["bash", "-c", harness, "rg", *mode, "--pgdata", str(case),
+                     "--admin-user", "admin", "--admin-password-stdin", "--dry-run"],
+                    input=data, capture_output=True, timeout=30,
+                    env={**os.environ, "PATH": f"{case / 'bin'}:{os.environ['PATH']}",
+                         "ADMIN_PASSWORD": "inherited", "SHELLOPTS": "allexport"})
+                if expected == "unread":
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertFalse((case / "argv").exists())
+                elif expected is None:
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(PASSWORD_RULE, r.stderr)
+                    self.assertFalse((case / "argv").exists())
+                else:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual((case / "stdin").read_bytes(), expected, r.stderr)
+                    argv = (case / "argv").read_text().split("\n")
+                    self.assertIn("--password-stdin", argv)
+                    self.assertNotIn("--password-file", argv)
+                    self.assertNotIn(expected, (case / "argv").read_bytes() + r.stdout + r.stderr)
+                    self.assertEqual((case / "env").read_bytes(), b"unset")
+
+        # The real preview also counts a stdin password as the admin's.
+        preview = self.root / "preview"
+        preview.mkdir()
+        (preview / "pg_hba.conf").touch()
+        (preview / "pg_ident.conf").touch()
+        r = subprocess.run(
+            ["bash", str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(preview), "--admin-user", "admin",
+             "--admin-password-stdin", "--dry-run"],
+            input=b"ValidPass123!", capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(b"Would create admin user 'admin'", r.stdout)
+
+        # A terminal on stdin is refused only where the password is read.
+        for mode, ok in (([], False), (["--restore"], True)):
+            with self.subTest(mode=mode, stdin="tty"):
+                leader, follower = pty.openpty()
+                try:
+                    r = subprocess.run(
+                        ["bash", str(GATEWAY_SETUP_SCRIPT), *mode, "--pgdata", str(self.root),
+                         "--admin-user", "admin", "--admin-password-stdin", "--dry-run"],
+                        stdin=follower, capture_output=True, timeout=30)
+                finally:
+                    os.close(follower)
+                    os.close(leader)
+                self.assertEqual(r.returncode == 0, ok, r.stderr)
+                self.assertEqual(b"Stdin is a TTY" in r.stderr, not ok, r.stderr)
+
+        # Both flag orders are refused alike, in every mode.
+        pw_file = self.root / "pw"
+        pw_file.write_text("ValidPass123!", encoding="utf-8")
+        both = [["--admin-password-stdin", "--admin-password-file", str(pw_file)],
+                ["--admin-password-file", str(pw_file), "--admin-password-stdin"]]
+        for mode in ([], ["--restore"]):
+            for flags in both:
+                with self.subTest(mode=mode, flags=flags):
+                    r = subprocess.run(
+                        ["bash", str(GATEWAY_SETUP_SCRIPT), *mode, "--pgdata", str(self.root),
+                         *flags, "--dry-run"],
+                        input=b"ValidPass123!", capture_output=True, timeout=30)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(b"mutually exclusive", r.stderr)
+
+        # An empty file value is no way around the conflict.
+        r = subprocess.run(
+            ["bash", str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(self.root), "--admin-user", "admin",
+             "--admin-password-stdin", "--admin-password-file", "", "--dry-run"],
+            input=b"ValidPass123!", capture_output=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"--admin-password-file requires a value", r.stderr)
+
+    def test_reserved_role_names_match_across_entry_points(self):
+        # install.sh runs before the tools package exists, so it carries a copy.
+        def names(path, var):
+            m = re.search(rf'^\s*{var}="(?P<v>[^"]*)"', path.read_text(encoding="utf-8"),
+                          flags=re.MULTILINE)
+            self.assertIsNotNone(m, f"{var} not found in {path.name}")
+            return m.group("v").split()
+
+        lib = names(TOOLS_LIB, "DOCUMENTDB_RESERVED_USER_NAMES")
+        self.assertEqual(lib, names(OSS_ROOT / "packaging" / "install.sh",
+                                    "RESERVED_ADMIN_NAMES"))
+
+        # PostgreSQL's two plus the backend's built-in roles, from the header.
+        header = (OSS_ROOT / "pg_documentdb" / "include" / "utils"
+                  / "role_utils.h").read_text(encoding="utf-8")
+        macro = re.search(r"#define IS_NATIVE_BUILTIN_ROLE\(roleName\)(?P<body>.*?)\n\n",
+                          header, flags=re.DOTALL)
+        self.assertIsNotNone(macro, "IS_NATIVE_BUILTIN_ROLE not found")
+        backend = sorted(re.findall(r'strcmp\(\(roleName\), "([^"]+)"\)',
+                                    macro.group("body")))
+        self.assertIn("root", backend)
+        self.assertEqual(lib[:2], ["public", "none"])
+        self.assertEqual(sorted(lib[2:]), backend)
 
 
 class DocumentDBTuneTests(unittest.TestCase):
@@ -1023,8 +1492,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
 
             def verdict(conf_line, is_root=True):
                 conf = src / "probe.conf"
@@ -1078,8 +1546,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
             root = src / "postgresql.conf"
             confd = src / "10-port.conf"
             confd.write_text("port = 2222\n", encoding="utf-8")
@@ -1139,8 +1606,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
             root = src / "postgresql.conf"
             confd = src / "10-port.conf"
             confd.write_text("port = 2222\n", encoding="utf-8")
@@ -1220,8 +1686,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
             root = src / "postgresql.conf"
             confd = src / "10-port.conf"
             confd.write_text("port = 2222\n", encoding="utf-8")
@@ -1287,8 +1752,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
             root = src / "postgresql.conf"
             confd = src / "10-port.conf"
             confd.write_text("port = 2222\n", encoding="utf-8")
@@ -1353,8 +1817,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
 
             def run(sock_val, port_val, mode):
                 script = (
@@ -1431,8 +1894,7 @@ class DocumentDBTuneTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (src / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            (src / "documentdb-tools-lib.sh").write_text(
-                TOOLS_LIB.read_text(encoding="utf-8"), encoding="utf-8")
+            stage_tools_lib(src)
             frag = "/etc/postgresql-common/documentdb/17/main/documentdb.conf"
 
             def verdict(conf_line, config_target=frag):
@@ -1756,6 +2218,41 @@ class DocumentDBTuneTests(unittest.TestCase):
             "RPM tools package should keep the sourced library non-executable",
         )
 
+    def test_the_shared_files_the_library_needs_are_actually_packaged(self):
+        """The deb build and the RPM staging both run the generator, which dies
+        without this file beside the staged library; only the spec's install
+        and %files lines are exercised by no build, so they are pinned here.
+        """
+        rows = [
+            (OSS_ROOT / "packaging/rpm/spec/documentdb-tools.spec", [
+                "install -Dpm 0644 %{_sourcedir}/preload_libraries.sh "
+                "%{buildroot}/usr/share/documentdb/scripts/preload_libraries.sh",
+                "%attr(0644,root,root) /usr/share/documentdb/scripts/preload_libraries.sh",
+            ]),
+            # init_documentdb_data.sh sources the image settings table beside
+            # it; documentdb-common ships that script on hosts.
+            (OSS_ROOT / "packaging/rpm/spec/documentdb-common.spec", [
+                "install -Dpm 0644 %{_sourcedir}/documentdb_local_settings.sh "
+                "%{buildroot}/usr/share/documentdb/scripts/documentdb_local_settings.sh",
+                "%attr(0644,root,root) /usr/share/documentdb/scripts/documentdb_local_settings.sh",
+            ]),
+            (OSS_ROOT / "packaging/build_extra_packages.sh", [
+                'cp "${SCRIPTS_SRC}/documentdb_local_settings.sh" "${RPM_TOPDIR}/SOURCES/"',
+            ]),
+            (OSS_ROOT / "packaging/standalone/build-common-deb.sh", [
+                "/usr/share/documentdb/scripts/documentdb_local_settings.sh",
+            ]),
+        ]
+        for path, needles in rows:
+            body = path.read_text(encoding="utf-8")
+            for needle in needles:
+                with self.subTest(file=path.name, line=needle):
+                    self.assertIn(
+                        needle, body,
+                        f"{path.name} no longer ships the file this line "
+                        f"installs; every packaged host tool would die at "
+                        f"`source` time")
+
     def test_shared_preload_parser_strips_inline_comments(self):
         cases = {
             "shared_preload_libraries = 'pg_stat_statements'   # (change requires restart)\n": "pg_stat_statements",
@@ -2035,7 +2532,7 @@ class GatewayPgMajorGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             (td_path / "documentdb-register-gateway.sh").write_text(rg_nomain, encoding="utf-8")
-            shutil.copy2(TOOLS_LIB, td_path / "documentdb-tools-lib.sh")
+            stage_tools_lib(td_path)
             harness = (
                 "set -uo pipefail\n"
                 f"source {shlex.quote(str(td_path / 'documentdb-register-gateway.sh'))}\n"
@@ -2278,7 +2775,7 @@ class DebianAutoconfOverrideTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             (td_path / "documentdb-tune.sh").write_text(tune_nomain, encoding="utf-8")
-            shutil.copy2(TOOLS_LIB, td_path / "documentdb-tools-lib.sh")
+            stage_tools_lib(td_path)
             pgdata = td_path / "pgdata"
             pgdata.mkdir()
             if autoconf_content is not None:
@@ -2358,7 +2855,7 @@ class DebianAutoconfDataDirTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             (td_path / "documentdb-tune.sh").write_text(tune_nomain, encoding="utf-8")
-            shutil.copy2(TOOLS_LIB, td_path / "documentdb-tools-lib.sh")
+            stage_tools_lib(td_path)
             datadir = td_path / "datadir"
             datadir.mkdir()
             live_conf = td_path / "postgresql.conf"
@@ -2470,6 +2967,39 @@ class PackagingPgMajorBoundaryTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, "build_extra_packages.sh must reject --default-pg-major 15")
         self.assertIn("16", r.stdout + r.stderr)
 
+    def test_build_extra_packages_normalizes_rc_version(self):
+        # documentdb-N depends on documentdb-gateway (>= version); the gateway
+        # builds as 1.0~rc2, and 1.0-rc2 would sort above it.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkg = root / "packaging"
+            (pkg / "postgresql-tools").mkdir(parents=True)
+            (pkg / "standalone").mkdir()
+            shutil.copy2(BUILD_EXTRA_PACKAGES, pkg / "build_extra_packages.sh")
+            shutil.copy2(OSS_ROOT / "packaging" / "documentdb-version.sh", pkg)
+            log = root / "calls.log"
+            stub = f'#!/bin/bash\necho "$(basename "$0") $*" >> "{log}"\n'
+            for rel in ("postgresql-tools/build-postgresql-tools-deb.sh",
+                        "standalone/build-standalone-deb.sh",
+                        "standalone/build-common-deb.sh",
+                        "standalone/build-meta-deb.sh"):
+                (pkg / rel).write_text(stub, encoding="utf-8")
+                (pkg / rel).chmod(0o755)
+            bindir = root / "bin"
+            bindir.mkdir()
+            (bindir / "dpkg-deb").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bindir / "dpkg-deb").chmod(0o755)
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+            r = subprocess.run(
+                ["bash", str(pkg / "build_extra_packages.sh"), "--type", "deb", "--pg", "18",
+                 "--version", "1.0-rc2", "--output-dir", str(root / "out")],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(calls), 4, calls)
+        for call in calls:
+            self.assertIn("--version 1.0~rc2 ", call + " ")
+
     def test_public_alias_major_agrees_with_meta_build_defaults(self):
         # documentdb-setup.sh hardcodes the paved-road default major
         # (PUBLIC_ALIAS_PG_MAJOR) that gates enabling the public
@@ -2502,6 +3032,14 @@ class PackagingPgMajorBoundaryTests(unittest.TestCase):
             wizard.group(1), spec.group(1),
             "documentdb-setup.sh PUBLIC_ALIAS_PG_MAJOR and the RPM meta spec's "
             "default_pg_major must agree (bump both together)")
+
+        extras_text = (OSS_ROOT / "packaging" / "build_extra_packages.sh").read_text(encoding="utf-8")
+        extras = re.search(r'^DEFAULT_PG_MAJOR="(\d+)"', extras_text, re.M)
+        self.assertIsNotNone(extras, "build_extra_packages.sh DEFAULT_PG_MAJOR default must be declared")
+        self.assertEqual(
+            wizard.group(1), extras.group(1),
+            "documentdb-setup.sh PUBLIC_ALIAS_PG_MAJOR and build_extra_packages.sh "
+            "DEFAULT_PG_MAJOR must agree (bump both together)")
 
 
 class ExtraPackagesBuildDepsPreflightTests(unittest.TestCase):
@@ -2590,6 +3128,32 @@ class ExtraPackagesBuildDepsPreflightTests(unittest.TestCase):
         common = DEB_COMMON.read_text(encoding="utf-8")
         self.assertIn("date -u -r", common,
                       "changelog date must have a BSD `date -r` fallback for host portability")
+
+    def test_package_builders_forward_source_date_epoch(self):
+        # The workflows pin SOURCE_DATE_EPOCH on the runner. Every package-
+        # producing docker run must forward it, or the gateway deb's changelog
+        # date floats per cell and the bundle identity check fails at random
+        # (microsoft/documentdb run 32409058369). Source text only: this does
+        # not exercise the container, the unset case, or the generated metadata.
+        for name in ("build_packages.sh", "gateway/build_gateway_packages.sh"):
+            text = (OSS_ROOT / "packaging" / name).read_text(encoding="utf-8")
+            producers = [ln for ln in text.splitlines()
+                         if "docker run" in ln and ':/output"' in ln]
+            self.assertEqual(len(producers), 2, f"{name}: expected a deb and an rpm producer")
+            for ln in producers:
+                with self.subTest(script=name, line=ln.strip()[:60]):
+                    self.assertIn("--env SOURCE_DATE_EPOCH ", ln)
+
+    def test_package_builders_use_distinct_image_tags(self):
+        # A shared tag lets one builder's image overwrite the other's for the
+        # same OS/PG. Source text only.
+        tags = []
+        for name in ("build_packages.sh", "gateway/build_gateway_packages.sh"):
+            text = (OSS_ROOT / "packaging" / name).read_text(encoding="utf-8")
+            found = re.findall(r"^TAG=(\S+)$", text, flags=re.M)
+            self.assertEqual(len(found), 1, f"{name}: expected one TAG=")
+            tags.append(found[0])
+        self.assertNotEqual(tags[0], tags[1])
 
     def test_check_build_deps_only_deb_succeeds_when_dpkg_deb_present(self):
         # Behavioral happy-path for the new deb preflight; skipped where dpkg-deb
@@ -2680,7 +3244,10 @@ class Iteration16HarnessFixesTests(unittest.TestCase):
         if first is None:
             self.skipTest("git not available or not a checkout")
         for rel in ("packaging/standalone/build-common-deb.sh",
-                    "packaging/standalone/build-standalone-deb.sh"):
+                    "packaging/standalone/build-standalone-deb.sh",
+                    # Both package builds now execute this one directly
+                    # (build-postgresql-tools-deb.sh, build_extra_packages.sh).
+                    "packaging/postgresql-tools/generate-conf-sample.sh"):
             self.assertEqual(self._git_mode(rel), "100755",
                              f"oss/{rel} must be tracked executable (100755)")
 
@@ -2772,13 +3339,12 @@ class DocumentDBCommonSplitTests(unittest.TestCase):
         self.assertRegex(spec, r"(?m)^%postun\b")
         self.assertIn("documentdb-local@%{pg_version}.target", spec)
 
-    def test_common_deb_declares_replaces_for_pre_split_major(self):
-        # Unversioned Replaces: transfers ownership of the shared files from a
-        # pre-split documentdb-N. There is intentionally NO Breaks: — a rolling
-        # Breaks would contradict the deliberately-relaxed
-        # `Depends: documentdb-common (>= VERSION)` staggered-release floor.
+    def test_common_deb_does_not_stand_in_for_a_major(self):
+        # An unversioned Replaces made apt offer documentdb-common for a
+        # missing documentdb-N; no Breaks either, which would contradict the
+        # relaxed `Depends: documentdb-common (>= VERSION)` floor.
         script = COMMON_BUILD_SCRIPT.read_text(encoding="utf-8")
-        self.assertRegex(script, r"(?m)^Replaces: documentdb-16, documentdb-17, documentdb-18")
+        self.assertNotRegex(script, r"(?m)^Replaces:")
         self.assertNotRegex(script, r"(?m)^Breaks:")
 
     # ── Orchestration builds documentdb-common (DEB + RPM) ──────────
@@ -2969,6 +3535,7 @@ class DocumentDBSetupwizardFlagsTests(unittest.TestCase):
             "Write postgresql.conf managed block via documentdb-tune",
             "Run documentdb-register-gateway --yes",
             "Run CREATE EXTENSION documentdb CASCADE",
+            "Install temporary getParameter rejection stub",
             "Bootstrap first admin user",
         ):
             self.assertRegex(
@@ -2993,6 +3560,7 @@ class DocumentDBSetupwizardFlagsTests(unittest.TestCase):
             "documentdb-tune --yes",
             "documentdb-register-gateway --yes",
             "CREATE EXTENSION documentdb CASCADE",
+            "getParameter rejection stub",
             "bootstrap admin user",
             "documentdb-postgresql@18.service",
             "documentdb-gateway-local@18.service",
@@ -3993,7 +4561,7 @@ class RegisterGatewayPortResolutionTests(unittest.TestCase):
         self.assertIsNotNone(match, "main() body not found")
         body = match.group("body")
         resolver_idx = body.find('resolve_target_cluster_port')
-        fallback_idx = body.find('PG_PORT="5432"')
+        fallback_idx = body.find('PG_PORT="${DOCUMENTDB_DISTRO_PG_PORT}"')
         self.assertGreater(resolver_idx, 0, "Resolver must be invoked from main()")
         self.assertGreater(fallback_idx, resolver_idx,
                            "Resolver must run BEFORE the 5432 fallback")
@@ -4159,6 +4727,65 @@ class GatewayRpmPosttransRestartsLocalInstancesTests(unittest.TestCase):
             body,
             "RPM %posttrans must restart enumerated instances",
         )
+
+
+class UpgradeBannerTests(unittest.TestCase):
+    """The tools and gateway packages say "installed" and print first-run
+    guidance only on a first install, not on every upgrade."""
+
+    def _stub_path(self, td):
+        bindir = Path(td) / "bin"
+        bindir.mkdir()
+        for name in ("systemd-sysusers", "systemd-tmpfiles", "install", "dpkg-query"):
+            (bindir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bindir / name).chmod(0o755)
+        (bindir / "systemctl").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bindir / "systemctl").chmod(0o755)
+        return dict(os.environ, PATH=f"{bindir}:/usr/bin:/bin")
+
+    def _assert_banners(self, run, product):
+        first = run(True)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(f"{product} installed.", first.stdout)
+        upgrade = run(False)
+        self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+        self.assertIn(f"{product} upgraded.", upgrade.stdout)
+        self.assertNotIn("installed", upgrade.stdout)
+
+    def _rpm_post(self, spec_name):
+        text = (OSS_ROOT / "packaging" / "rpm" / "spec" / spec_name).read_text(encoding="utf-8")
+        body = re.search(r"^%post\n(.*?)^%(?:pre|preun|postun|pretrans|posttrans|files|changelog)\b", text, flags=re.M | re.S).group(1)
+        return "\n".join(ln for ln in body.splitlines() if not ln.startswith("%"))
+
+    def test_gateway_deb_postinst(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._stub_path(td)
+            self._assert_banners(
+                lambda first: subprocess.run(
+                    ["bash", str(GATEWAY_POSTINST), "configure", "" if first else "0.110.0"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, env=env),
+                "DocumentDB Gateway")
+
+    def test_tools_deb_postinst(self):
+        builder = (OSS_ROOT / "packaging" / "postgresql-tools"
+                   / "build-postgresql-tools-deb.sh").read_text(encoding="utf-8")
+        postinst = re.search(r"<<'POSTINST'\n(.*?)^POSTINST$", builder, flags=re.M | re.S).group(1)
+        self._assert_banners(
+            lambda first: subprocess.run(
+                ["bash", "-c", postinst, "postinst", "configure", "" if first else "0.110.0"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30),
+            "DocumentDB PostgreSQL administrator tools")
+
+    def test_rpm_post_scriptlets(self):
+        for spec, product in (("documentdb-tools.spec", "DocumentDB PostgreSQL administrator tools"),
+                              ("documentdb-gateway.spec", "DocumentDB Gateway")):
+            with self.subTest(spec=spec):
+                post = self._rpm_post(spec)
+                self._assert_banners(
+                    lambda first: subprocess.run(
+                        ["sh", "-c", post, "post", "1" if first else "2"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30),
+                    product)
 
 
 class DebianMaintainerBootstrapPathTests(unittest.TestCase):
@@ -4666,6 +5293,35 @@ class GatewayAdminBrownfieldStateAutoDetectTests(unittest.TestCase):
 class GatewayAdminUsageSurfaceTests(unittest.TestCase):
     """The packaged admin helper is a standalone CLI; the help output
     should teach that name and advertise the target-db override."""
+
+    def test_gateway_admin_check_exit_status(self):
+        script = GATEWAY_ADMIN_SCRIPT.read_text(encoding="utf-8")
+        check = re.search(r"^cmd_check\(\) \{.*?^\}", script, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(check)
+        harness = (
+            "set -euo pipefail\n"
+            "PG_OWNER=postgres; SOCKET_DIR=/tmp; PG_PORT=5432; TARGET_DB=postgres\n"
+            "find_psql() { echo psql; }\n"
+            'run_as_user() { printf "%s" "${EXTENSION_PRESENT}"; }\n'
+            'log() { echo "$*"; }\n'
+            'die() { echo "$*" >&2; exit 1; }\n'
+            # The index-handler resolution has its own tests; stub it out.
+            "documentdb_read_pg_major() { echo 18; }\n"
+            "documentdb_required_index_extension() { :; }\n"
+            "documentdb_index_handler_for_extension() { :; }\n"
+            "print_extension_remedy() { :; }\n"
+            + check.group(0) + "\ncmd_check\n"
+        )
+        for present, expected in (("1", 0), ("", 1)):
+            with self.subTest(present=present):
+                result = subprocess.run(
+                    ["bash", "-c", harness],
+                    env=dict(os.environ, EXTENSION_PRESENT=present),
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn("DocumentDB extension: " + ("loaded" if present else "NOT loaded"),
+                              result.stdout)
 
     def test_gateway_admin_help_uses_packaged_cli_name(self):
         result = subprocess.run(
@@ -5186,6 +5842,7 @@ class ShippedCommentProvenanceTests(unittest.TestCase):
     def _shipped_text_files():
         files = []
         files.extend((OSS_ROOT / "documentdb-local" / "scripts").glob("*.sh"))
+        files.extend((OSS_ROOT / "documentdb-local" / "scripts" / "lib").glob("*.sh"))
         files.extend((OSS_ROOT / "documentdb-local" / "maintainer-scripts" / "gateway").glob("*"))
         files.append(Path(__file__).resolve())
         files.extend(
@@ -5640,12 +6297,12 @@ class RegisterGatewayAdminBootstrapContractTests(unittest.TestCase):
     def test_register_gateway_validates_admin_user_and_password_file_together(self):
         text = GATEWAY_SETUP_SCRIPT.read_text(encoding="utf-8")
         self.assertIn(
-            "--admin-user is required when --admin-password-file is set.",
+            "--admin-user is required with --admin-password-file or --admin-password-stdin.",
             text,
             "register-gateway must reject a password file without --admin-user",
         )
         self.assertIn(
-            "--admin-password-file is required when --admin-user is set.",
+            "--admin-password-file or --admin-password-stdin is required when --admin-user is set.",
             text,
             "register-gateway must reject --admin-user without a password file",
         )
@@ -5892,7 +6549,7 @@ class GatewayEnvFragmentCarriesListenAddrTests(unittest.TestCase):
         )
         self.assertIsNotNone(match)
         body = match.group("body")
-        self.assertIn('--listen-addr ":${GATEWAY_PORT}"', body,
+        self.assertIn('--listen-addr "${GATEWAY_LISTEN_HOST}:${GATEWAY_PORT}"', body,
                       "setup must thread --listen-port through register-gateway --listen-addr")
         self.assertIn('--tls-auto-generate true', body,
                       "setup must enable TLS auto-gen on standalone (design §4.3 default)")
@@ -6113,6 +6770,24 @@ class RegisterGatewayQueriesLiveHbaIdentTests(unittest.TestCase):
                       "Verifier must override HBA_FILE with the live value")
         self.assertIn('IDENT_FILE="${live_ident_file}"', body,
                       "Verifier must override IDENT_FILE with the live value")
+
+    def test_a_data_directory_with_spaces_passes_the_identity_check(self):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        script = (
+            'log() { echo "LOG: $*"; }; log_verbose() { :; }; die() { echo "DIE: $*"; exit 3; }\n'
+            # psql -tA output for each SHOW, as run_as_user would return it.
+            'run_as_user() { case "${@: -1}" in *data_directory*) echo "/srv/data space" ;;'
+            ' *hba_file*) echo "/srv/data space/pg_hba.conf" ;; *ident_file*) echo "/srv/data space/pg_ident.conf" ;; esac; }\n'
+            + _shell_function(self, GATEWAY_SETUP_SCRIPT, "verify_psql_connects_to_named_cluster") + "\n"
+            + 'PSQL=psql; SOCKET_DIR=/run/x; PG_PORT=5432; PG_OWNER=postgres; CLUSTER_NAME=""\n'
+            + 'PGDATA="/srv/data space"; HBA_FILE="$PGDATA/pg_hba.conf"; IDENT_FILE="$PGDATA/pg_ident.conf"\n'
+            + 'verify_psql_connects_to_named_cluster && printf "%s|%s\\n" "$HBA_FILE" "$IDENT_FILE"\n'
+        )
+        r = subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("/srv/data space/pg_hba.conf|/srv/data space/pg_ident.conf", r.stdout)
 
 
 class BrownfieldRestartGuardTests(unittest.TestCase):
@@ -6777,6 +7452,161 @@ class StatusOnlyHealthExitCodeTests(unittest.TestCase):
             r'\[\[\s*"\$\{mode\}"\s*!=\s*"<not configured>"\s*\]\]\s*&&\s*return\s*0',
             "status_only must not exit 0 based on state file presence alone",
         )
+
+
+class SetupReportsTrueStateTests(unittest.TestCase):
+    """documentdb-setup must not accept, change or report things silently
+    that leave the operator with a broken or surprising install (#772)."""
+
+    @staticmethod
+    def _shell_function(name):
+        text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        match = re.search(rf"^{name}\(\)\s*\{{.*?^\}}", text, re.DOTALL | re.MULTILINE)
+        assert match, f"could not locate shell function {name}"
+        return match.group(0)
+
+    def _refuse(self, path, systemd=True):
+        script = (
+            f'has_working_systemd() {{ {"true" if systemd else "false"}; }}\n'
+            'die() { printf "DIE: %s\\n" "$*"; exit 1; }\n'
+            + self._shell_function("refuse_home_tls_path")
+            + '\nrefuse_home_tls_path "$1" "HINT"\necho OK\n'
+        )
+        return subprocess.run(["bash", "-c", script, "bash", path],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_tls_files_under_protected_home_are_refused(self):
+        # The gateway units run with ProtectHome=yes: setup used to chown the
+        # operator's /root files and then time out waiting for a gateway that
+        # still could not see them.
+        for path in ("/root/c.pem", "/home/alice/tls/k.pem", "/run/user/1000/c.pem", "/root"):
+            r = self._refuse(path)
+            self.assertEqual(r.returncode, 1, (path, r.stdout, r.stderr))
+            self.assertIn("ProtectHome=yes", r.stdout)
+            self.assertIn("HINT", r.stdout)
+        for path in ("/etc/documentdb/tls/c.pem", "/etc/ssl/private/k.pem", "/homework/c.pem"):
+            r = self._refuse(path)
+            self.assertEqual(r.returncode, 0, (path, r.stdout, r.stderr))
+            self.assertIn("OK", r.stdout)
+
+    def test_tls_files_under_home_are_allowed_without_systemd(self):
+        # The nohup gateway has no ProtectHome sandbox.
+        r = self._refuse("/home/alice/tls/k.pem", systemd=False)
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        self.assertIn("OK", r.stdout)
+
+    def test_tls_symlink_into_home_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            link = Path(td) / "c.pem"
+            link.symlink_to("/root/c.pem")
+            r = self._refuse(str(link))
+            self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+
+    def test_tls_symlink_from_home_is_refused(self):
+        # /root/c.pem -> /etc/documentdb/tls/c.pem: the gateway still opens /root/c.pem.
+        script = (
+            'has_working_systemd() { true; }\n'
+            'realpath() { [ "$1" = -ms ] && printf "%s" "$3" || printf /etc/documentdb/tls/c.pem; }\n'
+            'die() { printf "DIE: %s\\n" "$*"; exit 1; }\n'
+            + self._shell_function("refuse_home_tls_path")
+            + '\nrefuse_home_tls_path /root/c.pem HINT\necho OK\n'
+        )
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+        self.assertIn("ProtectHome=yes", r.stdout)
+
+    def test_tls_home_refusal_runs_before_chown_and_on_reuse(self):
+        body = self._shell_function("validate_required_arguments")
+        self.assertIn('refuse_home_tls_path "${TLS_KEY_FILE}"', body)
+        self.assertNotIn("chown ", body)
+        preflight = self._shell_function("preflight_validation")
+        self.assertLess(preflight.index("validate_required_arguments"),
+                        preflight.index("grant_gateway_tls_access"),
+                        "the refusal must come before setup touches the operator's files")
+        persisted = self._shell_function("default_gateway_settings_from_persisted_state")
+        self.assertIn('refuse_home_tls_path "${_p_cert}"', persisted)
+        self.assertIn('refuse_home_tls_path "${_p_key}"', persisted)
+        self.assertIn("--tls-auto-generate true", persisted)
+
+    def _create_admin(self, exists, others):
+        # Stub psql: answer the existence probe and the other-admins query.
+        script = (
+            'set -euo pipefail\n'
+            'log_info() { echo "INFO: $*"; }\nlog_warn() { echo "WARN: $*"; }\n'
+            'confirm_or_apply() { echo "APPLY: $1"; }\n'
+            'run_as_user() { local sql; sql="$(cat)";\n'
+            '  case "${sql}" in *"SELECT 1 FROM pg_roles"*) [[ "${EXISTS}" == 1 ]] && echo 1; true ;;\n'
+            '  *documentdb_admin_role*) [[ -z "${OTHERS}" ]] || printf "%s\\n" ${OTHERS} ;; esac; }\n'
+            'USERNAME=alice PG_OWNER=documentdb PSQL=psql PG_SOCKET_DIR=/tmp PG_PORT=9718 HAS_EXTENDED_RUM=false\n'
+            + self._shell_function("admin_users_sql") + "\n"
+            + self._shell_function("create_required_extensions_and_users")
+            + '\ncreate_required_extensions_and_users\n'
+        )
+        env = dict(os.environ, EXISTS="1" if exists else "0", OTHERS=others,
+                   PASSWORD=secrets.token_urlsafe(16))
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                           timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_rerun_warns_before_replacing_the_admin_password(self):
+        out = self._create_admin(exists=True, others="")
+        self.assertRegex(out, r"WARN: .*'alice'.*old password stops working")
+        self.assertIn("APPLY: Reset password for existing admin user 'alice'", out)
+
+    def test_new_admin_name_warns_about_existing_admins(self):
+        # The query lists every admin; the name being added is left out of the warning.
+        out = self._create_admin(exists=False, others="admin alice ops")
+        self.assertRegex(out, r"WARN: Adding admin user 'alice' alongside .*: admin ops\.")
+        self.assertIn("documentdb-gateway-admin drop-user", out)
+        self.assertIn("APPLY: Bootstrap first admin user 'alice'", out)
+
+    def _database_check(self, mode, uid="0", url=True):
+        with tempfile.TemporaryDirectory() as td:
+            fake_psql = Path(td) / "psql"
+            fake_psql.write_text(
+                '#!/bin/bash\ncase "$*" in *pg_auth_members*) ;; *) exit 3 ;; esac\ncase "${FAKE_MODE}" in\n'
+                '  down) exit 2 ;;\n  none) echo ;;\n  ok) printf "admin\\nops\\n" ;;\nesac\n',
+                encoding="utf-8")
+            fake_psql.chmod(0o755)
+            url_file = Path(td) / "pg-url"
+            if url:
+                url_file.write_text("postgresql://documentdb@/postgres?host=/run&port=9718\n")
+            script = (
+                f'id() {{ echo {uid}; }}\n'
+                f'documentdb_pg_bindir_candidates() {{ echo {shlex.quote(td)}; }}\n'
+                'run_as_user() { shift; "$@"; }\n'
+                + self._shell_function("admin_users_sql") + "\n"
+                + self._shell_function("status_database_check")
+                + f'\nstatus_database_check 18 {shlex.quote(str(url_file))}\n'
+            )
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                               timeout=30, env=dict(os.environ, FAKE_MODE=mode))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+    def test_status_database_check_reports_what_clients_would_hit(self):
+        # --status said healthy with the admin user dropped or PostgreSQL
+        # down, because it only asked systemd whether the units were active.
+        self.assertEqual(self._database_check("ok"), "ok (admin users: admin ops)")
+        # psql is faked, so only the text can show that indirect members count and creators do not.
+        sql = self._shell_function("admin_users_sql")
+        self.assertIn("WITH RECURSIVE", sql)
+        self.assertIn("WHERE m.inherit_option OR m.set_option", sql)
+        self.assertTrue(self._database_check("none").startswith("no DocumentDB admin user"))
+        self.assertTrue(self._database_check("down").startswith("not answering"))
+        self.assertTrue(self._database_check("ok", uid="1000").startswith("unknown"))
+        self.assertTrue(self._database_check("ok", url=False).startswith("cannot connect"))
+
+    def test_status_fails_unless_the_database_check_passes(self):
+        body = self._shell_function("status_only")
+        self.assertIn('status_database_check "${v}" "${connection_file}"', body)
+        self.assertIn('[[ "${db_check}" == ok* || "${db_check}" == unknown* ]] || return 1', body)
+
+    def test_first_admin_creates_without_warning(self):
+        out = self._create_admin(exists=False, others="")
+        self.assertNotIn("WARN:", out)
+        self.assertIn("APPLY: Bootstrap first admin user 'alice'", out)
 
 
 class WriteRecoveryMarkerPersistsEnvFileTests(unittest.TestCase):
@@ -8634,6 +9464,12 @@ class GatewayConnectHintEndpointTests(unittest.TestCase):
         self.assertIsNotNone(match, "connect-hint derivation block not found")
         # Wrap in a function so the block's `local` declarations are valid.
         harness = (
+            # The block's port default is DOCUMENTDB_DEFAULT_GATEWAY_PORT, which
+            # the script gets from documentdb-tools-lib.sh; source the same
+            # library rather than running the block where that value cannot
+            # exist. die() first: the library's header requires it.
+            'die() { echo "$*" >&2; exit 1; }\n'
+            f"source {shlex.quote(str(TOOLS_LIB))}\n"
             "f() {\n"
             + match.group(1)
             + '\n  printf "%s:%s" "${connect_host}" "${connect_port}"\n}\nf\n'
@@ -8653,10 +9489,11 @@ class GatewayConnectHintEndpointTests(unittest.TestCase):
             ":9718": "127.0.0.1:9718",         # custom port honored
             "0.0.0.0:10260": "127.0.0.1:10260",  # wildcard host -> loopback
             "10.0.0.5:7000": "10.0.0.5:7000",  # explicit host:port
-            "[::1]:10260": "[::1]:10260",       # already-bracketed IPv6
-            "::1:10260": "[::1]:10260",         # bare IPv6 gets bracketed
+            "[::1]:10260": "127.0.0.1:10260",   # the gateway binds IPv6 loopback as 127.0.0.1
+            "::1:10260": "127.0.0.1:10260",
             "fe80::1:10260": "[fe80::1]:10260",
             "::10260": "127.0.0.1:10260",       # bare-colon host -> loopback
+            "[::1]": "127.0.0.1:10260",         # host only (kept on rerun) -> default port
         }
         for addr, expected in cases.items():
             with self.subTest(listen_addr=addr):
@@ -8742,6 +9579,7 @@ class UxReviewFixTests(unittest.TestCase):
         # so a re-run applies the shipped documentdb--X--Y.sql migrations.
         script = SETUP_SCRIPT.read_text(encoding="utf-8")
         for fn, ext in (
+            ("_create_documentdb_extension_inline", "documentdb_core"),
             ("_create_documentdb_extension_inline", "documentdb"),
             ("_create_extended_rum_extension_inline", "documentdb_extended_rum"),
         ):
@@ -8757,6 +9595,20 @@ class UxReviewFixTests(unittest.TestCase):
                 body,
                 f"{fn} must idempotently upgrade the in-database extension",
             )
+            # ALTER EXTENSION does not cascade to dependencies; core goes first
+            # because documentdb is built against it.
+            if ext == "documentdb_core":
+                self.assertLess(
+                    body.index("ALTER EXTENSION documentdb_core UPDATE;"),
+                    body.index("ALTER EXTENSION documentdb UPDATE;"),
+                    "core must be upgraded before its dependent extension",
+                )
+                self.assertLess(body.index("BEGIN;"), body.index("CREATE EXTENSION"))
+                self.assertLess(
+                    body.index("ALTER EXTENSION documentdb UPDATE;"),
+                    body.index("COMMIT;"),
+                    "core and documentdb upgrades must commit together",
+                )
 
     def test_resolve_password_fails_fast_under_yes_without_source(self):
         # --yes with no password source must die with an actionable message
@@ -9251,9 +10103,22 @@ class ToastCompressionTests(unittest.TestCase):
                     "Invalid TOAST compression", r.stdout + r.stderr
                 )
 
+    @staticmethod
+    def _toast_default():
+        """The TOAST default, read from its one authority.
+
+        Spelling `lz4` in this file would make it another hand-maintained copy
+        of a value documentdb-tools-lib.sh owns.
+        """
+        m = re.search(r'(?m)^DOCUMENTDB_DEFAULT_TOAST_COMPRESSION="?([^"\s]+)"?$',
+                      TOOLS_LIB.read_text(encoding="utf-8"))
+        assert m, "DOCUMENTDB_DEFAULT_TOAST_COMPRESSION not found"
+        return m.group(1)
+
     def test_sample_conf_documents_the_default(self):
         sample = self.SAMPLE_CONF.read_text(encoding="utf-8")
-        self.assertIn("default_toast_compression = 'lz4'", sample)
+        self.assertIn(
+            "default_toast_compression = '%s'" % self._toast_default(), sample)
         self.assertIn("--toast-compression", sample)
 
     def test_container_entrypoint_shares_the_same_default(self):
@@ -9264,17 +10129,32 @@ class ToastCompressionTests(unittest.TestCase):
         # gateway and functional test servers. Pin the entrypoint to the same
         # default and build-support probe as the packaged tools so the image
         # and the packages cannot drift.
+        toast = self._toast_default()
         lib = TOOLS_LIB.read_text(encoding="utf-8")
-        self.assertIn('DOCUMENTDB_DEFAULT_TOAST_COMPRESSION="lz4"', lib)
+        # The packaged tools read the default from the library rather than
+        # carrying their own copy of it.
+        self.assertIn('requested="${DOCUMENTDB_DEFAULT_TOAST_COMPRESSION}"', lib)
 
         entrypoint = (
-            OSS_ROOT / "documentdb-local" / "scripts" / "emulator_entrypoint.sh"
+            OSS_ROOT / "documentdb-local" / "scripts" / "lib" / "toast.sh"
         ).read_text(encoding="utf-8")
         # The env var is captured raw first (failure branches gate on what
         # was actually requested), then defaulted to lz4 — the same default
         # the packaged tools resolve to.
         self.assertIn('toast_requested="${DOCUMENTDB_TOAST_COMPRESSION:-}"', entrypoint)
-        self.assertIn('toast_compression="${toast_requested:-lz4}"', entrypoint)
+        # The image applies the default from its settings table, not from ENV:
+        # DOCUMENTDB_TOAST_COMPRESSION is a request variable, so an ENV default
+        # would erase "explicitly asked". The table's row is pinned here to
+        # what the library resolves to.
+        self.assertIn(
+            'toast_compression="${toast_requested:-'
+            '$(documentdb_local_setting_default DOCUMENTDB_TOAST_COMPRESSION)}"',
+            entrypoint)
+        settings = (OSS_ROOT / "documentdb-local" / "scripts"
+                    / "documentdb_local_settings.sh").read_text(encoding="utf-8")
+        row = re.search(r'(?m)^\s*"--toast-compression\|DOCUMENTDB_TOAST_COMPRESSION\|([^|"]*)\|', settings)
+        self.assertIsNotNone(row, "the settings table lost its TOAST row")
+        self.assertEqual(row.group(1), toast)
         self.assertIn("--with-lz4", entrypoint)
 
         # The shared dev/test server config must stay untouched.
@@ -9323,3 +10203,2510 @@ class ToastCompressionTests(unittest.TestCase):
             "tune must derive the Debian fragment path from the shared "
             "helper, not construct it inline",
         )
+
+
+class ExtendedRumPackagedInstallTests(unittest.TestCase):
+    """documentdb-tune pins documentdb.alternate_index_handler_name from a
+    control-file probe, but the access method it names lives in a per-database
+    extension that `CREATE EXTENSION documentdb CASCADE` does not pull in. The
+    tools therefore have to print one shared, correctly targeted recipe, say
+    what they actually know about the requirement, and — for
+    documentdb-createcluster --start — run it after the server is up."""
+
+    CREATECLUSTER_SCRIPT = (OSS_ROOT / "documentdb-local" / "scripts" /
+                            "documentdb-createcluster.sh")
+    BASE_SQL = "CREATE EXTENSION IF NOT EXISTS documentdb CASCADE;"
+    EXTRA_SQL = "CREATE EXTENSION IF NOT EXISTS documentdb_extended_rum CASCADE;"
+    BEGIN_SQL = "BEGIN;"
+    COMMIT_SQL = "COMMIT;"
+    BINDIR_LINE = ("    printf '/usr/lib/postgresql/%s/bin\\n/usr/pgsql-%s/bin\\n' "
+                   '"${major}" "${major}"')
+
+    # ---- fixtures ---------------------------------------------------------
+
+    def _bash(self, script, env=None, timeout=30):
+        # Absolute interpreter: several cases hand the script a PATH with
+        # nothing on it but their own stubs.
+        bash = shutil.which("bash") or "/bin/bash"
+        return subprocess.run(
+            [bash, "-c", script], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+
+    def _stub(self, directory, name, body):
+        """A shim on PATH. Inert by design: these tests never run psql, a
+        privilege helper, or pg_createcluster for real."""
+        path = Path(directory) / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _tools_lib_with_fake_bindir(self):
+        """The library, with its hardcoded PostgreSQL bin-directory candidates
+        replaced by $DDB_TEST_BINDIR, so documentdb_pg_sharedir and the
+        extended-RUM control-file probe run their real logic against a
+        fixture."""
+        text = TOOLS_LIB.read_text(encoding="utf-8")
+        self.assertIn(self.BINDIR_LINE, text,
+                      "documentdb_pg_bindir_candidates changed shape; update this fixture")
+        return text.replace(
+            self.BINDIR_LINE,
+            '    printf \'%s\\n\' "${DDB_TEST_BINDIR:-/nonexistent}"',
+        )
+
+    def _render(self, call, td, path_dirs=None):
+        """Render one recipe and read back the ARGUMENTS a shell would pass,
+        by eval-ing the rendered line into an inert sink rather than splitting
+        it on whitespace. Returns (render_rc, line, [args])."""
+        stage_tools_lib(td)
+        lib = shlex.quote(str(Path(td) / "documentdb-tools-lib.sh"))
+        script = (
+            "set -uo pipefail\n"
+            f"source {lib}\n"
+            'sink() { printf "ARG[%s]\\n" "$@"; }\n'
+            f'line="$({call})" || {{ printf "RC[%s]\\n" "$?"; exit 0; }}\n'
+            'printf "LINE[%s]\\n" "${line}"\n'
+            'eval "sink ${line}"\n'
+        )
+        env = dict(os.environ)
+        if path_dirs is None:
+            # Which runner the recipe names depends on what the host has, and
+            # a minimal container has no sudo: pin it unless a case is
+            # specifically about the fallbacks.
+            runners = Path(td) / "runners"
+            runners.mkdir(exist_ok=True)
+            self._stub(runners, "sudo", "exit 0\n")
+            path_dirs = [runners, env["PATH"]]
+        env["PATH"] = os.pathsep.join(str(d) for d in path_dirs)
+        r = self._bash(script, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rc, line, args = 0, "", []
+        for out_line in r.stdout.splitlines():
+            if out_line.startswith("RC["):
+                rc = int(out_line[3:-1])
+            elif out_line.startswith("LINE["):
+                line = out_line[5:-1]
+            elif out_line.startswith("ARG["):
+                args.append(out_line[4:-1])
+        return rc, line, args
+
+    # ---- T1/T2: the shared recipe -----------------------------------------
+
+    def test_recipe_targets_a_debian_cluster_with_both_statements_in_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, line, args = self._render(
+                'documentdb_create_extension_command postgres postgres '
+                'documentdb_extended_rum --cluster 18/main', td)
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(
+                args,
+                ["sudo", "-u", "postgres", "psql", "--cluster", "18/main",
+                 "-d", "postgres", "-X", "-v", "ON_ERROR_STOP=1",
+                 "-c", self.BEGIN_SQL, "-c", self.BASE_SQL,
+                 "-c", self.EXTRA_SQL, "-c", self.COMMIT_SQL],
+                f"rendered: {line}",
+            )
+
+    def test_recipe_carries_the_socket_port_owner_and_database_it_was_given(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, line, args = self._render(
+                'documentdb_create_extension_command documentdb-local appdb '
+                'documentdb_extended_rum -h /run/documentdb-local/18/postgresql -p 9718',
+                td)
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(
+                args,
+                ["sudo", "-u", "documentdb-local", "psql",
+                 "-h", "/run/documentdb-local/18/postgresql", "-p", "9718",
+                 "-d", "appdb", "-X", "-v", "ON_ERROR_STOP=1",
+                 "-c", self.BEGIN_SQL, "-c", self.BASE_SQL,
+                 "-c", self.EXTRA_SQL, "-c", self.COMMIT_SQL],
+                f"rendered: {line}",
+            )
+
+    def test_recipe_omits_the_second_statement_when_no_handler_is_required(self):
+        # The empty third argument is the whole contract for a cluster with no
+        # alternate handler: one statement, not a stray "CREATE EXTENSION ;".
+        with tempfile.TemporaryDirectory() as td:
+            rc, line, args = self._render(
+                'documentdb_create_extension_command postgres postgres "" '
+                '--cluster 18/main', td)
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(
+                [a for i, a in enumerate(args) if i and args[i - 1] == "-c"],
+                [self.BEGIN_SQL, self.BASE_SQL, self.COMMIT_SQL],
+                f"rendered: {line}")
+
+    def test_recipe_keeps_shell_metacharacters_as_argument_data(self):
+        # The socket directory and owner come from the host's configuration and
+        # from stat, and the result is printed for an administrator to paste.
+        # A value that carries shell syntax has to arrive as one literal
+        # argument -- the marker file below is what "it did not" looks like.
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "executed"
+            socket_dir = f"/run/pg; touch {marker}"
+            rc, line, args = self._render(
+                'documentdb_create_extension_command "wei\'rd" postgres "" '
+                f'-h {shlex.quote(socket_dir)} -p 5432', td)
+            self.assertEqual(rc, 0, line)
+            self.assertFalse(marker.exists(),
+                             f"the rendered recipe executed its own argument: {line}")
+            self.assertIn(socket_dir, args, f"rendered: {line}")
+            self.assertIn("wei'rd", args, f"rendered: {line}")
+
+    def test_recipe_preserves_a_supported_socket_path_unquoted(self):
+        # "+" is legal in a socket directory and register's URI-host policy
+        # accepts it; quoting must not start rejecting or mangling it.
+        with tempfile.TemporaryDirectory() as td:
+            rc, line, args = self._render(
+                'documentdb_create_extension_command postgres postgres "" '
+                '-h /run/pg+tenant -p 5432', td)
+            self.assertEqual(rc, 0, line)
+            self.assertIn("-h /run/pg+tenant -p 5432", line)
+            self.assertIn("/run/pg+tenant", args)
+
+    def test_recipe_prefers_sudo_then_runuser_then_su(self):
+        # The recipe is pasted into the operator's own shell, where runuser and
+        # su need root -- so sudo wins when it exists, and the fallbacks are
+        # only rendered when it does not.
+        with tempfile.TemporaryDirectory() as td:
+            binaries = Path(td) / "bin"
+            binaries.mkdir()
+            for name in ("sudo", "runuser", "su"):
+                self._stub(binaries, name, "exit 0\n")
+            call = ('documentdb_create_extension_command postgres postgres "" '
+                    '--cluster 18/main')
+
+            rc, line, args = self._render(call, td, path_dirs=[binaries])
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(args[:3], ["sudo", "-u", "postgres"], line)
+
+            (binaries / "sudo").unlink()
+            rc, line, args = self._render(call, td, path_dirs=[binaries])
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(args[:4], ["runuser", "-u", "postgres", "--"], line)
+
+            (binaries / "runuser").unlink()
+            rc, line, args = self._render(call, td, path_dirs=[binaries])
+            self.assertEqual(rc, 0, line)
+            self.assertEqual(args[:4], ["su", "-s", "/bin/bash", "postgres"], line)
+            self.assertEqual(args[4], "-c", line)
+            # su takes ONE command string: the inner command has to survive
+            # being quoted twice, or the statements arrive as su's arguments.
+            self.assertIn(self.BASE_SQL, args[5], line)
+
+    def test_advice_prints_the_statements_when_no_runner_exists(self):
+        # Surfacing "there is nothing to paste here" beats printing a command
+        # the host cannot run.
+        with tempfile.TemporaryDirectory() as td:
+            binaries = Path(td) / "empty-bin"
+            binaries.mkdir()
+            stage_tools_lib(td)
+            lib = shlex.quote(str(Path(td) / "documentdb-tools-lib.sh"))
+            env = dict(os.environ)
+            env["PATH"] = str(binaries)
+            r = self._bash(
+                "set -uo pipefail\n"
+                f"source {lib}\n"
+                'documentdb_create_extension_advice postgres postgres '
+                'documentdb_extended_rum --cluster 18/main\n',
+                env=env,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("no sudo, runuser or su", r.stdout)
+            # Pasted statements need the transaction too.
+            self.assertIn(
+                "\n".join([self.BEGIN_SQL, self.BASE_SQL, self.EXTRA_SQL,
+                           self.COMMIT_SQL]),
+                r.stdout)
+            self.assertIn("--cluster 18/main", r.stdout,
+                          "statements without a target land in whichever cluster "
+                          "owns the default socket")
+            self.assertNotIn("psql", r.stdout)
+
+    def test_advice_says_the_fallback_needs_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            binaries = Path(td) / "bin"
+            binaries.mkdir()
+            self._stub(binaries, "runuser", "exit 0\n")
+            stage_tools_lib(td)
+            lib = shlex.quote(str(Path(td) / "documentdb-tools-lib.sh"))
+            env = dict(os.environ)
+            env["PATH"] = str(binaries)
+            r = self._bash(
+                "set -uo pipefail\n"
+                f"source {lib}\n"
+                'documentdb_create_extension_advice postgres postgres "" '
+                '--cluster 18/main\n',
+                env=env,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("runuser", r.stdout.splitlines()[0])
+            self.assertIn("as root", r.stdout.splitlines()[1])
+
+    # ---- T5/T7: what the resolver actually knows --------------------------
+
+    def _resolver_fixture(self, td, live_output="", live_exit=0,
+                          control_file=True, bindir_has_pg_config=True):
+        """A psql that answers the handler query with `live_output` (or fails),
+        plus a PostgreSQL bin/share layout that either ships the extended-RUM
+        control file or does not. Returns (env, psql_path, calls_log)."""
+        td = Path(td)
+        stage_tools_lib(td, self._tools_lib_with_fake_bindir())
+        bindir = td / "pgbin"
+        bindir.mkdir()
+        sharedir = td / "pgshare"
+        (sharedir / "extension").mkdir(parents=True)
+        if control_file:
+            (sharedir / "extension" / "documentdb_extended_rum.control").write_text(
+                "default_version = '0.106-0'\n", encoding="utf-8")
+        calls = td / "calls.log"
+        if bindir_has_pg_config:
+            self._stub(bindir, "pg_config",
+                       f'echo pg_config >> {shlex.quote(str(calls))}\n'
+                       f'echo {shlex.quote(str(sharedir))}\n')
+        psql = self._stub(td, "psql",
+                          f'echo psql >> {shlex.quote(str(calls))}\n'
+                          f'printf "%s\\n" {shlex.quote(live_output)}\n'
+                          f'exit {live_exit}\n')
+        env = dict(os.environ)
+        env["DDB_TEST_BINDIR"] = str(bindir)
+        return env, psql, calls
+
+    def _resolve(self, td, major="18", **fixture):
+        env, psql, calls = self._resolver_fixture(td, **fixture)
+        lib = shlex.quote(str(Path(td) / "documentdb-tools-lib.sh"))
+        r = self._bash(
+            "set -euo pipefail\n"
+            f"source {lib}\n"
+            "rc=0\n"
+            f'out="$(documentdb_required_index_extension {shlex.quote(str(psql))} '
+            f'/run/postgresql 5432 postgres "" {shlex.quote(major)})" || rc=$?\n'
+            'printf "RC[%s]OUT[%s]\\n" "${rc}" "${out}"\n',
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("RC["), r.stdout)
+        rc, _, rest = r.stdout.strip()[3:].partition("]OUT[")
+        calls_text = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return int(rc), rest.rstrip("]"), calls_text
+
+    def test_resolver_returns_the_live_answer_as_authoritative(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, calls = self._resolve(td, live_output="extended_rum")
+            self.assertEqual((rc, out), (0, "documentdb_extended_rum"))
+            self.assertNotIn("pg_config", calls,
+                             "a live answer must not be second-guessed against disk")
+
+    def test_resolver_treats_an_empty_live_answer_as_an_answer(self):
+        # The GUC exists and is empty: this cluster has no alternate handler,
+        # and predicting a future one from the installed files would tell the
+        # operator to create an extension the server does not want.
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, calls = self._resolve(td, live_output="")
+            self.assertEqual((rc, out), (0, ""))
+            self.assertNotIn("pg_config", calls)
+
+    def test_resolver_marks_a_control_file_answer_as_not_live_confirmed(self):
+        # Pre-restart the GUC does not exist yet, so the answer comes from the
+        # installed control file -- correct, but status 2: the caller has to
+        # say "restart first", not "this cluster pins".
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, calls = self._resolve(
+                td, live_output="__documentdb_guc_absent__")
+            self.assertEqual((rc, out), (2, "documentdb_extended_rum"))
+            self.assertIn("pg_config", calls)
+
+    def test_resolver_marks_an_unreadable_server_as_not_live_confirmed(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, _ = self._resolve(td, live_exit=1)
+            self.assertEqual((rc, out), (2, "documentdb_extended_rum"))
+
+    def test_resolver_reports_status_2_when_it_never_reached_disk(self):
+        # Empty output at status 2 is "unknown", not "nothing needed": with no
+        # major there is no share directory to probe at all, and a caller that
+        # read this as 0 would print a confident single-statement repair.
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, calls = self._resolve(
+                td, major="", live_output="__documentdb_guc_absent__")
+            self.assertEqual((rc, out), (2, ""))
+            self.assertNotIn("pg_config", calls)
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, _ = self._resolve(
+                td, live_exit=1, bindir_has_pg_config=False)
+            self.assertEqual((rc, out), (2, ""))
+
+    def test_resolver_reports_no_extra_extension_when_it_is_not_installed(self):
+        with tempfile.TemporaryDirectory() as td:
+            rc, out, calls = self._resolve(
+                td, live_output="__documentdb_guc_absent__", control_file=False)
+            self.assertEqual((rc, out), (2, ""))
+            self.assertIn("pg_config", calls)
+
+    def test_status_2_needs_the_explicit_capture_both_callers_use(self):
+        # Why documentdb-gateway-admin and documentdb-register-gateway write
+        # `|| rc=$?`: under set -e the bare assignment aborts the tool on a
+        # perfectly ordinary pre-restart answer.
+        with tempfile.TemporaryDirectory() as td:
+            env, psql, _ = self._resolver_fixture(
+                td, live_output="__documentdb_guc_absent__")
+            lib = shlex.quote(str(Path(td) / "documentdb-tools-lib.sh"))
+            call = (f'documentdb_required_index_extension {shlex.quote(str(psql))} '
+                    '/run/postgresql 5432 postgres "" 18')
+            captured = self._bash(
+                "set -euo pipefail\n"
+                f"source {lib}\n"
+                "rc=0\n"
+                f'out="$({call})" || rc=$?\n'
+                'echo "SURVIVED rc=${rc} out=${out}"\n',
+                env=env,
+            )
+            self.assertEqual(captured.returncode, 0, captured.stderr)
+            self.assertIn("SURVIVED rc=2 out=documentdb_extended_rum",
+                          captured.stdout)
+
+            bare = self._bash(
+                "set -euo pipefail\n"
+                f"source {lib}\n"
+                f'out="$({call})"\n'
+                'echo "SURVIVED"\n',
+                env=env,
+            )
+            self.assertNotEqual(bare.returncode, 0,
+                                "control: a bare assignment must abort, which is "
+                                "the failure mode the callers guard against")
+            self.assertNotIn("SURVIVED", bare.stdout)
+
+    # ---- T3: documentdb-createcluster's order of operations ---------------
+
+    # Everything the wrapper shells out to, plus the handful of coreutils the
+    # script and the library need. The list is explicit so a case can leave one
+    # tool out and get the real "not installed" path.
+    CC_HOST_TOOLS = ("dirname", "cat", "sed", "grep", "tr", "cut", "uname",
+                     "mktemp", "rm", "head", "sort", "id", "stat", "awk")
+
+    def _createcluster_fixture(self, td, with_psql=True, control_file=True):
+        """The real wrapper, staged beside a library whose PostgreSQL layout
+        points at fixtures, with every external it calls replaced by a logging
+        stub. Nothing here creates a cluster or talks to a server."""
+        td = Path(td)
+        stage_tools_lib(td, self._tools_lib_with_fake_bindir())
+        text = self.CREATECLUSTER_SCRIPT.read_text(encoding="utf-8")
+        script = td / "documentdb-createcluster.sh"
+        script.write_text(text, encoding="utf-8")
+
+        stubs = td / "stubs"
+        stubs.mkdir()
+        log = td / "calls.log"
+        quoted_log = shlex.quote(str(log))
+        for name in ("pg_createcluster", "documentdb-tune"):
+            self._stub(stubs, name, f'echo "{name} $*" >> {quoted_log}\n')
+        self._stub(stubs, "pg_ctlcluster",
+                   f'echo "pg_ctlcluster $*" >> {quoted_log}\n'
+                   'exit "${DDB_START_EXIT:-0}"\n')
+        if with_psql:
+            self._stub(stubs, "psql",
+                       f'echo "psql $*" >> {quoted_log}\n'
+                       f'cat >> {quoted_log}\n'
+                       'exit "${DDB_PSQL_EXIT:-0}"\n')
+        # run_as_user's first choice; exec'ing through keeps the psql stub's
+        # stdin, which is where the DDL actually is.
+        self._stub(stubs, "runuser",
+                   f'echo "runuser $*" >> {quoted_log}\n'
+                   'shift 2\n'
+                   '[ "$1" = "--" ] && shift\n'
+                   'exec "$@"\n')
+        self._stub(stubs, "sudo", 'exit 0\n')
+
+        bindir = td / "pgbin"
+        bindir.mkdir()
+        sharedir = td / "pgshare"
+        (sharedir / "extension").mkdir(parents=True)
+        if control_file:
+            (sharedir / "extension" / "documentdb_extended_rum.control").write_text(
+                "default_version = '0.106-0'\n", encoding="utf-8")
+        self._stub(bindir, "pg_config", f'echo {shlex.quote(str(sharedir))}\n')
+
+        host = td / "hostbin"
+        host.mkdir()
+        for tool in self.CC_HOST_TOOLS:
+            found = shutil.which(tool)
+            if found:
+                (host / tool).symlink_to(found)
+
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join([str(stubs), str(host)])
+        env["DDB_TEST_BINDIR"] = str(bindir)
+        return script, log, env
+
+    def _run_createcluster(self, script, env, *args, timeout=30):
+        bash = shutil.which("bash") or "/bin/bash"
+        return subprocess.run(
+            [bash, str(script), *args], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+
+    def test_createcluster_without_start_prints_start_then_one_recipe(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td)
+            r = self._run_createcluster(script, env, "18", "probe")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = r.stdout.splitlines()
+            start_at = next(i for i, l in enumerate(out) if l.startswith("Start with:"))
+            recipe_at = next(i for i, l in enumerate(out) if self.BASE_SQL in l)
+            self.assertLess(start_at, recipe_at,
+                            f"the recipe must follow the start command:\n{r.stdout}")
+            self.assertEqual(sum(1 for l in out if self.BASE_SQL in l), 1,
+                             f"exactly one recipe (tune is run with --no-next-steps):\n{r.stdout}")
+            self.assertIn("--cluster 18/probe", out[recipe_at])
+            self.assertIn(self.EXTRA_SQL, out[recipe_at])
+            calls = log.read_text(encoding="utf-8")
+            self.assertIn("--no-next-steps", calls)
+            self.assertNotIn("pg_ctlcluster", calls,
+                             "no --start must not start anything")
+            self.assertNotIn("psql", calls,
+                             "no --start must not create extensions")
+
+    def test_createcluster_start_provisions_after_the_server_is_up(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td)
+            r = self._run_createcluster(script, env, "18", "probe", "--start")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            calls = log.read_text(encoding="utf-8")
+            self.assertLess(calls.index("pg_ctlcluster"), calls.index("psql"),
+                            f"the DDL needs a running server:\n{calls}")
+            self.assertIn("psql --cluster 18/probe -d postgres -X -v ON_ERROR_STOP=1 -f -",
+                          calls)
+            self.assertIn(self.BASE_SQL, calls)
+            self.assertIn(self.EXTRA_SQL, calls)
+            self.assertLess(calls.index(self.BASE_SQL), calls.index(self.EXTRA_SQL),
+                            "documentdb_extended_rum's install SQL needs the base "
+                            "extension's objects")
+            self.assertIn("\n".join([self.BEGIN_SQL, self.BASE_SQL, self.EXTRA_SQL,
+                                     self.COMMIT_SQL]), calls,
+                          "a failed documentdb_extended_rum must roll documentdb back")
+            self.assertNotIn(self.BASE_SQL, r.stdout,
+                             "a successful --start must not also hand out a recipe")
+
+    def test_createcluster_reports_a_start_failure_with_both_next_steps(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td)
+            env["DDB_START_EXIT"] = "1"
+            r = self._run_createcluster(script, env, "18", "probe", "--start")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("did not start", r.stderr)
+            self.assertIn("pg_ctlcluster 18 probe start", r.stderr)
+            self.assertIn(self.BASE_SQL, r.stderr)
+            self.assertIn("--cluster 18/probe", r.stderr)
+            self.assertIn("refuse", r.stderr,
+                          "re-running the wrapper will not work; say so")
+            self.assertNotIn("psql", log.read_text(encoding="utf-8"),
+                             "no DDL against a server that did not start")
+
+    def test_createcluster_reports_a_ddl_failure_against_a_running_cluster(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td)
+            env["DDB_PSQL_EXIT"] = "1"
+            r = self._run_createcluster(script, env, "18", "probe", "--start")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("failed to create the DocumentDB extensions", r.stderr)
+            self.assertIn("running", r.stderr)
+            self.assertIn("--cluster 18/probe", r.stderr)
+            self.assertIn(self.EXTRA_SQL, r.stderr)
+
+    def test_createcluster_checks_for_psql_before_creating_anything(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td, with_psql=False)
+            r = self._run_createcluster(script, env, "18", "probe", "--start")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("psql is not available", r.stderr)
+            self.assertFalse(log.exists(),
+                             "the preflight must fire before pg_createcluster runs")
+
+    def test_createcluster_help_and_platform_guard_precede_the_library(self):
+        # --help and the "Debian/Ubuntu only" diagnostic have to work on a host
+        # where neither the library nor pg_createcluster is installed.
+        with tempfile.TemporaryDirectory() as td:
+            script, log, env = self._createcluster_fixture(td)
+            (Path(td) / "documentdb-tools-lib.sh").unlink()
+            r = self._run_createcluster(script, env, "--help")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("Usage: documentdb-createcluster", r.stdout)
+
+            (Path(td) / "stubs" / "pg_createcluster").unlink()
+            r = self._run_createcluster(script, env, "18", "probe")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("Debian/Ubuntu only", r.stderr)
+
+    # ---- T4: documentdb-tune's post-apply guidance ------------------------
+
+    def _tune_fixture(self, td, owner="documentdb-local", stat_exit=0,
+                      control_file=True):
+        """The real documentdb-tune against a throwaway --pgdata, with the
+        extended-RUM control file present (so it pins the handler) and a stat
+        that reports `owner` for the data directory."""
+        td = Path(td)
+        stage_tools_lib(td, self._tools_lib_with_fake_bindir())
+        script = td / "documentdb-tune.sh"
+        script.write_text(TUNE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+        data_dir = td / "data"
+        data_dir.mkdir()
+        (data_dir / "PG_VERSION").write_text("18\n", encoding="utf-8")
+        (data_dir / "postgresql.conf").write_text(
+            "unix_socket_directories = '/tmp/ok'\nport = 5442\n", encoding="utf-8")
+
+        bindir = td / "pgbin"
+        bindir.mkdir()
+        sharedir = td / "pgshare"
+        (sharedir / "extension").mkdir(parents=True)
+        if control_file:
+            (sharedir / "extension" / "documentdb_extended_rum.control").write_text(
+                "default_version = '0.106-0'\n", encoding="utf-8")
+        self._stub(bindir, "pg_config", f'echo {shlex.quote(str(sharedir))}\n')
+
+        stubs = td / "stubs"
+        stubs.mkdir()
+        self._stub(stubs, "stat",
+                   f'printf "%s\\n" {shlex.quote(owner)}\nexit {stat_exit}\n')
+        # Pinned for the same reason as in _render: the printed runner follows
+        # the host, and the assertions below name one.
+        self._stub(stubs, "sudo", "exit 0\n")
+        env = dict(os.environ)
+        env["PATH"] = os.pathsep.join([str(stubs), env["PATH"]])
+        env["DDB_TEST_BINDIR"] = str(bindir)
+        return script, data_dir, env
+
+    def _run_tune(self, script, data_dir, env, *args):
+        bash = shutil.which("bash") or "/bin/bash"
+        return subprocess.run(
+            [bash, str(script), "--pgdata", str(data_dir), *args],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=30, env=env,
+        )
+
+    def test_tune_prints_the_restart_before_one_targeted_recipe(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, data_dir, env = self._tune_fixture(td)
+            r = self._run_tune(script, data_dir, env, "--yes")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = r.stdout.splitlines()
+            restart_at = next(i for i, l in enumerate(lines) if "restart" in l.lower())
+            recipe_at = next(i for i, l in enumerate(lines) if self.BASE_SQL in l)
+            self.assertLess(restart_at, recipe_at,
+                            f"the library loads only from shared_preload_libraries:\n{r.stdout}")
+            self.assertEqual(sum(1 for l in lines if self.BASE_SQL in l), 1, r.stdout)
+            recipe = lines[recipe_at]
+            self.assertIn("sudo -u documentdb-local psql", recipe)
+            self.assertIn("-h /tmp/ok -p 5442", recipe)
+            self.assertIn("-d postgres -X -v ON_ERROR_STOP=1", recipe)
+            self.assertIn(self.EXTRA_SQL, recipe)
+
+    def test_tune_repeats_the_recovery_advice_when_the_config_is_current(self):
+        # Re-running tune is what an operator does when indexes fail, and the
+        # answer is usually the CREATE EXTENSION they never ran -- so the
+        # already-current path has to say it too, not just "up to date".
+        with tempfile.TemporaryDirectory() as td:
+            script, data_dir, env = self._tune_fixture(td)
+            first = self._run_tune(script, data_dir, env, "--yes")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            second = self._run_tune(script, data_dir, env, "--yes")
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("already up to date", second.stdout)
+            lines = second.stdout.splitlines()
+            restart_at = next(i for i, l in enumerate(lines) if "restart" in l.lower())
+            recipe_at = next(i for i, l in enumerate(lines) if self.BASE_SQL in l)
+            self.assertLess(restart_at, recipe_at, second.stdout)
+            self.assertIn("-h /tmp/ok -p 5442", lines[recipe_at])
+
+    def test_tune_no_next_steps_suppresses_guidance_on_both_paths(self):
+        # documentdb-createcluster prints its own, in an order that accounts
+        # for a cluster it has not started yet: nothing may escape the flag.
+        with tempfile.TemporaryDirectory() as td:
+            script, data_dir, env = self._tune_fixture(td)
+            first = self._run_tune(script, data_dir, env, "--yes", "--no-next-steps")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn(self.BASE_SQL, first.stdout)
+            self.assertNotIn("restart", first.stdout.lower())
+
+            second = self._run_tune(script, data_dir, env, "--yes", "--no-next-steps")
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("already up to date", second.stdout)
+            self.assertNotIn(self.BASE_SQL, second.stdout)
+            self.assertNotIn("restart", second.stdout.lower(),
+                             "the already-current path must obey the flag too")
+
+    def test_tune_dry_run_prints_no_recipe_for_work_it_did_not_do(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, data_dir, env = self._tune_fixture(td)
+            fresh = self._run_tune(script, data_dir, env, "--dry-run")
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertNotIn(self.BASE_SQL, fresh.stdout)
+
+            self.assertEqual(self._run_tune(script, data_dir, env, "--yes").returncode, 0)
+            current = self._run_tune(script, data_dir, env, "--dry-run")
+            self.assertEqual(current.returncode, 0, current.stderr)
+            self.assertNotIn(self.BASE_SQL, current.stdout)
+
+    def test_tune_withholds_the_command_when_the_owner_is_unusable(self):
+        # stat's UNKNOWN sentinel, root (which PostgreSQL refuses to run as),
+        # and a stat that fails are all "no account to name": printing
+        # `sudo -u UNKNOWN psql` would just waste the operator's time.
+        for owner, stat_exit in (("UNKNOWN", 0), ("root", 0), ("", 1)):
+            with self.subTest(owner=owner or "stat-failure"):
+                with tempfile.TemporaryDirectory() as td:
+                    script, data_dir, env = self._tune_fixture(
+                        td, owner=owner, stat_exit=stat_exit)
+                    r = self._run_tune(script, data_dir, env, "--yes")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(self.BASE_SQL, r.stdout,
+                                  "the statements themselves are still useful")
+                    recipe = next(l for l in r.stdout.splitlines()
+                                  if self.BASE_SQL in l)
+                    self.assertNotIn("psql", recipe,
+                                     "no runnable command without an account to run it as")
+                    if owner:
+                        self.assertIn(f"owned by '{owner}'", r.stdout)
+                    else:
+                        self.assertIn("Cannot read the owner", r.stdout)
+
+    def test_tune_restore_is_unaffected_by_the_new_guidance(self):
+        with tempfile.TemporaryDirectory() as td:
+            script, data_dir, env = self._tune_fixture(td)
+            self.assertEqual(self._run_tune(script, data_dir, env, "--yes").returncode, 0)
+            conf = data_dir / "postgresql.conf"
+            self.assertIn("documentdb-setup managed configuration",
+                          conf.read_text(encoding="utf-8"))
+            r = self._run_tune(script, data_dir, env, "--restore", "--yes")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("documentdb-setup managed configuration",
+                             conf.read_text(encoding="utf-8"))
+            self.assertNotIn(self.BASE_SQL, r.stdout)
+
+    # ---- T6: what `documentdb-gateway-admin check` tells an operator ------
+
+    def _admin_check(self, td, live="extended_rum", live_exit=0, base="1",
+                     extra="1", extra_exit=0, extra_stderr="",
+                     control_file=True, break_mktemp=False):
+        """Run the real cmd_check with a psql that answers each of its queries
+        from the arguments above. Only the caller's logic is under test here --
+        no server, no catalog."""
+        td = Path(td)
+        bindir = td / "pgbin"
+        bindir.mkdir()
+        sharedir = td / "pgshare"
+        (sharedir / "extension").mkdir(parents=True)
+        if control_file:
+            (sharedir / "extension" / "documentdb_extended_rum.control").write_text(
+                "default_version = '0.106-0'\n", encoding="utf-8")
+        self._stub(bindir, "pg_config", f'echo {shlex.quote(str(sharedir))}\n')
+        psql = self._stub(
+            td, "psql",
+            'sql=""\n'
+            'for a in "$@"; do sql="$a"; done\n'
+            'case "$sql" in\n'
+            '  *alternate_index_handler_name*)\n'
+            f'    printf "%s\\n" {shlex.quote(live)}; exit {live_exit} ;;\n'
+            '  *server_version_num*) echo 18; exit 0 ;;\n'
+            "  *\"extname = 'documentdb_extended_rum'\"*)\n"
+            f'    printf "%s" {shlex.quote(extra_stderr)} >&2\n'
+            f'    [ -n {shlex.quote(extra)} ] && printf "%s\\n" {shlex.quote(extra)}\n'
+            f'    exit {extra_exit} ;;\n'
+            "  *\"extname = 'documentdb'\"*)\n"
+            f'    [ -n {shlex.quote(base)} ] && printf "%s\\n" {shlex.quote(base)}\n'
+            '    exit 0 ;;\n'
+            '  *) echo 1; exit 0 ;;\n'
+            'esac\n')
+
+        # Staged without its `main "$@"` line, so sourcing defines the
+        # functions instead of running the CLI; the library goes with it
+        # because the script finds it beside itself.
+        stage_tools_lib(td, self._tools_lib_with_fake_bindir())
+        admin = td / "documentdb-gateway-admin.sh"
+        admin.write_text(
+            "\n".join(l for l in GATEWAY_ADMIN_SCRIPT.read_text(encoding="utf-8").splitlines()
+                       if l != 'main "$@"') + "\n",
+            encoding="utf-8")
+
+        harness = [
+            "set -uo pipefail",
+            "source " + shlex.quote(str(admin)),
+            # The library's PostgreSQL layout, pointed at the fixture above.
+            'documentdb_pg_bindir_candidates() { printf "%s\\n" '
+            + shlex.quote(str(bindir)) + "; }",
+            'find_psql() { printf "%s" ' + shlex.quote(str(psql)) + "; }",
+            # Inert: drop the account and run the stub directly.
+            'run_as_user() { shift; "$@"; }',
+            'PG_OWNER=postgres; TARGET_DB=appdb; SOCKET_DIR=/run/postgresql; PG_PORT=5432',
+            "_TEMP_FILES=()",
+        ]
+        if break_mktemp:
+            harness.append("mktemp() { return 1; }")
+        harness.append("cmd_check")
+        return self._bash("\n".join(harness) + "\n")
+
+    def test_admin_check_reports_a_healthy_database(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("DocumentDB extension: loaded", r.stdout)
+            self.assertIn("(documentdb_extended_rum): available", r.stdout)
+            self.assertNotIn(self.BASE_SQL, r.stdout,
+                             "nothing to repair, so no recipe")
+
+    def test_admin_check_names_the_missing_index_extension_and_its_remedy(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, extra="")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("(documentdb_extended_rum): MISSING", r.stdout)
+            self.assertIn("New index builds fail", r.stdout)
+            recipe = next(l for l in r.stdout.splitlines() if self.BASE_SQL in l)
+            self.assertIn("-h /run/postgresql -p 5432", recipe)
+            self.assertIn("-d appdb", recipe)
+            self.assertIn(self.EXTRA_SQL, recipe)
+
+    def test_admin_check_fails_when_the_extension_query_fails(self):
+        # A permission error is not "the extension is missing": reporting it as
+        # missing would send the operator to create something that is there.
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, extra="", extra_exit=1,
+                                  extra_stderr="permission denied for table pg_extension")
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("Cannot probe for the 'documentdb_extended_rum' extension",
+                          r.stderr)
+            self.assertIn("permission denied", r.stderr)
+            self.assertNotIn("MISSING", r.stdout)
+
+    def test_admin_check_says_when_the_requirement_is_only_inferred(self):
+        # Pre-restart the GUC does not exist, so the answer comes from the
+        # installed control file: the restart has to come before the recipe.
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, live="__documentdb_guc_absent__",
+                                  base="", extra="")
+            # documentdb is missing, so --check fails after printing the remedy.
+            self.assertEqual(r.returncode, 1, r.stderr)
+            lines = r.stdout.splitlines()
+            self.assertIn("installed control file", r.stdout)
+            restart_at = next(i for i, l in enumerate(lines) if "restart" in l.lower())
+            recipe_at = next(i for i, l in enumerate(lines) if self.BASE_SQL in l)
+            self.assertLess(restart_at, recipe_at, r.stdout)
+            self.assertIn(self.EXTRA_SQL, lines[recipe_at])
+
+    def test_admin_check_warns_when_it_cannot_determine_the_requirement(self):
+        # No live answer and nothing installed to infer from: an empty result
+        # is "unknown", and a confident base-only recipe would be a lie.
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, live="__documentdb_guc_absent__",
+                                  base="", extra="", control_file=False)
+            # documentdb is missing, so --check fails after printing the remedy.
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("cannot tell which index extension", r.stdout)
+            self.assertIn("may be incomplete", r.stdout)
+
+    def test_admin_check_reports_a_failed_temp_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, break_mktemp=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("temporary file", r.stderr)
+
+    def test_admin_check_does_not_blame_the_libraries_for_a_failed_read(self):
+        # Status 2 means "not live-confirmed", which covers both a GUC that
+        # does not exist yet and a query that simply did not answer. Stating
+        # the first sends an operator to restart a healthy server on the
+        # strength of a failed observation.
+        with tempfile.TemporaryDirectory() as td:
+            r = self._admin_check(td, live="", live_exit=1, base="", extra="")
+            # documentdb is missing, so --check fails after printing the remedy.
+            self.assertEqual(r.returncode, 1, r.stderr)
+            # The diagnosis wraps across log lines, each with its own prefix;
+            # compare it as one sentence.
+            flat = " ".join(" ".join(
+                l.replace("[documentdb-gateway-admin]", "") for l in r.stdout.splitlines()
+            ).split())
+            self.assertNotIn("has not loaded", flat)
+            self.assertIn("could not be read from this server", flat)
+            self.assertIn("inferred from installed files", flat)
+            self.assertIn("If PostgreSQL has not restarted since documentdb-tune ran", flat)
+            recipe = next(l for l in r.stdout.splitlines() if self.BASE_SQL in l)
+            self.assertIn(self.EXTRA_SQL, recipe,
+                          "the inferred requirement still belongs in the remedy")
+
+
+def _shell_words(test, command):
+    """Run a printed command through a real shell (sudo stubbed) and return its words."""
+    # dash where present (Debian's sh), in the C locale, as a pasted line would meet it.
+    r = subprocess.run([shutil.which("dash") or "sh", "-c", "sudo() { printf '%s\\0' \"$@\"; }\n" + command],
+                       capture_output=True, text=True, timeout=10, env={**os.environ, "LC_ALL": "C"})
+    test.assertEqual((r.returncode, r.stderr), (0, ""), command)
+    return r.stdout.split("\0")[:-1]
+
+
+def _notice_data_dir(test, out, major):
+    """The --data-dir value a kept-data notice prints, as a shell reads it."""
+    line = next(l for l in out.splitlines()
+                if f"To reuse it, run documentdb-setup --pg-version {major} --data-dir " in l)
+    return _shell_words(test, "sudo " + line.split("--data-dir ", 1)[1].split("; to delete it")[0])
+
+
+def _shell_function(test, path, name):
+    """Return the full definition of shell function ``name`` in ``path``."""
+    match = re.search(
+        rf"^{re.escape(name)}\(\)\s*\{{.*?^\}}",
+        Path(path).read_text(encoding="utf-8"),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    test.assertIsNotNone(match, f"could not locate shell function {name} in {path}")
+    return match.group(0)
+
+
+class PgCtlRestartDetachesFromCallerTests(unittest.TestCase):
+    """A non-systemd restart must not leave
+    the new postmaster holding setup's stdout, and the nohup gateway must not
+    share the caller's process group."""
+
+    def test_restart_path_returns_to_a_piped_caller(self):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        func = _shell_function(self, SETUP_SCRIPT, "start_or_restart_postgres")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Stand-in pg_ctl: the "postmaster" is a long-lived child that keeps
+            # the caller's stdout unless -l redirects it, exactly like the real one.
+            fake = Path(tmp) / "pg_ctl"
+            fake.write_text(
+                "#!/bin/bash\n"
+                'log=""; prev=""\n'
+                'for a in "$@"; do [[ "$prev" == -l ]] && log="$a"; prev="$a"; done\n'
+                'case " $* " in *" status "*) exit 0 ;; esac\n'
+                'if [[ -n "$log" ]]; then sleep 30 >>"$log" 2>&1 & else sleep 30 & fi\n'
+                f'echo "$!" > {tmp}/postmaster.pid\n',
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            script = (
+                "set -euo pipefail\n"
+                "log_info() { :; }; log_warn() { :; }\n"
+                "ensure_socket_dir_writable() { :; }; wait_for_postgres() { :; }\n"
+                "has_systemd_unit_file() { return 1; }\n"
+                'run_as_user() { shift; "$@"; }\n'
+                'TARGET_CLUSTER=""; HAS_WORKING_SYSTEMD=false\n'
+                "PG_CONFIG_CHANGED=true; PG_RELOAD_CHANGED=false; PG_VERSION=17\n"
+                f"DATA_DIR={tmp}; PG_CTL={fake}\n"
+                + func + "\nstart_or_restart_postgres\necho restarted\n"
+            )
+            try:
+                r = subprocess.run([shell, "-c", script], stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                self.fail("pg_ctl restart without -l kept the caller's pipe open")
+            finally:
+                pid_file = Path(tmp) / "postmaster.pid"
+                if pid_file.exists():
+                    subprocess.run(["kill", pid_file.read_text().strip()],
+                                   capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("restarted", r.stdout)
+
+    def test_nohup_gateway_launch_gets_its_own_session(self):
+        text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("{ ${setsid_clause}nohup ${escaped_binary}", text)
+        shell = shutil.which("bash")
+        if not shell or not shutil.which("setsid") or not os.path.isdir("/proc"):
+            self.skipTest("needs bash, setsid and /proc")
+        with tempfile.TemporaryDirectory() as tmp:
+            # Same shape as the shipped launch: $! must still be the daemon,
+            # and the daemon must lead its own session.
+            cmd = (f"{{ setsid nohup sleep 30 > {tmp}/gw.log 2>&1 & "
+                   f"{{ echo $! > {tmp}/gw.pid; }} 2>/dev/null || true; }}")
+            subprocess.run([shell, "-c", cmd], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=10)
+            pid = (Path(tmp) / "gw.pid").read_text().strip()
+            try:
+                comm = sid = ""
+                for _ in range(50):
+                    stat = Path(f"/proc/{pid}/stat").read_text()
+                    comm = stat[stat.index("(") + 1:stat.rindex(")")]
+                    sid = stat[stat.rindex(")") + 2:].split()[3]
+                    if comm == "sleep":
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(comm, "sleep", "the record must name the daemon")
+                self.assertEqual(sid, pid, "the daemon must lead its own session")
+            finally:
+                subprocess.run(["kill", pid], capture_output=True)
+
+
+class NohupGatewayLifecycleTests(unittest.TestCase):
+    """Without systemd, scoped --restore,
+    --status and a --listen-port change must go through the per-port gateway
+    record instead of trusting (or ignoring) whatever holds the port."""
+
+    def setUp(self):
+        self.shell = shutil.which("bash")
+        if not self.shell:
+            self.skipTest("bash not available")
+
+    def _lib(self, *names):
+        return "\n".join(
+            _shell_function(self, SETUP_SCRIPT if name in (
+                "stop_gateway_process", "wait_for_listener_to_clear",
+                "stop_recorded_nohup_gateway", "status_only",
+                "find_listener_pid", "command_exists") else TOOLS_LIB, name)
+            for name in names
+        ) + "\n"
+
+    def test_stop_recorded_nohup_gateway_stops_the_recorded_pid(self):
+        if not os.access("/proc/net/tcp", os.R_OK):
+            self.skipTest("needs readable /proc/net/tcp")
+        proc, port = GatewayListenerPidSafetyTests._spawn_listener()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                record = Path(tmp) / f"gateway-{port}.pid"
+                record.write_text(str(proc.pid))
+                script = (
+                    'log_info() { echo "INFO: $*"; }; log_warn() { echo "WARN: $*" >&2; }\n'
+                    + self._lib("port_listen_inodes", "wait_for_listener_to_clear",
+                                "stop_gateway_process", "stop_recorded_nohup_gateway")
+                    + f"nohup_gateway_pidfile() {{ printf '%s' {tmp}/gateway-$1.pid; }}\n"
+                    + f"nohup_gateway_pid_for_port() {{ printf '%s' {proc.pid}; }}\n"
+                    + f"stop_recorded_nohup_gateway {port}\n"
+                )
+                r = subprocess.run([self.shell, "-c", script], capture_output=True,
+                                   text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"pid {proc.pid}", r.stdout)
+                self.assertIsNotNone(proc.wait(timeout=5), "the recorded gateway must be stopped")
+                self.assertFalse(record.exists(), "the record of a stopped gateway must go")
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_stop_recorded_nohup_gateway_leaves_unrecorded_listeners_alone(self):
+        proc, port = GatewayListenerPidSafetyTests._spawn_listener()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                record = Path(tmp) / f"gateway-{port}.pid"
+                record.write_text("999999")
+                script = (
+                    "log_info() { :; }; log_warn() { :; }\n"
+                    + self._lib("stop_recorded_nohup_gateway")
+                    + f"nohup_gateway_pidfile() {{ printf '%s' {tmp}/gateway-$1.pid; }}\n"
+                    + "nohup_gateway_pid_for_port() { return 1; }\n"
+                    + "stop_gateway_process() { echo SIGNALLED; }\n"
+                    + f"stop_recorded_nohup_gateway {port}\n"
+                )
+                r = subprocess.run([self.shell, "-c", script], capture_output=True,
+                                   text=True, timeout=20)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("SIGNALLED", r.stdout)
+                self.assertIsNone(proc.poll(), "an unrecorded listener must survive")
+                self.assertFalse(record.exists(), "a stale record must still be dropped")
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def _status(self, port, recorded, uid):
+        script = (
+            "log_warn() { :; }; documentdb_default_pg_port() { echo 1; }\n"
+            + f"id() {{ echo {uid}; }}\n"
+            + ("nohup_gateway_pid_for_port() { echo 4242; }\n" if recorded
+               else "nohup_gateway_pid_for_port() { return 1; }\n")
+            + self._lib("status_only")
+            + f"PG_VERSION=99; GATEWAY_PORT={port}\nstatus_only\n"
+        )
+        return subprocess.run([self.shell, "-c", script], capture_output=True,
+                              text=True, timeout=20)
+
+    def test_status_does_not_call_a_foreign_listener_active(self):
+        if not (shutil.which("ss") or os.access("/proc/net/tcp", os.R_OK)):
+            self.skipTest("needs ss or /proc/net/tcp")
+        proc, port = GatewayListenerPidSafetyTests._spawn_listener()
+        try:
+            r = self._status(port, recorded=False, uid=0)
+            self.assertIn(f"gateway listener:              {port}", r.stdout)
+            self.assertNotIn("active (nohup", r.stdout)
+            self.assertIn("not this install's recorded gateway", r.stdout)
+            self.assertNotEqual(r.returncode, 0)
+
+            r = self._status(port, recorded=False, uid=1000)
+            self.assertIn("run as root", r.stdout)
+            self.assertNotIn("active (nohup", r.stdout)
+
+            r = self._status(port, recorded=True, uid=0)
+            self.assertIn("active (nohup; no systemd)", r.stdout)
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_scoped_restore_stops_its_gateway_before_removing_state(self):
+        text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        start = text.index('if [[ "${RESTORE}" == "true" ]]; then\n        [[ "${DRY_RUN}"')
+        body = text[start:text.index('log_success "Restore complete.', start)]
+        read_at = body.index('scoped_gateway_port="$(persisted_gateway_port "${restore_scope}")"')
+        self.assertLess(read_at, body.index('rm -f "${per_major_conf}"'),
+                        "the port must be read before setup.conf is deleted")
+        self.assertLess(read_at, body.index('rm -f "${per_major_brownfield}"'))
+        stop_at = body.index('stop_recorded_nohup_gateway "${scoped_gateway_port}"')
+        self.assertLess(stop_at, body.index('rm -f "${per_major_conf}"'),
+                        "a gateway that will not stop must leave the install intact")
+        self.assertLess(stop_at, body.index('rm -f "${per_major_brownfield}"'))
+        self.assertIn("Nothing was removed", body[stop_at:stop_at + 300])
+
+    def test_listen_port_change_stops_the_previous_ports_gateway(self):
+        # Right before the new state is moved into place: a refused or failed
+        # run must leave the old gateway serving.
+        for persist, refusal, publish in (
+                ("persist_self_managed_postgres_state", "A brownfield install", 'mv "${per_major_temp}"'),
+                ("persist_brownfield_state", "A greenfield (package-owned)", 'mv "${tmp}" "${brownfield_conf}"')):
+            body = _shell_function(self, SETUP_SCRIPT, persist)
+            retire_at = body.index("retire_previous_port_gateway")
+            self.assertGreater(retire_at, body.index(refusal), persist)
+            self.assertGreater(retire_at, body.index("GATEWAY_PORT="), persist)
+            self.assertLess(retire_at, body.index(publish), persist)
+        retire = _shell_function(self, SETUP_SCRIPT, "retire_previous_port_gateway")
+        self.assertLess(retire.index('"${NO_ENABLE}" == "true"'), retire.index("stop_recorded_nohup_gateway"))
+        persisted = _shell_function(self, SETUP_SCRIPT, "default_gateway_settings_from_persisted_state")
+        self.assertIn('[[ -n "${PERSISTED_GATEWAY_PORT}" ]] || PERSISTED_GATEWAY_PORT=', persisted,
+                      "the previous port must be captured once, before setup.conf is rewritten")
+
+
+class TeardownStopsWhatSetupStartedTests(unittest.TestCase):
+    """Reset and package removal must not
+    report success while this major's postmaster or nohup gateway still runs
+    on a host without systemd."""
+
+    GATEWAY_PRERM = OSS_ROOT / "documentdb-local" / "maintainer-scripts" / "gateway" / "prerm"
+    GATEWAY_SPEC = OSS_ROOT / "packaging" / "rpm" / "spec" / "documentdb-gateway.spec"
+
+    def setUp(self):
+        self.shell = shutil.which("bash")
+        if not self.shell or not os.path.isdir("/proc"):
+            self.skipTest("needs bash and /proc")
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+
+    def _spawn(self, tmp, name, *args):
+        # A symlink sets both argv[0] and /proc/PID/comm to `name`.
+        bindir = Path(tmp) / "bin"
+        bindir.mkdir(exist_ok=True)
+        link = bindir / name
+        if not link.exists():
+            link.symlink_to(shutil.which("python3"))
+        p = subprocess.Popen([str(link), "-c", "import time; time.sleep(60)", *args])
+        self.procs.append(p)
+        for _ in range(50):
+            if Path(f"/proc/{p.pid}/comm").read_text().strip() == name[:15]:
+                break
+            time.sleep(0.1)
+        return p
+
+    def _lib(self, body):
+        return (f'. {TOOLS_LIB}\n' 'log_warn() { echo "WARN: $*" >&2; }\n'
+                'die() { echo "$*" >&2; exit 1; }\n' + body)
+
+    def test_postmaster_found_after_its_data_directory_is_gone(self):
+        # Only the socket lock is left; a same-path cluster elsewhere is not ours.
+        with tempfile.TemporaryDirectory() as tmp:
+            gone = f"{tmp}/data"
+            ours = self._spawn(tmp, "postgres", "-D", gone)
+            self._spawn(tmp, "postgres", "-D", gone)
+            lock = Path(tmp) / ".s.PGSQL.9717.lock"
+            lock.write_text(f"{ours.pid}\n{gone}\n")
+            r = subprocess.run([self.shell, "-c", self._lib(
+                f'documentdb_postmaster_pids {gone} {lock}\n')],
+                capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.stdout.split(), [str(ours.pid)], r.stderr)
+
+    def test_persisted_path_matches_pg_ctls_normalized_argv(self):
+        # pg_ctl strips trailing slashes, "//" and "/./" before exec'ing postgres.
+        with tempfile.TemporaryDirectory() as tmp:
+            ours = self._spawn(tmp, "postgres", "-D", f"{tmp}/data")
+            lock = Path(tmp) / ".s.PGSQL.9717.lock"
+            lock.write_text(f"{ours.pid}\n")
+            r = subprocess.run([self.shell, "-c", self._lib(
+                f'documentdb_postmaster_pids {tmp}//./data/ {lock}\n')],
+                capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.stdout.split(), [str(ours.pid)], r.stderr)
+
+    def test_a_symlinked_data_dir_matches_only_the_same_directory(self):
+        # Setup accepts --data-dir via a symlink while postgres keeps the -D it started with.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "volume" / "other").mkdir(parents=True)
+            for alias in ("db", "alt"):
+                (Path(tmp) / alias).symlink_to(Path(tmp) / "volume")
+            other = self._spawn(tmp, "postgres", "-D", f"{tmp}/volume/other")
+            data = Path(tmp) / "volume" / "data"
+            lock = Path(tmp) / ".s.PGSQL.9717.lock"
+
+            def pids():
+                r = subprocess.run([self.shell, "-c", self._lib(
+                    f'documentdb_postmaster_pids {tmp}/db/data {lock}\n')],
+                    capture_output=True, text=True, timeout=20)
+                return r.stdout.split(), r.stderr
+
+            # Attached form through a second alias: neither spelling is literal.
+            for argv in (["-D", str(data)], [f"-D{tmp}/alt/data"]):
+                data.mkdir()
+                ours = self._spawn(tmp, "postgres", *argv)
+                (data / "postmaster.pid").write_text(f"{ours.pid}\n")
+                lock.write_text(f"{other.pid}\n")
+                found, err = pids()
+                self.assertEqual(found, [str(ours.pid)], f"{argv}: {err}")
+
+                # Still found by its socket lock once the directory is gone.
+                shutil.rmtree(data)
+                lock.write_text(f"{ours.pid}\n")
+                found, err = pids()
+                self.assertEqual(found, [str(ours.pid)], f"{argv}: {err}")
+
+    def test_a_relative_data_dir_matches_only_the_recorded_postmaster(self):
+        # Two clusters launched from different directories share "-D data".
+        with tempfile.TemporaryDirectory() as tmp:
+            ours = self._spawn(tmp, "postgres", "-D", "data")
+            self._spawn(tmp, "postgres", "-D", "data")
+            lock = Path(tmp) / ".s.PGSQL.9717.lock"
+            lock.write_text(f"{ours.pid}\n")
+            r = subprocess.run([self.shell, "-c", self._lib(f'documentdb_postmaster_pids data {lock}\n')],
+                               capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.stdout.split(), [str(ours.pid)], r.stderr)
+
+    def test_setup_persists_an_absolute_normalized_data_dir(self):
+        func = _shell_function(self, SETUP_SCRIPT, "parse_arguments")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([self.shell, "-c", func + '\nparse_arguments --data-dir "clusters//18/./data/"\n'
+                                'echo "DATA_DIR=${DATA_DIR}"'], cwd=tmp, capture_output=True, text=True, timeout=20)
+            self.assertIn(f"DATA_DIR={os.path.realpath(tmp)}/clusters/18/data", r.stdout, r.stderr)
+
+    def test_pid_and_lock_files_are_not_trusted(self):
+        # A stale file's PID may now be another cluster's postgres.
+        with tempfile.TemporaryDirectory() as tmp:
+            other = self._spawn(tmp, "postgres", "-D", f"{tmp}/pg17")
+            data = Path(tmp) / "data"
+            data.mkdir()
+            (data / "postmaster.pid").write_text(f"{other.pid}\n{data}\n")
+            r = subprocess.run([self.shell, "-c", self._lib(f'documentdb_postmaster_pids {data}\n')],
+                               capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.stdout.strip(), "")
+
+    def test_stop_local_major_stops_gateway_and_greenfield_postmaster(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "etc" / "17"
+            conf.mkdir(parents=True)
+            data = f"{tmp}/data-already-deleted"
+            (conf / "setup.conf").write_text(
+                "DOCUMENTDB_MANAGED_POSTGRES=true\nDOCUMENTDB_MODE=greenfield\n"
+                f"PG_PORT=9717\nDATA_DIR={data}\nGATEWAY_PORT=10399\n")
+            pm = self._spawn(tmp, "postgres", "-D", data)
+            gw = self._spawn(tmp, "documentdb-gateway-daemon")
+            record = Path(tmp) / "gateway-10399.pid"
+            record.write_text(str(gw.pid))
+            (Path(tmp) / "run" / "17" / "postgresql").mkdir(parents=True)
+            (Path(tmp) / "run" / "17" / "postgresql" / ".s.PGSQL.9717.lock").write_text(f"{pm.pid}\n")
+            func = _shell_function(self, TOOLS_LIB, "documentdb_stop_local_major").replace(
+                "/etc/documentdb/local/", f"{tmp}/etc/").replace("/run/documentdb-local/", f"{tmp}/run/")
+            r = subprocess.run([self.shell, "-c", self._lib(
+                func + "\n"
+                + f"nohup_gateway_pidfile() {{ printf '%s' {tmp}/gateway-$1.pid; }}\n"
+                + f'nohup_gateway_pid_for_port() {{ documentdb_pid_running {gw.pid} && printf %s {gw.pid}; }}\n'
+                + "documentdb_stop_local_major 17\n")],
+                capture_output=True, text=True, timeout=90)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIsNotNone(gw.wait(timeout=5))
+            self.assertIsNotNone(pm.wait(timeout=5))
+            self.assertFalse(record.exists())
+
+    def test_stop_local_major_leaves_brownfield_postgres_alone(self):
+        func = _shell_function(self, TOOLS_LIB, "documentdb_stop_local_major")
+        self.assertIn('[[ "${managed}" == "true" && -n "${data_dir}" ]]', func)
+        self.assertIn('"${conf_dir}/setup.conf"', func[func.index("Brownfield PostgreSQL"):])
+
+    def test_stop_postmaster_escalates_to_immediate_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = f"{tmp}/data"
+            Path(data).mkdir()
+            (Path(tmp) / "bin").mkdir()
+            (Path(tmp) / "bin" / "postgres").symlink_to(shutil.which("python3"))
+            # A fast shutdown that never finishes, e.g. a long checkpoint.
+            pm = subprocess.Popen([str(Path(tmp) / "bin" / "postgres"), "-c",
+                                   "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(60)",
+                                   "-D", data])
+            self.procs.append(pm)
+            (Path(data) / "postmaster.pid").write_text(f"{pm.pid}\n{data}\n")
+            time.sleep(0.5)
+            func = _shell_function(self, TOOLS_LIB, "documentdb_stop_postmaster").replace("i < 150", "i < 10")
+            r = subprocess.run([self.shell, "-c", self._lib(func + f"\ndocumentdb_stop_postmaster {data}\n")],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.stdout.strip(), "", r.stderr)
+            self.assertEqual(pm.wait(timeout=5), -signal.SIGQUIT)
+
+    def _run_gateway_prerm(self, tmp):
+        text = self.GATEWAY_PRERM.read_text(encoding="utf-8")
+        text = text.replace("/run/documentdb-gateway/", f"{tmp}/run/")
+        text = text.replace("[[ -d /run/systemd/system ]]", "false")
+        prerm = Path(tmp) / "prerm"
+        prerm.write_text(text)
+        return subprocess.run([self.shell, str(prerm), "remove"],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_gateway_prerm_stops_recorded_nohup_gateways_without_systemd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "run").mkdir()
+            gw = self._spawn(tmp, "documentdb-gateway-daemon")
+            bystander = self._spawn(tmp, "unrelated")
+            stat = Path(f"/proc/{gw.pid}/stat").read_text()
+            start = stat[stat.rindex(")") + 2:].split()[19]
+            (Path(tmp) / "run" / "gateway-10260.pid").write_text(f"{gw.pid} {start}")
+            (Path(tmp) / "run" / "gateway-10261.pid").write_text(str(bystander.pid))
+            r = self._run_gateway_prerm(tmp)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"pid {gw.pid}", r.stdout)
+            self.assertIsNotNone(gw.wait(timeout=5))
+            self.assertIsNone(bystander.poll(), "a record naming another program must not be signalled")
+            self.assertEqual(list((Path(tmp) / "run").iterdir()), [])
+
+    def test_gateway_prerm_ignores_a_record_with_a_different_start_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "run").mkdir()
+            gw = self._spawn(tmp, "documentdb-gateway-daemon")
+            (Path(tmp) / "run" / "gateway-10260.pid").write_text(f"{gw.pid} 1")
+            r = self._run_gateway_prerm(tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIsNone(gw.poll(), "a recycled PID must not be signalled")
+
+    def _hostile_records(self, run):
+        # The record directory is gateway-writable; root must never block on it.
+        for f in run.iterdir():
+            f.unlink()
+        for i in range(200):
+            os.mkfifo(run / f"gateway-{i}.pid")
+        held = run / "gateway-900.pid"
+        os.mkfifo(held)
+        self.procs.append(subprocess.Popen(["sh", "-c", f'exec 3<> "{held}"; sleep 30']))
+        (run / "gateway-901.pid").symlink_to("/dev/zero")
+
+    def test_hostile_records_never_stall_readers_or_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            run.mkdir()
+            self._hostile_records(run)
+            r = subprocess.run([self.shell, "-c", self._lib(
+                f'for f in {run}/gateway-0.pid {run}/gateway-900.pid {run}/gateway-901.pid; do '
+                'nohup_gateway_record_pid "$f" && echo "read $f"; done; echo done\n')],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.stdout.strip(), "done", r.stderr)
+
+            preun = "\n".join(l for l in self._preun(self.GATEWAY_SPEC).splitlines()
+                              if not l.startswith("%systemd_preun"))
+            preun = preun.replace("/run/documentdb-gateway/", f"{run}/").replace("[ -d /run/systemd/system ]", "false")
+            r = subprocess.run(["sh", "-c", preun, "preun", "0"], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            self._hostile_records(run)
+            r = self._run_gateway_prerm(tmp)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    @staticmethod
+    def _preun(spec):
+        return re.search(r"^%preun\n(.*?)^%postun", spec.read_text(encoding="utf-8"),
+                         flags=re.DOTALL | re.MULTILINE).group(1)
+
+    def test_rpm_gateway_preun_mirrors_the_deb_prerm(self):
+        preun = self._preun(self.GATEWAY_SPEC)
+        self.assertIn('elif [ "$1" -eq 0 ]; then', preun)
+        self.assertIn("/run/documentdb-gateway/gateway-*.pid", preun)
+        self.assertIn('[ "${start}" = "${cur}" ]', preun)
+        self.assertIn("warning: gateway pid(s)", preun)
+        self.assertNotIn("exit 1", preun, "removal must never be blocked")
+
+    def test_documentdb_n_removal_stops_its_major_without_systemd(self):
+        deb = STANDALONE_BUILD_SCRIPT.read_text(encoding="utf-8")
+        prerm = re.search(r'cat > "\$\{PKG_DIR\}/DEBIAN/prerm" <<PRERM\n(.*?)\nPRERM',
+                          deb, flags=re.DOTALL).group(1)
+        preun = self._preun(STANDALONE_SPEC)
+        for body, major in ((prerm, "${PG_VERSION}"), (preun, "%{pg_version}")):
+            else_branch = body[body.index("else" if body is prerm else "elif"):]
+            self.assertIn("documentdb_stop_local_major", else_branch)
+            self.assertIn(f'"{major}" || {{', else_branch)
+            self.assertIn("warning: DocumentDB for PostgreSQL", else_branch)
+            self.assertNotRegex(else_branch, r"warning:[^\n]*\n\s*exit 1", "removal must never be blocked")
+
+    def test_reset_finds_the_postmaster_and_verifies_before_deleting(self):
+        script = RESET_SCRIPT.read_text(encoding="utf-8")
+        first_rm = script.index('rm -rf "${data_dir}"')
+        nothing = script.index("Nothing to reset for PostgreSQL")
+        self.assertLess(nothing, script.index('systemctl stop "documentdb-local@'),
+                        "a never-installed major must be reported before touching anything")
+        finder = script.index('_pm_pids="$(documentdb_postmaster_pids', nothing + 1)
+        self.assertLess(finder, first_rm)
+        self.assertLess(script.index("still running for ${data_dir}"), first_rm)
+        self.assertLess(script.index("did not stop. Nothing was deleted"), first_rm)
+
+
+class ListenAddressSurvivesRerunTests(unittest.TestCase):
+    """A re-run must keep a restricted
+    gateway bind address, and --status must show it plus the extension
+    versions actually created."""
+
+    def setUp(self):
+        self.shell = shutil.which("bash")
+        if not self.shell:
+            self.skipTest("bash not available")
+
+    def _funcs(self, tmp, *names):
+        return "\n".join(
+            _shell_function(self, SETUP_SCRIPT, n).replace("/etc/documentdb/local/", f"{tmp}/")
+            for n in names) + "\n"
+
+    def _defaults(self, env_lines, extra=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "17").mkdir()
+            (Path(tmp) / "17" / "gateway.env").write_text("\n".join(env_lines) + "\n")
+            (Path(tmp) / "17" / "setup.conf").write_text("GATEWAY_PORT=10260\n")
+            script = (
+                'log_info() { echo "INFO: $*"; }\n'
+                + self._funcs(tmp, "persisted_listen_addr", "persisted_gateway_port",
+                              "default_gateway_settings_from_persisted_state")
+                + 'PG_VERSION=17; GATEWAY_PORT=10260; GATEWAY_PORT_EXPLICIT=false; DRY_RUN=false\n'
+                + 'PERSISTED_GATEWAY_PORT=""; GATEWAY_LISTEN_HOST=""\n'
+                + 'TLS_CERT_FILE=""; TLS_KEY_FILE=""; TLS_AUTO_GENERATE=""\n' + extra
+                + 'default_gateway_settings_from_persisted_state\n'
+                + 'echo "ADDR=${GATEWAY_LISTEN_HOST}:${GATEWAY_PORT}"\n'
+            )
+            r = subprocess.run([self.shell, "-c", script], capture_output=True,
+                               text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+
+    def test_rerun_keeps_a_loopback_bind(self):
+        out = self._defaults(["DOCUMENTDB_PG_URL_FILE=/x", "DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10260"])
+        self.assertIn("ADDR=127.0.0.1:10260", out)
+        self.assertIn("Keeping gateway bind address 127.0.0.1", out)
+
+    def test_the_effective_last_assignment_wins(self):
+        # An operator line outside the managed block comes first; the block's
+        # value is the one the gateway sees.
+        out = self._defaults(["DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10260",
+                              "# >>> documentdb-register-gateway managed env >>>",
+                              "DOCUMENTDB_LISTEN_ADDR=[::1]:10260",
+                              "# <<< documentdb-register-gateway managed env <<<"])
+        self.assertIn("ADDR=[::1]:10260", out)
+
+    def test_a_port_change_does_not_widen_the_bind(self):
+        out = self._defaults(["DOCUMENTDB_LISTEN_ADDR=localhost:10260"],
+                             extra="GATEWAY_PORT=27017; GATEWAY_PORT_EXPLICIT=true\n")
+        self.assertIn("ADDR=localhost:27017", out)
+
+    def test_quoted_and_exported_binds_are_kept(self):
+        # The gateway wrapper accepts these forms, so a re-run must too.
+        for line in ('DOCUMENTDB_LISTEN_ADDR="127.0.0.1:10260"',
+                     "export DOCUMENTDB_LISTEN_ADDR='127.0.0.1:10260'",
+                     "  DOCUMENTDB_LISTEN_ADDR = 127.0.0.1:10260  ",
+                     'DOCUMENTDB_LISTEN_ADDR=" 127.0.0.1:10260 "'):
+            with self.subTest(line=line):
+                self.assertIn("ADDR=127.0.0.1:10260", self._defaults([line]))
+
+    def test_only_binds_the_gateway_accepts_are_kept(self):
+        # The gateway refuses explicit non-loopback hosts; keeping one would break every re-run.
+        for line in ("DOCUMENTDB_LISTEN_ADDR=0.0.0.0:10260", "DOCUMENTDB_LISTEN_ADDR=[::]:10260",
+                     "DOCUMENTDB_LISTEN_ADDR=10.0.0.5:10260"):
+            with self.subTest(line=line):
+                self.assertIn("ADDR=:10260", self._defaults([line]))
+        self.assertIn("ADDR=[::1]:10260", self._defaults(["DOCUMENTDB_LISTEN_ADDR=[::1]"]))
+        self.assertIn("ADDR=::1:10260", self._defaults(["DOCUMENTDB_LISTEN_ADDR=::1:10260"]))
+
+    def test_a_wildcard_bind_stays_wildcard(self):
+        out = self._defaults(["DOCUMENTDB_LISTEN_ADDR=:10260"])
+        self.assertIn("ADDR=:10260", out)
+        self.assertNotIn("bind address", out)
+
+    def test_register_gateway_accepts_a_bracketed_ipv6_loopback(self):
+        text = GATEWAY_SETUP_SCRIPT.read_text(encoding="utf-8")
+        regex = re.search(r'if ! \[\[ "\$2" =~ (\S+) \]\]; then\n\s*die "--listen-addr', text).group(1)
+        for value, ok in (("[::1]:10260", True), ("127.0.0.1:10260", True), (":10260", True),
+                          ("[::1]", False), ("a b:1", False)):
+            r = subprocess.run([self.shell, "-c", f'[[ "$1" =~ {regex} ]]', "_", value])
+            self.assertEqual(r.returncode == 0, ok, value)
+
+    def test_status_shows_the_bind_address_and_extension_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "99").mkdir()
+            (Path(tmp) / "99" / "setup.conf").write_text("GATEWAY_PORT=10399\n")
+            (Path(tmp) / "99" / "gateway.env").write_text("DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10399\n")
+            script = (
+                "log_warn() { :; }; documentdb_default_pg_port() { echo 1; }\n"
+                "nohup_gateway_pid_for_port() { return 1; }\n"
+                "status_extension_versions() { echo 'documentdb_core 0.110-0, documentdb 0.110-0'; }\n"
+                + self._funcs(tmp, "persisted_listen_addr", "status_only")
+                + "PG_VERSION=99; GATEWAY_PORT=10260\nstatus_only\n"
+            )
+            r = subprocess.run([self.shell, "-c", script], capture_output=True,
+                               text=True, timeout=20)
+            self.assertIn("gateway bind address:          127.0.0.1:10399", r.stdout)
+            self.assertIn("extensions:                    documentdb_core 0.110-0, documentdb 0.110-0",
+                          r.stdout)
+
+    def test_status_labels_only_a_bare_port_as_all_interfaces(self):
+        for addr, shown in (("::1:10399", "::1:10399\n"), (":10399", ":10399 (all interfaces)")):
+            with self.subTest(addr=addr), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "99").mkdir()
+                (Path(tmp) / "99" / "setup.conf").write_text("GATEWAY_PORT=10399\n")
+                (Path(tmp) / "99" / "gateway.env").write_text(f"DOCUMENTDB_LISTEN_ADDR={addr}\n")
+                script = ("log_warn() { :; }; documentdb_default_pg_port() { echo 1; }\n"
+                          "nohup_gateway_pid_for_port() { return 1; }\n"
+                          "status_extension_versions() { :; }\n"
+                          + self._funcs(tmp, "persisted_listen_addr", "status_only")
+                          + "PG_VERSION=99; GATEWAY_PORT=10260\nstatus_only\n")
+                r = subprocess.run([self.shell, "-c", script], capture_output=True, text=True, timeout=20)
+                self.assertIn(f"gateway bind address:          {shown}", r.stdout)
+
+    def test_status_extension_versions_flags_a_stale_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "psql").write_text("#!/bin/sh\n")
+            (Path(tmp) / "psql").chmod(0o755)
+            (Path(tmp) / "pg-url").write_text("postgresql://documentdb-gateway@/postgres?host=/x\n")
+            rows = ("documentdb_core 0.110-0 0.111-0\n"
+                    "documentdb 0.110-0 0.111-0\n"
+                    "documentdb_extended_rum - 0.111-0\n")
+            script = (
+                "id() { echo 0; }\n"
+                f"documentdb_pg_bindir_candidates() {{ echo {tmp}; }}\n"
+                f"run_as_user() {{ printf '%s' {shlex.quote(rows)}; }}\n"
+                + _shell_function(self, SETUP_SCRIPT, "status_extension_versions")
+                + f"\nstatus_extension_versions 17 {tmp}/pg-url\n"
+            )
+            r = subprocess.run([self.shell, "-c", script], capture_output=True,
+                               text=True, timeout=20)
+            self.assertEqual(
+                r.stdout.strip(),
+                "documentdb_core 0.110-0 (package has 0.111-0; re-run documentdb-setup), "
+                "documentdb 0.110-0 (package has 0.111-0; re-run documentdb-setup)")
+
+
+class ProcpsDependencyTests(unittest.TestCase):
+    """pgrep/ps come from procps, which minimal
+    RHEL images lack. Declare it, and never let a missing pgrep turn the
+    orphan-gateway sweep into a silent no-op."""
+
+    def test_the_package_shipping_setup_and_reset_declares_procps(self):
+        self.assertRegex(COMMON_BUILD_SCRIPT.read_text(encoding="utf-8"), r"(?m)^Depends:.*\bprocps\b")
+        self.assertRegex(COMMON_SPEC.read_text(encoding="utf-8"), r"(?m)^Requires:\s+procps-ng\s*$")
+
+    def _sweep(self, pgrep_body):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        func = re.search(r"^(\s+)_kill_nohup_gateway_orphans\(\) \{\n.*?^\1\}", text,
+                         flags=re.DOTALL | re.MULTILINE).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "pgrep").write_text("#!/bin/sh\n" + pgrep_body)
+            (Path(tmp) / "pgrep").chmod(0o755)
+            script = ('set -euo pipefail\ndie() { echo "DIE: $*"; exit 3; }\n'
+                      'log_info() { echo "INFO: $*"; }\nDRY_RUN=false\n'
+                      f'PATH={tmp}:$PATH\n{func}\n'
+                      '_kill_nohup_gateway_orphans TERM && echo HIT || echo "NONE rc=$?"\n')
+            return subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+
+    def test_sweep_fails_loudly_when_pgrep_cannot_run(self):
+        r = self._sweep("exit 127\n")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("pgrep exit 127", r.stdout)
+
+    def test_sweep_treats_no_match_as_nothing_to_stop(self):
+        r = self._sweep("exit 1\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("NONE rc=1", r.stdout)
+
+    def test_unscoped_restore_checks_for_pgrep_before_changing_anything(self):
+        text = SETUP_SCRIPT.read_text(encoding="utf-8")
+        check = text.index('if [[ -z "${restore_scope}" ]] && ! command_exists pgrep; then')
+        self.assertLess(check, text.index('_restore_strip_block "${config_file}"'))
+
+
+class MaintainerScriptSandbox:
+    """Render a DEB builder's maintainer scripts and run them against a
+    sandbox root, with a systemctl stub that tracks enablement in files."""
+
+    SYSTEMCTL = (
+        "#!/bin/bash\n"
+        'echo "$*" >> "$SANDBOX/systemctl.log"\n'
+        'mode="$1"; shift; [[ "$1" == --now ]] && shift\n'
+        'case "$mode" in\n'
+        '  is-enabled) [[ -e "$SANDBOX/enabled/$1" ]] && { echo enabled; exit 0; }; echo disabled; exit 1 ;;\n'
+        '  enable) [[ -e "$SANDBOX/enable-fails" ]] && exit 1\n'
+        '          mkdir -p "$SANDBOX/enabled"; touch "$SANDBOX/enabled/$1" ;;\n'
+        '  disable) rm -f "$SANDBOX/enabled/$1" ;;\n'
+        '  start) [[ -e "$SANDBOX/start-fails" ]] && exit 1 ;;\n'
+        "esac\nexit 0\n"
+    )
+
+    def __init__(self, test, root):
+        self.test = test
+        self.root = Path(root)
+        self.bin = self.root / "bin"
+        self.bin.mkdir(parents=True)
+        (self.root / "run" / "systemd" / "system").mkdir(parents=True)
+        self._tool("systemctl", self.SYSTEMCTL)
+        # Keep each built package's control directory instead of packing it.
+        self._tool("dpkg-deb", '#!/bin/bash\n[[ " $* " == *" --build "* ]] || { echo ./f; exit 0; }\n'
+                               'for a; do :; done\nsrc="${@: -2:1}"\n'
+                               'cp -r "$src/DEBIAN" "$a.DEBIAN"\n')
+        self._tool("dpkg-query", "#!/bin/sh\nexit 1\n")
+
+    def _tool(self, name, body):
+        (self.bin / name).write_text(body)
+        (self.bin / name).chmod(0o755)
+
+    def env(self):
+        return {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "SANDBOX": str(self.root)}
+
+    def render(self, build_script, *args):
+        out = self.root / "out"
+        r = subprocess.run(["bash", str(build_script), *args, "--output-dir", str(out)],
+                           capture_output=True, text=True, timeout=60, env=self.env())
+        self.test.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        control = next(out.glob("*.DEBIAN"))
+        scripts = {p.name: p.read_text() for p in control.iterdir()}
+        shutil.rmtree(out)
+        return scripts
+
+    def run(self, text, *args):
+        for path in ("/etc/", "/run/systemd/system", "/run/documentdb-local", "/var/lib/documentdb-local"):
+            text = text.replace(path, f"{self.root}{path}")
+        return subprocess.run(["bash", "-c", text, "script", *args], capture_output=True,
+                              text=True, timeout=30, env=self.env())
+
+    def enabled(self, unit):
+        return (self.root / "enabled" / unit).exists()
+
+    def enable(self, unit):
+        (self.root / "enabled").mkdir(exist_ok=True)
+        (self.root / "enabled" / unit).touch()
+
+    def log(self):
+        log = self.root / "systemctl.log"
+        return log.read_text() if log.exists() else ""
+
+
+class PackageLifecycleTests(unittest.TestCase):
+    """remove, reinstall and meta removal
+    must not leave a configured stack that no longer starts at boot."""
+
+    def setUp(self):
+        if not shutil.which("bash"):
+            self.skipTest("bash not available")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.box = MaintainerScriptSandbox(self, self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _ok(self, script, *args):
+        r = self.box.run(script, *args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def _configured(self, major="18"):
+        state = self.box.root / "etc" / "documentdb" / "local" / major
+        state.mkdir(parents=True)
+        (state / "setup.conf").write_text(f"PG_VERSION={major}\nDOCUMENTDB_MANAGED_POSTGRES=true\n")
+        return state
+
+    def _standalone(self):
+        return self.box.render(STANDALONE_BUILD_SCRIPT, "--version", "0.1.0", "--pg-version", "18")
+
+    def test_remove_then_reinstall_re_enables_the_target(self):
+        scripts = self._standalone()
+        state = self._configured()
+        target = "documentdb-local@18.target"
+        self.box.enable(target)
+
+        r = self.box.run(scripts["prerm"], "remove")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.box.enabled(target), "remove still stops and disables the target")
+        r = self.box.run(scripts["postinst"], "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.box.enabled(target), "reinstall must turn the target back on")
+        self.assertIn(f"enable {target}", self.box.log())
+        self.assertIn(f"start {target}", self.box.log())
+        self.assertFalse((state / "reenable-target").exists())
+
+        # A target that was not enabled (--no-enable) stays disabled.
+        (self.box.root / "enabled" / target).unlink()
+        self._ok(scripts["prerm"], "remove")
+        self._ok(scripts["postinst"], "configure", "0.1.0")
+        self.assertFalse(self.box.enabled(target))
+
+    def test_reinstall_with_systemd_offline_still_re_enables(self):
+        scripts = self._standalone()
+        state = self._configured()
+        target = "documentdb-local@18.target"
+        self.box.enable(target)
+        self._ok(scripts["prerm"], "remove")
+
+        # Reinstalled in a chroot or image build: link for next boot, don't start.
+        shutil.rmtree(self.box.root / "run" / "systemd")
+        r = self.box.run(scripts["postinst"], "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.box.enabled(target))
+        self.assertIn(f"enable {target}", self.box.log())
+        self.assertNotIn(f"start {target}", self.box.log())
+        self.assertFalse((state / "reenable-target").exists())
+
+    def test_failed_re_enable_keeps_the_marker(self):
+        scripts = self._standalone()
+        state = self._configured()
+        target = "documentdb-local@18.target"
+        self.box.enable(target)
+        self._ok(scripts["prerm"], "remove")
+
+        (self.box.root / "enable-fails").touch()
+        r = self.box.run(scripts["postinst"], "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("failed to re-enable", r.stderr)
+        self.assertTrue((state / "reenable-target").exists(), "next configure must retry")
+
+        (self.box.root / "enable-fails").unlink()
+        self._ok(scripts["postinst"], "configure", "0.1.0")
+        self.assertTrue(self.box.enabled(target))
+        self.assertFalse((state / "reenable-target").exists())
+
+    def test_failed_start_after_enable_drops_the_marker(self):
+        # The link exists, so a later configure must not re-enable a target
+        # the operator has since disabled.
+        scripts = self._standalone()
+        state = self._configured()
+        target = "documentdb-local@18.target"
+        self.box.enable(target)
+        self._ok(scripts["prerm"], "remove")
+
+        (self.box.root / "start-fails").touch()
+        r = self.box.run(scripts["postinst"], "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("failed to start", r.stderr)
+        self.assertTrue(self.box.enabled(target))
+        self.assertFalse((state / "reenable-target").exists())
+
+    def test_upgrade_does_not_touch_enablement(self):
+        scripts = self._standalone()
+        self._configured()
+        self._ok(scripts["prerm"], "upgrade", "0.2.0")
+        self._ok(scripts["postinst"], "configure", "0.1.0")
+        self.assertNotIn("enable", self.box.log().replace("is-enabled", ""))
+
+    def test_purge_forgets_the_target_state(self):
+        scripts = self._standalone()
+        state = self._configured()
+        self.box.enable("documentdb-local@18.target")
+        self._ok(scripts["prerm"], "remove")
+        self.assertTrue((state / "reenable-target").exists())
+        r = self.box.run(scripts["postrm"], "purge")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(state.exists(), "purge must leave nothing behind for this major")
+
+    def test_purge_names_a_kept_custom_data_dir(self):
+        # setup.conf is the only record of a custom --data-dir and purge deletes it.
+        spec = STANDALONE_SPEC.read_text(encoding="utf-8")
+        postun = spec[spec.index("\n%postun\n") + 9:spec.index("\n%posttrans\n")]
+        postun = postun.replace("%{pg_version}", "18").replace("%%", "%")
+        for name, script, args in (("deb", self._standalone()["postrm"], ("purge",)),
+                                   ("rpm", postun, ("0",))):
+            for custom in (True, False):
+                with self.subTest(name, custom=custom):
+                    data = self.box.root / "srv" / "team's équipe 18"
+                    default = self.box.root / "var" / "lib" / "documentdb-local" / "18" / "data"
+                    for d in (data, default):
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / "PG_VERSION").write_text("18\n")
+                    state = self.box.root / "etc" / "documentdb" / "local" / "18"
+                    state.mkdir(parents=True, exist_ok=True)
+                    recorded = data if custom else default
+                    (state / "setup.conf").write_text(f"DOCUMENTDB_MANAGED_POSTGRES=true\nDATA_DIR={recorded}\n")
+                    r = self.box.run(script, *args)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    if custom:
+                        self.assertEqual(_notice_data_dir(self, r.stdout, 18), [str(data)])
+                    else:
+                        self.assertNotIn("To reuse it", r.stdout)
+                    self.assertNotIn("Kept the PostgreSQL data in /var/lib", r.stdout)
+                    self.assertEqual((recorded / "PG_VERSION").read_text(), "18\n",
+                                     "purge keeps the data it names")
+
+    def test_meta_removal_keeps_the_major_starting_at_boot(self):
+        scripts = self.box.render(META_BUILD_SCRIPT, "--version", "0.1.0", "--default-pg-major", "18")
+        wants = self.box.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+        wants.mkdir(parents=True)
+        (wants / "documentdb-local.target").symlink_to("/etc/systemd/system/documentdb-local.target")
+        r = self.box.run(scripts["postrm"], "remove")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.box.enabled("documentdb-local@18.target"))
+        self.assertFalse((wants / "documentdb-local.target").is_symlink())
+
+        # Without an enabled alias (--no-enable), meta removal enables nothing.
+        self._ok(scripts["postrm"], "purge")
+        self.assertEqual(self.box.log().count("enable documentdb-local@18.target"), 1)
+
+    def test_meta_purge_hint_names_the_extension_package(self):
+        meta = META_BUILD_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('"postgresql-\\${DEFAULT_PG_MAJOR}-documentdb"', meta)
+        self.assertIn("postgresql-${DEFAULT_PG_MAJOR}-documentdb", meta.split("CONTROL")[1])
+        spec = (OSS_ROOT / "packaging" / "rpm" / "spec"
+                / "documentdb-local-meta.spec").read_text(encoding="utf-8")
+        self.assertIn('"postgresql%{default_pg_major}-documentdb"', spec)
+
+    def test_rpm_meta_erase_keeps_the_major_starting_at_boot(self):
+        spec = (OSS_ROOT / "packaging" / "rpm" / "spec"
+                / "documentdb-local-meta.spec").read_text(encoding="utf-8")
+        postun = spec[spec.index("\n%postun\n") + 9:spec.index("\n%files\n")]
+        postun = postun.replace("%{default_pg_major}", "18").replace("%%", "%")
+        self.box._tool("rpm", "#!/bin/sh\nexit 1\n")
+        wants = self.box.root / "etc" / "systemd" / "system" / "multi-user.target.wants"
+        wants.mkdir(parents=True)
+        (wants / "documentdb-local.target").symlink_to("/etc/systemd/system/documentdb-local.target")
+        self._ok(postun, "0")
+        self.assertTrue(self.box.enabled("documentdb-local@18.target"))
+        self.assertFalse((wants / "documentdb-local.target").is_symlink())
+        # Without an enabled alias (--no-enable), erase enables nothing.
+        self._ok(postun, "0")
+        self.assertEqual(self.box.log().count("enable documentdb-local@18.target"), 1)
+
+
+class ForeignGatewayUnitTests(unittest.TestCase):
+    """Greenfield setup for a second major
+    must not stop a gateway that another systemd unit runs on the same port."""
+
+    def _refuse(self, cgroup, pid=4242):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        script = (
+            'die() { echo "DIE: $*"; exit 3; }\n'
+            "has_systemd_unit_file() { return 0; }\n"
+            f"cat() {{ printf '%s\\n' {shlex.quote(cgroup)}; }}\n"
+            + _shell_function(self, SETUP_SCRIPT, "setup_gateway_unit") + "\n"
+            + _shell_function(self, SETUP_SCRIPT, "refuse_foreign_unit_gateway") + "\n"
+            + "PG_VERSION=18; GATEWAY_PORT=10260\n"
+            + f"refuse_foreign_unit_gateway {pid} && echo ALLOWED\n"
+        )
+        return subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+
+    def test_a_workflow_b_gateway_is_refused(self):
+        for cgroup in ("0::/system.slice/documentdb-gateway.service",
+                       "0::/system.slice/documentdb-gateway.service/worker"):
+            r = self._refuse(cgroup)
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("served by documentdb-gateway.service (pid 4242)", r.stdout)
+
+    def test_another_majors_gateway_is_refused(self):
+        r = self._refuse("1:name=systemd:/system.slice/system-documentdb\\x2dgateway\\x2dlocal.slice/"
+                         "documentdb-gateway-local@17.service")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("documentdb-gateway-local@17.service", r.stdout)
+
+    def test_a_user_manager_unit_with_our_name_is_refused(self):
+        r = self._refuse("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                         "documentdb-gateway-local@18.service")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("documentdb-gateway-local@18.service in a user manager", r.stdout)
+
+    def test_this_majors_unit_and_manual_gateways_are_allowed(self):
+        for cgroup in ("0::/system.slice/system-documentdb\\x2dgateway\\x2dlocal.slice/"
+                       "documentdb-gateway-local@18.service",
+                       "0::/user.slice/user-0.slice/session-3.scope",
+                       "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-term.scope", ""):
+            r = self._refuse(cgroup)
+            self.assertIn("ALLOWED", r.stdout, cgroup)
+
+    def test_the_unknown_owner_placeholder_is_not_read_as_init(self):
+        r = self._refuse("0::/system.slice/containerd.service", pid=1)
+        self.assertIn("ALLOWED", r.stdout, r.stdout + r.stderr)
+
+    def test_checked_in_preflight_and_before_the_takeover_stop(self):
+        preflight = _shell_function(self, SETUP_SCRIPT, "preflight_validation")
+        self.assertIn('refuse_foreign_unit_gateway "${gw_listener_pid}"', preflight)
+        self.assertLess(preflight.index("refuse_foreign_unit_gateway"),
+                        preflight.rindex("ensure_documentdb_runtime_user"))
+        start = _shell_function(self, SETUP_SCRIPT, "start_gateway")
+        self.assertLess(start.index('refuse_foreign_unit_gateway "${existing_gateway_pid}"'),
+                        start.index("Stopping manually started gateway"))
+
+
+class UpgradeFinishStepsTests(unittest.TestCase):
+    """A package upgrade never restarts
+    PostgreSQL, so it must say what finishes the upgrade."""
+
+    def setUp(self):
+        if not shutil.which("bash") or not shutil.which("dpkg"):
+            self.skipTest("needs bash and dpkg")
+        self._tmp = tempfile.TemporaryDirectory()
+        self.box = MaintainerScriptSandbox(self, self._tmp.name)
+        self.postinst = self.box.render(
+            STANDALONE_BUILD_SCRIPT, "--version", "0.2.0", "--pg-version", "18")["postinst"]
+        self.state = self.box.root / "etc" / "documentdb" / "local" / "18"
+        self.state.mkdir(parents=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    ODD_DIR = "/srv/team's ddb 18"
+
+    def _assert_steps_round_trip(self, script, *args):
+        # The printed commands must hand the recorded path back to a shell intact.
+        for systemd in (True, False):
+            if not systemd:
+                shutil.rmtree(self.box.root / "run" / "systemd")
+            r = self.box.run(script, *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            lines = {l.split(". ", 1)[0].strip(): _shell_words(self, l.split(". ", 1)[1])
+                     for l in r.stdout.splitlines() if l.startswith(("  1. ", "  2. "))}
+            update = lines["2"]
+            self.assertEqual(update[:3], ["documentdb-setup", "--pg-version", "18"])
+            # Without --admin-user setup keeps the admins and their passwords.
+            self.assertNotIn("--admin-user", update)
+            self.assertEqual(update[update.index("--data-dir") + 1], self.ODD_DIR)
+            self.assertEqual(update[update.index("--pg-port") + 1], "9800")
+            if not systemd:
+                restart = lines["1"]
+                self.assertEqual(restart[restart.index("-D") + 1], self.ODD_DIR)
+                self.assertEqual(restart[restart.index("-l") + 1], self.ODD_DIR + "/pglog.log")
+
+    def test_greenfield_upgrade_prints_restart_and_extension_update(self):
+        (self.state / "setup.conf").write_text(f"PG_PORT=9800\nDATA_DIR={self.ODD_DIR}\n")
+        r = self.box.run(self.postinst, "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("upgraded from 0.1.0", r.stdout)
+        self.assertIn("sudo systemctl restart documentdb-local@18.target", r.stdout)
+        # A re-run does not read DATA_DIR / PG_PORT back from setup.conf.
+        self.assertIn("sudo documentdb-setup --pg-version 18 --data-dir ", r.stdout)
+        self.assertNotIn("restart documentdb-local", self.box.log(), "the scriptlet must not restart PostgreSQL")
+        self._assert_steps_round_trip(self.postinst, "configure", "0.1.0")
+
+    def test_brownfield_upgrade_names_the_sql(self):
+        (self.state / "brownfield.conf").write_text("PG_VERSION=18\n")
+        r = self.box.run(self.postinst, "configure", "0.1.0")
+        self.assertIn("Restart the PostgreSQL 18 server", r.stdout)
+        self.assertIn("ALTER EXTENSION documentdb_core UPDATE; ALTER EXTENSION documentdb UPDATE;", r.stdout)
+
+    def test_no_notice_without_an_instance_or_on_a_same_version_reinstall(self):
+        r = self.box.run(self.postinst, "configure", "0.1.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("upgraded", r.stdout)
+        (self.state / "setup.conf").write_text("DATA_DIR=/d\n")
+        r = self.box.run(self.postinst, "configure", "0.2.0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("upgraded", r.stdout)
+
+    def test_rpm_post_mirrors_the_deb_notice(self):
+        spec = STANDALONE_SPEC.read_text(encoding="utf-8")
+        post = spec[spec.index("\n%post\n"):spec.index("\n%preun\n")]
+        self.assertIn('if [ "$1" -ge 2 ] && [ -f "${state_dir}/setup.conf" ]', post)
+        self.assertIn("sudo systemctl restart documentdb-local@%{pg_version}.target", post)
+        self.assertIn("/usr/pgsql-%{pg_version}/bin/pg_ctl", post)
+        self.assertNotIn("systemctl restart documentdb-postgresql", post)
+        (self.state / "setup.conf").write_text(f"PG_PORT=9800\nDATA_DIR={self.ODD_DIR}\n")
+        self._assert_steps_round_trip(post.split("\n", 2)[2].replace("%{pg_version}", "18"), "2")
+
+    def test_readme_documents_unattended_upgrades_with_edited_conffiles(self):
+        readme = PACKAGING_README.read_text(encoding="utf-8")
+        self.assertIn("-o Dpkg::Options::=--force-confold", readme)
+        self.assertIn("ALTER EXTENSION documentdb_core UPDATE;", readme)
+
+
+class RetainedStateOwnershipTests(unittest.TestCase):
+    """Purge and dnf remove keep the
+    per-major data and gateway TLS state, so the gateway account must keep its
+    uid, kept files must get their owner back, and reusing the data must not be
+    silent."""
+
+    GATEWAY_POSTRM = OSS_ROOT / "documentdb-local" / "maintainer-scripts" / "gateway" / "postrm"
+    GATEWAY_SPEC = OSS_ROOT / "packaging" / "rpm" / "spec" / "documentdb-gateway.spec"
+
+    def test_purge_and_erase_keep_the_gateway_account(self):
+        for path in (self.GATEWAY_POSTRM, self.GATEWAY_SPEC):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("userdel", text, path.name)
+            self.assertNotIn("groupdel", text, path.name)
+            self.assertIn("rm -rf /var/lib/documentdb-gateway", text,
+                          "gateway-owned global state is still removed")
+
+    def test_register_gateway_returns_kept_tls_files_to_the_gateway(self):
+        shell = shutil.which("bash")
+        if not shell or os.geteuid() != 0 or not shutil.which("useradd"):
+            self.skipTest("needs root and useradd")
+        text = GATEWAY_SETUP_SCRIPT.read_text(encoding="utf-8")
+        snippet = text[text.index('    install -d -m 0700 -o "${GW_OS_USER}"'):
+                       text.index('    log "TLS state directory pre-created')]
+        user = "ddbtestgw"
+        subprocess.run(["useradd", "--system", "--no-create-home", user], check=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tls = Path(tmp) / "tls"
+                tls.mkdir()
+                (tls / "pkey.pem").write_text("k")
+                os.chown(tls / "pkey.pem", 54321, 54321)   # uid of a deleted account
+                (tls / "operator.pem").write_text("c")    # root-owned: left alone
+                (tls / "stray").write_text("s")           # not a file the gateway reads
+                os.chown(tls / "stray", 54321, 54321)
+                # A scratch target, so a regression cannot re-own a real system file.
+                target = Path(tmp) / "target"
+                target.write_text("t")
+                (tls / "cert.pem").symlink_to(target)
+                os.chown(tls / "cert.pem", 54321, 54321, follow_symlinks=False)
+                script = (f"set -e\ndie() {{ echo \"$*\" >&2; exit 1; }}\n"
+                          f"GW_OS_USER={user}; SECRET_DIR={tmp}\nf() {{\n{snippet}\n}}\nf\n")
+                r = subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                uid = int(subprocess.run(["id", "-u", user], capture_output=True, text=True).stdout)
+                self.assertEqual((tls / "pkey.pem").stat().st_uid, uid)
+                self.assertEqual((tls / "operator.pem").stat().st_uid, 0)
+                self.assertEqual((tls / "stray").stat().st_uid, 54321, "only the gateway's files")
+                self.assertEqual((tls / "cert.pem").lstat().st_uid, uid, "the link itself is handed back")
+                self.assertEqual(target.stat().st_uid, 0, "symlinks must not be followed")
+        finally:
+            subprocess.run(["userdel", user], capture_output=True)
+
+    def test_setup_asks_before_reusing_data_without_state(self):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            default, custom = Path(tmp) / "var" / "18" / "data", Path(tmp) / "custom"
+            for data in (default, custom):
+                data.mkdir(parents=True)
+                (data / "PG_VERSION").write_text("18\n")
+            body = "\n".join(_shell_function(self, SETUP_SCRIPT, fn) for fn in (
+                "confirm_kept_data_reuse", "prepare_self_managed_cluster")).replace(
+                "/etc/documentdb/local/", f"{tmp}/etc/").replace("/var/lib/documentdb-local/", f"{tmp}/var/")
+            script = (
+                'die() { echo "DIE: $*"; exit 3; }; log_warn() { echo "WARN: $*"; }; log_info() { :; }\n'
+                "enforce_gateway_pg_major_supported() { :; }\n"
+                "find_listener_pid() { echo 4242; }; resolve_live_cluster_metadata() { echo REUSED; exit 0; }\n"
+                + _shell_function(self, SETUP_SCRIPT, "confirm_or_apply") + "\n" + body + "\n"
+                + 'PG_VERSION=18; DATA_DIR="$1"; USERNAME=admin; DRY_RUN=false; YES=false\n'
+                + "confirm_kept_data_reuse\nprepare_self_managed_cluster\n"
+            )
+            run = lambda data, answer: subprocess.run(
+                [shell, "-c", script, "sh", str(data)], input=answer + "\n",
+                capture_output=True, text=True, timeout=20)
+            for answer, reused in (("y", True), ("d", False), ("", False)):
+                with self.subTest(answer=answer):
+                    r = run(default, answer)
+                    self.assertIn("documentdb-local-reset --pg-version 18 --confirm-destroy", r.stdout)
+                    self.assertEqual("REUSED" in r.stdout, reused, r.stdout + r.stderr)
+                    if not reused:
+                        self.assertEqual(r.returncode, 3)
+                        self.assertIn(f"DIE: Aborted: {default} was not reused.", r.stdout)
+            # Without setup.conf, reset would wipe only the default dir.
+            r = run(custom, "")
+            self.assertIn(f"stop here and delete {custom}.", r.stdout)
+            self.assertNotIn("documentdb-local-reset", r.stdout)
+
+    def test_restore_names_the_data_it_kept(self):
+        if not shutil.which("bash"):
+            self.skipTest("needs bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            box = MaintainerScriptSandbox(self, tmp)
+            box._tool("id", '#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
+            # The unscoped restore sweeps nohup gateways; never let it see or signal real ones.
+            box._tool("pgrep", "#!/bin/sh\nexit 1\n")
+            box._tool("pkill", "#!/bin/sh\nexit 1\n")
+            root = box.root
+            text = SETUP_SCRIPT.read_text(encoding="utf-8")
+            for path in ("/etc/", "/var/lib/documentdb-local", "/var/log/documentdb-local", "/run/"):
+                text = text.replace(path, f"{root}{path}")
+            stage_tools_lib(box.bin)
+            (box.bin / "setup.sh").write_text(text)
+            default = root / "var" / "lib" / "documentdb-local" / "17" / "data"
+            custom = root / "srv" / "team's équipe 18"
+            for major, data in (("17", default), ("18", custom)):
+                data.mkdir(parents=True)
+                (data / "PG_VERSION").write_text(f"{major}\n")
+                state = root / "etc" / "documentdb" / "local" / major
+                state.mkdir(parents=True)
+                (state / "setup.conf").write_text(
+                    "DOCUMENTDB_MANAGED_POSTGRES=true\nDOCUMENTDB_MODE=greenfield\n"
+                    f"PG_VERSION={major}\nDATA_DIR={data}\n")
+            r = subprocess.run(["bash", str(box.bin / "setup.sh"), "--restore", "--yes"],
+                               capture_output=True, text=True, timeout=60, env={**box.env(), "LC_ALL": "C"})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn(f"Kept the PostgreSQL data in {default}. A later 'documentdb-setup --pg-version 17' "
+                          "reuses it; to delete it, run 'documentdb-local-reset --pg-version 17 --confirm-destroy'.",
+                          r.stdout)
+            self.assertTrue((default / "PG_VERSION").is_file() and (custom / "PG_VERSION").is_file(),
+                            "--restore keeps the data it reports as kept")
+            # setup.conf is gone, so a custom dir must be named with how to reuse or drop it.
+            self.assertIn(f"Kept the PostgreSQL data in {custom}. To reuse it", r.stdout)
+            self.assertEqual(_notice_data_dir(self, r.stdout, 18), [str(custom)])
+
+    def test_readme_documents_adopt_or_wipe(self):
+        readme = PACKAGING_README.read_text(encoding="utf-8")
+        self.assertIn("## After removing or purging", readme)
+        self.assertIn("system account is kept on purge", readme)
+
+
+class RegisterGatewayRerunKeepsListenAddrTests(unittest.TestCase):
+    """A documentdb-register-gateway re-run
+    without --listen-addr must not move the gateway back to the default port."""
+
+    def _write(self, env_text, listen_addr=""):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / "gateway.env"
+            env.write_text(env_text)
+            script = (
+                f". {TOOLS_LIB}\n"
+                'log() { echo "LOG: $*"; }; die() { echo "DIE: $*"; exit 3; }\n'
+                "ensure_etc_dir() { :; }; chgrp() { :; }\n"
+                + _shell_function(self, GATEWAY_SETUP_SCRIPT, "create_temp_in_dir") + "\n"
+                + _shell_function(self, GATEWAY_SETUP_SCRIPT, "write_gateway_env_fragment") + "\n"
+                + f"GATEWAY_ENV_FILE={env}; SECRET_FILE=/var/lib/x/pg-url\n"
+                + f"GATEWAY_LISTEN_ADDR={shlex.quote(listen_addr)}\n"
+                + "write_gateway_env_fragment\n"
+            )
+            r = subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+            return r.stdout, env.read_text()
+
+    BLOCK = ("# >>> documentdb-register-gateway managed env >>>\n"
+             "DOCUMENTDB_PG_URL_FILE=/var/lib/x/pg-url\n"
+             "DOCUMENTDB_LISTEN_ADDR=:10261\n"
+             "# <<< documentdb-register-gateway managed env <<<\n")
+
+    def test_rerun_without_listen_addr_keeps_the_previous_one(self):
+        out, env = self._write("OPERATOR=1\n" + self.BLOCK.replace(
+            "DOCUMENTDB_PG_URL_FILE=/var/lib/x/pg-url", "DOCUMENTDB_PG_URL_FILE=/old"))
+        self.assertIn("DOCUMENTDB_PG_URL_FILE=/var/lib/x/pg-url", env, "the block must be rewritten")
+        self.assertIn("OPERATOR=1", env)
+        self.assertIn("DOCUMENTDB_LISTEN_ADDR=:10261", env)
+        self.assertIn("Keeping DOCUMENTDB_LISTEN_ADDR=:10261", out)
+
+    def test_rerun_keeps_forms_the_gateway_accepts(self):
+        # The gateway trims the value and reads a bare port as ":port".
+        for stored, kept in (("12004", ":12004"), ('" 127.0.0.1:12005 "', "127.0.0.1:12005"),
+                             ("[::1]", "[::1]")):
+            with self.subTest(stored=stored):
+                _, env = self._write(self.BLOCK.replace(":10261", stored))
+                self.assertIn(f"DOCUMENTDB_LISTEN_ADDR={kept}\n", env)
+
+    def test_rerun_drops_a_bare_host(self):
+        # The gateway reads an unbracketed word without a colon as a port and rejects it.
+        for stored in ("127.0.0.1", "localhost"):
+            with self.subTest(stored=stored):
+                out, env = self._write(self.BLOCK.replace(":10261", stored))
+                self.assertNotIn("DOCUMENTDB_LISTEN_ADDR", env)
+                self.assertNotIn("Keeping DOCUMENTDB_LISTEN_ADDR", out)
+
+    def test_an_explicit_listen_addr_still_wins(self):
+        _, env = self._write(self.BLOCK, "127.0.0.1:10262")
+        self.assertIn("DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10262", env)
+        self.assertNotIn(":10261", env)
+
+    def test_a_kept_account_alone_does_not_satisfy_the_prerequisite(self):
+        # Purge keeps the account; a direct run must still find the gateway runtime.
+        shell = shutil.which("bash")
+        if not shell or os.path.exists("/usr/bin/documentdb-gateway"):
+            self.skipTest("needs bash and no installed gateway")
+        func = _shell_function(self, GATEWAY_SETUP_SCRIPT, "check_gateway_prereq")
+        base = 'getent() { return 0; }; die() { echo "DIE: $*"; exit 3; }; GW_OS_USER=documentdb-gateway\n' + func + "\n"
+        r = subprocess.run([shell, "-c", base + "check_gateway_prereq"], capture_output=True, text=True, timeout=10)
+        self.assertIn("documentdb-gateway package is not installed", r.stdout)
+        r = subprocess.run([shell, "-c", base + "DOCUMENTDB_REGISTER_GATEWAY_QUIET=1 check_gateway_prereq"],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_an_operator_override_after_the_block_stays_effective(self):
+        # The rewritten block moves last; it must not resurrect the overridden wildcard.
+        for override in ("DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10260", "  DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10260",
+                         "export DOCUMENTDB_LISTEN_ADDR='127.0.0.1:10260'"):
+            with self.subTest(override=override):
+                _, env = self._write(self.BLOCK.replace(":10261", ":10260") + override + "\n")
+                last = [l for l in env.splitlines() if "DOCUMENTDB_LISTEN_ADDR=" in l][-1]
+                self.assertEqual(last, "DOCUMENTDB_LISTEN_ADDR=127.0.0.1:10260")
+
+
+class ResetLeavesNothingEnabledTests(unittest.TestCase):
+    """documentdb-local-reset must not leave
+    the meta alias enabled, or the legacy env file, for the major it wiped."""
+
+    def test_reset_disables_the_alias_and_removes_legacy_state(self):
+        if not shutil.which("bash"):
+            self.skipTest("needs bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            box = MaintainerScriptSandbox(self, tmp)
+            # Every path is sandboxed, so only the root check needs faking.
+            box._tool("id", '#!/bin/sh\n[ "$1" = -u ] && { echo 0; exit 0; }\nexec /usr/bin/id "$@"\n')
+            root = box.root
+            text = RESET_SCRIPT.read_text(encoding="utf-8")
+            for path in ("/etc/", "/var/lib/documentdb-local", "/var/log/documentdb-local",
+                         "/run/documentdb-local", "/run/documentdb-gateway"):
+                text = text.replace(path, f"{root}{path}")
+            stage_tools_lib(box.bin)
+            (box.bin / "reset.sh").write_text(text)
+            etc = root / "etc"
+            (etc / "systemd" / "system").mkdir(parents=True)
+            (etc / "systemd" / "system" / "documentdb-local.target").write_text(
+                "[Unit]\nRequires=documentdb-local@18.target\n")
+            box.enable("documentdb-local.target")
+            (etc / "documentdb" / "local" / "18").mkdir(parents=True)
+            (etc / "documentdb" / "documentdb-postgresql.env").write_text(
+                "DOCUMENTDB_MANAGED_POSTGRES=true\nPG_VERSION=18\n")
+            (root / "var" / "lib" / "documentdb-local" / "18" / "data").mkdir(parents=True)
+
+            r = subprocess.run(["bash", str(box.bin / "reset.sh"), "--pg-version", "18",
+                                "--confirm-destroy"], capture_output=True, text=True,
+                               timeout=60, env=box.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(box.enabled("documentdb-local.target"))
+            self.assertFalse((etc / "documentdb" / "documentdb-postgresql.env").exists())
+
+            # Another major's alias and legacy file are not this reset's to touch.
+            (etc / "systemd" / "system" / "documentdb-local.target").write_text(
+                "[Unit]\nRequires=documentdb-local@17.target\n")
+            box.enable("documentdb-local.target")
+            (etc / "documentdb" / "documentdb-postgresql.env").write_text("PG_VERSION=17\n")
+            (root / "var" / "lib" / "documentdb-local" / "18" / "data").mkdir(parents=True)
+            r = subprocess.run(["bash", str(box.bin / "reset.sh"), "--pg-version", "18",
+                                "--confirm-destroy"], capture_output=True, text=True,
+                               timeout=60, env=box.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse((root / "var" / "lib" / "documentdb-local" / "18" / "data").exists())
+            self.assertTrue(box.enabled("documentdb-local.target"))
+            self.assertTrue((etc / "documentdb" / "documentdb-postgresql.env").exists())
+
+            # What an earlier reset left behind is still this major's to clean.
+            (etc / "systemd" / "system" / "documentdb-local.target").write_text(
+                "[Unit]\nRequires=documentdb-local@18.target\n")
+            (etc / "documentdb" / "documentdb-postgresql.env").write_text("PG_VERSION=18\n")
+            r = subprocess.run(["bash", str(box.bin / "reset.sh"), "--pg-version", "18",
+                                "--confirm-destroy"], capture_output=True, text=True,
+                               timeout=60, env=box.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(box.enabled("documentdb-local.target"), r.stdout)
+            self.assertFalse((etc / "documentdb" / "documentdb-postgresql.env").exists())
+
+
+class SetupRequiresTheMajorPackageTests(unittest.TestCase):
+    """Setup must not configure a major whose
+    documentdb-N is missing: autoremove could then take the running install's
+    gateway and tools."""
+
+    def _require(self, installed, tool="dpkg-query"):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / tool
+            if tool == "dpkg-query":
+                stub.write_text("#!/bin/bash\n" + "".join(
+                    f'[[ "${{@: -1}}" == {p} ]] && {{ printf installed; exit 0; }}\n' for p in installed)
+                    + "exit 1\n")
+            else:
+                stub.write_text("#!/bin/bash\n" + "".join(
+                    f'[[ "${{@: -1}}" == {p} ]] && exit 0\n' for p in installed) + "exit 1\n")
+            stub.chmod(0o755)
+            script = (
+                'die() { echo "DIE: $*"; exit 3; }\n'
+                + f'command_exists() {{ [[ "$1" == {tool} ]]; }}\n'
+                + _shell_function(self, SETUP_SCRIPT, "require_major_package") + "\n"
+                + f"PATH={tmp}:$PATH; PG_VERSION=17\nrequire_major_package && echo OK\n"
+            )
+            return subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=20)
+
+    def test_refuses_a_major_without_its_package(self):
+        r = self._require(["documentdb-common", "documentdb-18"])
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("sudo apt install documentdb-17", r.stdout)
+        r = self._require(["documentdb-common", "documentdb-18"], tool="rpm")
+        self.assertIn("sudo dnf install documentdb-17", r.stdout)
+
+    def test_allows_the_major_with_its_package_and_dev_hosts(self):
+        self.assertIn("OK", self._require(["documentdb-common", "documentdb-17"]).stdout)
+        self.assertIn("OK", self._require(["documentdb-common", "documentdb-17"], tool="rpm").stdout)
+        self.assertIn("OK", self._require([]).stdout, "no packaged documentdb-common: nothing to hold")
+
+    def test_runs_before_any_host_mutation(self):
+        preflight = _shell_function(self, SETUP_SCRIPT, "preflight_validation")
+        self.assertLess(preflight.index("require_major_package"),
+                        preflight.index("\n    resolve_runtime_paths\n"))
+
+
+class PackageUpgradeRestartTests(unittest.TestCase):
+    """After a package upgrade the running postmaster still has the old
+    DocumentDB libraries loaded, and ALTER EXTENSION documentdb UPDATE fails
+    until PostgreSQL restarts."""
+
+    def _detect(self, mapped_name, deleted, root_blocked=False):
+        shell = shutil.which("bash")
+        if not shell or not os.path.isdir("/proc/self/map_files"):
+            self.skipTest("needs bash and Linux /proc")
+        func = _shell_function(self, SETUP_SCRIPT, "postmaster_runs_replaced_documentdb_library")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / mapped_name
+            lib.write_bytes(b"\0" * 4096)
+            ready = Path(tmp) / "ready"
+            holder = subprocess.Popen(
+                ["python3", "-c",
+                 "import mmap, os, sys, time\n"
+                 "f = open(sys.argv[1], 'rb'); m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)\n"
+                 "open(sys.argv[2], 'w').close(); time.sleep(30)\n",
+                 str(lib), str(ready)])
+            self.addCleanup(holder.wait)
+            self.addCleanup(holder.kill)
+            for _ in range(100):
+                if ready.exists():
+                    break
+                time.sleep(0.05)
+            if deleted:
+                lib.unlink()
+            (Path(tmp) / "postmaster.pid").write_text(f"{holder.pid}\n{tmp}\n")
+            # A root without CAP_SYS_PTRACE (a container) gets EACCES on the maps; the owner does not.
+            as_owner = Path(tmp) / "as-owner"
+            prelude = (f'run_as_user() {{ echo "$1" > {shlex.quote(str(as_owner))}; shift; command "$@"; }}\n'
+                       + ('grep() { return 2; }\n' if root_blocked else ""))
+            r = subprocess.run(
+                [shell, "-c", f"set -euo pipefail\nDATA_DIR={shlex.quote(tmp)}; PG_OWNER=pgowner\n{prelude}{func}\n"
+                 "if postmaster_runs_replaced_documentdb_library; then echo REPLACED; else echo CURRENT; fi\n"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            if root_blocked:
+                self.assertEqual(as_owner.read_text().strip(), "pgowner")
+            return r.stdout.strip()
+
+    def test_a_deleted_documentdb_library_mapping_means_replaced(self):
+        self.assertEqual(self._detect("pg_documentdb.so", deleted=True), "REPLACED")
+        self.assertEqual(self._detect("pg_documentdb_core.so", deleted=True), "REPLACED")
+
+    def test_a_current_or_unrelated_mapping_is_not_replaced(self):
+        self.assertEqual(self._detect("pg_documentdb.so", deleted=False), "CURRENT")
+        self.assertEqual(self._detect("vector.so", deleted=True), "CURRENT")
+
+    def test_the_postgres_owner_reads_the_maps_when_root_cannot(self):
+        self.assertEqual(self._detect("pg_documentdb.so", deleted=True, root_blocked=True), "REPLACED")
+        self.assertEqual(self._detect("pg_documentdb.so", deleted=False, root_blocked=True), "CURRENT")
+
+    def _restart(self, target_cluster="", systemd=True, replaced=True):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        func = _shell_function(self, SETUP_SCRIPT, "start_or_restart_postgres")
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls"
+            script = (
+                "set -euo pipefail\n"
+                'log_info() { echo "INFO: $*"; }; log_warn() { echo "WARN: $*"; }\n'
+                "ensure_socket_dir_writable() { :; }; wait_for_postgres() { :; }\n"
+                "has_systemd_unit_file() { return 0; }\n"
+                f'systemctl() {{ echo "systemctl $*" >> {shlex.quote(str(calls))}; }}\n'
+                f'run_as_user() {{ shift; echo "$*" >> {shlex.quote(str(calls))}; }}\n'
+                f'confirm_or_apply() {{ echo "confirm: $1" >> {shlex.quote(str(calls))}; shift; "$@"; }}\n'
+                f"postmaster_runs_replaced_documentdb_library() {{ return {0 if replaced else 1}; }}\n"
+                "resolve_brownfield_pg_service_unit() { echo postgresql@17-main.service; }\n"
+                "build_rerun_suffix() { echo ' --yes'; }; build_rerun_env_prefix() { :; }\n"
+                f"TARGET_CLUSTER={shlex.quote(target_cluster)}; HAS_WORKING_SYSTEMD={str(systemd).lower()}\n"
+                "PG_CTL=pg_ctl\n"
+                "PG_CONFIG_CHANGED=false; PG_RELOAD_CHANGED=false\n"
+                f"PASSWORD_FROM_STDIN=false; PG_VERSION=17; DATA_DIR={shlex.quote(tmp)}\n"
+                + func + "\nstart_or_restart_postgres\necho CONTINUED\n"
+            )
+            r = subprocess.run([shell, "-c", script], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10)
+            recorded = calls.read_text() if calls.exists() else ""
+            return r, recorded
+
+    def test_self_managed_postgres_restarts_to_load_the_upgraded_libraries(self):
+        r, calls = self._restart()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("systemctl restart documentdb-postgresql@17.service", calls)
+        self.assertIn("CONTINUED", r.stdout)
+
+    def test_current_libraries_mean_no_restart(self):
+        for target, systemd in (("", True), ("", False), ("17/main", True)):
+            with self.subTest(target=target, systemd=systemd):
+                r, calls = self._restart(target_cluster=target, systemd=systemd, replaced=False)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("restart", calls)
+                self.assertIn("CONTINUED", r.stdout)
+
+    def test_without_systemd_the_restart_is_confirmed_like_with_it(self):
+        r, calls = self._restart(systemd=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = calls.splitlines()
+        i = lines.index("confirm: Restart PostgreSQL to load the upgraded DocumentDB libraries")
+        self.assertTrue(lines[i + 1].endswith("-w restart"), calls)
+        self.assertIn("CONTINUED", r.stdout)
+
+    def test_adopted_postgres_is_not_restarted_and_the_operator_is_told_how(self):
+        r, calls = self._restart(target_cluster="17/main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("restart", calls)
+        self.assertNotIn("CONTINUED", r.stdout)
+        self.assertIn("load the upgraded DocumentDB libraries", r.stdout)
+        self.assertIn("exiting BEFORE updating the extensions", r.stdout)
+        self.assertNotIn("admin bootstrap", r.stdout)
+        self.assertIn("sudo systemctl restart postgresql@17-main.service", r.stdout)
+        self.assertIn("documentdb-setup --target-postgres-instance 17/main --yes", r.stdout)
+
+
+class RerunKeepsAdminUsersTests(unittest.TestCase):
+    """Finishing a package upgrade is a re-run of setup; it must not need the
+    admin credentials or replace an admin's password."""
+
+    def _bash(self, script, env=None):
+        shell = shutil.which("bash")
+        if not shell:
+            self.skipTest("bash not available")
+        return subprocess.run([shell, "-c", script], capture_output=True, text=True,
+                              timeout=30, env=dict(os.environ, **(env or {})))
+
+    def test_only_a_named_major_with_setup_state_counts_as_an_existing_install(self):
+        func = _shell_function(self, SETUP_SCRIPT, "existing_install_named")
+        with tempfile.TemporaryDirectory() as tmp:
+            func = func.replace("/etc/documentdb/local", tmp)
+            (Path(tmp) / "17").mkdir()
+            (Path(tmp) / "17" / "setup.conf").write_text("PG_VERSION=17\n")
+            (Path(tmp) / "16").mkdir()
+            (Path(tmp) / "16" / "brownfield.conf").write_text("PG_VERSION=16\nTARGET_CLUSTER=16/main\n")
+            # As documentdb-register-gateway alone leaves it: no cluster recorded.
+            (Path(tmp) / "15").mkdir()
+            (Path(tmp) / "15" / "brownfield.conf").write_text("CLUSTER_NAME=main\n")
+            (Path(tmp) / "14").mkdir()
+            (Path(tmp) / "14" / "brownfield.conf").write_text("TARGET_CLUSTER=14/\n")
+            cases = (
+                ("true", "17", "", "yes"),
+                ("false", "17", "", "no"),     # major not named: auto-detect may pick another
+                ("true", "18", "", "no"),
+                ("true", "16", "", "no"),      # a brownfield major is not a greenfield re-run
+                ("false", "", "16/main", "yes"),
+                ("false", "", "16/", "yes"),   # "N/" means N/main
+                ("false", "", "16/other", "no"),  # another cluster of the major has its own admins
+                ("false", "", "16/mai", "no"),
+                ("false", "", "15/main", "no"),
+                ("false", "", "14/main", "yes"),
+                ("false", "", "17/main", "no"),
+            )
+            for explicit, version, target, expected in cases:
+                with self.subTest(explicit=explicit, version=version, target=target):
+                    r = self._bash(
+                        f"set -euo pipefail\nPG_VERSION_EXPLICIT={explicit}; PG_VERSION={version}; "
+                        f"TARGET_CLUSTER={target}\n{func}\n"
+                        "if existing_install_named; then echo yes; else echo no; fi\n")
+                    self.assertEqual(r.stdout.strip(), expected, r.stderr)
+
+    def test_a_rerun_that_misses_the_recorded_data_is_refused(self):
+        # e.g. --data-dir left out: initdb there would make an instance with no admin user.
+        func = _shell_function(self, SETUP_SCRIPT, "refuse_missing_install_data")
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "data").mkdir()
+            (Path(tmp) / "data" / "PG_VERSION").write_text("17\n")
+            cases = (
+                ("true", "", "empty", 1),
+                ("true", "", "data", 0),
+                ("false", "", "empty", 0),      # --admin-user given: a new instance is intended
+                ("true", "17/main", "empty", 0),  # adopted: the data directory is the server's
+            )
+            for keep, target, data_dir, rc in cases:
+                with self.subTest(keep=keep, target=target, data_dir=data_dir):
+                    r = self._bash(
+                        'set -euo pipefail\ndie() { echo "DIE: $*"; exit 1; }\n'
+                        f"KEEP_ADMIN_USERS={keep}; TARGET_CLUSTER={target}; PG_VERSION=17; "
+                        f"DATA_DIR={shlex.quote(tmp)}/{data_dir}\n{func}\nrefuse_missing_install_data\n")
+                    self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                    if rc:
+                        self.assertIn("holds no PostgreSQL data", r.stdout)
+        preflight = _shell_function(self, SETUP_SCRIPT, "preflight_validation")
+        self.assertLess(preflight.index("\n    resolve_runtime_paths\n"),
+                        preflight.index("refuse_missing_install_data"))
+        self.assertLess(preflight.index("refuse_missing_install_data"),
+                        preflight.rindex("ensure_documentdb_runtime_user"))
+
+    def _keep(self, admins, installed="1"):
+        script = (
+            "set -euo pipefail\n"
+            'log_info() { echo "INFO: $*"; }\nlog_warn() { echo "WARN: $*"; }\n'
+            'die() { echo "DIE: $*"; exit 1; }\n'
+            'confirm_or_apply() { echo "APPLY: $1"; }\n'
+            'run_as_user() { local sql; sql="$(cat)";\n'
+            '  case "${sql}" in *pg_auth_members*) printf "%s\\n" ${ADMINS} ;; *pg_extension*) echo "${INSTALLED}" ;;\n'
+            '    *) echo "UNEXPECTED: ${sql}" ;; esac; }\n'
+            'KEEP_ADMIN_USERS=true USERNAME="" PG_OWNER=documentdb PSQL=psql PG_SOCKET_DIR=/tmp PG_PORT=9718 HAS_EXTENDED_RUM=false\n'
+            + _shell_function(self, SETUP_SCRIPT, "admin_users_sql") + "\n"
+            + _shell_function(self, SETUP_SCRIPT, "create_required_extensions_and_users")
+            + "\ncreate_required_extensions_and_users\n"
+        )
+        return self._bash(script, {"ADMINS": admins, "INSTALLED": installed})
+
+    def test_rerun_without_admin_user_keeps_admins_and_passwords(self):
+        r = self._keep("admin ops")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("INFO: Keeping the existing admin users: admin ops.", r.stdout)
+        self.assertIn("APPLY: Run CREATE EXTENSION documentdb CASCADE", r.stdout)
+        self.assertNotIn("UNEXPECTED", r.stdout)
+        self.assertNotIn("Reset password", r.stdout)
+        self.assertNotIn("Bootstrap", r.stdout)
+
+    def test_rerun_without_admin_user_is_refused_before_a_first_setup_finished(self):
+        # The state file is written before a first run ends, e.g. at the adopted-instance restart exit.
+        r = self._keep("", installed="")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("DIE: DocumentDB is not set up on this PostgreSQL instance yet", r.stdout)
+        self.assertNotIn("APPLY", r.stdout)
+
+    def test_rerun_without_admin_user_warns_when_no_admin_is_found(self):
+        # PostgreSQL and the extensions were already changed, so failing here
+        # would only leave the gateway down.
+        r = self._keep("")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARN: Found no DocumentDB admin user. Create one with:", r.stdout)
+
+    def test_rerun_without_admin_user_reads_no_password(self):
+        func = _shell_function(self, SETUP_SCRIPT, "validate_required_arguments")
+        base = (
+            "set -euo pipefail\n"
+            'die() { echo "DIE: $*"; exit 1; }\nresolve_password() { echo "PASSWORD READ"; }\n'
+            'KEEP_ADMIN_USERS=true USERNAME="" TLS_CERT_FILE="" TLS_KEY_FILE="" NO_ENABLE=false\n'
+        )
+        no_pw = 'PASSWORD_FILE="" PASSWORD_FROM_STDIN=false\n'
+        r = self._bash(base + no_pw + f"LOAD_SAMPLE_DATA=false\n{func}\nvalidate_required_arguments\necho OK\n",
+                       {"DOCUMENTDB_PASSWORD": ""})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(), "OK")
+        r = self._bash(base + no_pw + f"LOAD_SAMPLE_DATA=true\n{func}\nvalidate_required_arguments\necho OK\n",
+                       {"DOCUMENTDB_PASSWORD": ""})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--load-sample-data signs in as an admin user", r.stdout)
+
+    def test_a_password_source_without_admin_user_is_refused(self):
+        # Ignoring it would keep the old password; one on stdin would answer a [y/N] prompt.
+        func = _shell_function(self, SETUP_SCRIPT, "validate_required_arguments")
+        base = (
+            "set -euo pipefail\n"
+            'die() { echo "DIE: $*"; exit 1; }\nresolve_password() { echo "PASSWORD READ"; }\n'
+            'KEEP_ADMIN_USERS=true USERNAME="" TLS_CERT_FILE="" TLS_KEY_FILE="" NO_ENABLE=false LOAD_SAMPLE_DATA=false\n'
+        )
+        cases = (
+            ('PASSWORD_FILE=/root/pw PASSWORD_FROM_STDIN=false', ""),
+            ('PASSWORD_FILE="" PASSWORD_FROM_STDIN=true', ""),
+            ('PASSWORD_FILE="" PASSWORD_FROM_STDIN=false', "secret"),
+        )
+        for flags, env_pw in cases:
+            with self.subTest(flags=flags, env=bool(env_pw)):
+                r = self._bash(base + flags + f"\n{func}\nvalidate_required_arguments\necho OK\n",
+                               {"DOCUMENTDB_PASSWORD": env_pw})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("DIE: A password source needs --admin-user", r.stdout)
+                self.assertNotIn("PASSWORD READ", r.stdout)
+
+    def test_the_decision_comes_before_the_admin_user_prompt(self):
+        main = _shell_function(self, SETUP_SCRIPT, "main")
+        self.assertLess(main.index("existing_install_named; then"),
+                        main.index("Admin username ["))
+        # --admin-user on an existing install still sets that user's password.
+        self.assertIn('if [[ -z "${USERNAME}" && "${RESTORE}" != "true" ]] && existing_install_named; then', main)

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/io/bson_io.c
  *
@@ -30,10 +31,10 @@
 #include "io/bson_core.h"
 #include "utils/documentdb_errors.h"
 #include "types/decimal128.h"
+#include "utils/date_utils.h"
 
 
 extern bool BsonTextUseJsonRepresentation;
-extern bool EnableWriteDocumentsInRepath;
 
 
 /* --------------------------------------------------------- */
@@ -535,33 +536,18 @@ BsonRepathAndBuildCore(PG_FUNCTION_ARGS, bool isBuildDocument)
 					continue;
 				}
 
-				if (EnableWriteDocumentsInRepath)
+				const char *collationStringIgnore = NULL;
+				if (TryGetSinglePgbsonElementFromPgbsonWithCollation(pbson, &elem,
+																	 &
+																	 collationStringIgnore)
+					&&
+					elem.pathLength == 0)
 				{
-					const char *collationStringIgnore = NULL;
-					if (TryGetSinglePgbsonElementFromPgbsonWithCollation(pbson, &elem,
-																		 &
-																		 collationStringIgnore)
-						&&
-						elem.pathLength == 0)
-					{
-						PgbsonWriterAppendValue(&writer, path, len, &elem.bsonValue);
-					}
-					else
-					{
-						PgbsonWriterAppendDocument(&writer, path, len, pbson);
-					}
+					PgbsonWriterAppendValue(&writer, path, len, &elem.bsonValue);
 				}
 				else
 				{
-					if (TryGetSinglePgbsonElementFromPgbson(pbson, &elem))
-					{
-						PgbsonWriterAppendValue(&writer, path, len, &elem.bsonValue);
-					}
-					else
-					{
-						ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-										(errmsg("Expecting only one element value"))));
-					}
+					PgbsonWriterAppendDocument(&writer, path, len, pbson);
 				}
 			}
 		}
@@ -819,6 +805,15 @@ PgbsonElementWriterWriteSQLValue(pgbson_element_writer *writer,
 				}
 			}
 
+			PgbsonElementWriterWriteValue(writer, &fieldBsonValue);
+			return;
+		}
+
+		case TIMESTAMPTZOID:
+		{
+			fieldBsonValue.value_type = BSON_TYPE_DATE_TIME;
+			fieldBsonValue.value.v_datetime = TimestampTzToUnixMillis(
+				DatumGetTimestampTz(fieldValue));
 			PgbsonElementWriterWriteValue(writer, &fieldBsonValue);
 			return;
 		}

@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/update.c
  *
@@ -74,6 +76,13 @@
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
 #include "utils/typcache.h"
+#include "tcop/tcopprot.h"
+#include "parser/parse_node.h"
+#include "nodes/nodeFuncs.h"
+#include "nodes/makefuncs.h"
+#include "utils/lsyscache.h"
+#include "parser/parse_param.h"
+#include "parser/analyze.h"
 
 #include "io/bson_core.h"
 #include "aggregation/bson_project.h"
@@ -83,12 +92,15 @@
 #include "commands/insert.h"
 #include "commands/parse_error.h"
 #include "commands/update.h"
+#include "commands/update_query.h"
 #include "metadata/collection.h"
 #include "metadata/metadata_cache.h"
 #include "infrastructure/documentdb_plan_cache.h"
 #include "query/query_operator.h"
+#include "opclass/bson_text_gin.h"
 #include "sharding/sharding.h"
 #include "commands/retryable_writes.h"
+#include "commands/write_commands.h"
 #include "io/pgbsonsequence.h"
 #include "utils/error_utils.h"
 #include "utils/feature_counter.h"
@@ -113,8 +125,18 @@ extern int BatchUpdateLockTimeoutMs;
 /* This guc is temporary and is used to handle whether the parameter “bypassDocumentValidation” could be set in the request command.*/
 extern bool EnableBypassDocumentValidation;
 extern bool EnableSchemaValidation;
+extern bool EnableCollationWithSchemaValidation;
 extern bool EnableUpdateManyWorkerPushdown;
 extern bool EnableCommutativeUpdateMany;
+
+/*
+ * Feature flag (default off): when on, CallUpdateWorker parameterizes the
+ * shard_key_value filter and reuses a cached prepared plan across the batch
+ * instead of building + planning the dispatch query on every op.
+ */
+extern bool EnableUpdateWorkerPlanCache;
+
+extern bool EnableUpdateWorkerSingleWriteNoSubTransaction;
 
 /*
  * UpdateSpec describes a single update operation.
@@ -184,19 +206,24 @@ typedef struct
 } UpsertResult;
 
 /*
- * UpdateAllMAtchingDocsResult represents the result of updating
- * multiple documents in a single operation.
+ * UpdateQueryParserState stores a generated update query and its bound parameters.
  */
 typedef struct
 {
-	/* the number of documents that were actually updated */
-	uint64 rowsUpdated;
+	StringInfoData updateQuery;
+	int argCount;
 
-	/* the number of documents that matched the query
-	 * this can be greater than rowsUpdated if more docs
-	 * matched the query, but weren't affected by the update */
-	uint64 matchedDocs;
-} UpdateAllMatchingDocsResult;
+	Oid *argTypes;
+	Datum *argValues;
+	char *argNulls;
+
+	bool useDirectUpdate;
+
+	uint64 preparedQueryKey;
+
+	char *tableName;
+	bool isLocalShardQuery;
+} UpdateQueryParserState;
 
 
 /*
@@ -256,6 +283,9 @@ typedef struct
 
 	/* Memory context to write results/errors to */
 	MemoryContext resultMemoryContext;
+
+	/* Logical index names resolved while processing this request */
+	HTAB *indexNameCache;
 } BatchUpdateResult;
 
 
@@ -275,6 +305,13 @@ typedef struct
 	/* False by default. It can be set to true in request command. */
 	bool bypassDocumentValidation;
 
+	/*
+	 * When true the caller handles a failure of this update by rolling back, so
+	 * the worker must run the update without a sub-transaction and let any error
+	 * propagate. Only set for a batch holding a single update.
+	 */
+	bool callerHandlesError;
+
 	/* parsed variable spec */
 	bson_value_t *variableSpec;
 } WorkerUpdateParam;
@@ -284,12 +321,15 @@ static BatchUpdateSpec * BuildBatchUpdateSpec(bson_iter_t *updateCommandIter,
 											  pgbsonsequence *updateDocs,
 											  Datum *databaseNameDatum);
 static List * BuildUpdateSpecList(bson_iter_t *updateArrayIter, bool *hasUpsert,
-								  const bson_value_t *variableSpec);
+								  const bson_value_t *variableSpec,
+								  bool allowInternalFields);
 static List * BuildUpdateSpecListFromSequence(pgbsonsequence *updateDocs,
 											  bool *hasUpsert,
-											  const bson_value_t *variableSpec);
+											  const bson_value_t *variableSpec,
+											  bool allowInternalFields);
 static UpdateSpec * BuildUpdateSpec(bson_iter_t *updateIterator,
-									const bson_value_t *variableSpec);
+									const bson_value_t *variableSpec,
+									bool allowInternalFields);
 static void ProcessBatchUpdate(MongoCollection *collection,
 							   BatchUpdateSpec *batchSpec,
 							   text *transactionId,
@@ -304,7 +344,18 @@ static void ProcessBatchUpdateCore(MongoCollection *collection, List *updates,
 								   WriteMode writeMode);
 static pgbson * ProcessBatchUpdateUnsharded(MongoCollection *collection,
 											BatchUpdateSpec *batchSpec,
-											text *transactionId, bool *hasWriteErrors);
+											text *transactionId,
+											bool callerHandlesError,
+											BatchUpdateResult *batchResult,
+											bool *isResponseReady);
+static bool IsSingleUpdateBatch(BatchUpdateSpec *batchSpec);
+static pgbson * ProcessSingleUpdateUnshardedCallerHandlesError(
+	MongoCollection *collection,
+	BatchUpdateSpec *batchSpec,
+	text *transactionId,
+	BatchUpdateResult *
+	batchResult,
+	bool *isResponseReady);
 static void ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 						  text *transactionId, UpdateResult *result,
 						  bool forceInlineWrites,
@@ -350,6 +401,7 @@ static void UpdateOneByObjectId(MongoCollection *collection,
 								UpdateOneParams *updateOneParams,
 								bson_value_t *objectId,
 								bool queryHasNonIdFilters,
+								bool isIdValueCollationAware,
 								text *transactionId,
 								UpdateOneResult *result,
 								ExprEvalState *stateForSchemaValidation);
@@ -358,21 +410,25 @@ static pgbson * UpsertDocument(MongoCollection *collection, const bson_value_t *
 							   bson_value_t *arrayFilters,
 							   ExprEvalState *stateForSchemaValidation,
 							   bool hasOnlyObjectIdFilter,
-							   const bson_value_t *variableSpec);
-static List * ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec);
-static pgbson * BuildResponseMessage(BatchUpdateResult *batchResult);
+							   const bson_value_t *variableSpec,
+							   const char *collationString);
+static List * ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec,
+											  MemoryContext requestContext,
+											  HTAB **indexNameCache);
+static pgbson * BuildResponseMessage(BatchUpdateResult *batchResult,
+									 bool *isResponseReady,
+									 bool convertToWireErrorCodes);
 static void BuildUpdates(BatchUpdateSpec *spec);
 static void DeserializeUpdateWorkerSpec(pgbson *updateInternalSpec,
 										WorkerUpdateParam *params);
 static pgbson * SerializeBatchUpdateResult(BatchUpdateResult *result);
-static pgbson * DeserializeBatchUpdateWorkerResponse(pgbson *response,
-													 bool *hasWriteErrors);
 static pgbson * SerializeUpdateOneResult(UpdateOneResult *result);
 static pgbson * SerializeUpdateOneParams(UpdateOneParams *params, pgbson *shardKeyBson);
 static void DeserializeUpdateOneResult(pgbson *resultBson, UpdateOneResult *result);
 static pgbson * SerializeUnshardedUpdateParams(const bson_value_t *updateSpec,
 											   bool isOrdered,
 											   bool bypassDocumentValidation,
+											   bool callerHandlesError,
 											   const bson_value_t *variableSpec);
 static Datum CallUpdateWorker(MongoCollection *collection, pgbson *serializedSpec,
 							  pgbsonsequence *updateDocs, int64 shardKeyHash,
@@ -381,6 +437,7 @@ static pgbson * ProcessUnshardedUpdateBatchWorker(MongoCollection *collection,
 												  List *updates, bool isOrdered,
 												  int64 shardKeyHash,
 												  text *transactionId,
+												  bool callerHandlesError,
 												  ExprEvalState *stateForSchemaValidation);
 static void ExecuteWorkerUpdateOne(MongoCollection *collection,
 								   UpdateOneParams *updateOneParams,
@@ -403,7 +460,7 @@ static HeapTuple PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 								   TupleDesc resultTupleDesc, WriteMode writeMode,
 								   MemoryContext allocContext);
 
-static pgbson * SerializeUpdateBatchParams(int *updateIndex, List *updates,
+static pgbson * SerializeUpdateBatchParams(int *nextUpdateIndex, List *updates,
 										   bool ordered, bool bypassDocumentValidation);
 static void UpdateBatchResultFromWorkerResult(BatchUpdateResult *result, int32_t
 											  updateIndex, pgbson *resultBson);
@@ -415,6 +472,25 @@ static inline void PgbsonWriterAppendInt(pgbson_writer *writer, const char *path
 										 uint32_t pathLength, int64 value);
 static inline void ReportUpdateFeatureUsage(int batchSize);
 static inline void ReportUpdatedManyDocumentFeatureUsage(UpdateResult *result);
+static void BuildUpdateOneByObjectIdPlanQuery(MongoCollection *collection,
+											  UpdateSpec *updateSpec,
+											  const bson_value_t *objectId,
+											  bool queryHasNonIdFilters,
+											  bool isIdFilterCollationAware,
+											  UpdateQueryParserState *state);
+
+static void BuildUpdateAllQuerySpec(MongoCollection *collection, UpdateOneParams *params,
+									bool hasShardKeyValueFilter, int64 shardKeyHash,
+									bool *hasOnlyObjectIdFilter,
+									UpdateAllQuerySpec *spec);
+static UpdateAllMatchingDocsResult PerformUpdateAllLegacy(const UpdateAllQuerySpec *spec,
+														  pgbson *schemaValidator);
+static void BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateAllQuerySpec *spec,
+													  pgbson *schemaValidator,
+													  bool forceBsonOutput,
+													  UpdateQueryParserState *updateState);
+static pgbson * PrepareUpdateManySchemaValidator(MongoCollection *collection,
+												 pgbson *schemaValidator);
 
 PG_FUNCTION_INFO_V1(command_update_bulk);
 PG_FUNCTION_INFO_V1(command_update);
@@ -635,11 +711,17 @@ PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 			batchResult.ok = 1;
 			batchResult.rowsMatched = 0;
 			batchResult.rowsModified = 0;
-			batchResult.writeErrors = ValidateQueryAndUpdateDocuments(batchSpec);
+			batchResult.writeErrors = ValidateQueryAndUpdateDocuments(
+				batchSpec, batchResult.resultMemoryContext,
+				&batchResult.indexNameCache);
 			batchResult.upserted = NIL;
 
-			values[0] = PointerGetDatum(BuildResponseMessage(&batchResult));
-			values[1] = BoolGetDatum(batchResult.writeErrors == NIL);
+			bool isResponseReady;
+			const bool convertToWireErrorCodes = true;
+			pgbson *response = BuildResponseMessage(&batchResult, &isResponseReady,
+													convertToWireErrorCodes);
+			values[0] = PointerGetDatum(response);
+			values[1] = BoolGetDatum(isResponseReady);
 			resultTuple = heap_form_tuple(resultTupDesc, values, isNulls);
 			return resultTuple;
 		}
@@ -664,7 +746,8 @@ PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 	 * to the worker. If it's "Single node" or sharded, we also have to process it here. If it is unsharded
 	 * and the shard is local, we can process it locally.
 	 */
-	bool hasWriteErrors = false;
+	bool isResponseReady = false;
+	const bool convertToWireErrorCodes = true;
 	pgbson *result = NULL;
 	if (DefaultInlineWriteOperations || !IsUnshardedRemoteCollection(collection))
 	{
@@ -675,13 +758,14 @@ PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 		if (CheckSchemaValidationEnabled(collection, batchSpec->bypassDocumentValidation))
 		{
 			state = PrepareForSchemaValidation(collection->schemaValidator.validator,
-											   allocContext);
+											   allocContext,
+											   collection->options.collationString);
 		}
 
 		ProcessBatchUpdate(collection, batchSpec, transactionId,
 						   &batchResult, state, writeMode);
-		result = BuildResponseMessage(&batchResult);
-		hasWriteErrors = batchResult.writeErrors != NIL;
+		result = BuildResponseMessage(&batchResult, &isResponseReady,
+									  convertToWireErrorCodes);
 	}
 	else if (writeMode == WriteMode_Bulk_Proc)
 	{
@@ -691,14 +775,32 @@ PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 		MemoryContextSwitchTo(oldContext);
 		ProcessBatchUpdateNonTransactionalUnsharded(collection, batchSpec, transactionId,
 													&batchResult);
-		result = BuildResponseMessage(&batchResult);
-		hasWriteErrors = batchResult.writeErrors != NIL;
+		result = BuildResponseMessage(&batchResult, &isResponseReady,
+									  convertToWireErrorCodes);
 	}
 	else
 	{
 		/* Unsharded and the shard table is in a remote node we can push the whole batch to the worker directly. */
-		result = ProcessBatchUpdateUnsharded(collection, batchSpec, transactionId,
-											 &hasWriteErrors);
+		bool callerHandlesError = EnableUpdateWorkerSingleWriteNoSubTransaction &&
+								  writeMode == WriteMode_Txn_Proc &&
+								  transactionId == NULL &&
+								  IsSingleUpdateBatch(batchSpec);
+
+		if (callerHandlesError)
+		{
+			result = ProcessSingleUpdateUnshardedCallerHandlesError(collection,
+																	batchSpec,
+																	transactionId,
+																	&batchResult,
+																	&isResponseReady);
+		}
+		else
+		{
+			result = ProcessBatchUpdateUnsharded(collection, batchSpec, transactionId,
+												 callerHandlesError,
+												 &batchResult,
+												 &isResponseReady);
+		}
 	}
 
 	if (EnableSchemaValidation && state != NULL)
@@ -707,7 +809,7 @@ PerformUpdateCore(Datum *databaseNameDatum, pgbson *updateSpec,
 	}
 
 	values[0] = PointerGetDatum(result);
-	values[1] = BoolGetDatum(!hasWriteErrors);
+	values[1] = BoolGetDatum(isResponseReady);
 	resultTuple = heap_form_tuple(resultTupDesc, values, isNulls);
 	return resultTuple;
 }
@@ -753,17 +855,19 @@ BuildUpdates(BatchUpdateSpec *spec)
 	}
 
 	List *updates = NIL;
+	bool allowInternalFields = false;
 	if (spec->updateSequence != NULL)
 	{
 		updates = BuildUpdateSpecListFromSequence(spec->updateSequence, &spec->hasUpsert,
-												  &spec->variableSpec);
+												  &spec->variableSpec,
+												  allowInternalFields);
 	}
 	else if (spec->updateValue.value_type == BSON_TYPE_ARRAY)
 	{
 		bson_iter_t updateArrayIter;
 		BsonValueInitIterator(&spec->updateValue, &updateArrayIter);
 		updates = BuildUpdateSpecList(&updateArrayIter, &spec->hasUpsert,
-									  &spec->variableSpec);
+									  &spec->variableSpec, allowInternalFields);
 	}
 	else
 	{
@@ -783,7 +887,6 @@ BuildUpdates(BatchUpdateSpec *spec)
 	}
 
 	spec->updates = updates;
-	ReportUpdateFeatureUsage(list_length(updates));
 }
 
 
@@ -924,7 +1027,7 @@ BuildBatchUpdateSpec(bson_iter_t *updateCommandIter, pgbsonsequence *updateDocs,
  */
 static List *
 BuildUpdateSpecList(bson_iter_t *updateArrayIter, bool *hasUpsert,
-					const bson_value_t *variableSpec)
+					const bson_value_t *variableSpec, bool allowInternalFields)
 {
 	List *updates = NIL;
 
@@ -939,7 +1042,8 @@ BuildUpdateSpecList(bson_iter_t *updateArrayIter, bool *hasUpsert,
 		bson_iter_t updateOperationIter;
 		bson_iter_recurse(updateArrayIter, &updateOperationIter);
 
-		UpdateSpec *update = BuildUpdateSpec(&updateOperationIter, variableSpec);
+		UpdateSpec *update = BuildUpdateSpec(&updateOperationIter, variableSpec,
+											 allowInternalFields);
 
 		updates = lappend(updates, update);
 
@@ -958,7 +1062,8 @@ BuildUpdateSpecList(bson_iter_t *updateArrayIter, bool *hasUpsert,
  */
 static List *
 BuildUpdateSpecListFromSequence(pgbsonsequence *updateDocs, bool *hasUpsert,
-								const bson_value_t *variableSpec)
+								const bson_value_t *variableSpec,
+								bool allowInternalFields)
 {
 	List *updates = NIL;
 
@@ -969,7 +1074,8 @@ BuildUpdateSpecListFromSequence(pgbsonsequence *updateDocs, bool *hasUpsert,
 		bson_iter_t updateOperationIter;
 		BsonValueInitIterator(lfirst(documentCell), &updateOperationIter);
 
-		UpdateSpec *update = BuildUpdateSpec(&updateOperationIter, variableSpec);
+		UpdateSpec *update = BuildUpdateSpec(&updateOperationIter, variableSpec,
+											 allowInternalFields);
 
 		updates = lappend(updates, update);
 
@@ -979,6 +1085,7 @@ BuildUpdateSpecListFromSequence(pgbsonsequence *updateDocs, bool *hasUpsert,
 		}
 	}
 
+	ReportUpdateFeatureUsage(list_length(updates));
 	return updates;
 }
 
@@ -988,7 +1095,8 @@ BuildUpdateSpecListFromSequence(pgbsonsequence *updateDocs, bool *hasUpsert,
  * operation.
  */
 static UpdateSpec *
-BuildUpdateSpec(bson_iter_t *updateIter, const bson_value_t *variableSpec)
+BuildUpdateSpec(bson_iter_t *updateIter, const bson_value_t *variableSpec,
+				bool allowInternalFields)
 {
 	bson_value_t *query = NULL;
 	bson_value_t *update = NULL;
@@ -996,7 +1104,9 @@ BuildUpdateSpec(bson_iter_t *updateIter, const bson_value_t *variableSpec)
 	bool isMulti = false;
 	bool isUpsert = false;
 	bson_value_t *sort = NULL;
+	bool hasExplicitCollation = false;
 
+	char collationStringBuffer[MAX_ICU_COLLATION_LENGTH] = { 0 };
 	while (bson_iter_next(updateIter))
 	{
 		const char *field = bson_iter_key(updateIter);
@@ -1051,9 +1161,44 @@ BuildUpdateSpec(bson_iter_t *updateIter, const bson_value_t *variableSpec)
 		{
 			ReportFeatureUsage(FEATURE_COLLATION);
 
-			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
-							errmsg("BSON field 'update.updates.collation' is not yet "
-								   "supported")));
+			if (EnableCollation && IsClusterVersionAtleast(DocDB_V1, 1, 0))
+			{
+				if (EnsureTopLevelFieldIsDocumentNullOrEmptyOk(
+						"update.updates.collation", updateIter))
+				{
+					/*
+					 * TODO_COLLATION: Keep parse failures inside the per-update error boundary.
+					 */
+					ParseAndGetCollationString(bson_iter_value(updateIter),
+											   collationStringBuffer);
+					hasExplicitCollation = true;
+				}
+			}
+			else
+			{
+				if (!IsClusterVersionAtleast(DocDB_V1, 1, 0))
+				{
+					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+									errmsg(
+										"BSON field 'update.updates.collation' is not yet "
+										"supported")));
+				}
+
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+								errmsg(
+									"Collation support is disabled. "
+									"Enable it to use 'update.updates.collation'.")));
+			}
+		}
+		else if (allowInternalFields && strcmp(field, "$_internalCollation") == 0)
+		{
+			EnsureTopLevelFieldType("update.updates.$_internalCollation",
+									updateIter, BSON_TYPE_UTF8);
+
+			const char *collationString = bson_iter_utf8(updateIter, NULL);
+			strlcpy(collationStringBuffer, collationString,
+					sizeof(collationStringBuffer));
+			hasExplicitCollation = true;
 		}
 		else if (strcmp(field, "hint") == 0)
 		{
@@ -1104,6 +1249,10 @@ BuildUpdateSpec(bson_iter_t *updateIter, const bson_value_t *variableSpec)
 	updateSpec->updateOneParams.sort = sort;
 	updateSpec->updateOneParams.variableSpec = variableSpec;
 	updateSpec->isMulti = isMulti;
+	updateSpec->updateOneParams.hasExplicitCollation = hasExplicitCollation;
+
+	strlcpy(updateSpec->updateOneParams.collationString, collationStringBuffer,
+			sizeof(updateSpec->updateOneParams.collationString));
 
 	return updateSpec;
 }
@@ -1145,10 +1294,10 @@ UpdateResultInBatch(BatchUpdateResult *batchResult, UpdateResult *updateResult,
  */
 static bool
 DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
-			  BatchUpdateResult *batchResult, int updateIndex,
-			  bool forceInlineWrites, int *recordsUpdated,
+			  BatchUpdateResult *batchResult, int batchStartIndex,
+			  bool forceInlineWrites, int *batchUpdatesProcessed,
 			  ExprEvalState *stateForSchemaValidation,
-			  WriteMode writeMode)
+			  WriteMode writeMode, MemoryContext updateAttemptContext)
 {
 	/*
 	 * Execute the query inside a sub-transaction, so we can restore order
@@ -1158,8 +1307,8 @@ DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
 	ResourceOwner oldOwner = CurrentResourceOwner;
 
 	/* declared volatile because of the longjmp in PG_CATCH */
-	volatile int updateInnerIndex = updateIndex;
-	volatile int updateCount = 0;
+	volatile int nextUpdateIndex = batchStartIndex;
+	volatile int batchInputCount = 0;
 
 	BatchUpdateResult batchResultInner;
 	memset(&batchResultInner, 0, sizeof(batchResultInner));
@@ -1168,6 +1317,7 @@ DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(updateAttemptContext);
 		if (writeMode == WriteMode_Bulk_Proc)
 		{
 			/* Set lock timeout inside the subtransaction so it is
@@ -1176,20 +1326,20 @@ DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
 			SetGUCLocally("lock_timeout", batchLockTimeoutStr);
 		}
 		ListCell *updateCell;
-		while (updateInnerIndex < list_length(updates) &&
-			   updateCount < BatchWriteSubTransactionCount)
+		while (nextUpdateIndex < list_length(updates) &&
+			   batchInputCount < BatchWriteSubTransactionCount)
 		{
 			CHECK_FOR_INTERRUPTS();
-			updateCell = list_nth_cell(updates, updateInnerIndex);
+			updateCell = list_nth_cell(updates, nextUpdateIndex);
 			UpdateSpec *updateSpec = lfirst(updateCell);
 			UpdateResult updateResult = { 0 };
 			ProcessUpdate(collection, updateSpec, transactionId, &updateResult,
 						  forceInlineWrites, stateForSchemaValidation);
 			UpdateResultInBatch(&batchResultInner, &updateResult,
-								batchResult->resultMemoryContext,
-								updateInnerIndex);
-			updateInnerIndex++;
-			updateCount++;
+								updateAttemptContext,
+								nextUpdateIndex);
+			nextUpdateIndex++;
+			batchInputCount++;
 		}
 
 		/* Commit the inner transaction, return to outer xact context */
@@ -1201,11 +1351,20 @@ DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
 		batchResult->rowsMatched += batchResultInner.rowsMatched;
 		batchResult->rowsModified += batchResultInner.rowsModified;
 
-		batchResult->upserted = list_concat(batchResult->upserted,
-											batchResultInner.upserted);
+		ListCell *upsertCell;
+		foreach(upsertCell, batchResultInner.upserted)
+		{
+			UpsertResult *innerUpsert = lfirst(upsertCell);
+			UpsertResult *upsert = palloc(sizeof(UpsertResult));
+			upsert->index = innerUpsert->index;
+			upsert->objectId =
+				CopyPgbsonIntoMemoryContext(innerUpsert->objectId,
+											batchResult->resultMemoryContext);
+			batchResult->upserted = lappend(batchResult->upserted, upsert);
+		}
 		MemoryContextSwitchTo(oldContext);
-		list_free(batchResultInner.upserted);
-		*recordsUpdated = updateCount;
+		MemoryContextReset(updateAttemptContext);
+		*batchUpdatesProcessed = batchInputCount;
 	}
 	PG_CATCH();
 	{
@@ -1216,17 +1375,32 @@ DoMultiUpdate(MongoCollection *collection, List *updates, text *transactionId,
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(updateAttemptContext);
 
 		if (IsOperatorInterventionError(errorData))
 		{
 			ReThrowError(errorData);
 		}
 
-		*recordsUpdated = 0;
-		updateCount = 0;
+		*batchUpdatesProcessed = 0;
+		batchInputCount = 0;
+
+		if (EreportCodeIsDocumentDBError(errorData->sqlerrcode))
+		{
+			elog_unredacted(
+				"Batch update failed; retrying sub-batch individually. Batch size: %d, start index: %d, DocumentDB error code: %d",
+				list_length(updates), batchStartIndex, errorData->sqlerrcode);
+		}
+		else
+		{
+			elog_unredacted(
+				"Batch update failed; retrying sub-batch individually. Batch size: %d, start index: %d, SQL error code: %d",
+				list_length(updates), batchStartIndex, errorData->sqlerrcode);
+		}
+		FreeErrorData(errorData);
 	}
 	PG_END_TRY();
-	return updateCount != 0;
+	return batchInputCount != 0;
 }
 
 
@@ -1238,7 +1412,8 @@ DoSingleUpdateWithSubTxn(MongoCollection *collection, UpdateSpec *updateSpec,
 						 text *transactionId,
 						 BatchUpdateResult *batchResult, int updateIndex, bool
 						 forceInlineWrites,
-						 ExprEvalState *volatile stateForSchemaValidation)
+						 ExprEvalState *volatile stateForSchemaValidation,
+						 MemoryContext updateAttemptContext)
 {
 	/*
 	 * Execute the query inside a sub-transaction, so we can restore order
@@ -1258,6 +1433,7 @@ DoSingleUpdateWithSubTxn(MongoCollection *collection, UpdateSpec *updateSpec,
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(updateAttemptContext);
 		ProcessUpdate(collection, updateSpec, transactionId, &updateResult,
 					  forceInlineWrites, stateForSchemaValidation);
 
@@ -1268,6 +1444,7 @@ DoSingleUpdateWithSubTxn(MongoCollection *collection, UpdateSpec *updateSpec,
 
 		UpdateResultInBatch(batchResult, &updateResult,
 							batchResult->resultMemoryContext, updateIndex);
+		MemoryContextReset(updateAttemptContext);
 		isSuccess = true;
 	}
 	PG_CATCH();
@@ -1279,6 +1456,7 @@ DoSingleUpdateWithSubTxn(MongoCollection *collection, UpdateSpec *updateSpec,
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(updateAttemptContext);
 
 		if (IsOperatorInterventionError(errorData))
 		{
@@ -1288,7 +1466,11 @@ DoSingleUpdateWithSubTxn(MongoCollection *collection, UpdateSpec *updateSpec,
 		MemoryContextSwitchTo(batchResult->resultMemoryContext);
 		batchResult->writeErrors = lappend(batchResult->writeErrors,
 										   GetWriteErrorFromErrorData(errorData,
-																	  updateIndex));
+																	  updateIndex,
+																	  batchResult->
+																	  resultMemoryContext,
+																	  &batchResult->
+																	  indexNameCache));
 		MemoryContextSwitchTo(oldContext);
 		FreeErrorData(errorData);
 		isSuccess = false;
@@ -1341,7 +1523,11 @@ DoSingleUpdate(MongoCollection *collection, UpdateSpec *updateSpec, text *transa
 		oldContext = MemoryContextSwitchTo(batchResult->resultMemoryContext);
 		batchResult->writeErrors = lappend(batchResult->writeErrors,
 										   GetWriteErrorFromErrorData(errorData,
-																	  updateIndex));
+																	  updateIndex,
+																	  batchResult->
+																	  resultMemoryContext,
+																	  &batchResult->
+																	  indexNameCache));
 		MemoryContextSwitchTo(oldContext);
 		FreeErrorData(errorData);
 		isSuccess = false;
@@ -1358,8 +1544,10 @@ DoSingleUpdate(MongoCollection *collection, UpdateSpec *updateSpec, text *transa
 static void
 DoUnshardedMultiUpdateViaUpdateWorker(MongoCollection *collection, List *updates,
 									  text *transactionId,
-									  BatchUpdateResult *batchResult, int *updateIndex,
-									  bool ordered, bool bypassDocumentValidation)
+									  BatchUpdateResult *batchResult,
+									  int *nextUpdateIndex,
+									  bool ordered, bool bypassDocumentValidation,
+									  MemoryContext updateAttemptContext)
 {
 	/*
 	 * Execute the query inside a sub-transaction, so we can restore order
@@ -1369,13 +1557,16 @@ DoUnshardedMultiUpdateViaUpdateWorker(MongoCollection *collection, List *updates
 	ResourceOwner oldOwner = CurrentResourceOwner;
 
 	/* Serialize the updates for the update worker */
-	int updateStartIndex = *updateIndex;
-	pgbson *workerSpec = SerializeUpdateBatchParams(updateIndex, updates,
+	int batchStartIndex = *nextUpdateIndex;
+	MemoryContextSwitchTo(updateAttemptContext);
+	pgbson *workerSpec = SerializeUpdateBatchParams(nextUpdateIndex, updates,
 													ordered, bypassDocumentValidation);
+	MemoryContextSwitchTo(oldContext);
 	BeginInternalSubTransaction(NULL);
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(updateAttemptContext);
 		Datum resultDatum = CallUpdateWorker(collection, workerSpec, NULL,
 											 (int64_t) collection->collectionId,
 											 transactionId);
@@ -1389,9 +1580,10 @@ DoUnshardedMultiUpdateViaUpdateWorker(MongoCollection *collection, List *updates
 
 		pgbson *resultBson = DatumGetPgBsonPacked(resultDatum);
 
-		UpdateBatchResultFromWorkerResult(batchResult, updateStartIndex, resultBson);
+		UpdateBatchResultFromWorkerResult(batchResult, batchStartIndex, resultBson);
 		pfree(resultBson);
 		MemoryContextSwitchTo(oldContext);
+		MemoryContextReset(updateAttemptContext);
 	}
 	PG_CATCH();
 	{
@@ -1402,6 +1594,7 @@ DoUnshardedMultiUpdateViaUpdateWorker(MongoCollection *collection, List *updates
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(updateAttemptContext);
 
 		/* This worker path should just return the result in write errors
 		 * Failures in this path are bad so rethrow.
@@ -1409,37 +1602,14 @@ DoUnshardedMultiUpdateViaUpdateWorker(MongoCollection *collection, List *updates
 		ReThrowError(errorData);
 	}
 	PG_END_TRY();
-
-	pfree(workerSpec);
-}
-
-
-static pgbson *
-DeserializeBatchUpdateWorkerResponse(pgbson *response, bool *hasWriteErrors)
-{
-	pgbson *result = NULL;
-	bson_iter_t iter;
-	PgbsonInitIterator(response, &iter);
-	while (bson_iter_next(&iter))
-	{
-		const char *key = bson_iter_key(&iter);
-		if (strcmp(key, "response") == 0)
-		{
-			result = PgbsonInitFromDocumentBsonValue(bson_iter_value(&iter));
-		}
-		else if (strcmp(key, "ok") == 0)
-		{
-			*hasWriteErrors = !bson_iter_bool(&iter);
-		}
-	}
-
-	return result;
 }
 
 
 static pgbson *
 ProcessBatchUpdateUnsharded(MongoCollection *collection, BatchUpdateSpec *batchSpec,
-							text *transactionId, bool *hasWriteErrors)
+							text *transactionId, bool callerHandlesError,
+							BatchUpdateResult *batchResult,
+							bool *isResponseReady)
 {
 	Assert(collection->shardKey == NULL);
 
@@ -1451,6 +1621,7 @@ ProcessBatchUpdateUnsharded(MongoCollection *collection, BatchUpdateSpec *batchS
 														 batchSpec->isOrdered,
 														 batchSpec->
 														 bypassDocumentValidation,
+														 callerHandlesError,
 														 &batchSpec->variableSpec);
 
 	/* since this is unsharded, the keyHash is just the collection id. */
@@ -1459,7 +1630,116 @@ ProcessBatchUpdateUnsharded(MongoCollection *collection, BatchUpdateSpec *batchS
 										  shardKeyHash, transactionId);
 
 	pgbson *response = DatumGetPgBson(workerResult);
-	return DeserializeBatchUpdateWorkerResponse(response, hasWriteErrors);
+	UpdateBatchResultFromWorkerResult(batchResult, 0, response);
+	const bool convertToWireErrorCodes = true;
+	return BuildResponseMessage(batchResult, isResponseReady, convertToWireErrorCodes);
+}
+
+
+/*
+ * Checks whether the batch holds exactly one update, without parsing the whole
+ * batch. Used to decide whether the single update optimization applies, so it
+ * must not walk a large batch in full.
+ */
+static bool
+IsSingleUpdateBatch(BatchUpdateSpec *batchSpec)
+{
+	if (batchSpec->updateSequence != NULL)
+	{
+		return PgbsonSequenceHasSingleDocument(batchSpec->updateSequence);
+	}
+
+	if (batchSpec->updateValue.value_type != BSON_TYPE_ARRAY)
+	{
+		return false;
+	}
+
+	bson_iter_t updateIter;
+	BsonValueInitIterator(&batchSpec->updateValue, &updateIter);
+	return bson_iter_next(&updateIter) && !bson_iter_next(&updateIter);
+}
+
+
+/*
+ * Pushes a batch holding a single update to the worker and tells it to skip its
+ * sub-transaction. Nothing follows the update, so instead of the worker writing
+ * the WAL for a sub-transaction it would only roll back, the error propagates
+ * here and the transaction is rolled back and reported as a write error.
+ *
+ * Only valid from a procedure (WriteMode_Txn_Proc), where the transaction being
+ * aborted is the top level transaction of this command.
+ */
+static pgbson *
+ProcessSingleUpdateUnshardedCallerHandlesError(MongoCollection *collection,
+											   BatchUpdateSpec *batchSpec,
+											   text *transactionId,
+											   BatchUpdateResult *batchResult,
+											   bool *isResponseReady)
+{
+	/* declared volatile because of the longjmp in PG_CATCH */
+	volatile bool isSuccess = false;
+	pgbson *volatile result = NULL;
+
+	PG_TRY();
+	{
+		bool callerHandlesError = true;
+
+		/*
+		 * The worker is not expected to return write errors. It immediately
+		 * propagates any error it encounters, which is caught by this
+		 * PG_TRY/PG_CATCH block.
+		 */
+		result = ProcessBatchUpdateUnsharded(collection, batchSpec, transactionId,
+											 callerHandlesError,
+											 batchResult,
+											 isResponseReady);
+		isSuccess = true;
+	}
+	PG_CATCH();
+	{
+		MemoryContext oldContext = MemoryContextSwitchTo(
+			batchResult->resultMemoryContext);
+		ErrorData *errorData = CopyErrorDataAndFlush();
+		MemoryContextSwitchTo(oldContext);
+
+		if (IsOperatorInterventionError(errorData))
+		{
+			ReThrowError(errorData);
+		}
+
+		/*
+		 * The worker did not roll back the failed update, so roll back the whole
+		 * transaction here. This is the top level transaction of the procedure.
+		 */
+		PopAllActiveSnapshots();
+		AbortCurrentTransaction();
+		StartTransactionCommand();
+
+		oldContext = MemoryContextSwitchTo(batchResult->resultMemoryContext);
+
+		/* the batch holds a single update, so the failure is always at index 0 */
+		int updateIndex = 0;
+		batchResult->writeErrors = lappend(batchResult->writeErrors,
+										   GetWriteErrorFromErrorData(errorData,
+																	  updateIndex,
+																	  batchResult->
+																	  resultMemoryContext,
+																	  &batchResult->
+																	  indexNameCache));
+		MemoryContextSwitchTo(oldContext);
+		FreeErrorData(errorData);
+		isSuccess = false;
+	}
+	PG_END_TRY();
+
+	if (isSuccess)
+	{
+		return result;
+	}
+
+	batchResult->ok = 1;
+	const bool convertToWireErrorCodes = true;
+	return BuildResponseMessage(batchResult, isResponseReady, convertToWireErrorCodes);
 }
 
 
@@ -1476,6 +1756,11 @@ ProcessBatchUpdateNonTransactionalUnsharded(MongoCollection *collection,
 	batchResult->writeErrors = NIL;
 	batchResult->upserted = NIL;
 
+	MemoryContext updateAttemptContext =
+		AllocSetContextCreate(batchResult->resultMemoryContext,
+							  "DocumentDBUpdateAttempt",
+							  ALLOCSET_DEFAULT_SIZES);
+
 	text *subTransactionId = transactionId;
 	if (list_length(updates) > 1)
 	{
@@ -1487,11 +1772,11 @@ ProcessBatchUpdateNonTransactionalUnsharded(MongoCollection *collection,
 		subTransactionId = NULL;
 	}
 
-	int updateIndex = 0;
-	while (updateIndex < list_length(updates))
+	int nextUpdateIndex = 0;
+	while (nextUpdateIndex < list_length(updates))
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (updateIndex > 0)
+		if (nextUpdateIndex > 0)
 		{
 			/* For each iteration of the loop, commit prior work */
 			bool setSnapshot = false;
@@ -1501,8 +1786,10 @@ ProcessBatchUpdateNonTransactionalUnsharded(MongoCollection *collection,
 		}
 
 		DoUnshardedMultiUpdateViaUpdateWorker(collection, updates, subTransactionId,
-											  batchResult, &updateIndex, spec->isOrdered,
-											  spec->bypassDocumentValidation);
+											  batchResult, &nextUpdateIndex,
+											  spec->isOrdered,
+											  spec->bypassDocumentValidation,
+											  updateAttemptContext);
 
 		if (list_length(batchResult->writeErrors) > 0 && spec->isOrdered)
 		{
@@ -1510,6 +1797,7 @@ ProcessBatchUpdateNonTransactionalUnsharded(MongoCollection *collection,
 			break;
 		}
 	}
+	MemoryContextDelete(updateAttemptContext);
 }
 
 
@@ -1525,6 +1813,12 @@ ProcessBatchUpdateCore(MongoCollection *collection, List *updates, text *transac
 	batchResult->writeErrors = NIL;
 	batchResult->upserted = NIL;
 
+	/* Successful subtransactions retain their allocations until the outer request ends. */
+	MemoryContext updateAttemptContext =
+		AllocSetContextCreate(batchResult->resultMemoryContext,
+							  "DocumentDBUpdateAttempt",
+							  ALLOCSET_DEFAULT_SIZES);
+
 	text *subTransactionId = transactionId;
 
 	if (list_length(updates) == 1)
@@ -1535,13 +1829,15 @@ ProcessBatchUpdateCore(MongoCollection *collection, List *updates, text *transac
 			DoSingleUpdate(collection, linitial(updates), subTransactionId,
 						   batchResult, updateIndex, forceInlineWrites,
 						   stateForSchemaValidation);
+			MemoryContextDelete(updateAttemptContext);
 			return;
 		}
 
 		ereport(DEBUG1, (errmsg("Using single update with subtransaction")));
 		DoSingleUpdateWithSubTxn(collection, linitial(updates), subTransactionId,
 								 batchResult, updateIndex, forceInlineWrites,
-								 stateForSchemaValidation);
+								 stateForSchemaValidation, updateAttemptContext);
+		MemoryContextDelete(updateAttemptContext);
 		return;
 	}
 	else
@@ -1554,15 +1850,16 @@ ProcessBatchUpdateCore(MongoCollection *collection, List *updates, text *transac
 		subTransactionId = NULL;
 	}
 
-	int updateIndex = 0;
+	int nextUpdateIndex = 0;
+	int singleUpdateFailureCount = 0;
 	int nextBatchAttemptIndex = -1;
 	bool hasBatchUpdateFailed = false;
 
 	ListCell *updateCell = NULL;
-	while (updateIndex < list_length(updates))
+	while (nextUpdateIndex < list_length(updates))
 	{
 		CHECK_FOR_INTERRUPTS();
-		if (writeMode == WriteMode_Bulk_Proc && updateIndex > 0)
+		if (writeMode == WriteMode_Bulk_Proc && nextUpdateIndex > 0)
 		{
 			/* For each iteration of the loop, commit prior work */
 			bool setSnapshot = false;
@@ -1574,40 +1871,51 @@ ProcessBatchUpdateCore(MongoCollection *collection, List *updates, text *transac
 		bool isSuccess = false;
 		if (list_length(updates) > 1 && !hasBatchUpdateFailed)
 		{
-			int incrementCount = 0;
+			int batchUpdatesProcessed = 0;
 
 			/* Optimistically try to do multiple updates together, if it fails, try again one by one to figure out which one failed */
 			isSuccess = DoMultiUpdate(collection, updates, subTransactionId,
-									  batchResult, updateIndex, forceInlineWrites,
-									  &incrementCount, stateForSchemaValidation,
-									  writeMode);
+									  batchResult, nextUpdateIndex, forceInlineWrites,
+									  &batchUpdatesProcessed, stateForSchemaValidation,
+									  writeMode, updateAttemptContext);
 
-			if (!isSuccess || incrementCount == 0)
+			if (!isSuccess || batchUpdatesProcessed == 0)
 			{
 				/* if batch failed, retry batch after the current batch */
-				nextBatchAttemptIndex = updateIndex + BatchWriteSubTransactionCount;
+				nextBatchAttemptIndex = nextUpdateIndex + BatchWriteSubTransactionCount;
 				hasBatchUpdateFailed = true;
 			}
 			else
 			{
-				updateIndex += incrementCount;
+				nextUpdateIndex += batchUpdatesProcessed;
 			}
 
 			continue;
 		}
-		updateCell = list_nth_cell(updates, updateIndex);
+		updateCell = list_nth_cell(updates, nextUpdateIndex);
 		UpdateSpec *updateSpec = lfirst(updateCell);
 		isSuccess = DoSingleUpdateWithSubTxn(collection, updateSpec, subTransactionId,
-											 batchResult, updateIndex,
+											 batchResult, nextUpdateIndex,
 											 forceInlineWrites,
-											 stateForSchemaValidation);
-		updateIndex++;
+											 stateForSchemaValidation,
+											 updateAttemptContext);
+		nextUpdateIndex++;
+
+		if (!isSuccess)
+		{
+			singleUpdateFailureCount++;
+		}
 
 		if (hasBatchUpdateFailed && writeMode == WriteMode_Bulk_Proc &&
-			(updateIndex > nextBatchAttemptIndex))
+			(nextUpdateIndex > nextBatchAttemptIndex))
 		{
+			elog_unredacted(
+				"Single-update retries for the current sub-batch encountered %d failures",
+				singleUpdateFailureCount);
+
 			nextBatchAttemptIndex = -1;
 			hasBatchUpdateFailed = false;
+			singleUpdateFailureCount = 0;
 		}
 
 		if (!isSuccess && isOrdered)
@@ -1616,6 +1924,14 @@ ProcessBatchUpdateCore(MongoCollection *collection, List *updates, text *transac
 			break;
 		}
 	}
+
+	if (hasBatchUpdateFailed)
+	{
+		elog_unredacted(
+			"Single-update retries for the current sub-batch encountered %d failures",
+			singleUpdateFailureCount);
+	}
+	MemoryContextDelete(updateAttemptContext);
 }
 
 
@@ -1661,6 +1977,39 @@ ProcessBatchUpdate(MongoCollection *collection, BatchUpdateSpec *batchSpec,
 }
 
 
+pg_attribute_noreturn()
+static void
+ThrowUpdateUpsertRequiresSingleShardError(void)
+{
+	ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					errmsg("An {upsert:true} update on a sharded collection "
+						   "must target a single shard")));
+}
+
+
+pg_attribute_noreturn()
+static void
+ThrowCollationSensitiveShardKeyUpdateError(void)
+{
+	ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+					errmsg("A {multi:false} update on a sharded collection "
+						   "cannot be routed to a single shard when the "
+						   "shard key value is collation-sensitive (string "
+						   "type).")));
+}
+
+
+pg_attribute_noreturn()
+static void
+ThrowSingleUpdateRequiresShardKeyOrIdError(void)
+{
+	ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					errmsg("A {multi:false} update on a sharded collection "
+						   "must contain an exact match on _id or target a "
+						   "single shard")));
+}
+
+
 /*
  * ProcessUpdate processes a single update operation defined in
  * updateSpec on the given collection.
@@ -1676,6 +2025,13 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 	bool isUpsert = updateSpec->updateOneParams.isUpsert;
 	bool isMulti = updateSpec->isMulti;
 
+	if (EnableCollation && !updateSpec->updateOneParams.hasExplicitCollation)
+	{
+		strlcpy(updateSpec->updateOneParams.collationString,
+				collection->options.collationString,
+				sizeof(updateSpec->updateOneParams.collationString));
+	}
+
 	/* sort cannot be performed when multi is set to true  */
 	if (isMulti && updateSpec->updateOneParams.sort != NULL)
 	{
@@ -1690,6 +2046,12 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 		ComputeShardKeyHashForQueryValue(collection->shardKey, collection->collectionId,
 										 query,
 										 &shardKeyHash, &isShardKeyValueCollationAware);
+	const char *collationString = updateSpec->updateOneParams.collationString;
+	bool applyCollation = IsCollationApplicable(collationString);
+	bool applyCollationToShardKeyValue = applyCollation &&
+										 isShardKeyValueCollationAware;
+	bool useShardKeyValueFilter = hasShardKeyValueFilter &&
+								  !applyCollationToShardKeyValue;
 
 	result->rowsMatched = 0;
 	result->rowsModified = 0;
@@ -1733,14 +2095,14 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 		{
 			updateAllResult = CallUpdateWorkerForUpdateMany(
 				collection, &updateSpec->updateOneParams,
-				hasShardKeyValueFilter, shardKeyHash,
+				useShardKeyValueFilter, shardKeyHash,
 				isUpsert, &hasOnlyObjectIdFilter);
 		}
 		else
 		{
 			updateAllResult = UpdateAllMatchingDocuments(
 				collection, &updateSpec->updateOneParams,
-				hasShardKeyValueFilter,
+				useShardKeyValueFilter,
 				shardKeyHash, validatorInfo,
 				&hasOnlyObjectIdFilter);
 		}
@@ -1765,7 +2127,9 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 													  stateForSchemaValidation,
 													  hasOnlyObjectIdFilter,
 													  updateSpec->updateOneParams.
-													  variableSpec);
+													  variableSpec,
+													  updateSpec->updateOneParams.
+													  collationString);
 		}
 
 		return;
@@ -1775,7 +2139,7 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 	UpdateOneResult updateOneResult;
 	memset(&updateOneResult, 0, sizeof(UpdateOneResult));
 
-	if (hasShardKeyValueFilter)
+	if (useShardKeyValueFilter)
 	{
 		/*
 		 * Update at most 1 document that matches the query on a single shard.
@@ -1794,9 +2158,7 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 		 *
 		 * TODO: Use ErrorCodes.ShardKeyNotFound
 		 */
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("An {upsert:true} update on a sharded collection "
-							   "must target a single shard")));
+		ThrowUpdateUpsertRequiresSingleShardError();
 	}
 	else
 	{
@@ -1806,11 +2168,11 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 		bson_value_t idFromQueryDocument = { 0 };
 		bool errorOnConflict = false;
 		bool queryHasNonIdFilters = false;
-		bool isIdFilterCollationAwareIgnore = false;
+		bool isIdFilterCollationAware = false;
 		bool hasObjectIdFilter =
 			TraverseQueryDocumentAndGetId(&queryDocIter, &idFromQueryDocument,
 										  errorOnConflict, &queryHasNonIdFilters,
-										  &isIdFilterCollationAwareIgnore);
+										  &isIdFilterCollationAware);
 
 		if (hasObjectIdFilter)
 		{
@@ -1820,15 +2182,17 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 			 */
 			UpdateOneByObjectId(collection, &updateSpec->updateOneParams,
 								&idFromQueryDocument, queryHasNonIdFilters,
-								transactionId, &updateOneResult,
+								isIdFilterCollationAware, transactionId,
+								&updateOneResult,
 								stateForSchemaValidation);
+		}
+		else if (applyCollationToShardKeyValue)
+		{
+			ThrowCollationSensitiveShardKeyUpdateError();
 		}
 		else
 		{
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							errmsg("A {multi:false} update on a sharded collection "
-								   "must contain an exact match on _id or target a "
-								   "single shard")));
+			ThrowSingleUpdateRequiresShardKeyOrIdError();
 		}
 	}
 
@@ -1845,25 +2209,95 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 
 
 /*
- * UpdateAllMatchingDocuments updates documents that match the query
- * and need to be updated based on the update document. Returns the
- * number of updated rows and matched documents for the query.
+ * Builds the query specification context used to update all matching documents.
  */
-static UpdateAllMatchingDocsResult
-UpdateAllMatchingDocuments(MongoCollection *collection,
-						   UpdateOneParams *currentUpdate,
-						   bool hasShardKeyValueFilter, int64 shardKeyHash,
-						   pgbson *schemaValidator,
-						   bool *hasOnlyObjectIdFilter)
+static void
+BuildUpdateAllQuerySpec(MongoCollection *collection, UpdateOneParams *params,
+						bool hasShardKeyValueFilter, int64 shardKeyHash,
+						bool *hasOnlyObjectIdFilter,
+						UpdateAllQuerySpec *spec)
 {
-	const char *tableName = collection->tableName;
-	bool isLocalShardQuery = false;
+	spec->collection = collection;
+	spec->updateParams = params;
+	spec->shardKeyHash = shardKeyHash;
+
+	bool queryHasNonIdFilters = false;
+	bool isIdFilterCollationAware = false;
+	spec->objectIdFilter = GetObjectIdFilterFromQueryDocumentValue(params->query,
+																   &queryHasNonIdFilters,
+																   &
+																   isIdFilterCollationAware);
+	if (spec->objectIdFilter)
+	{
+		spec->queryFlags |= UPDATE_QUERY_FLAG_HAS_OBJECT_ID;
+	}
+	if (queryHasNonIdFilters)
+	{
+		spec->queryFlags |= UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS;
+	}
+	if (isIdFilterCollationAware)
+	{
+		spec->queryFlags |= UPDATE_QUERY_FLAG_HAS_COLLATION_AWARE_ID_FILTER;
+	}
+	if (hasShardKeyValueFilter)
+	{
+		spec->queryFlags |= UPDATE_QUERY_FLAG_HAS_SHARD_KEY;
+	}
+
+	/* Determine if the query has only an object ID filter */
+	if (UpdateQueryHasFlag(spec, UPDATE_QUERY_FLAG_HAS_OBJECT_ID) &&
+		!UpdateQueryHasFlag(spec, UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS))
+	{
+		*hasOnlyObjectIdFilter = true;
+		spec->queryFlags |= UPDATE_QUERY_FLAG_HAS_ONLY_OBJECT_ID_FILTER;
+	}
+
+	spec->isCollationApplicable = IsCollationApplicable(params->collationString);
+}
+
+
+/*
+ * Builds the query and parameters used to update every matching document.
+ */
+static void
+BuildUpdateAllMatchingDocumentQuery(MongoCollection *collection,
+									UpdateOneParams *currentUpdate,
+									bool hasShardKeyValueFilter,
+									int64 shardKeyHash,
+									pgbson *schemaValidator,
+									bool *hasOnlyObjectIdFilter,
+									bool forceBsonOutput,
+									UpdateQueryParserState *updateState)
+{
+	UpdateAllQuerySpec spec;
+	memset(&spec, 0, sizeof(UpdateAllQuerySpec));
+	BuildUpdateAllQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
+							shardKeyHash, hasOnlyObjectIdFilter, &spec);
+
+	BuildUpdateAllMatchingDocumentQueryLegacy(&spec, schemaValidator, forceBsonOutput,
+											  updateState);
+}
+
+
+static void
+BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateAllQuerySpec *spec,
+										  pgbson *schemaValidator,
+										  bool forceBsonOutput,
+										  UpdateQueryParserState *updateState)
+{
+	MongoCollection *collection = spec->collection;
+	UpdateOneParams *currentUpdate = spec->updateParams;
+	bool hasShardKeyValueFilter = UpdateQueryHasFlag(spec,
+													 UPDATE_QUERY_FLAG_HAS_SHARD_KEY);
+	int64 shardKeyHash = spec->shardKeyHash;
+	updateState->tableName = collection->tableName;
+	updateState->isLocalShardQuery = false;
 	bool setShardKeyValueFilter = false;
 	if (collection->shardTableName[0] != '\0')
 	{
 		/* If we can push down to the local shard, then prefer that. */
-		tableName = collection->shardTableName;
-		isLocalShardQuery = true;
+		updateState->tableName = collection->shardTableName;
+		updateState->isLocalShardQuery = true;
 		NumBsonDocumentsUpdated = 0;
 	}
 	else if (!DefaultInlineWriteOperations)
@@ -1871,30 +2305,16 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 		setShardKeyValueFilter = true;
 	}
 
-	StringInfoData updateQuery;
-
-	UpdateAllMatchingDocsResult result;
-	memset(&result, 0, sizeof(UpdateAllMatchingDocsResult));
-
-	SPI_connect();
-
 	/* Here we need to create a document wrapper to preserve the type */
 	pgbson *updateDoc = BsonValueToDocumentPgbson(currentUpdate->update);
 	pgbson *arrayFilters = currentUpdate->arrayFilters == NULL ? NULL :
 						   BsonValueToDocumentPgbson(currentUpdate->arrayFilters);
 
-	/* Do these under the SPI Context so that they get deleted automatically at the end */
-	bool queryHasNonIdFilters = false;
-
-	/* TODO: if the _id is collation-sensitive, we will avoid filtering by _id */
-	/* in the WHERE clause directly. */
-	bool isIdFilterCollationAwareIgnore = false;
-	pgbson *objectIdFilter = GetObjectIdFilterFromQueryDocumentValue(currentUpdate->query,
-																	 &queryHasNonIdFilters,
-																	 &
-																	 isIdFilterCollationAwareIgnore);
-
-	*hasOnlyObjectIdFilter = objectIdFilter != NULL && !queryHasNonIdFilters;
+	bool queryHasNonIdFilters = UpdateQueryHasFlag(spec,
+												   UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS);
+	bool isIdFilterCollationAware = UpdateQueryHasFlag(spec,
+													   UPDATE_QUERY_FLAG_HAS_COLLATION_AWARE_ID_FILTER);
+	pgbson *objectIdFilter = spec->objectIdFilter;
 
 	const bson_value_t *variableSpec = currentUpdate->variableSpec;
 	pgbson *variableSpecBson = NULL;
@@ -1905,9 +2325,13 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 						   PgbsonInitFromDocumentBsonValue(variableSpec) : NULL;
 	}
 
-	bool applyVariablSpec = variableSpecBson != NULL;
+	bool applyVariableSpec = variableSpecBson != NULL;
+	bool applyCollation = IsCollationApplicable(currentUpdate->collationString);
+	bool useVariableSpecOrCollationArgs = applyVariableSpec || applyCollation;
+	bool applyObjectIdFilter = objectIdFilter != NULL &&
+							   !(applyCollation && isIdFilterCollationAware);
 
-	int argCount = 0;
+	updateState->argCount = 0;
 	int nextSqlArgIndex = 1;
 
 	/* When EnableUpdateManyWorkerPushdown is active for distributed collections,
@@ -1935,14 +2359,14 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 	 * value if no update is needed is with the multi CTE approach mentioned above, which is a lot slower.
 	 *
 	 */
-	initStringInfo(&updateQuery);
+	initStringInfo(&updateState->updateQuery);
 
 	int shardKeyArgIndex = -1;
 	int objectIdArgIndex = -1;
 	int validationLevelArgIndex = -1;
 
-	uint64 preparedQueryKey = 0;
-	bool useDirectUpdate = false;
+	updateState->preparedQueryKey = 0;
+	updateState->useDirectUpdate = false;
 	char *additionalArgs = "";
 	if (IsClusterVersionAtleast(DocDB_V0, 111, 0) &&
 		collection->options.updateDescriptionEnabled)
@@ -1971,7 +2395,7 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 		 *      $2::bson,
 		 *      $3::bson,
 		 *      $4::bson,
-		 *      NULL::TEXT
+		 *      $5::TEXT
 		 * ), document) AS newDocument
 		 * FROM documents_
 		 * WHERE document OPERATOR(@@) $1::bson
@@ -1998,57 +2422,61 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 		 * SUM(updated) AS total_updated
 		 * FROM u;
 		 */
-		appendStringInfo(&updateQuery,
+		appendStringInfo(&updateState->updateQuery,
 						 "WITH filtered_documents AS ("
 						 "SELECT object_id, shard_key_value, document,"
 						 " COALESCE(%s.update_bson_document(document, $1::%s, "
-						 "$2::%s, $3::%s, %s::%s, NULL::TEXT%s), document) as newDocument FROM %s.%s ",
+						 "$2::%s, $3::%s, %s::%s, %s::TEXT%s), document) as newDocument FROM %s.%s ",
 						 ApiInternalSchemaNameV2, FullBsonTypeName,
 						 FullBsonTypeName, FullBsonTypeName,
-						 applyVariablSpec ? "$4" : "NULL", FullBsonTypeName,
+						 useVariableSpecOrCollationArgs ? "$4" : "NULL",
+						 FullBsonTypeName,
+						 useVariableSpecOrCollationArgs ? "$5" : "NULL",
 						 additionalArgs,
-						 ApiDataSchemaName, tableName
+						 ApiDataSchemaName, updateState->tableName
 						 );
 
-		if (applyVariablSpec)
+		if (useVariableSpecOrCollationArgs)
 		{
-			appendStringInfo(&updateQuery,
+			appendStringInfo(&updateState->updateQuery,
 							 " WHERE %s.bson_query_match(document, $2::%s, $4::%s, $5::text) ",
 							 DocumentDBApiInternalSchemaName, FullBsonTypeName,
 							 FullBsonTypeName);
 
 			nextSqlArgIndex += 5;
-			argCount += 5;
+			updateState->argCount += 5;
 		}
 		else
 		{
-			appendStringInfo(&updateQuery,
+			appendStringInfo(&updateState->updateQuery,
 							 " WHERE document OPERATOR(%s.@@) $2::%s ",
 							 ApiCatalogSchemaName, FullBsonTypeName);
 
 			nextSqlArgIndex += 3;
-			argCount += 3;
+			updateState->argCount += 3;
 		}
 
 		if (hasShardKeyValueFilter)
 		{
-			appendStringInfo(&updateQuery, "AND shard_key_value = $%d ", nextSqlArgIndex);
+			appendStringInfo(&updateState->updateQuery, "AND shard_key_value = $%d ",
+							 nextSqlArgIndex);
 
 			shardKeyArgIndex = nextSqlArgIndex - 1;
 			nextSqlArgIndex++;
-			argCount++;
+			updateState->argCount++;
 		}
 
-		if (objectIdFilter != NULL)
+		if (applyObjectIdFilter)
 		{
-			appendStringInfo(&updateQuery, "AND object_id OPERATOR(%s.=) $%d::%s",
+			appendStringInfo(&updateState->updateQuery,
+							 "AND object_id OPERATOR(%s.=) $%d::%s",
 							 CoreSchemaName,
 							 nextSqlArgIndex,
 							 FullBsonTypeName);
 
 			objectIdArgIndex = nextSqlArgIndex - 1;
 			nextSqlArgIndex++;
-			argCount++;
+			updateState->argCount++;
 		}
 
 		/* Use bson overload when version >= 0.114.0, otherwise bytea version */
@@ -2057,14 +2485,14 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 
 		if (collection->schemaValidator.validationLevel == ValidationLevel_Moderate)
 		{
-			appendStringInfo(&updateQuery,
+			appendStringInfo(&updateState->updateQuery,
 							 "), v as (select object_id, shard_key_value, newDocument, %s.schema_validation_against_update($%d::%s, filtered_documents.newDocument, filtered_documents.document, true) from filtered_documents), ",
 							 ApiInternalSchemaName,
 							 nextSqlArgIndex, schemaValidatorTypeCast);
 		}
 		else
 		{
-			appendStringInfo(&updateQuery,
+			appendStringInfo(&updateState->updateQuery,
 							 "), v as (select object_id, shard_key_value, newDocument, %s.schema_validation_against_update($%d::%s, filtered_documents.newDocument, filtered_documents.document, false) from filtered_documents), ",
 							 ApiInternalSchemaName,
 							 nextSqlArgIndex, schemaValidatorTypeCast);
@@ -2072,18 +2500,19 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 
 		validationLevelArgIndex = nextSqlArgIndex - 1;
 		nextSqlArgIndex++;
-		argCount++;
+		updateState->argCount++;
 
-		appendStringInfo(&updateQuery,
+		appendStringInfo(&updateState->updateQuery,
 						 " u as (update %s.%s set document = newDocument from v where %s.%s.object_id OPERATOR(%s.=) v.object_id and %s.%s.shard_key_value = v.shard_key_value",
-						 ApiDataSchemaName, tableName,
-						 ApiDataSchemaName, tableName,
-						 CoreSchemaName, ApiDataSchemaName, tableName);
+						 ApiDataSchemaName, updateState->tableName,
+						 ApiDataSchemaName, updateState->tableName,
+						 CoreSchemaName, ApiDataSchemaName, updateState->tableName);
 
-		appendStringInfo(&updateQuery,
+		appendStringInfo(&updateState->updateQuery,
 						 " RETURNING %s.bson_update_returned_value(%s.%s.shard_key_value) as updated)"
 						 " SELECT (SELECT COUNT(*) FROM filtered_documents) as total_count, SUM(updated) FROM u",
-						 ApiInternalSchemaName, ApiDataSchemaName, tableName);
+						 ApiInternalSchemaName, ApiDataSchemaName,
+						 updateState->tableName);
 	}
 	else
 	{
@@ -2092,85 +2521,91 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 		 * wrapper and issue UPDATE ... RETURNING directly. Otherwise use
 		 * the CTE: WITH u AS (UPDATE ... RETURNING ...) SELECT COUNT(*), SUM(updated) FROM u
 		 */
-		useDirectUpdate = isLocalShardQuery && EnableUpdateManyWorkerPushdown;
+		updateState->useDirectUpdate = updateState->isLocalShardQuery &&
+									   EnableUpdateManyWorkerPushdown &&
+									   !forceBsonOutput;
 
-		if (!useDirectUpdate)
+		if (!updateState->useDirectUpdate)
 		{
-			appendStringInfo(&updateQuery, "WITH u AS (");
+			appendStringInfo(&updateState->updateQuery, "WITH u AS (");
 		}
 
-		appendStringInfo(&updateQuery,
+		appendStringInfo(&updateState->updateQuery,
 						 "UPDATE %s.%s"
 						 " SET document = COALESCE(%s.update_bson_document(document, $1::%s,"
-						 " $2::%s, $3::%s, %s::%s, NULL::TEXT%s), document) ",
-						 ApiDataSchemaName, tableName, ApiInternalSchemaNameV2,
+						 " $2::%s, $3::%s, %s::%s, %s::TEXT%s), document) ",
+						 ApiDataSchemaName, updateState->tableName,
+						 ApiInternalSchemaNameV2,
 						 FullBsonTypeName, FullBsonTypeName, FullBsonTypeName,
-						 applyVariablSpec ? "$4" : "NULL", FullBsonTypeName,
+						 useVariableSpecOrCollationArgs ? "$4" : "NULL",
+						 FullBsonTypeName,
+						 useVariableSpecOrCollationArgs ? "$5" : "NULL",
 						 additionalArgs);
 
 
-		if (applyVariablSpec)
+		if (useVariableSpecOrCollationArgs)
 		{
-			preparedQueryKey = QUERY_UPDATE_MANY_WITH_QUERY_FILTER_FUNCTION;
-			appendStringInfo(&updateQuery,
+			updateState->preparedQueryKey = QUERY_UPDATE_MANY_WITH_QUERY_FILTER_FUNCTION;
+			appendStringInfo(&updateState->updateQuery,
 							 " WHERE %s.bson_query_match(document, $2::%s, $4::%s, $5::text) ",
 							 DocumentDBApiInternalSchemaName,
 							 FullBsonTypeName, FullBsonTypeName);
 
 			nextSqlArgIndex += 5;
-			argCount += 5;
+			updateState->argCount += 5;
 		}
 		else
 		{
-			preparedQueryKey = QUERY_UPDATE_MANY_WITH_QUERY_FILTER_OPERATOR;
-			appendStringInfo(&updateQuery,
+			updateState->preparedQueryKey = QUERY_UPDATE_MANY_WITH_QUERY_FILTER_OPERATOR;
+			appendStringInfo(&updateState->updateQuery,
 							 " WHERE document OPERATOR(%s.@@) $2::%s ",
 							 ApiCatalogSchemaName, FullBsonTypeName);
 
 			nextSqlArgIndex += 3;
-			argCount += 3;
+			updateState->argCount += 3;
 		}
 
-		if (objectIdFilter != NULL && hasShardKeyValueFilter)
+		if (applyObjectIdFilter && hasShardKeyValueFilter)
 		{
 			/* We align this query key to be 2 more than the base plan: Note that the combo will be 3 more
 			 * which needs to be defined in the header file.
 			 */
-			preparedQueryKey += QUERY_UPDATE_MANY_OBJECTID_QUERY_OFFSET;
+			updateState->preparedQueryKey += QUERY_UPDATE_MANY_OBJECTID_QUERY_OFFSET;
 
-			appendStringInfo(&updateQuery, "AND shard_key_value = $%d ",
+			appendStringInfo(&updateState->updateQuery, "AND shard_key_value = $%d ",
 							 nextSqlArgIndex);
 
 			shardKeyArgIndex = nextSqlArgIndex - 1;
 			nextSqlArgIndex++;
-			argCount++;
+			updateState->argCount++;
 
-			appendStringInfo(&updateQuery, "AND object_id OPERATOR(%s.=) $%d::%s",
+			appendStringInfo(&updateState->updateQuery,
+							 "AND object_id OPERATOR(%s.=) $%d::%s",
 							 CoreSchemaName,
 							 nextSqlArgIndex,
 							 FullBsonTypeName);
 
 			objectIdArgIndex = nextSqlArgIndex - 1;
 			nextSqlArgIndex++;
-			argCount++;
+			updateState->argCount++;
 		}
 		else if (hasShardKeyValueFilter &&
 				 (collection->shardKey != NULL ||
 				  setShardKeyValueFilter))
 		{
 			/* We align this query key to be 1 more than the base plan */
-			preparedQueryKey += QUERY_UPDATE_MANY_SHARD_KEY_QUERY_OFFSET;
-			appendStringInfo(&updateQuery, "AND shard_key_value = $%d ",
+			updateState->preparedQueryKey += QUERY_UPDATE_MANY_SHARD_KEY_QUERY_OFFSET;
+			appendStringInfo(&updateState->updateQuery, "AND shard_key_value = $%d ",
 							 nextSqlArgIndex);
 
 			shardKeyArgIndex = nextSqlArgIndex - 1;
 			nextSqlArgIndex++;
-			argCount++;
+			updateState->argCount++;
 		}
 
-		if (useDirectUpdate)
+		if (updateState->useDirectUpdate)
 		{
-			preparedQueryKey += QUERY_UPDATE_MANY_PUSHDOWN_QUERY_OFFSET;
+			updateState->preparedQueryKey += QUERY_UPDATE_MANY_PUSHDOWN_QUERY_OFFSET;
 
 			/*
 			 * No RETURNING clause needed: matchedDocs = SPI_processed,
@@ -2178,100 +2613,200 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 			 * update_bson_document for each actual modification).
 			 */
 		}
+		else if (forceBsonOutput)
+		{
+			appendStringInfo(&updateState->updateQuery,
+							 " RETURNING %s.bson_update_returned_value(shard_key_value) as updated)"
+							 " SELECT %s.bson_build_document('n'::text, COUNT(*)::int8, 'nModified'::text, SUM(updated)::int8, 'ok'::text, 1::float8) AS document FROM u",
+							 ApiInternalSchemaName, CoreSchemaName);
+		}
 		else
 		{
-			appendStringInfo(&updateQuery,
+			appendStringInfo(&updateState->updateQuery,
 							 " RETURNING %s.bson_update_returned_value(shard_key_value) as updated)"
 							 " SELECT COUNT(*), SUM(updated) FROM u",
 							 ApiInternalSchemaName);
 		}
 	}
 
-	Oid *argTypes = palloc0(argCount * sizeof(Oid));
-	Datum *argValues = palloc0(argCount * sizeof(Datum));
+	updateState->argTypes = palloc0(updateState->argCount * sizeof(Oid));
+	updateState->argValues = palloc0(updateState->argCount * sizeof(Datum));
 
-	char *argNulls = palloc0(argCount * sizeof(char));
-	memset(argNulls, ' ', argCount);
+	updateState->argNulls = palloc0(updateState->argCount * sizeof(char));
+	memset(updateState->argNulls, ' ', updateState->argCount);
 
 	Oid bsonTypeId = BsonTypeId();
-	argTypes[0] = BYTEAOID;
-	argValues[0] = PointerGetDatum(CastPgbsonToBytea(updateDoc));
+	updateState->argTypes[0] = BYTEAOID;
+	updateState->argValues[0] = PointerGetDatum(CastPgbsonToBytea(updateDoc));
 
 	pgbson *queryDoc = PgbsonInitFromDocumentBsonValue(currentUpdate->query);
-	argTypes[1] = bsonTypeId;
-	argValues[1] = PointerGetDatum(queryDoc);
+	updateState->argTypes[1] = bsonTypeId;
+	updateState->argValues[1] = PointerGetDatum(queryDoc);
 
-	argTypes[2] = BYTEAOID;
+	updateState->argTypes[2] = BYTEAOID;
 	if (arrayFilters == NULL)
 	{
-		argValues[2] = 0;
-		argNulls[2] = 'n';
+		updateState->argValues[2] = 0;
+		updateState->argNulls[2] = 'n';
 	}
 	else
 	{
-		argValues[2] = PointerGetDatum(CastPgbsonToBytea(arrayFilters));
+		updateState->argValues[2] = PointerGetDatum(CastPgbsonToBytea(arrayFilters));
 	}
 
-	if (applyVariablSpec)
+	if (useVariableSpecOrCollationArgs)
 	{
-		argTypes[3] = BsonTypeId();
-		argValues[3] = PointerGetDatum(variableSpecBson);
+		updateState->argTypes[3] = BsonTypeId();
+		updateState->argValues[3] = applyVariableSpec ?
+									PointerGetDatum(variableSpecBson) :
+									PointerGetDatum(PgbsonInitEmpty());
 
-		argTypes[4] = TEXTOID;
-		argValues[4] = CStringGetTextDatum("");
+		updateState->argTypes[4] = TEXTOID;
+		updateState->argValues[4] = CStringGetTextDatum(applyCollation ?
+														currentUpdate->collationString :
+														"");
 	}
 
 	/* set shard key value filter, if any */
 	if (shardKeyArgIndex != -1)
 	{
-		argTypes[shardKeyArgIndex] = INT8OID;
-		argValues[shardKeyArgIndex] = Int64GetDatum(shardKeyHash);
+		updateState->argTypes[shardKeyArgIndex] = INT8OID;
+		updateState->argValues[shardKeyArgIndex] = Int64GetDatum(shardKeyHash);
 	}
 
 	/* set the objectId filter, if any */
 	if (objectIdArgIndex != -1)
 	{
-		argTypes[objectIdArgIndex] = BYTEAOID;
-		argValues[objectIdArgIndex] = PointerGetDatum(CastPgbsonToBytea(
-														  objectIdFilter));
+		updateState->argTypes[objectIdArgIndex] = BYTEAOID;
+		updateState->argValues[objectIdArgIndex] = PointerGetDatum(CastPgbsonToBytea(
+																	   objectIdFilter));
 	}
 
 	/* set the schema validation rule, if any */
 	if (validationLevelArgIndex != -1)
 	{
+		schemaValidator = PrepareUpdateManySchemaValidator(collection, schemaValidator);
+
 		if (IsClusterVersionAtleast(DocDB_V0, 114, 0))
 		{
 			/* New version: pass bson validator */
-			argTypes[validationLevelArgIndex] = BsonTypeId();
-			argValues[validationLevelArgIndex] = PointerGetDatum(schemaValidator);
+			updateState->argTypes[validationLevelArgIndex] = BsonTypeId();
+			updateState->argValues[validationLevelArgIndex] = PointerGetDatum(
+				schemaValidator);
 		}
 		else
 		{
 			/* Old version: pass bytea converted from pgbson */
-			argTypes[validationLevelArgIndex] = BYTEAOID;
-			argValues[validationLevelArgIndex] = PointerGetDatum(CastPgbsonToBytea(
-																	 schemaValidator));
+			updateState->argTypes[validationLevelArgIndex] = BYTEAOID;
+			updateState->argValues[validationLevelArgIndex] = PointerGetDatum(
+				CastPgbsonToBytea(
+					schemaValidator));
 		}
 	}
+}
+
+
+/*
+ * Validation uses the collection collation, independently of command matching.
+ * Keep its encoding and schema guard identical for SQL and native queries.
+ */
+static pgbson *
+PrepareUpdateManySchemaValidator(MongoCollection *collection, pgbson *schemaValidator)
+{
+	if (EnableCollationWithSchemaValidation &&
+		IsCollationApplicable(collection->options.collationString))
+	{
+		if (!IsClusterVersionAtleast(DocDB_V1, 2, 0))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+							errmsg(
+								"Multi-document validator on a collated collection requires a cluster schema upgrade")));
+		}
+
+		bson_value_t validatorValue = ConvertPgbsonToBsonValue(schemaValidator);
+		pgbson_writer writer;
+		PgbsonWriterInit(&writer);
+		PgbsonWriterAppendValue(&writer, "$__schema_validator", 19, &validatorValue);
+		PgbsonWriterAppendUtf8(&writer, "collation", 9,
+							   collection->options.collationString);
+		return PgbsonWriterGetPgbson(&writer);
+	}
+	return schemaValidator;
+}
+
+
+/*
+ * UpdateAllMatchingDocuments updates documents that match the query
+ * and need to be updated based on the update document. Returns the
+ * number of updated rows and matched documents for the query.
+ */
+static UpdateAllMatchingDocsResult
+UpdateAllMatchingDocuments(MongoCollection *collection,
+						   UpdateOneParams *currentUpdate,
+						   bool hasShardKeyValueFilter, int64 shardKeyHash,
+						   pgbson *schemaValidator,
+						   bool *hasOnlyObjectIdFilter)
+{
+	SPI_connect();
+
+	UpdateAllQuerySpec spec;
+	memset(&spec, 0, sizeof(UpdateAllQuerySpec));
+
+	BuildUpdateAllQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
+							shardKeyHash, hasOnlyObjectIdFilter, &spec);
+
+	/* Keep the optimized ID-only path and its prepared plans in legacy execution. */
+	UpdateAllMatchingDocsResult result = { 0 };
+
+	if (IsUpdateAstEnabled(*hasOnlyObjectIdFilter))
+	{
+		spec.schemaValidator = EnableSchemaValidation && schemaValidator != NULL ?
+							   PrepareUpdateManySchemaValidator(collection,
+																schemaValidator) : NULL;
+		result = PerformUpdateAll(&spec);
+	}
+	else
+	{
+		result = PerformUpdateAllLegacy(&spec, schemaValidator);
+	}
+
+	SPI_finish();
+	return result;
+}
+
+
+static UpdateAllMatchingDocsResult
+PerformUpdateAllLegacy(const UpdateAllQuerySpec *spec, pgbson *schemaValidator)
+{
+	MongoCollection *collection = spec->collection;
+	UpdateAllMatchingDocsResult result = { 0 };
+	UpdateQueryParserState state = { 0 };
+	bool forceBsonOutput = false;
+	BuildUpdateAllMatchingDocumentQueryLegacy(spec, schemaValidator, forceBsonOutput,
+											  &state);
 
 	bool readOnly = false;
 	long maxTupleCount = 0;
 
 	/* Reset before SPI execution so update_bson_document increments from zero */
-	if (useDirectUpdate)
+	if (state.useDirectUpdate)
 	{
 		NumBsonDocumentsUpdated = 0;
 	}
 
-	if (preparedQueryKey != 0)
+	if (state.preparedQueryKey != 0)
 	{
-		SPIPlanPtr plan = isLocalShardQuery ?
+		SPIPlanPtr plan = state.isLocalShardQuery ?
 						  GetSPIQueryPlanWithLocalShard(collection->collectionId,
-														tableName, preparedQueryKey,
-														updateQuery.data, argTypes,
-														argCount)
-						  : GetSPIQueryPlan(collection->collectionId, preparedQueryKey,
-											updateQuery.data, argTypes, argCount);
+														state.tableName,
+														state.preparedQueryKey,
+														state.updateQuery.data,
+														state.argTypes,
+														state.argCount)
+						  : GetSPIQueryPlan(collection->collectionId,
+											state.preparedQueryKey,
+											state.updateQuery.data, state.argTypes,
+											state.argCount);
 
 		if (collection->shardKey != NULL && EnableCommutativeUpdateMany)
 		{
@@ -2281,22 +2816,26 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 			 * execution to avoid leaking into subsequent operations (e.g., deletes)
 			 * in the same transaction.
 			 */
-			RunMultiValueQueryWithCommutativeWrites(updateQuery.data, plan, argCount,
-													argTypes, argValues, argNulls,
+			RunMultiValueQueryWithCommutativeWrites(state.updateQuery.data, plan,
+													state.argCount,
+													state.argTypes, state.argValues,
+													state.argNulls,
 													readOnly, maxTupleCount);
 		}
 		else
 		{
-			SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount);
+			SPI_execute_plan(plan, state.argValues, state.argNulls, readOnly,
+							 maxTupleCount);
 		}
 	}
 	else
 	{
-		SPI_execute_with_args(updateQuery.data, argCount, argTypes, argValues, argNulls,
+		SPI_execute_with_args(state.updateQuery.data, state.argCount, state.argTypes,
+							  state.argValues, state.argNulls,
 							  readOnly, maxTupleCount);
 	}
 
-	if (useDirectUpdate)
+	if (state.useDirectUpdate)
 	{
 		/*
 		 * Direct UPDATE path (no RETURNING): SPI_processed gives matched
@@ -2330,8 +2869,6 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 
 		result.rowsUpdated = isNull ? 0 : DatumGetUInt64(updatedRowsDatum);
 	}
-
-	SPI_finish();
 
 	return result;
 }
@@ -2424,13 +2961,6 @@ CallUpdateWorker(MongoCollection *collection, pgbson *serializedSpec,
 	char argNulls[6] = { ' ', ' ', ' ', ' ', 'n', 'n' };
 	Oid argTypes[6] = { INT8OID, INT8OID, REGCLASSOID, BYTEAOID, BYTEAOID, TEXTOID };
 
-	const char *updateQuery = FormatSqlQuery(
-		" SELECT %s.update_worker($1, $2, $3, $4::%s.bson, $5::%s.bsonsequence, $6) FROM %s.documents_"
-		UINT64_FORMAT " WHERE shard_key_value = %ld",
-		DocumentDBApiInternalSchemaName, CoreSchemaNameV2, CoreSchemaNameV2,
-		ApiDataSchemaName, collection->collectionId,
-		shardKeyHash);
-
 	argValues[0] = UInt64GetDatum(collection->collectionId);
 
 	/* p_shard_key_value */
@@ -2460,11 +2990,84 @@ CallUpdateWorker(MongoCollection *collection, pgbson *serializedSpec,
 	bool isNulls[1] = { false };
 	int numResults = 1;
 
-	/* forceDelegation assumes nested distribution */
-	RunMultiValueQueryWithNestedDistribution(updateQuery, argCount, argTypes, argValues,
-											 argNulls,
-											 readOnly, SPI_OK_SELECT, resultDatum,
-											 isNulls, numResults);
+	/*
+	 * Build the common update_worker dispatch, then append the shard_key_value
+	 * filter that differs by mode. With plan caching enabled we bind it as a
+	 * parameter ($2) so the query text is constant per collection and a prepared
+	 * plan can be reused across the batch; otherwise we inline it as a literal so
+	 * the one-shot dispatch is router-pruned at plan time.
+	 */
+	StringInfoData updateQuery;
+	initStringInfo(&updateQuery);
+	appendStringInfo(&updateQuery,
+					 " SELECT %s.update_worker($1, $2, $3, $4::%s.bson, $5::%s.bsonsequence, $6) FROM %s.documents_"
+					 UINT64_FORMAT,
+					 DocumentDBApiInternalSchemaName, CoreSchemaNameV2, CoreSchemaNameV2,
+					 ApiDataSchemaName, collection->collectionId);
+
+
+	/*
+	 * forceDelegation assumes nested distribution. Reuse the parameterized dispatch
+	 * plan when caching is enabled; otherwise inline the shard key for per-operation
+	 * router pruning.
+	 */
+	if (EnableUpdateWorkerPlanCache)
+	{
+		appendStringInfoString(&updateQuery, " WHERE shard_key_value = $2");
+		if (SPI_connect() != SPI_OK_CONNECT)
+		{
+			ereport(ERROR, (errmsg("could not connect to SPI manager")));
+		}
+
+		int gucLevel = NewGUCNestLevel();
+		AllowNestedDistributionInCurrentTransaction();
+
+		SPIPlanPtr plan = GetSPIQueryPlan(collection->collectionId,
+										  QUERY_CALL_UPDATE_WORKER,
+										  updateQuery.data, argTypes, argCount);
+
+		ereport(DEBUG1, (errmsg("executing \"%s\" via cached SPI plan",
+								updateQuery.data)));
+
+		long maxTupleCount = 1;
+		if (SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount) !=
+			SPI_OK_SELECT)
+		{
+			ereport(ERROR, (errmsg("could not run SPI plan")));
+		}
+
+		isNulls[0] = true;
+		if (SPI_processed > 0 && SPI_tuptable != NULL)
+		{
+			int columnNumber = 1;
+			resultDatum[0] = SPI_getbinval(SPI_tuptable->vals[0],
+										   SPI_tuptable->tupdesc, columnNumber,
+										   &isNulls[0]);
+			if (!isNulls[0])
+			{
+				/* Preserve the BSON response after SPI_finish frees its context. */
+				bool typeByValue = false;
+				int typeLength = -1;
+				resultDatum[0] = SPI_datumTransfer(resultDatum[0], typeByValue,
+												   typeLength);
+			}
+		}
+
+		RollbackGUCChange(gucLevel);
+
+		if (SPI_finish() != SPI_OK_FINISH)
+		{
+			ereport(ERROR, (errmsg("could not finish SPI connection")));
+		}
+	}
+	else
+	{
+		appendStringInfo(&updateQuery, " WHERE shard_key_value = %ld", shardKeyHash);
+		RunMultiValueQueryWithNestedDistribution(updateQuery.data, argCount, argTypes,
+												 argValues, argNulls, readOnly,
+												 SPI_OK_SELECT, resultDatum, isNulls,
+												 numResults);
+	}
 
 	if (isNulls[0])
 	{
@@ -2626,7 +3229,7 @@ command_update_worker(PG_FUNCTION_ARGS)
 	{
 		stateForSchemaValidation = PrepareForSchemaValidation(
 			mongoCollection->schemaValidator.validator,
-			CurrentMemoryContext);
+			CurrentMemoryContext, mongoCollection->options.collationString);
 	}
 
 	if (params.isUpdateOne)
@@ -2662,41 +3265,38 @@ command_update_worker(PG_FUNCTION_ARGS)
 	if (params.isUpdateMany)
 	{
 		/*
-		 * updateMany on worker: run the UPDATE locally on this shard and
-		 * return matched/modified counts as BSON.
-		 * Note: schema validation is not currently supported on this path;
-		 * the coordinator only routes here when validatorInfo is NULL.
+		 * The shared update-all boundary chooses native or legacy execution.
+		 * Schema validation is excluded by the coordinator's worker-pushdown gate.
 		 */
 		bool hasOnlyObjectIdFilter = false;
 		bool hasShardKeyValueFilter = false;
-
 		UpdateAllMatchingDocsResult updateResult = UpdateAllMatchingDocuments(
-			mongoCollection, &params.param.updateOne,
-			hasShardKeyValueFilter, shardKeyHash, NULL,
-			&hasOnlyObjectIdFilter);
+			mongoCollection, &params.param.updateOne, hasShardKeyValueFilter,
+			shardKeyHash, NULL, &hasOnlyObjectIdFilter);
 
 		pgbson_writer writer;
 		PgbsonWriterInit(&writer);
-		PgbsonWriterAppendInt64(&writer, "m", 1, /* matched */
-								(int64_t) updateResult.matchedDocs);
-		PgbsonWriterAppendInt64(&writer, "d", 1, /* modified */
-								(int64_t) updateResult.rowsUpdated);
+		PgbsonWriterAppendInt64(&writer, "m", 1, (int64_t) updateResult.matchedDocs);
+		PgbsonWriterAppendInt64(&writer, "d", 1, (int64_t) updateResult.rowsUpdated);
 		PG_RETURN_POINTER(PgbsonWriterGetPgbson(&writer));
 	}
 
 	/* we have a batch unsharded update. */
 	bool hasUpsertIgnore = false;
+	bool allowInternalFields = true;
 	List *updates = NIL;
 	if (updateSequence != NULL)
 	{
 		updates = BuildUpdateSpecListFromSequence(updateSequence, &hasUpsertIgnore,
-												  params.variableSpec);
+												  params.variableSpec,
+												  allowInternalFields);
 	}
 	else
 	{
 		bson_iter_t arrayIter;
 		BsonValueInitIterator(&params.param.updateBatch, &arrayIter);
-		updates = BuildUpdateSpecList(&arrayIter, &hasUpsertIgnore, params.variableSpec);
+		updates = BuildUpdateSpecList(&arrayIter, &hasUpsertIgnore, params.variableSpec,
+									  allowInternalFields);
 	}
 
 	pgbson *result = ProcessUnshardedUpdateBatchWorker(mongoCollection,
@@ -2704,6 +3304,7 @@ command_update_worker(PG_FUNCTION_ARGS)
 													   params.isOrdered,
 													   shardKeyHash,
 													   transactionId,
+													   params.callerHandlesError,
 													   stateForSchemaValidation);
 
 	if (EnableSchemaValidation && stateForSchemaValidation != NULL)
@@ -2723,6 +3324,7 @@ static pgbson *
 ProcessUnshardedUpdateBatchWorker(MongoCollection *collection, List *updates,
 								  bool isOrdered, int64 shardKeyHash,
 								  text *transactionId,
+								  bool callerHandlesError,
 								  ExprEvalState *stateForSchemaValidation)
 {
 	int updateCount = list_length(updates);
@@ -2743,6 +3345,33 @@ ProcessUnshardedUpdateBatchWorker(MongoCollection *collection, List *updates,
 	memset(&batchUpdateResult, 0, sizeof(BatchUpdateResult));
 	batchUpdateResult.resultMemoryContext = CurrentMemoryContext;
 
+	if (callerHandlesError && updateCount == 1 && transactionId == NULL)
+	{
+		/*
+		 * The caller sent a single update and rolls back and reports the failure
+		 * itself, so there is nothing left to resume here after an error. Run the
+		 * update directly and let any error propagate rather than paying for a
+		 * sub-transaction that would only be rolled back.
+		 *
+		 * This deliberately does not reuse the WriteMode_Txn_Proc path of
+		 * ProcessBatchUpdateCore. That path aborts and restarts the current
+		 * transaction, which is only valid on the coordinator where the
+		 * transaction is the top level one for the command.
+		 */
+		batchUpdateResult.ok = 1;
+
+		UpdateResult updateResult;
+		memset(&updateResult, 0, sizeof(updateResult));
+
+		int updateIndex = 0;
+		ProcessUpdate(collection, linitial(updates), transactionId, &updateResult,
+					  forceInlineWrites, stateForSchemaValidation);
+		UpdateResultInBatch(&batchUpdateResult, &updateResult,
+							batchUpdateResult.resultMemoryContext, updateIndex);
+
+		return SerializeBatchUpdateResult(&batchUpdateResult);
+	}
+
 	/* In the worker we're always transactional */
 	ProcessBatchUpdateCore(collection, updates, transactionId, &batchUpdateResult,
 						   isOrdered, forceInlineWrites, stateForSchemaValidation,
@@ -2756,6 +3385,7 @@ ProcessUnshardedUpdateBatchWorker(MongoCollection *collection, List *updates,
 static pgbson *
 SerializeUnshardedUpdateParams(const bson_value_t *updateSpec, bool isOrdered,
 							   bool bypassDocumentValidation,
+							   bool callerHandlesError,
 							   const bson_value_t *variableSpec)
 {
 	if (updateSpec != NULL && updateSpec->value_type != BSON_TYPE_ARRAY)
@@ -2780,6 +3410,15 @@ SerializeUnshardedUpdateParams(const bson_value_t *updateSpec, bool isOrdered,
 	PgbsonWriterAppendBool(&innerWriter, "isOrdered", -1, isOrdered);
 	PgbsonWriterAppendBool(&innerWriter, "bypassDocumentValidation", -1,
 						   bypassDocumentValidation);
+
+	/*
+	 * Only emitted when set so that the spec stays byte identical to the
+	 * previous shape otherwise. Older workers reject unknown fields.
+	 */
+	if (callerHandlesError)
+	{
+		PgbsonWriterAppendBool(&innerWriter, "callerHandlesError", -1, true);
+	}
 
 	if (variableSpec != NULL &&
 		variableSpec->value_type == BSON_TYPE_DOCUMENT)
@@ -2815,11 +3454,17 @@ WriteUpdateOneParamsAsUpdateSpec(UpdateOneParams *params, pgbson_writer *writer)
 		PgbsonWriterAppendValue(writer, "arrayFilters", 12,
 								params->arrayFilters);
 	}
+
+	if (params->hasExplicitCollation)
+	{
+		PgbsonWriterAppendUtf8(writer, "$_internalCollation", 19,
+							   params->collationString);
+	}
 }
 
 
 static pgbson *
-SerializeUpdateBatchParams(int *updateIndex, List *updates,
+SerializeUpdateBatchParams(int *nextUpdateIndex, List *updates,
 						   bool ordered, bool bypassDocumentValidation)
 {
 	pgbson_writer commandWriter;
@@ -2832,14 +3477,14 @@ SerializeUpdateBatchParams(int *updateIndex, List *updates,
 	const bson_value_t *variableSpec = { 0 };
 	pgbson_array_writer specsWriter;
 	PgbsonWriterStartArray(&topLevelWriter, "specs", 5, &specsWriter);
-	int updateCount = 0;
+	int batchInputCount = 0;
 	ListCell *updateCell;
-	while (*updateIndex < list_length(updates) &&
-		   updateCount < BatchWriteSubTransactionCount)
+	while (*nextUpdateIndex < list_length(updates) &&
+		   batchInputCount < BatchWriteSubTransactionCount)
 	{
 		CHECK_FOR_INTERRUPTS();
 
-		updateCell = list_nth_cell(updates, *updateIndex);
+		updateCell = list_nth_cell(updates, *nextUpdateIndex);
 		UpdateSpec *updateSpec = lfirst(updateCell);
 		pgbson_writer specWriter;
 		PgbsonArrayWriterStartDocument(&specsWriter, &specWriter);
@@ -2855,11 +3500,24 @@ SerializeUpdateBatchParams(int *updateIndex, List *updates,
 			variableSpec = updateSpec->updateOneParams.variableSpec;
 		}
 
+		/*
+		 * $_internalCollation was added to the worker spec in version 1.2.
+		 * Older workers reject this field.
+		 */
+		if (IsCollationValid(updateSpec->updateOneParams.collationString) &&
+			!IsClusterVersionAtleast(DocDB_V1, 2, 0))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+							errmsg(
+								"BSON field 'update.updates.collation' is not supported "
+								"for remote bulk updates")));
+		}
+
 		WriteUpdateOneParamsAsUpdateSpec(&updateSpec->updateOneParams, &specWriter);
 		PgbsonWriterAppendBool(&specWriter, "multi", 5, updateSpec->isMulti);
 		PgbsonArrayWriterEndDocument(&specsWriter, &specWriter);
-		(*updateIndex)++;
-		updateCount++;
+		(*nextUpdateIndex)++;
+		batchInputCount++;
 	}
 
 	PgbsonWriterEndArray(&topLevelWriter, &specsWriter);
@@ -2942,6 +3600,12 @@ SerializeUpdateOneParams(UpdateOneParams *params, pgbson *shardKeyBson)
 		PgbsonWriterAppendValue(&writer, "variableSpec", -1, params->variableSpec);
 	}
 
+	if (IsCollationValid(params->collationString))
+	{
+		PgbsonWriterAppendUtf8(&writer, "collation", 9,
+							   params->collationString);
+	}
+
 	PgbsonWriterEndDocument(&commandWriter, &writer);
 	return PgbsonWriterGetPgbson(&commandWriter);
 }
@@ -2991,6 +3655,16 @@ DeserializeUpdateUnshardedWorkerSpec(const bson_value_t *value, WorkerUpdatePara
 
 			params->bypassDocumentValidation = BsonValueAsBool(bson_iter_value(&iter));
 		}
+		else if (strcmp(key, "callerHandlesError") == 0)
+		{
+			if (!BSON_ITER_HOLDS_BOOL(&iter))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR), (errmsg(
+																				"Update worker expects updateUnsharded.callerHandlesError to be a bool."))));
+			}
+
+			params->callerHandlesError = BsonValueAsBool(bson_iter_value(&iter));
+		}
 		else if (strcmp(key, "variableSpec") == 0)
 		{
 			params->variableSpec = CreateBsonValueCopy(bson_iter_value(&iter));
@@ -3028,6 +3702,7 @@ DeserializeUpdateWorkerSpec(pgbson *updateInternalSpec,
 	params->isUpdateOne = false;
 	params->isUpdateMany = false;
 	params->bypassDocumentValidation = false;
+	params->callerHandlesError = false;
 
 	/* The top level is a pgbsonelement describing a type of update
 	 * Right now the only supported mode is single doc update (updateOne)
@@ -3114,6 +3789,13 @@ DeserializeUpdateWorkerSpec(pgbson *updateInternalSpec,
 			updateOneParams->variableSpec = CreateBsonValueCopy(bson_iter_value(
 																	&internalIter));
 		}
+		else if (strcmp(key, "collation") == 0)
+		{
+			const char *collationString = bson_iter_utf8(&internalIter, NULL);
+			updateOneParams->hasExplicitCollation = true;
+			strlcpy(updateOneParams->collationString, collationString,
+					sizeof(updateOneParams->collationString));
+		}
 	}
 }
 
@@ -3149,14 +3831,18 @@ SerializeUpdateOneResult(UpdateOneResult *result)
 }
 
 
-/* Serializes the batch update result as a pgbson to be sent back to the coordinator. We return the raw response and ok: true if there were no write errors otherwise false. */
+/* Serializes the raw batch update result for the coordinator. */
 static pgbson *
 SerializeBatchUpdateResult(BatchUpdateResult *result)
 {
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
 
-	PgbsonWriterAppendDocument(&writer, "response", -1, BuildResponseMessage(result));
+	bool isResponseReady;
+	const bool convertToWireErrorCodes = false;
+	pgbson *response = BuildResponseMessage(result, &isResponseReady,
+											convertToWireErrorCodes);
+	PgbsonWriterAppendDocument(&writer, "response", -1, response);
 	PgbsonWriterAppendBool(&writer, "ok", -1, result->writeErrors == NIL);
 
 	return PgbsonWriterGetPgbson(&writer);
@@ -3336,7 +4022,11 @@ UpdateBatchResultFromWorkerResult(BatchUpdateResult *result, int32_t updateIndex
 			while (bson_iter_next(&responseIter))
 			{
 				const char *key = bson_iter_key(&responseIter);
-				if (strcmp(key, "nModified") == 0)
+				if (strcmp(key, "ok") == 0)
+				{
+					result->ok = bson_iter_double(&responseIter);
+				}
+				else if (strcmp(key, "nModified") == 0)
 				{
 					result->rowsModified += bson_iter_as_int64(&responseIter);
 				}
@@ -3400,7 +4090,8 @@ ExecuteLocalUpdateOne(MongoCollection *collection, UpdateOneParams *updateOnePar
 			pgbson *newDoc = BsonUpdateDocument(emptyDocument, updateOneParams->update,
 												updateOneParams->query,
 												updateOneParams->arrayFilters,
-												updateOneParams->variableSpec);
+												updateOneParams->variableSpec,
+												updateOneParams->collationString);
 
 			pgbson *objectId = PgbsonGetDocumentId(newDoc);
 
@@ -3445,7 +4136,8 @@ ExecuteLocalUpdateOne(MongoCollection *collection, UpdateOneParams *updateOnePar
 			ValidateUpdateDocument(updateOneParams->update,
 								   updateOneParams->query,
 								   updateOneParams->arrayFilters,
-								   updateOneParams->variableSpec);
+								   updateOneParams->variableSpec,
+								   updateOneParams->collationString);
 		}
 	}
 	else
@@ -3538,21 +4230,318 @@ ExecuteLocalUpdateOne(MongoCollection *collection, UpdateOneParams *updateOnePar
 								PgbsonInitFromDocumentBsonValue(
 			updateOneParams->query) : NULL;
 
-		/* UpdateOneParams does not support collation yet (update.updates.collation
-		 * raises ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED).
-		 * When collation is added, thread it through here. */
-		const char *collationString = NULL;
-
 		const BsonProjectionQueryState *projectionState =
 			GetProjectionStateForBsonProjectFind(&projectIter,
 												 forceProjectId,
 												 allowInclusionExclusion,
 												 variableSpecBson,
 												 querySpecBson,
-												 collationString);
+												 updateOneParams->collationString);
 		result->resultDocument = ProjectDocumentWithState(result->resultDocument,
 														  projectionState);
 	}
+}
+
+
+/*
+ * SelectUpdateCandidate finds at most 1 document to update, locks the row,
+ * writes the updated value of the document to updateCandidate (if no update happened it sets it to NULL),
+ * and returns whether a document was found.
+ */
+static void
+BuildSelectUpdateCandidateQuery(MongoCollection *collection, int64 shardKeyHash,
+								UpdateOneParams *updateOneParams,
+								bool getOriginalDocument, bool *hasOnlyObjectIdFilter,
+								UpdateQueryParserState *state)
+{
+	state->preparedQueryKey = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE;
+
+	List *sortFieldDocuments = updateOneParams->sort != NULL ?
+							   BsonValueDocumentDecomposeFields(updateOneParams->sort) :
+							   NIL;
+	state->argCount = list_length(sortFieldDocuments);
+
+	bool queryHasNonIdFilters = false;
+	bool isIdFilterCollationAware = false;
+	pgbson *objectIdFilter =
+		GetObjectIdFilterFromQueryDocumentValue(updateOneParams->query,
+												&queryHasNonIdFilters,
+												&isIdFilterCollationAware);
+	*hasOnlyObjectIdFilter = objectIdFilter != NULL && !queryHasNonIdFilters;
+
+	int nextSqlArgIndex = 1;
+	appendStringInfo(&state->updateQuery,
+					 "SELECT ctid, object_id, document, tableoid FROM");
+
+	if (collection->shardTableName[0] != '\0')
+	{
+		state->tableName = collection->shardTableName;
+		appendStringInfo(&state->updateQuery, " %s.%s", ApiDataSchemaName,
+						 collection->shardTableName);
+	}
+	else
+	{
+		appendStringInfo(&state->updateQuery, " %s.documents_" UINT64_FORMAT,
+						 ApiDataSchemaName,
+						 collection->collectionId);
+	}
+
+	appendStringInfo(&state->updateQuery, " WHERE ");
+
+	const bson_value_t *variableSpec = updateOneParams->variableSpec;
+	pgbson *variableSpecBson = NULL;
+	if (queryHasNonIdFilters)
+	{
+		variableSpecBson = variableSpec != NULL &&
+						   variableSpec->value_type == BSON_TYPE_DOCUMENT ?
+						   PgbsonInitFromDocumentBsonValue(variableSpec) : NULL;
+	}
+
+	bool applyVariableSpec = variableSpecBson != NULL;
+	bool applyCollation = IsCollationApplicable(updateOneParams->collationString);
+	bool useVariableSpecOrCollationArgs = applyVariableSpec || applyCollation;
+	bool hasFilter = false;
+	int collationArgIndex = -1;
+	if (useVariableSpecOrCollationArgs)
+	{
+		state->preparedQueryKey =
+			QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID_LET_AND_COLLATION;
+		appendStringInfo(&state->updateQuery,
+						 " %s.bson_query_match(document, $1::%s.bson, $2::%s.bson, $3::text)",
+						 DocumentDBApiInternalSchemaName, CoreSchemaName,
+						 CoreSchemaName);
+
+		hasFilter = true;
+		state->argCount += 3;
+		nextSqlArgIndex += 3;
+		collationArgIndex = 3;
+	}
+	else if (queryHasNonIdFilters)
+	{
+		state->preparedQueryKey = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID;
+		appendStringInfo(&state->updateQuery, " document OPERATOR(%s.@@) $1::%s",
+						 ApiCatalogSchemaName, FullBsonTypeName);
+
+		hasFilter = true;
+		nextSqlArgIndex++;
+		state->argCount++;
+	}
+	else
+	{
+		/* for only the query spec */
+		nextSqlArgIndex++;
+		state->argCount++;
+	}
+
+	int objectIdArgIndex = -1;
+	int shardKeyArgIndex = -1;
+	bool setShardKeyValueFilter = collection->shardTableName[0] == '\0' &&
+								  !DefaultInlineWriteOperations;
+	bool applyObjectIdFilter = objectIdFilter != NULL &&
+							   !(applyCollation && isIdFilterCollationAware);
+	if (applyObjectIdFilter)
+	{
+		state->preparedQueryKey = useVariableSpecOrCollationArgs ?
+								  QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_BOTH_FILTER_LET_AND_COLLATION
+								  :
+								  queryHasNonIdFilters ?
+								  QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_BOTH_FILTER :
+								  QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_ONLY_OBJECT_ID;
+
+		/* We need to add the shard_key_value filter here */
+		int shardKeySqlArg = nextSqlArgIndex;
+		shardKeyArgIndex = nextSqlArgIndex - 1;
+		nextSqlArgIndex++;
+		state->argCount++;
+		int objectidSqlArg = nextSqlArgIndex;
+		objectIdArgIndex = nextSqlArgIndex - 1;
+		nextSqlArgIndex++;
+		state->argCount++;
+
+		appendStringInfo(&state->updateQuery,
+						 "%s shard_key_value = $%d"
+						 " AND object_id OPERATOR(%s.=) $%d::%s",
+						 hasFilter ? " AND " : "", shardKeySqlArg,
+						 CoreSchemaName,
+						 objectidSqlArg, FullBsonTypeName);
+		hasFilter = true;
+	}
+	else if (!queryHasNonIdFilters ||
+			 collection->shardKey != NULL || setShardKeyValueFilter)
+	{
+		if (state->preparedQueryKey ==
+			QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID_LET_AND_COLLATION)
+		{
+			state->preparedQueryKey =
+				QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID_LET_AND_COLLATION_WITH_SHARD_KEY;
+		}
+
+		/* query match handles adding shard_key_value filter in general so we add shard_key_value here only
+		 * if needed
+		 */
+		appendStringInfo(&state->updateQuery, "%s shard_key_value = $%d",
+						 hasFilter ? " AND " : "", nextSqlArgIndex);
+		shardKeyArgIndex = nextSqlArgIndex - 1;
+		nextSqlArgIndex++;
+		state->argCount++;
+		hasFilter = true;
+	}
+
+	/*
+	 * The index only orders the sort when the query also carries the matching
+	 * full scan qual, so emit one per sort field the way the sort stage does.
+	 * The planner drops the qual when no index can serve it, leaving the sort
+	 * to run at runtime. An object id equality filter matches at most one row,
+	 * so ordering cannot help there.
+	 */
+	List *indexTermSortDocs = NIL;
+	int fullScanArgBaseIndex = nextSqlArgIndex;
+	int fullScanQualCount = 0;
+	if (applyCollation)
+	{
+		ListCell *sortDocCell;
+		foreach(sortDocCell, sortFieldDocuments)
+		{
+			pgbson *indexTermSortDoc = GetIndexTermOrderbySpec(lfirst(sortDocCell));
+			indexTermSortDocs = lappend(indexTermSortDocs, indexTermSortDoc);
+
+			if (indexTermSortDoc == NULL || applyObjectIdFilter)
+			{
+				continue;
+			}
+
+			appendStringInfo(&state->updateQuery,
+							 "%s %s.bson_dollar_fullscan(document, $%d::%s.bson)",
+							 hasFilter ? " AND" : "", DocumentDBApiInternalSchemaName,
+							 nextSqlArgIndex, CoreSchemaName);
+			hasFilter = true;
+			nextSqlArgIndex++;
+			state->argCount++;
+			fullScanQualCount++;
+		}
+	}
+
+	state->argTypes = palloc(sizeof(Oid) * state->argCount);
+	state->argValues = palloc(sizeof(Datum) * state->argCount);
+	state->argNulls = palloc(sizeof(char) * state->argCount);
+
+	Oid bsonTypeId = BsonTypeId();
+	pgbson *query = PgbsonInitFromDocumentBsonValue(updateOneParams->query);
+
+	/* set query value*/
+	state->argTypes[0] = bsonTypeId;
+	state->argValues[0] = PointerGetDatum(query);
+	state->argNulls[0] = ' ';
+
+	/* set variableSpec and collationString, if applicable */
+	if (useVariableSpecOrCollationArgs)
+	{
+		state->argTypes[1] = bsonTypeId;
+		state->argValues[1] = applyVariableSpec ? PointerGetDatum(variableSpecBson) :
+							  PointerGetDatum(PgbsonInitEmpty());
+		state->argNulls[1] = ' ';
+
+		state->argTypes[2] = TEXTOID;
+		state->argValues[2] = CStringGetTextDatum(applyCollation ?
+												  updateOneParams->collationString : "");
+		state->argNulls[2] = ' ';
+	}
+
+	/* set id filter value */
+	if (objectIdArgIndex != -1)
+	{
+		state->argTypes[objectIdArgIndex] = BYTEAOID;
+		state->argValues[objectIdArgIndex] = PointerGetDatum(CastPgbsonToBytea(
+																 objectIdFilter));
+		state->argNulls[objectIdArgIndex] = ' ';
+	}
+
+	if (shardKeyArgIndex != -1)
+	{
+		/* set shard key value */
+		state->argTypes[shardKeyArgIndex] = INT8OID;
+		state->argValues[shardKeyArgIndex] = Int64GetDatum(shardKeyHash);
+		state->argNulls[shardKeyArgIndex] = ' ';
+	}
+
+	/* set full scan values */
+	if (fullScanQualCount > 0)
+	{
+		int fullScanArgNumber = fullScanArgBaseIndex;
+		for (int i = 0; i < list_length(indexTermSortDocs); i++)
+		{
+			if (list_nth(indexTermSortDocs, i) == NULL)
+			{
+				continue;
+			}
+
+			pgbson *fullScanSpec = GetFullScanSortSpec(list_nth(sortFieldDocuments, i),
+													   updateOneParams->collationString);
+			state->argTypes[fullScanArgNumber - 1] = BYTEAOID;
+			state->argValues[fullScanArgNumber - 1] =
+				PointerGetDatum(CastPgbsonToBytea(fullScanSpec));
+			state->argNulls[fullScanArgNumber - 1] = ' ';
+			fullScanArgNumber++;
+		}
+	}
+
+	/* set sort value */
+	if (list_length(sortFieldDocuments) > 0)
+	{
+		state->preparedQueryKey = 0;
+		appendStringInfoString(&state->updateQuery, " ORDER BY");
+
+		int sortItemSqlArgBaseIndex = nextSqlArgIndex;
+		for (int i = 0; i < list_length(sortFieldDocuments); i++)
+		{
+			int sqlArgNumber = i + sortItemSqlArgBaseIndex;
+			pgbson *sortDoc = list_nth(sortFieldDocuments, i);
+			bool isAscending = ValidateOrderbyExpressionAndGetIsAscending(sortDoc);
+			if (applyCollation)
+			{
+				Assert(collationArgIndex > 0);
+
+				pgbson *indexTermSortDoc = list_nth(indexTermSortDocs, i);
+				if (indexTermSortDoc != NULL)
+				{
+					sortDoc = indexTermSortDoc;
+					appendStringInfo(&state->updateQuery,
+									 "%s %s.bson_orderby_index%s(document, $%d::%s.bson, $%d) %s",
+									 i > 0 ? "," : "", ApiInternalSchemaNameV2,
+									 isAscending ? "" : "_reverse",
+									 sqlArgNumber, CoreSchemaNameV2,
+									 collationArgIndex,
+									 isAscending ? "ASC" : "DESC");
+				}
+				else
+				{
+					/* $meta has no index term, so it sorts at runtime. */
+					appendStringInfo(&state->updateQuery,
+									 "%s %s.bson_orderby(document, $%d::%s.bson, $%d) USING OPERATOR(%s.%s)",
+									 i > 0 ? "," : "", ApiInternalSchemaNameV2,
+									 sqlArgNumber, CoreSchemaNameV2,
+									 collationArgIndex, ApiInternalSchemaNameV2,
+									 isAscending ? "<<<" : ">>>");
+				}
+			}
+			else
+			{
+				appendStringInfo(&state->updateQuery,
+								 "%s %s.bson_orderby(document, $%d::%s) %s",
+								 i > 0 ? "," : "", ApiCatalogSchemaName, sqlArgNumber,
+								 FullBsonTypeName,
+								 isAscending ? "ASC" : "DESC");
+			}
+
+			state->argTypes[sqlArgNumber - 1] = BYTEAOID;
+			state->argValues[sqlArgNumber - 1] =
+				PointerGetDatum(CastPgbsonToBytea(sortDoc));
+			state->argNulls[sqlArgNumber - 1] = ' ';
+		}
+	}
+
+	appendStringInfo(&state->updateQuery,
+					 " LIMIT 1 FOR UPDATE");
 }
 
 
@@ -3566,202 +4555,21 @@ SelectUpdateCandidate(MongoCollection *collection, int64 shardKeyHash,
 					  UpdateOneParams *updateOneParams, UpdateCandidate *updateCandidate,
 					  bool getOriginalDocument, bool *hasOnlyObjectIdFilter)
 {
-	uint64 planId = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE;
 	SPI_connect();
 
-	List *sortFieldDocuments = updateOneParams->sort != NULL ?
-							   BsonValueDocumentDecomposeFields(updateOneParams->sort) :
-							   NIL;
-	int argCount = list_length(sortFieldDocuments);
+	UpdateQueryParserState state = { 0 };
 
-	bool queryHasNonIdFilters = false;
-	bool isIdFilterCollationAwareIgnore = false;
-	pgbson *objectIdFilter =
-		GetObjectIdFilterFromQueryDocumentValue(updateOneParams->query,
-												&queryHasNonIdFilters,
-												&isIdFilterCollationAwareIgnore);
-	*hasOnlyObjectIdFilter = objectIdFilter != NULL && !queryHasNonIdFilters;
-
-	int nextSqlArgIndex = 1;
-	bool foundDocument = false;
-
-	StringInfoData updateQuery;
-	initStringInfo(&updateQuery);
-
-	appendStringInfo(&updateQuery, "SELECT ctid, object_id, document, tableoid FROM");
-
-	if (collection->shardTableName[0] != '\0')
-	{
-		appendStringInfo(&updateQuery, " %s.%s", ApiDataSchemaName,
-						 collection->shardTableName);
-	}
-	else
-	{
-		appendStringInfo(&updateQuery, " %s.documents_" UINT64_FORMAT, ApiDataSchemaName,
-						 collection->collectionId);
-	}
-
-	appendStringInfo(&updateQuery, " WHERE ");
-
-	const bson_value_t *variableSpec = updateOneParams->variableSpec;
-	pgbson *variableSpecBson = NULL;
-	if (queryHasNonIdFilters)
-	{
-		variableSpecBson = variableSpec != NULL &&
-						   variableSpec->value_type == BSON_TYPE_DOCUMENT ?
-						   PgbsonInitFromDocumentBsonValue(variableSpec) : NULL;
-	}
-
-	bool applyVariableSpec = variableSpecBson != NULL;
-	bool hasFilter = false;
-	if (queryHasNonIdFilters)
-	{
-		if (applyVariableSpec)
-		{
-			planId = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID_LET_AND_COLLATION;
-			appendStringInfo(&updateQuery,
-							 " %s.bson_query_match(document, $1::%s.bson, $2::%s.bson, $3::text)",
-							 DocumentDBApiInternalSchemaName, CoreSchemaName,
-							 CoreSchemaName);
-
-			hasFilter = true;
-			argCount += 3;
-			nextSqlArgIndex += 3;
-		}
-		else
-		{
-			planId = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_NON_OBJECT_ID;
-			appendStringInfo(&updateQuery, " document OPERATOR(%s.@@) $1::%s",
-							 ApiCatalogSchemaName, FullBsonTypeName);
-
-			hasFilter = true;
-			nextSqlArgIndex++;
-			argCount++;
-		}
-	}
-	else
-	{
-		/* for only the query spec */
-		nextSqlArgIndex++;
-		argCount++;
-	}
-
-	int objectIdArgIndex = -1;
-	int shardKeyArgIndex = -1;
-	bool setShardKeyValueFilter = collection->shardTableName[0] == '\0' &&
-								  !DefaultInlineWriteOperations;
-	if (objectIdFilter != NULL)
-	{
-		planId = applyVariableSpec ?
-				 QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_BOTH_FILTER_LET_AND_COLLATION :
-				 queryHasNonIdFilters ?
-				 QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_BOTH_FILTER :
-				 QUERY_UPDATE_SELECT_UPDATE_CANDIDATE_ONLY_OBJECT_ID;
-
-		/* We need to add the shard_key_value filter here */
-		int shardKeySqlArg = nextSqlArgIndex;
-		shardKeyArgIndex = nextSqlArgIndex - 1;
-		nextSqlArgIndex++;
-		argCount++;
-		int objectidSqlArg = nextSqlArgIndex;
-		objectIdArgIndex = nextSqlArgIndex - 1;
-		nextSqlArgIndex++;
-		argCount++;
-
-		appendStringInfo(&updateQuery,
-						 "%s shard_key_value = $%d"
-						 " AND object_id OPERATOR(%s.=) $%d::%s",
-						 hasFilter ? " AND " : "", shardKeySqlArg,
-						 CoreSchemaName,
-						 objectidSqlArg, FullBsonTypeName);
-	}
-	else if (!queryHasNonIdFilters ||
-			 collection->shardKey != NULL || setShardKeyValueFilter)
-	{
-		/* query match handles adding shard_key_value filter in general so we add shard_key_value here only
-		 * if needed
-		 */
-		appendStringInfo(&updateQuery, "%s shard_key_value = $%d",
-						 hasFilter ? " AND " : "", nextSqlArgIndex);
-		shardKeyArgIndex = nextSqlArgIndex - 1;
-		nextSqlArgIndex++;
-		argCount++;
-	}
-
-	Oid *argTypes = palloc(sizeof(Oid) * argCount);
-	Datum *argValues = palloc(sizeof(Datum) * argCount);
-	char *argNulls = palloc(sizeof(char) * argCount);
-
-	Oid bsonTypeId = BsonTypeId();
-	pgbson *query = PgbsonInitFromDocumentBsonValue(updateOneParams->query);
-
-	/* set query value*/
-	argTypes[0] = bsonTypeId;
-	argValues[0] = PointerGetDatum(query);
-	argNulls[0] = ' ';
-
-	/* set variableSpec and collationString, if applicable */
-	if (applyVariableSpec)
-	{
-		argTypes[1] = bsonTypeId;
-		argValues[1] = PointerGetDatum(variableSpecBson);
-		argNulls[1] = ' ';
-
-		argTypes[2] = TEXTOID;
-		argValues[2] = CStringGetTextDatum("");
-		argNulls[2] = 'n';
-	}
-
-	/* set id filter value */
-	if (objectIdArgIndex != -1)
-	{
-		argTypes[objectIdArgIndex] = BYTEAOID;
-		argValues[objectIdArgIndex] = PointerGetDatum(CastPgbsonToBytea(objectIdFilter));
-		argNulls[objectIdArgIndex] = ' ';
-	}
-
-	if (shardKeyArgIndex != -1)
-	{
-		/* set shard key value */
-		argTypes[shardKeyArgIndex] = INT8OID;
-		argValues[shardKeyArgIndex] = Int64GetDatum(shardKeyHash);
-		argNulls[shardKeyArgIndex] = ' ';
-	}
-
-	/* set sort value */
-	if (list_length(sortFieldDocuments) > 0)
-	{
-		planId = 0;
-		appendStringInfoString(&updateQuery, " ORDER BY");
-
-		int sortItemSqlArgBaseIndex = nextSqlArgIndex;
-		for (int i = 0; i < list_length(sortFieldDocuments); i++)
-		{
-			int sqlArgNumber = i + sortItemSqlArgBaseIndex;
-			pgbson *sortDoc = list_nth(sortFieldDocuments, i);
-			bool isAscending = ValidateOrderbyExpressionAndGetIsAscending(sortDoc);
-			appendStringInfo(&updateQuery,
-							 "%s %s.bson_orderby(document, $%d::%s) %s",
-							 i > 0 ? "," : "", ApiCatalogSchemaName, sqlArgNumber,
-							 FullBsonTypeName,
-							 isAscending ? "ASC" : "DESC");
-
-			argTypes[sqlArgNumber - 1] = BYTEAOID;
-			argValues[sqlArgNumber - 1] =
-				PointerGetDatum(CastPgbsonToBytea(sortDoc));
-			argNulls[sqlArgNumber - 1] = ' ';
-		}
-	}
-
-	appendStringInfo(&updateQuery,
-					 " LIMIT 1 FOR UPDATE");
+	initStringInfo(&state.updateQuery);
+	BuildSelectUpdateCandidateQuery(collection, shardKeyHash, updateOneParams,
+									getOriginalDocument, hasOnlyObjectIdFilter, &state);
 
 	bool readOnly = false;
 	long maxTupleCount = 1;
 
-	if (planId == 0)
+	if (state.preparedQueryKey == 0)
 	{
-		SPI_execute_with_args(updateQuery.data, argCount, argTypes, argValues, argNulls,
+		SPI_execute_with_args(state.updateQuery.data, state.argCount, state.argTypes,
+							  state.argValues, state.argNulls,
 							  readOnly, maxTupleCount);
 		Assert(SPI_processed <= 1);
 	}
@@ -3769,15 +4577,16 @@ SelectUpdateCandidate(MongoCollection *collection, int64 shardKeyHash,
 	{
 		SPIPlanPtr plan = GetSPIQueryPlanWithLocalShard(collection->collectionId,
 														collection->shardTableName,
-														planId, updateQuery.data,
-														argTypes,
-														argCount);
+														state.preparedQueryKey,
+														state.updateQuery.data,
+														state.argTypes,
+														state.argCount);
 
-		SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount);
+		SPI_execute_plan(plan, state.argValues, state.argNulls, readOnly, maxTupleCount);
 		Assert(SPI_processed <= 1);
 	}
 
-	foundDocument = SPI_processed > 0;
+	bool foundDocument = SPI_processed > 0;
 	if (foundDocument && updateCandidate != NULL)
 	{
 		ExtractUpdateCandidateFromSPI(updateOneParams, updateCandidate,
@@ -3852,6 +4661,7 @@ ExtractUpdateCandidateFromSPI(UpdateOneParams *updateOneParams,
 										 updateOneParams->query,
 										 updateOneParams->arrayFilters,
 										 updateOneParams->variableSpec,
+										 updateOneParams->collationString,
 										 updateCandidate->tid,
 										 updateCandidate->tableOid);
 	}
@@ -3861,7 +4671,8 @@ ExtractUpdateCandidateFromSPI(UpdateOneParams *updateOneParams,
 			BsonUpdateDocument(originalDoc, updateOneParams->update,
 							   updateOneParams->query,
 							   updateOneParams->arrayFilters,
-							   updateOneParams->variableSpec);
+							   updateOneParams->variableSpec,
+							   updateOneParams->collationString);
 	}
 
 	if (updatedDocument != NULL)
@@ -3923,10 +4734,17 @@ UpdateDocumentByTID(uint64 collectionId, const char *shardTableName,
 						 ApiDataSchemaName, collectionId);
 	}
 
-	appendStringInfo(&updateQuery,
-					 " SET document = $3::%s"
-					 " WHERE ctid = $2 AND shard_key_value = $1",
-					 FullBsonTypeName);
+	bool compressDocument = IsDocumentCompressionEligible(shardTableName);
+	if (compressDocument)
+	{
+		appendStringInfoString(&updateQuery, " SET document = $3");
+	}
+	else
+	{
+		appendStringInfo(&updateQuery, " SET document = $3::%s", FullBsonTypeName);
+	}
+
+	appendStringInfoString(&updateQuery, " WHERE ctid = $2 AND shard_key_value = $1");
 
 	argTypes[0] = INT8OID;
 	argValues[0] = Int64GetDatum(shardKeyHash);
@@ -3935,17 +4753,28 @@ UpdateDocumentByTID(uint64 collectionId, const char *shardTableName,
 	argValues[1] = ItemPointerGetDatum(tid);
 
 	/* we use bytea because bson may not have the same OID on all nodes */
-	argTypes[2] = BYTEAOID;
+	argTypes[2] = compressDocument ? BsonTypeId() : BYTEAOID;
 	argValues[2] = PointerGetDatum(CastPgbsonToBytea(updatedDocument));
 
 	bool readOnly = false;
 	long maxTupleCount = 0;
 
 	SPIPlanPtr plan = GetSPIQueryPlanWithLocalShard(collectionId, shardTableName,
+													compressDocument ?
+													QUERY_ID_UPDATE_BY_TID_COMPRESSED :
 													QUERY_ID_UPDATE_BY_TID,
 													updateQuery.data, argTypes, argCount);
 
-	SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount);
+	if (compressDocument)
+	{
+		ExecuteSPIPlanWithCompressedDocument(plan, argValues, argTypes, argCount, 2,
+											 readOnly, maxTupleCount);
+	}
+	else
+	{
+		SPI_execute_plan(plan, argValues, argNulls, readOnly, maxTupleCount);
+	}
+
 	Assert(SPI_processed == 1);
 
 	SPI_finish();
@@ -4012,7 +4841,7 @@ DeleteDocumentByTID(uint64 collectionId, int64 shardKeyHash, ItemPointer tid)
 static void
 UpdateOneByObjectId(MongoCollection *collection, UpdateOneParams *updateOneParams,
 					bson_value_t *objectId, bool queryHasNonIdFilters,
-					text *transactionId,
+					bool isIdValueCollationAware, text *transactionId,
 					UpdateOneResult *result, ExprEvalState *stateForSchemaValidation)
 {
 	/* initialize result */
@@ -4044,12 +4873,11 @@ UpdateOneByObjectId(MongoCollection *collection, UpdateOneParams *updateOneParam
 	for (int tryNumber = 0; tryNumber < maxTries; tryNumber++)
 	{
 		int64 shardKeyValue = 0;
-		bool isIdValueCollationAware = false;
-		const char *collationStringIgnore = NULL;
 		if (!FindShardKeyValueForDocumentId(collection, updateOneParams->query, objectId,
 											isIdValueCollationAware, queryHasNonIdFilters,
+											updateOneParams->sort,
 											&shardKeyValue, updateOneParams->variableSpec,
-											collationStringIgnore))
+											updateOneParams->collationString))
 		{
 			/* no document matches both the query and the object ID */
 			return;
@@ -4092,7 +4920,8 @@ static pgbson *
 UpsertDocument(MongoCollection *collection, const bson_value_t *update,
 			   const bson_value_t *query, const bson_value_t *arrayFilters,
 			   ExprEvalState *stateForSchemaValidation,
-			   bool hasOnlyObjectIdFilter, const bson_value_t *variableSpec)
+			   bool hasOnlyObjectIdFilter, const bson_value_t *variableSpec,
+			   const char *collationString)
 {
 	pgbson *emptyDocument = PgbsonInitEmpty();
 
@@ -4101,7 +4930,7 @@ UpsertDocument(MongoCollection *collection, const bson_value_t *update,
 	 * update change tracking
 	 */
 	pgbson *newDoc = BsonUpdateDocument(emptyDocument, update, query, arrayFilters,
-										variableSpec);
+										variableSpec, collationString);
 
 	int64 newShardKeyHash =
 		ComputeShardKeyHashForDocument(collection->shardKey, collection->collectionId,
@@ -4140,7 +4969,9 @@ UpsertDocument(MongoCollection *collection, const bson_value_t *update,
  * as if we're in the run-time to implicitly perform necessary validations.
  */
 static List *
-ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec)
+ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec,
+								MemoryContext requestContext,
+								HTAB **indexNameCache)
 {
 	/* declared volatile because of the longjmp in PG_CATCH */
 	List *volatile writeErrorList = NIL;
@@ -4165,7 +4996,8 @@ ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec)
 			ValidateUpdateDocument(updateSpec->updateOneParams.update,
 								   updateSpec->updateOneParams.query,
 								   updateSpec->updateOneParams.arrayFilters,
-								   updateSpec->updateOneParams.variableSpec);
+								   updateSpec->updateOneParams.variableSpec,
+								   updateSpec->updateOneParams.collationString);
 			isSuccess = true;
 		}
 		PG_CATCH();
@@ -4174,7 +5006,9 @@ ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec)
 			ErrorData *errorData = CopyErrorDataAndFlush();
 
 			writeErrorList = lappend(writeErrorList, GetWriteErrorFromErrorData(errorData,
-																				writeErrorIdx));
+																				writeErrorIdx,
+																				requestContext,
+																				indexNameCache));
 			isSuccess = false;
 		}
 		PG_END_TRY();
@@ -4197,8 +5031,11 @@ ValidateQueryAndUpdateDocuments(BatchUpdateSpec *batchSpec)
  * BuildResponseMessage builds the response BSON for an update command.
  */
 static pgbson *
-BuildResponseMessage(BatchUpdateResult *batchResult)
+BuildResponseMessage(BatchUpdateResult *batchResult, bool *isResponseReady,
+					 bool convertToWireErrorCodes)
 {
+	*isResponseReady = true;
+
 	pgbson_writer resultWriter;
 	PgbsonWriterInit(&resultWriter);
 	PgbsonWriterAppendDouble(&resultWriter, "ok", 2, batchResult->ok);
@@ -4235,18 +5072,43 @@ BuildResponseMessage(BatchUpdateResult *batchResult)
 
 	if (batchResult->writeErrors != NIL)
 	{
+		ListCell *writeErrorCell = NULL;
+		if (convertToWireErrorCodes)
+		{
+			foreach(writeErrorCell, batchResult->writeErrors)
+			{
+				WriteError *writeError = lfirst(writeErrorCell);
+				int wireErrorCode;
+				if (!TryGetWireErrorCode(writeError->code, &wireErrorCode))
+				{
+					*isResponseReady = false;
+					break;
+				}
+			}
+		}
+		else
+		{
+			*isResponseReady = false;
+		}
+
 		pgbson_array_writer writeErrorsArrayWriter;
 		PgbsonWriterStartArray(&resultWriter, "writeErrors", 11, &writeErrorsArrayWriter);
 
-		ListCell *writeErrorCell = NULL;
 		foreach(writeErrorCell, batchResult->writeErrors)
 		{
 			WriteError *writeError = lfirst(writeErrorCell);
+			int responseErrorCode = writeError->code;
+			if (*isResponseReady && convertToWireErrorCodes)
+			{
+				bool hasWireErrorCode PG_USED_FOR_ASSERTS_ONLY =
+					TryGetWireErrorCode(writeError->code, &responseErrorCode);
+				Assert(hasWireErrorCode);
+			}
 
 			pgbson_writer writeErrorWriter;
 			PgbsonArrayWriterStartDocument(&writeErrorsArrayWriter, &writeErrorWriter);
 			PgbsonWriterAppendInt32(&writeErrorWriter, "index", 5, writeError->index);
-			PgbsonWriterAppendInt32(&writeErrorWriter, "code", 4, writeError->code);
+			PgbsonWriterAppendInt32(&writeErrorWriter, "code", 4, responseErrorCode);
 			PgbsonWriterAppendUtf8(&writeErrorWriter, "errmsg", 6, writeError->errmsg);
 			PgbsonArrayWriterEndDocument(&writeErrorsArrayWriter, &writeErrorWriter);
 		}
@@ -4307,7 +5169,7 @@ ReportUpdateFeatureUsage(int batchSize)
 /*
  * SerializeUpdateManyParams serializes updateMany parameters into a BSON
  * document for transport to worker nodes via update_worker.
- * Format: {"updateMany": {query: ..., update: ..., arrayFilters: ...}}
+ * Format: {"updateMany": {query: ..., update: ..., arrayFilters: ..., collation: ...}}
  */
 static pgbson *
 SerializeUpdateManyParams(UpdateOneParams *params)
@@ -4339,6 +5201,12 @@ SerializeUpdateManyParams(UpdateOneParams *params)
 	{
 		PgbsonWriterAppendValue(&innerWriter, "variableSpec", 12,
 								params->variableSpec);
+	}
+
+	if (IsCollationValid(params->collationString))
+	{
+		PgbsonWriterAppendUtf8(&innerWriter, "collation", 9,
+							   params->collationString);
 	}
 
 	PgbsonWriterEndDocument(&writer, &innerWriter);
@@ -4385,6 +5253,21 @@ DeserializeUpdateManyWorkerSpec(const bson_value_t *value, WorkerUpdateParam *pa
 			 */
 			params->variableSpec = CreateBsonValueCopy(bson_iter_value(&iter));
 			updateManyParams->variableSpec = params->variableSpec;
+		}
+		else if (strcmp(key, "collation") == 0)
+		{
+			uint32_t collationStringLength = 0;
+			const char *collationString = bson_iter_utf8(&iter,
+														 &collationStringLength);
+			updateManyParams->hasExplicitCollation = true;
+			if (IsCollationValid(collationString))
+			{
+				const uint32_t maxCopyLength =
+					(uint32_t) sizeof(updateManyParams->collationString) - 1;
+				uint32_t copyLength = Min(collationStringLength, maxCopyLength);
+				memcpy(updateManyParams->collationString, collationString, copyLength);
+				updateManyParams->collationString[copyLength] = '\0';
+			}
 		}
 	}
 }
@@ -4541,4 +5424,250 @@ ReportUpdatedManyDocumentFeatureUsage(UpdateResult *result)
 	{
 		ReportFeatureUsage(FEATURE_COMMAND_UPDATEMANY_EXTENDED_NOOP);
 	}
+}
+
+
+static Node *
+ReplaceQueryTreeArgsForUpdate(Node *node, void *context)
+{
+	if (node == NULL)
+	{
+		return node;
+	}
+
+	if (IsA(node, Query))
+	{
+		return (Node *) query_tree_mutator((Query *) node,
+										   ReplaceQueryTreeArgsForUpdate,
+										   context,
+										   QTW_DONT_COPY_QUERY);
+	}
+
+	if (IsA(node, Param))
+	{
+		Param *param = (Param *) node;
+		UpdateQueryParserState *state = (UpdateQueryParserState *) context;
+		if (param->paramkind == PARAM_EXTERN)
+		{
+			int paramIndex = param->paramid - 1;
+			Oid constType = state->argTypes[paramIndex];
+			bool typByVal;
+			int16 typLen;
+			get_typlenbyval(param->paramtype, &typLen, &typByVal);
+			return (Node *) makeConst(constType, -1, InvalidOid, typLen,
+									  state->argValues[paramIndex],
+									  state->argNulls[paramIndex] == 'n', typByVal);
+		}
+	}
+
+	return expression_tree_mutator(node,
+								   ReplaceQueryTreeArgsForUpdate,
+								   context);
+}
+
+
+static void
+BuildUpdateOneByObjectIdPlanQuery(MongoCollection *collection,
+								  UpdateSpec *updateSpec,
+								  const bson_value_t *objectId,
+								  bool queryHasNonIdFilters,
+								  bool isIdFilterCollationAware,
+								  UpdateQueryParserState *state)
+{
+	ShardKeyLookupQueryState lookupState = { 0 };
+	BuildShardKeyValueForDocumentIdQuery(
+		collection, updateSpec->updateOneParams.query,
+		objectId, isIdFilterCollationAware,
+		queryHasNonIdFilters, updateSpec->updateOneParams.sort,
+		updateSpec->updateOneParams.variableSpec,
+		updateSpec->updateOneParams.collationString, &lookupState);
+
+	initStringInfo(&state->updateQuery);
+	appendStringInfo(
+		&state->updateQuery,
+		"SELECT %s.bson_build_document('n'::text, COUNT(*)::int8, 'nModified'::text, 0::int8, 'ok'::text, 1::float8) AS document "
+		"FROM (%s) AS shard_lookup",
+		CoreSchemaName, lookupState.query.data);
+	state->argCount = lookupState.argCount;
+	state->argTypes = lookupState.argTypes;
+	state->argValues = lookupState.argValues;
+	state->argNulls = lookupState.argNulls;
+}
+
+
+/*
+ * Generates the update query tree consumed by the planner hook without executing it.
+ */
+Query *
+GenerateUpdateQuery(text *database, pgbson *updateSpec, bool setStatementTimeout)
+{
+	ThrowIfServerOrTransactionReadOnly();
+	bson_iter_t updateCommandIter;
+	PgbsonInitIterator(updateSpec, &updateCommandIter);
+
+	pgbsonsequence *updateDocs = NULL;
+	Datum databaseDatum = database == NULL ? (Datum) 0 : PointerGetDatum(database);
+	BatchUpdateSpec *batchSpec = BuildBatchUpdateSpec(&updateCommandIter, updateDocs,
+													  &databaseDatum);
+
+	Datum collectionNameDatum = CStringGetTextDatum(batchSpec->collectionName);
+	MongoCollection *collection =
+		GetMongoCollectionByNameDatum(databaseDatum, collectionNameDatum,
+									  RowExclusiveLock);
+
+	BuildUpdates(batchSpec);
+
+	if (list_length(batchSpec->updates) != 1)
+	{
+		ereport(ERROR, (errmsg(
+							"update request must contain exactly one update document")));
+	}
+
+	UpdateSpec *updateSingleSpec = linitial(batchSpec->updates);
+	if (EnableCollation && collection != NULL &&
+		!updateSingleSpec->updateOneParams.hasExplicitCollation)
+	{
+		strlcpy(updateSingleSpec->updateOneParams.collationString,
+				collection->options.collationString,
+				sizeof(updateSingleSpec->updateOneParams.collationString));
+	}
+
+	if (updateSingleSpec->isMulti &&
+		updateSingleSpec->updateOneParams.sort != NULL)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_FAILEDTOPARSE),
+						errmsg("sort option can not be set when multi=true")));
+	}
+
+	if (updateSingleSpec->isMulti &&
+		DetermineUpdateType(updateSingleSpec->updateOneParams.update) ==
+		UpdateType_ReplaceDocument)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_FAILEDTOPARSE),
+						errmsg(
+							"multi=true and replace-style updates cannot be used together.")));
+	}
+
+	ValidateQueryDocumentValue(updateSingleSpec->updateOneParams.query);
+	ValidateUpdateDocument(updateSingleSpec->updateOneParams.update,
+						   updateSingleSpec->updateOneParams.query,
+						   updateSingleSpec->updateOneParams.arrayFilters,
+						   updateSingleSpec->updateOneParams.variableSpec,
+						   updateSingleSpec->updateOneParams.collationString);
+
+	/* Preserve update-spec validation before reporting a missing collection. */
+	if (collection == NULL)
+	{
+		ereport(ERROR, (errmsg(
+							"Cannot find collection \"%s\" in database for update request",
+							batchSpec->collectionName)));
+	}
+
+	Oid shardOid = TryGetCollectionShardTable(collection, NoLock);
+	if (shardOid == InvalidOid)
+	{
+		/* Shard not valid on this node anymore (due to shard moves etc) */
+		collection->shardTableName[0] = '\0';
+	}
+
+	int64 shardKeyHash = 0;
+	bool isShardKeyValueCollationAware = false;
+	bool hasOnlyObjectIdFilter = false;
+	bool forceBsonOutput = true;
+	bool hasShardKeyValueFilter =
+		ComputeShardKeyHashForQueryValue(collection->shardKey, collection->collectionId,
+										 updateSingleSpec->updateOneParams.query,
+										 &shardKeyHash, &isShardKeyValueCollationAware);
+	const char *collationString = updateSingleSpec->updateOneParams.collationString;
+	bool applyCollation = IsCollationApplicable(collationString);
+	bool applyCollationToShardKeyValue = applyCollation &&
+										 isShardKeyValueCollationAware;
+	bool useShardKeyValueFilter = hasShardKeyValueFilter &&
+								  !applyCollationToShardKeyValue;
+	UpdateQueryParserState state = { 0 };
+	if (updateSingleSpec->isMulti)
+	{
+		pgbson *validatorInfo =
+			CheckSchemaValidationEnabled(collection,
+										 batchSpec->bypassDocumentValidation) ?
+			collection->schemaValidator.validator : NULL;
+		BuildUpdateAllMatchingDocumentQuery(collection,
+											&updateSingleSpec->updateOneParams,
+											useShardKeyValueFilter,
+											shardKeyHash,
+											validatorInfo,
+											&hasOnlyObjectIdFilter,
+											forceBsonOutput,
+											&state);
+	}
+	else if (useShardKeyValueFilter)
+	{
+		bool getOriginalDocument = false;
+		initStringInfo(&state.updateQuery);
+
+		appendStringInfo(&state.updateQuery, "WITH base AS (");
+
+		/* This does the SELECT ctid, object_id, document, tableoid FROM .. LIMIT 1 */
+		BuildSelectUpdateCandidateQuery(collection, shardKeyHash,
+										&updateSingleSpec->updateOneParams,
+										getOriginalDocument, &hasOnlyObjectIdFilter,
+										&state);
+
+		appendStringInfo(&state.updateQuery, ") ");
+
+		/* TODO: Apply the actual update with UPDATE document with TID here */
+		appendStringInfo(&state.updateQuery,
+						 "SELECT %s.bson_build_document('n'::text, COUNT(*)::int8, 'nModified'::text, 0::int8, 'ok'::text, 1::float8) AS document FROM base",
+						 CoreSchemaName);
+	}
+	else
+	{
+		if (updateSingleSpec->updateOneParams.isUpsert)
+		{
+			ThrowUpdateUpsertRequiresSingleShardError();
+		}
+
+		bool queryHasNonIdFilters = false;
+		bool isIdFilterCollationAware = false;
+		bson_iter_t queryDocIter;
+		BsonValueInitIterator(updateSingleSpec->updateOneParams.query, &queryDocIter);
+		bson_value_t idFromQueryDocument = { 0 };
+		bool errorOnConflict = false;
+		bool hasObjectIdFilter =
+			TraverseQueryDocumentAndGetId(&queryDocIter, &idFromQueryDocument,
+										  errorOnConflict, &queryHasNonIdFilters,
+										  &isIdFilterCollationAware);
+
+		if (hasObjectIdFilter)
+		{
+			BuildUpdateOneByObjectIdPlanQuery(
+				collection, updateSingleSpec, &idFromQueryDocument,
+				queryHasNonIdFilters, isIdFilterCollationAware, &state);
+		}
+		else if (applyCollationToShardKeyValue)
+		{
+			ThrowCollationSensitiveShardKeyUpdateError();
+		}
+		else
+		{
+			ThrowSingleUpdateRequiresShardKeyOrIdError();
+		}
+	}
+
+	/* Now state.updateQuery has the query string of the raw update. */
+	List *rawParseTree = pg_parse_query(state.updateQuery.data);
+	ParseState *pstate = make_parsestate(NULL);
+	pstate->p_sourcetext = state.updateQuery.data;
+	setup_parse_fixed_parameters(pstate, state.argTypes, state.argCount);
+
+	Query *querytree = transformTopLevelStmt(pstate, linitial(rawParseTree));
+
+	/* This query now has Params for the args. However, we need to build the actual
+	 * Consts.
+	 */
+	querytree = (Query *) query_tree_mutator(querytree, ReplaceQueryTreeArgsForUpdate,
+											 &state, QTW_DONT_COPY_QUERY);
+
+	free_parsestate(pstate);
+	return querytree;
 }

@@ -10,6 +10,10 @@ on:
         default: false
         required: false
         type: boolean
+      version:
+        description: 'DocumentDB version to build, e.g. 1.0-rc2 (blank = the tag this run was started from, else the control file)'
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       push_images:
@@ -19,6 +23,10 @@ on:
         default: false
         required: false
         type: boolean
+      version:
+        description: 'DocumentDB version to build, e.g. 1.0-rc2 (blank = the tag this run was started from, else the control file)'
+        required: false
+        type: string
 
   push:
     branches:
@@ -35,7 +43,10 @@ permissions:
 
 env:
   IMAGE_NAME: documentdb-local
-  IMAGE_TAG: ${{ github.run_id }}-$(date +'%Y-%m-%d')
+  # No date: bash re-evaluates this in every job, so a job after midnight UTC
+  # would look for per-arch tags this run never pushed. run_id is already unique.
+  IMAGE_TAG: ${{ github.run_id }}
+  COSIGN_VERSION: v3.0.6
 
 jobs:
   build-and-push:
@@ -67,15 +78,20 @@ jobs:
     - name: Extract and Format Default Version
       id: extract_version
       uses: ./.github/actions/resolve-documentdb-version
+      with:
+        version: ${{ inputs.version }}
     - name: Build Debian Package
       run: |
-        ./packaging/build_packages.sh --os deb13 --pg ${{ matrix.pg_version }} --output-dir downloaded-artifacts
+        ./packaging/build_packages.sh --os deb13 --pg ${{ matrix.pg_version }} --output-dir downloaded-artifacts --version "${{ steps.extract_version.outputs.version }}"
         ls -R downloaded-artifacts
     - name: Login to GHCR
       run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
     - name: Build ${{ matrix.arch }} Image
       run: |
         TAG=${{ env.IMAGE_TAG }}-pg${{ matrix.pg_version }}-${{ matrix.arch }}
+        # Image metadata shows the user-facing spelling (1.0~rc2 -> 1.0-rc2).
+        IMAGE_VERSION="${{ steps.extract_version.outputs.version }}"
+        IMAGE_VERSION="${IMAGE_VERSION//\~/-}"
         mapfile -t EXT_DEBS < <(find downloaded-artifacts -maxdepth 1 -type f -name 'deb13-postgresql-*-documentdb_*.deb' ! -name '*dbgsym*' | sort)
         [ "${#EXT_DEBS[@]}" -eq 1 ] || { echo 'Expected exactly one extension DEB artifact'; exit 1; }
         EXT_DEB=$(basename "${EXT_DEBS[0]}")
@@ -88,7 +104,7 @@ jobs:
           --build-arg BASE_IMAGE=debian:trixie-slim \
           --build-arg POSTGRES_VERSION=${{ matrix.pg_version }} \
           --build-arg DEB_PACKAGE_REL_PATH=downloaded-artifacts/$EXT_DEB \
-          --build-arg DOCUMENTDB_VERSION="${{ steps.extract_version.outputs.version }}" \
+          --build-arg DOCUMENTDB_VERSION="$IMAGE_VERSION" \
           --build-arg GIT_COMMIT="${{ github.sha }}" \
           --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
           --build-arg IMAGE_SOURCE="${{ github.server_url }}/${{ github.repository }}" \
@@ -101,17 +117,22 @@ jobs:
         IMAGE=ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:$TAG
         CONTAINER_NAME=documentdb-local-smoke-pg${{ matrix.pg_version }}-${{ matrix.arch }}
 
+        IMAGE_VERSION="${{ steps.extract_version.outputs.version }}"
+        IMAGE_VERSION="${IMAGE_VERSION//\~/-}"
         rev=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
         ver=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$IMAGE")
         created=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.created"}}' "$IMAGE")
         [ "$rev" = "${{ github.sha }}" ] || { echo "org.opencontainers.image.revision is '$rev', expected build sha '${{ github.sha }}'" >&2; exit 1; }
-        [ "$ver" = "${{ steps.extract_version.outputs.version }}" ] || { echo "org.opencontainers.image.version is '$ver', expected '${{ steps.extract_version.outputs.version }}'" >&2; exit 1; }
+        [ "$ver" = "$IMAGE_VERSION" ] || { echo "org.opencontainers.image.version is '$ver', expected '$IMAGE_VERSION'" >&2; exit 1; }
         [ -n "$created" ] || { echo "org.opencontainers.image.created is empty; BUILD_DATE was not passed or the label was dropped" >&2; exit 1; }
         vtxt=$(docker run --rm --entrypoint /bin/cat "$IMAGE" /version.txt)
         case "$vtxt" in
           ""|unknown*) echo "/version.txt is not stamped (got '$vtxt')" >&2; exit 1 ;;
         esac
         echo "Provenance OK: $vtxt"
+        gw=$(docker run --rm --entrypoint /home/documentdb/gateway/pg_documentdb_gw/target/release-with-symbols/documentdb_gateway "$IMAGE" --version)
+        expected="documentdb-gateway $(. packaging/documentdb-version.sh && documentdb_cargo_version "$IMAGE_VERSION")"
+        [ "$gw" = "$expected" ] || { echo "embedded gateway reports '$gw', expected '$expected'" >&2; exit 1; }
         SMOKE_DIR=$(mktemp -d)
         chmod 755 "$SMOKE_DIR"
         dump_logs=true
@@ -152,7 +173,10 @@ jobs:
 
         # Runtime-generated smoke credential so no password literal lives in source.
         SMOKE_PW="$(openssl rand -hex 12)Aa1!"
-        docker run -d --name "$CONTAINER_NAME" --mount "type=bind,source=$SMOKE_DIR,target=/init_doc_db.d,readonly" "$IMAGE" --username docdb_admin --password "$SMOKE_PW" --init-data-path /init_doc_db.d
+        # Telemetry off: a CI smoke run is not a deployment. The emitter's own
+        # CI detection reads CI/GITHUB_ACTIONS inside the container, and docker
+        # run does not forward them from the runner, so it has to be explicit.
+        docker run -d --name "$CONTAINER_NAME" -e DOCUMENTDB_USAGE_TELEMETRY=false --mount "type=bind,source=$SMOKE_DIR,target=/init_doc_db.d,readonly" "$IMAGE" --username docdb_admin --password "$SMOKE_PW" --init-data-path /init_doc_db.d
 
         wait_for_log "=== DocumentDB is ready ===" 240
         wait_for_log "Custom data initialization completed." 180
@@ -220,7 +244,9 @@ jobs:
       run: echo "Using DOCUMENTDB_VERSION=${{ needs.build-and-push.outputs.documentdb_version }}"
     - name: Set Default Values
       run: |
-        echo "MANIFEST_TAG=pg${{ matrix.pg_version }}-${{ needs.build-and-push.outputs.documentdb_version }}" >> $GITHUB_ENV
+        # Docker tags cannot hold ~, so 1.0~rc2 is published as pgN-1.0-rc2.
+        version="${{ needs.build-and-push.outputs.documentdb_version }}"
+        echo "MANIFEST_TAG=pg${{ matrix.pg_version }}-${version//\~/-}" >> $GITHUB_ENV
     - name: Create & push manifest for all PG versions
       run: |
         docker manifest create ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
@@ -228,55 +254,118 @@ jobs:
           --amend ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-pg${{ matrix.pg_version }}-arm64
         docker manifest push ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }}
     - name: Install cosign
-      uses: sigstore/cosign-installer@main
+      uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      with:
+        cosign-release: ${{ env.COSIGN_VERSION }}
     - name: Sign manifest (keyless)
       run: |
         DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
           | awk '/^Digest:/ { print $2 }')
         echo "Signing manifest-list@${DIGEST}"
-        cosign sign ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST} -y
+        cosign sign --new-bundle-format=false --use-signing-config=false \
+          ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST} -y
     - name: Verify manifest signature (keyless)
       run: |
         DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
           | awk '/^Digest:/ { print $2 }')
-        cosign verify \
+        cosign verify --new-bundle-format=false \
           --certificate-identity-regexp "https://github.com/${{ github.repository }}/.github/workflows/build_gateway.yml@${{ github.ref }}" \
           --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
           ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST}
+    - name: Assert the legacy signature tag is published
+      run: |
+        set -o pipefail
+        DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
+          | awk '/^Digest:/ { print $2 }')
+        [ -n "${DIGEST}" ] || { echo "::error::could not resolve the digest of ${{ env.MANIFEST_TAG }}" >&2; exit 1; }
+        SIG_TAG="$(printf '%s' "${DIGEST}" | tr ':' '-').sig"
+        docker buildx imagetools inspect \
+          ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${SIG_TAG} >/dev/null \
+          || { echo "::error::legacy signature tag ${SIG_TAG} not found for ${{ env.MANIFEST_TAG }}" >&2; exit 1; }
+        echo "Legacy signature tag present: ${SIG_TAG}"
 
   create-manifest-latest:
-    name: Create & push 'latest' manifest
-    # Must match the per-arch push gate above: a manifest can only reference
-    # images that were actually published.
-    if: inputs.push_images || startsWith(github.ref, 'refs/tags/')
+    name: Create & push floating tags (latest, X.Y, stable)
+    # Only a run started from the release's own tag moves floating tags (the
+    # picker checks the exact tag; a tag run always publishes). A branch
+    # dispatch or a pre-release moves none of them.
+    if: startsWith(github.ref, 'refs/tags/') && !contains(needs.build-and-push.outputs.documentdb_version, '~')
     runs-on: ubuntu-22.04
     needs: build-and-push
+    timeout-minutes: 15
+    # One floating-tag writer at a time, so an older release's pushes can't land
+    # after a newer one's; queue: max keeps every waiting writer instead of one.
+    concurrency:
+      group: documentdb-local-floating-tags
+      cancel-in-progress: false
+      queue: max
     steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
     - name: Login to GHCR
       run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-    - name: Set Default Values
+    - name: Pick floating tags
+      env:
+        VERSION: ${{ needs.build-and-push.outputs.documentdb_version }}
       run: |
-        echo "MANIFEST_TAG=latest" >> $GITHUB_ENV
+        set -euo pipefail
+        # The series `stable` follows comes from the default branch: a patch built
+        # from an older release branch still carries the series it was cut with.
+        # Those branches parse it with their own copy of the script, so it stays a bare X.Y.
+        for attempt in 1 2 3; do
+          git fetch --quiet --no-tags --depth=1 origin HEAD && break
+          [ "${attempt}" -lt 3 ] || exit 1
+          sleep 10
+        done
+        stable_series=$(git show FETCH_HEAD:packaging/stable-series)
+        tags=$(packaging/floating-image-tags.sh --repo "${{ github.server_url }}/${{ github.repository }}" \
+          --ref "${GITHUB_REF}" --stable-series "${stable_series}" "${VERSION}")
+        [ -n "${tags}" ] || echo "::warning::${VERSION} moves no floating tag; this step's log says why."
+        echo "MANIFEST_TAG=${tags%% *}" >> "$GITHUB_ENV"
+        echo "FLOATING_TAGS=${tags}" >> "$GITHUB_ENV"
     - name: Create and Push Manifest
+      if: env.FLOATING_TAGS != ''
       run: |
-        # Keep the floating latest tag on PG17 for compatibility; PG18 is published via explicit pg18-* tags.
-        docker manifest create ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
-          --amend ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-pg17-amd64 \
-          --amend ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-pg17-arm64
-        docker manifest push ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }}
+        set -euo pipefail
+        # Keep the floating tags on PG17 for compatibility; PG18 is published via explicit pg18-* tags.
+        # Identical inputs give one digest, so the single signature below covers every tag.
+        for tag in ${{ env.FLOATING_TAGS }}; do
+          docker manifest create ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${tag} \
+            --amend ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-pg17-amd64 \
+            --amend ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-pg17-arm64
+          docker manifest push ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${tag}
+        done
     - name: Install cosign
-      uses: sigstore/cosign-installer@main
+      if: env.FLOATING_TAGS != ''
+      uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      with:
+        cosign-release: ${{ env.COSIGN_VERSION }}
     - name: Sign manifest (keyless)
+      if: env.FLOATING_TAGS != ''
       run: |
         DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
           | awk '/^Digest:/ { print $2 }')
         echo "Signing manifest-list@${DIGEST}"
-        cosign sign ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST} -y
+        cosign sign --new-bundle-format=false --use-signing-config=false \
+          ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST} -y
     - name: Verify manifest signature (keyless)
+      if: env.FLOATING_TAGS != ''
       run: |
         DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
           | awk '/^Digest:/ { print $2 }')
-        cosign verify \
+        cosign verify --new-bundle-format=false \
           --certificate-identity-regexp "https://github.com/${{ github.repository }}/.github/workflows/build_gateway.yml@${{ github.ref }}" \
           --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
           ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}@${DIGEST}
+    - name: Assert the legacy signature tag is published
+      if: env.FLOATING_TAGS != ''
+      run: |
+        set -o pipefail
+        DIGEST=$(docker buildx imagetools inspect ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${{ env.MANIFEST_TAG }} \
+          | awk '/^Digest:/ { print $2 }')
+        [ -n "${DIGEST}" ] || { echo "::error::could not resolve the digest of ${{ env.MANIFEST_TAG }}" >&2; exit 1; }
+        SIG_TAG="$(printf '%s' "${DIGEST}" | tr ':' '-').sig"
+        docker buildx imagetools inspect \
+          ghcr.io/${{ github.repository }}/${{ env.IMAGE_NAME }}:${SIG_TAG} >/dev/null \
+          || { echo "::error::legacy signature tag ${SIG_TAG} not found for ${{ env.MANIFEST_TAG }}" >&2; exit 1; }
+        echo "Legacy signature tag present: ${SIG_TAG}"

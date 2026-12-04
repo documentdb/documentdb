@@ -1,8 +1,11 @@
+-- Copyright (c) Microsoft Corporation. All rights reserved.
 SET search_path TO documentdb_api_catalog, documentdb_api, documentdb_core, public;
 SET citus.next_shard_id TO 3120000;
 SET documentdb.next_collection_id TO 3120;
 SET documentdb.next_collection_index_id TO 3120;
 SET citus.multi_shard_modify_mode TO 'sequential';
+-- Preserve legacy cursor coverage alongside the dynamic cursor suite.
+SET documentdb.enableDynamicCursors TO off;
 \i sql/bson_aggregation_cursor_tests_core.sql
 CREATE SCHEMA aggregation_cursor_test;
 DO $$
@@ -551,7 +554,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$sum": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -574,8 +576,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -587,7 +587,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -599,8 +598,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 1, pageSize => 100000, pipeline => '{ "": [{ "$match": { "_id": { "$gt": 2 }} }, { "$limit": 1 }]}');
                                                                                                 filtereddoc                                                                                                | docsize | continuationfiltered | persistconnection 
 ---------------------------------------------------------------------
@@ -751,7 +748,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -763,8 +759,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 ROLLBACK;
 -- With local execution off.
 BEGIN;
@@ -905,7 +899,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$sum": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -928,8 +921,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -941,7 +932,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -953,8 +943,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 ROLLBACK;
 -- with sharded
 SELECT documentdb_api.shard_collection('db', 'get_aggregation_cursor_test', '{ "_id": "hashed" }', false);
@@ -1125,7 +1113,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$sum": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1148,20 +1135,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
-SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
-                                                                                                                filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
----------------------------------------------------------------------
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "8" } ] } | 1200148 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | t
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "5" }, { "$numberInt" : "7" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "9" }, { "$numberInt" : "3" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "2" }, { "$numberInt" : "4" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "10" } ] }         | 1200147 |                                                                                                                                                                                                                    | f
-                                                                                                                                                                                                                                            |         |                                                                                                                                                                                                                    | f
-(6 rows)
-
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1173,8 +1146,17 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
+SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
+                                                                                                                filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
+---------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "8" } ] } | 1200148 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | t
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "5" }, { "$numberInt" : "7" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "9" }, { "$numberInt" : "3" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "2" }, { "$numberInt" : "4" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "10" }, { "$numberInt" : "1" } ] }         | 1200147 |                                                                                                                                                                                                                    | f
+                                                                                                                                                                                                                                            |         |                                                                                                                                                                                                                    | f
+(6 rows)
+
 -- inside a transaction block
 BEGIN;
 SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize => 100000, skipVal => 2);
@@ -1313,7 +1295,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$sum": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1336,20 +1317,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
-SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
-                                                                                                                filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
----------------------------------------------------------------------
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "8" } ] } | 1200148 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "5" }, { "$numberInt" : "7" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "9" }, { "$numberInt" : "3" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "2" }, { "$numberInt" : "4" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
- { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "10" } ] }         | 1200147 |                                                                                                                                                                                                                    | f
-                                                                                                                                                                                                                                            |         |                                                                                                                                                                                                                    | f
-(6 rows)
-
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
                                                                                                                 filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1361,8 +1328,17 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                                             |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
+SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }');
+                                                                                                                filtereddoc                                                                                                                 | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
+---------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "8" } ] } | 1200148 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "5" }, { "$numberInt" : "7" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "9" }, { "$numberInt" : "3" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "4294967294" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "2" }, { "$numberInt" : "4" } ] } | 1200147 | { "qi" : { "$numberLong" : "4294967294" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_4294967294", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
+ { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "10" }, { "$numberInt" : "1" } ] }         | 1200147 |                                                                                                                                                                                                                    | f
+                                                                                                                                                                                                                                            |         |                                                                                                                                                                                                                    | f
+(6 rows)
+
 ROLLBACK;
 -- With local execution off.
 BEGIN;
@@ -1503,7 +1479,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                           |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$sum": "$a" } } }] }', obfuscate_id => true);
                                                                                                        filtereddoc                                                                                                        | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1526,8 +1501,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                           |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }', obfuscate_id => true);
                                                                                                        filtereddoc                                                                                                        | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1539,7 +1512,6 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                           |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 2, pipeline => '{ "": [{ "$group": { "_id": "$_id", "c": { "$max": "$a" } } }] }', obfuscate_id => true);
                                                                                                        filtereddoc                                                                                                        | docsize |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1551,12 +1523,10 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pa
                                                                                                                                                                                                                           |         |                                                                                                                                                                                                                    | f
 (6 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 ROLLBACK;
 -- test for errors when returnKey is set to true
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "returnKey" : true, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:416: ERROR:  The key returnKey is currently not supported
+psql:sql/bson_aggregation_cursor_tests_core.sql:383: ERROR:  The key returnKey is currently not supported
 -- test for no errors when returnKey is set to false
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "returnKey" : false, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
                                                            cursorpage                                                           
@@ -1566,10 +1536,10 @@ SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "
 
 -- test for errors when returnKey and showRecordId are set to true
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "showRecordId": true, "returnKey" : true, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:422: ERROR:  The key showRecordId is currently not supported
+psql:sql/bson_aggregation_cursor_tests_core.sql:389: ERROR:  The key showRecordId is currently not supported
 -- test for ntoreturn in find command with unset documentdb.version
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies",  "limit" : 1,  "batchSize" : 1, "ntoreturn":1 ,"$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:425: ERROR:  'limit' or 'batchSize' fields can not be set with 'ntoreturn' field
+psql:sql/bson_aggregation_cursor_tests_core.sql:392: ERROR:  'limit' or 'batchSize' fields can not be set with 'ntoreturn' field
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "ntoreturn":1 ,"$db" : "db" }');
                                                            cursorpage                                                           
 ---------------------------------------------------------------------
@@ -1604,7 +1574,7 @@ PERFORM documentdb_api.insert_one('db', 'get_aggregation_cursor_test', FORMAT('{
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:440: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:407: NOTICE:  creating collection
 SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize => 10, limitVal => 5);
                                                                                                     filtereddoc                                                                                                     | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection 
 ---------------------------------------------------------------------
@@ -1625,7 +1595,7 @@ PERFORM documentdb_api.insert_one('db', 'bitmap_cursor_continuation', FORMAT('{ 
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:452: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:419: NOTICE:  creating collection
 -- create an index on field 'a'
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "bitmap_cursor_continuation", "indexes": [{"key": {"a": 1}, "name": "a_1" }]}', TRUE);
                                                                                                    create_indexes_non_concurrently                                                                                                    
@@ -1692,7 +1662,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document, documentdb_api_internal.current_cursor_state(document) AS continuation FROM documentdb_data.documents_3122_3120040 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>=) '{ "a" : "aval-" }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '3122'::bigint) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson))
+         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document, documentdb_api_internal.current_cursor_state(document) AS continuation FROM documentdb_data.documents_3122_3120040 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>=) '{ "a" : "aval-" }'::documentdb_core.bsonquery) AND ((shard_key_value OPERATOR(pg_catalog.=) '3122'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Custom Scan (DocumentDBApiScan)
                Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), documentdb_api_internal.current_cursor_state(document)
@@ -1721,7 +1691,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('d
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document, documentdb_api_internal.current_cursor_state(document) AS continuation FROM documentdb_data.documents_3122_3120040 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>=) '{ "a" : "aval-" }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '3122'::bigint) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_3122_3120040", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "2" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson))
+         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document, documentdb_api_internal.current_cursor_state(document) AS continuation FROM documentdb_data.documents_3122_3120040 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>=) '{ "a" : "aval-" }'::documentdb_core.bsonquery) AND ((shard_key_value OPERATOR(pg_catalog.=) '3122'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_3122_3120040", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "2" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Custom Scan (DocumentDBApiScan)
                Output: documentdb_api_internal.bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "a" : { "$gte" : "aval-" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), documentdb_api_internal.current_cursor_state(document)
@@ -1942,7 +1912,7 @@ PERFORM documentdb_api.insert_one('db', 'partial_final_batch_coll', FORMAT('{ "_
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:625: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:592: NOTICE:  creating collection
 -- Streaming aggregate: 7 docs with batchSize=3 → batches of [3, 3, 1] then empty
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 4, pageSize => 3, collection_name => 'partial_final_batch_coll');
                                                                                                                            filtereddoc                                                                                                                           | docsize |                                                                                                                                                                                                                      continuationfiltered                                                                                                                                                                                                                      | persistconnection 
@@ -2040,7 +2010,7 @@ SELECT documentdb_api.drop_collection('db', 'pointLookup');
 -- The specific document the query targets.
 SELECT documentdb_api.insert_one('db', 'pointLookup',
     '{ "_id": "dsdsdasdasdasdadewe68676wqeeq", "createdDateTime": { "$date": { "$numberLong": "1744859493000" } }, "app": "iconic" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:662: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:629: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2069,7 +2039,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_3124_3120084 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "dsdsdasdasdasdadewe68676wqeeq" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "dsdsdasdasdasdadewe68676wqeeq" }'::documentdb_core.bson) AND (shard_key_value OPERATOR(pg_catalog.=) '3124'::bigint) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "createdDateTime" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "createdDateTime" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) USING OPERATOR(documentdb_api_internal.>>>) NULLS LAST
+         Query: SELECT document FROM documentdb_data.documents_3124_3120084 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "dsdsdasdasdasdadewe68676wqeeq" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "dsdsdasdasdasdadewe68676wqeeq" }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '3124'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) AND documentdb_api_internal.bson_dollar_fullscan(document, '{ "createdDateTime" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(document, '{ "createdDateTime" : { "$numberInt" : "-1" } }'::documentdb_core.bson)) USING OPERATOR(documentdb_api_internal.>>>) NULLS LAST
          Node: host=localhost port=58070 dbname=regression
          ->  Sort
                Output: document, (documentdb_api_catalog.bson_orderby(document, '{ "createdDateTime" : { "$numberInt" : "-1" } }'::documentdb_core.bson))
@@ -2126,7 +2096,7 @@ SELECT documentdb_api.drop_collection('db', 'pointLookup');
 (1 row)
 
 DROP SCHEMA aggregation_cursor_test CASCADE;
-psql:sql/bson_aggregation_cursor_tests_core.sql:696: NOTICE:  drop cascades to 5 other objects
+psql:sql/bson_aggregation_cursor_tests_core.sql:663: NOTICE:  drop cascades to 5 other objects
 DETAIL:  drop cascades to type aggregation_cursor_test.drain_result
 drop cascades to function aggregation_cursor_test.mask_continuation(bson)
 drop cascades to function aggregation_cursor_test.mask_drain_continuation(bson)

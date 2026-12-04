@@ -17,6 +17,7 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/xact.h"
 #include "miscadmin.h"
 #include "storage/indexfsm.h"
 #include "storage/lmgr.h"
@@ -36,6 +37,7 @@
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_prune_empty_entries_on_index);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_repair_incomplete_split_on_index);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_repair_revive_all_pages_and_tuples);
+RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_repair_unset_multi_key_status);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_test_set_incomplete_split_on_page);
 
 
@@ -44,6 +46,9 @@ static void rumRepairLostPathOnIndex(Relation index, bool trackDataPages, bool
 static void MarkIncompleteSplitOnPage(RumState *rumState,
 									  Buffer targetBuffer,
 									  BlockNumber targetRightBlockNo);
+static bool IncompleteSplitChainReachesTarget(Relation index,
+											  BlockNumber startBlockNo,
+											  BlockNumber targetRightBlockNo);
 static void CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 							 bool trackDataPages, bool dryrunMode);
 static void RumReviveAllPagesAndTuplesOnIndex(Relation rel, bool dryrunMode);
@@ -146,6 +151,72 @@ RMGR_PG_FUNCTION_DEF(documentdb_rum_repair_revive_all_pages_and_tuples)
 
 
 /*
+ * Given an index specified by the indexRelId, clears the index level multi-key
+ * flag on the meta page. Returns true if the flag was cleared.
+ * This is an emergency tool for indexes that were marked multi-key only because
+ * of empty arrays: the caller must ensure the index has no values that would mark
+ * it multi-key under the current setting (arrays, or empty arrays while empty array
+ * marking is on), since clearing the flag otherwise returns wrong query results.
+ * Indexes that track multi-key status in the opclass metadata on the meta page
+ * are rejected since the flag shares storage with that metadata, as are indexes
+ * that are not ready or not valid.
+ * The meta page change is not undone on rollback, so the array removal must be
+ * committed first: calls inside a transaction block or subtransaction, or in a
+ * transaction that has already written data (e.g. a DO block or function that
+ * removes the arrays and then calls this), are rejected.
+ */
+RMGR_PG_FUNCTION_DEF(documentdb_rum_repair_unset_multi_key_status)
+{
+	Oid indexRelId = PG_GETARG_OID(0);
+	bool cleared = false;
+
+	if (IsTransactionBlock() || IsSubTransaction() ||
+		GetTopTransactionIdIfAny() != InvalidTransactionId)
+	{
+		ereport(ERROR, (errmsg("clearing the multi-key status must run in its own "
+							   "transaction, after the array removal is committed")));
+	}
+
+	/* ShareLock blocks concurrent inserts from setting the flag while we clear it */
+	Relation indrel = index_open(indexRelId, ShareLock);
+	if (!indrel->rd_index->indisready || !indrel->rd_index->indisvalid)
+	{
+		ereport(ERROR, (errmsg("index \"%s\" is not ready or not valid; reindex instead",
+							   RelationGetRelationName(indrel))));
+	}
+
+	RumStatsData statsData;
+
+	/* This call at least validates the meta page state */
+	rumGetStats(indrel, &statsData);
+
+	Buffer metaBuffer = ReadBuffer(indrel, RUM_METAPAGE_BLKNO);
+	LockBuffer(metaBuffer, RUM_EXCLUSIVE);
+
+	RumMetaPageData *metadata = RumPageGetMeta(BufferGetPage(metaBuffer));
+	uint64 multiKeyStatus = (uint64) metadata->nPendingHeapTuples;
+	if (multiKeyStatus > 1)
+	{
+		UnlockReleaseBuffer(metaBuffer);
+		index_close(indrel, ShareLock);
+		ereport(ERROR, (errmsg("index tracks multi-key status in opclass "
+							   "metadata (%lu); reindex instead",
+							   (unsigned long) multiKeyStatus)));
+	}
+
+	if (multiKeyStatus == 1)
+	{
+		rumWriteMultiKeyStatusInMetapage(indrel, metaBuffer, false);
+		cleared = true;
+	}
+
+	UnlockReleaseBuffer(metaBuffer);
+	index_close(indrel, ShareLock);
+	PG_RETURN_BOOL(cleared);
+}
+
+
+/*
  * Given an index specified by the indexRelId argument,
  * walks the index at each level, and tracks incomplete splits.
  * If a split is encountered and dryRunMode is set to false, then
@@ -184,19 +255,34 @@ CheckLeafEntryPageForSplits(RumState *rumState, Buffer buffer, bool dryrunMode)
 	Page page = BufferGetPage(buffer);
 	OffsetNumber off;
 
+	List *postingTreeList = NIL;
+	ListCell *cell;
+
 	/* Now walk all the entries at this level */
 	for (off = FirstOffsetNumber; off <= PageGetMaxOffsetNumber(page); off++)
 	{
 		IndexTuple pageTuple = (IndexTuple) PageGetItem(page, PageGetItemId(page, off));
 		if (RumIsPostingTree(pageTuple))
 		{
-			int level = 0;
-			BlockNumber postingTreeRoot = RumGetDownlink(pageTuple);
-			bool trackDataPages = true;
-			CheckTreeAtLevel(rumState, postingTreeRoot, level, trackDataPages,
-							 dryrunMode);
+			postingTreeList = lappend_oid(postingTreeList, RumGetDownlink(pageTuple));
 		}
 	}
+
+	/* Now unlock buffer the entry page: Don't release it so vacuum can't prune the page */
+	LockBuffer(buffer, RUM_UNLOCK);
+	foreach(cell, postingTreeList)
+	{
+		BlockNumber postingTreeRoot = (BlockNumber) lfirst_oid(cell);
+		bool trackDataPages = true;
+		int level = 0;
+		CheckTreeAtLevel(rumState, postingTreeRoot, level, trackDataPages,
+						 dryrunMode);
+	}
+
+	list_free(postingTreeList);
+
+	/* Release the entry page buffer */
+	ReleaseBuffer(buffer);
 }
 
 
@@ -225,17 +311,20 @@ GetChildBlockNumberForPage(Page page, OffsetNumber off)
 
 
 static void
-CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
-				 bool trackDataPages, bool dryrunMode)
+CheckPageAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
+				 bool trackDataPages, bool dryrunMode,
+				 BlockNumber *leftMostChild, BlockNumber *rightSibling,
+				 bool *isNextLevelIntermediate)
 {
 	Buffer buffer, childBuffer = InvalidBuffer;
 	Page page;
 	BlockNumber childRightBlock = InvalidBlockNumber;
-	BlockNumber leftMostChild = InvalidBlockNumber;
-	bool isNextLevelIntermediate = false;
 	bool childBufferHasIncompleteSplit = false;
 	OffsetNumber off;
-	elog(INFO, "Starting check at level %d", level);
+
+	*leftMostChild = InvalidBlockNumber;
+	*isNextLevelIntermediate = false;
+	elog(LOG, "Starting check at level %d", level);
 
 	CHECK_FOR_INTERRUPTS();
 	buffer = ReadBufferExtended(rumState->index, MAIN_FORKNUM, blockNumber,
@@ -243,15 +332,20 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 	LockBuffer(buffer, RUM_SHARE);
 
 	page = BufferGetPage(buffer);
+	*rightSibling = RumPageGetOpaque(page)->rightlink;
 	if (RumPageIsLeaf(page))
 	{
 		/* We reached a leaf level - we're done */
 		if (trackDataPages && !RumPageIsData(page))
 		{
+			/* Releases the buffer after reading */
 			CheckLeafEntryPageForSplits(rumState, buffer, dryrunMode);
 		}
+		else
+		{
+			UnlockReleaseBuffer(buffer);
+		}
 
-		UnlockReleaseBuffer(buffer);
 		return;
 	}
 
@@ -262,6 +356,7 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 		bool isRightMost = off == GetMaxOffsetNumberForPage(page);
 		BlockNumber nextSibling;
 		bool shouldFixPage = false;
+		bool canCheckRightLink = true;
 		if (!isRightMost)
 		{
 			nextSibling = GetChildBlockNumberForPage(page, off + 1);
@@ -279,14 +374,16 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 			LockBuffer(rightBuffer, RUM_SHARE);
 			rightPage = BufferGetPage(rightBuffer);
 			rightMaxOffset = GetMaxOffsetNumberForPage(rightPage);
-			if (rightMaxOffset > InvalidOffsetNumber)
+			if (!RumPageIsDeleted(rightPage) && rightMaxOffset > InvalidOffsetNumber)
 			{
 				nextSibling = GetChildBlockNumberForPage(rightPage, FirstOffsetNumber);
 			}
 			else
 			{
-				/* TODO: Is this the right thing to do (technically this shouldn't be possible) */
+				/* This is technically possible for JUST deleted pages during posting tree cleanup */
 				nextSibling = InvalidBlockNumber;
+				canCheckRightLink = false;
+				elog(WARNING, "Next sibling is invalid for page %u", blockNumber);
 			}
 
 			UnlockReleaseBuffer(rightBuffer);
@@ -296,9 +393,9 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 			nextSibling = InvalidBlockNumber;
 		}
 
-		if (leftMostChild == InvalidBlockNumber)
+		if (*leftMostChild == InvalidBlockNumber)
 		{
-			leftMostChild = childBlock;
+			*leftMostChild = childBlock;
 		}
 
 		/* Check that the right link of this page is the next entry of the tree */
@@ -308,13 +405,13 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 		childRightBlock = RumPageGetOpaque(BufferGetPage(childBuffer))->rightlink;
 		childBufferHasIncompleteSplit = RumPageIsIncompleteSplit(BufferGetPage(
 																	 childBuffer));
-		isNextLevelIntermediate = isNextLevelIntermediate || !RumPageIsLeaf(BufferGetPage(
-																				childBuffer));
+		*isNextLevelIntermediate = *isNextLevelIntermediate ||
+								   !RumPageIsLeaf(BufferGetPage(childBuffer));
 
 		/* Don't yet release pin since we may need to relock it */
 		LockBuffer(childBuffer, RUM_UNLOCK);
 
-		if (childRightBlock != nextSibling)
+		if (canCheckRightLink && childRightBlock != nextSibling)
 		{
 			if (childBufferHasIncompleteSplit)
 			{
@@ -333,19 +430,19 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 			}
 			else
 			{
+				shouldFixPage = !dryrunMode;
 				if (message_level_is_interesting(NOTICE))
 				{
 					elog(INFO, "Rum tree is in an inconsistent state. "
-							   "parentPage %u has child %u with rightLink %u, but parent right link is %u",
-						 blockNumber, childBlock, childRightBlock, nextSibling);
+							   "parentPage %u has child %u with rightLink %u, but parent right link is %u."
+							   " will be fixed: %d",
+						 blockNumber, childBlock, childRightBlock, nextSibling,
+						 shouldFixPage);
 				}
 				else
 				{
 					elog(WARNING, "Rum tree is in an inconsistent state.");
 				}
-
-
-				shouldFixPage = RumTrackIncompleteSplit && !dryrunMode;
 			}
 		}
 
@@ -362,9 +459,34 @@ CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
 	}
 
 	UnlockReleaseBuffer(buffer);
+}
 
-	if (leftMostChild != InvalidBlockNumber && (isNextLevelIntermediate ||
-												trackDataPages))
+
+static void
+CheckTreeAtLevel(RumState *rumState, BlockNumber blockNumber, int level,
+				 bool trackDataPages, bool dryrunMode)
+{
+	BlockNumber leftMostChild = InvalidBlockNumber;
+	check_stack_depth();
+	while (blockNumber != InvalidBlockNumber)
+	{
+		BlockNumber pageLeftMostChild = InvalidBlockNumber;
+		BlockNumber rightSibling = InvalidBlockNumber;
+		bool isNextLevelIntermediate = false;
+
+		CHECK_FOR_INTERRUPTS();
+		CheckPageAtLevel(rumState, blockNumber, level, trackDataPages, dryrunMode,
+						 &pageLeftMostChild, &rightSibling, &isNextLevelIntermediate);
+		if (leftMostChild == InvalidBlockNumber &&
+			(isNextLevelIntermediate || trackDataPages))
+		{
+			leftMostChild = pageLeftMostChild;
+		}
+
+		blockNumber = rightSibling;
+	}
+
+	if (leftMostChild != InvalidBlockNumber)
 	{
 		CheckTreeAtLevel(rumState, leftMostChild, level + 1, trackDataPages, dryrunMode);
 	}
@@ -375,47 +497,120 @@ static void
 MarkIncompleteSplitOnPage(RumState *rumState, Buffer targetBuffer,
 						  BlockNumber targetRightBlockNo)
 {
-	GenericXLogState *state;
-	Page page;
+	BlockNumber currentBlockNo = BufferGetBlockNumber(targetBuffer);
+	BlockNumber numberOfBlocks = RelationGetNumberOfBlocks(rumState->index);
+	bool reachedTarget = false;
 	int32_t numBuffersSet = 0;
 
-	while (targetBuffer != InvalidBuffer)
+	UnlockReleaseBuffer(targetBuffer);
+
+	if (!IncompleteSplitChainReachesTarget(rumState->index, currentBlockNo,
+										   targetRightBlockNo))
 	{
-		BlockNumber nextBlockNo;
-		state = GenericXLogStart(rumState->index);
-		page = GenericXLogRegisterBuffer(state, targetBuffer, 0);
-		nextBlockNo = RumPageGetOpaque(page)->rightlink;
-
-		if (nextBlockNo != InvalidBlockNumber)
-		{
-			numBuffersSet++;
-			RumPageGetOpaque(page)->flags |= RUM_INCOMPLETE_SPLIT;
-		}
-
-		GenericXLogFinish(state);
-
-		/* Now that the XLog file is written do work to move on */
-		if (nextBlockNo != targetRightBlockNo)
-		{
-			/* If we're the right most entry, subsequent pages may are
-			 * also not tracked in the parent. Walk them and ensure that
-			 * they get set as incomplete split.
-			 */
-			Buffer nextBuffer =
-				ReadBufferExtended(rumState->index, MAIN_FORKNUM, nextBlockNo, RBM_NORMAL,
-								   NULL);
-			LockBuffer(nextBuffer, RUM_EXCLUSIVE);
-			UnlockReleaseBuffer(targetBuffer);
-			targetBuffer = nextBuffer;
-		}
-		else
-		{
-			UnlockReleaseBuffer(targetBuffer);
-			targetBuffer = InvalidBuffer;
-		}
+		elog(WARNING, "Could not follow the incomplete split chain from block %u "
+					  "to block %u",
+			 currentBlockNo, targetRightBlockNo);
+		return;
 	}
 
-	elog(INFO, "Set %d buffers as incomplete split", numBuffersSet);
+	for (BlockNumber visitedBlocks = 0;
+		 visitedBlocks < numberOfBlocks;
+		 visitedBlocks++)
+	{
+		Buffer currentBuffer =
+			ReadBufferExtended(rumState->index, MAIN_FORKNUM, currentBlockNo,
+							   RBM_NORMAL, NULL);
+		GenericXLogState *state;
+		Page page;
+		BlockNumber nextBlockNo;
+
+		CHECK_FOR_INTERRUPTS();
+		LockBuffer(currentBuffer, RUM_EXCLUSIVE);
+		nextBlockNo = RumPageGetOpaque(BufferGetPage(currentBuffer))->rightlink;
+
+		/*
+		 * The target already has a parent downlink. Marking its left sibling
+		 * would cause split completion to insert a duplicate downlink.
+		 */
+		if (nextBlockNo == targetRightBlockNo)
+		{
+			UnlockReleaseBuffer(currentBuffer);
+			reachedTarget = true;
+			break;
+		}
+
+		if (nextBlockNo == InvalidBlockNumber ||
+			nextBlockNo >= numberOfBlocks)
+		{
+			UnlockReleaseBuffer(currentBuffer);
+			ereport(ERROR, (errmsg(
+								"incomplete split chain changed while marking block %u",
+								currentBlockNo)));
+		}
+
+		state = GenericXLogStart(rumState->index);
+		page = GenericXLogRegisterBuffer(state, currentBuffer, 0);
+		RumPageGetOpaque(page)->flags |= RUM_INCOMPLETE_SPLIT;
+		numBuffersSet++;
+
+		GenericXLogFinish(state);
+		UnlockReleaseBuffer(currentBuffer);
+		currentBlockNo = nextBlockNo;
+	}
+
+	if (!reachedTarget)
+	{
+		ereport(ERROR, (errmsg(
+							"incomplete split chain changed while marking block %u",
+							currentBlockNo)));
+	}
+
+	elog(LOG, "Set %d buffers as incomplete split", numBuffersSet);
+}
+
+
+static bool
+IncompleteSplitChainReachesTarget(Relation index, BlockNumber startBlockNo,
+								  BlockNumber targetRightBlockNo)
+{
+	BlockNumber currentBlockNo = startBlockNo;
+	BlockNumber numberOfBlocks = RelationGetNumberOfBlocks(index);
+
+	if (targetRightBlockNo != InvalidBlockNumber &&
+		targetRightBlockNo >= numberOfBlocks)
+	{
+		return false;
+	}
+
+	for (BlockNumber visitedBlocks = 0;
+		 visitedBlocks < numberOfBlocks;
+		 visitedBlocks++)
+	{
+		Buffer buffer;
+		BlockNumber nextBlockNo;
+
+		CHECK_FOR_INTERRUPTS();
+		if (currentBlockNo == InvalidBlockNumber ||
+			currentBlockNo >= numberOfBlocks)
+		{
+			return false;
+		}
+
+		buffer = ReadBufferExtended(index, MAIN_FORKNUM, currentBlockNo,
+									RBM_NORMAL, NULL);
+		LockBuffer(buffer, RUM_SHARE);
+		nextBlockNo = RumPageGetOpaque(BufferGetPage(buffer))->rightlink;
+		UnlockReleaseBuffer(buffer);
+
+		if (nextBlockNo == targetRightBlockNo)
+		{
+			return true;
+		}
+
+		currentBlockNo = nextBlockNo;
+	}
+
+	return false;
 }
 
 

@@ -28,14 +28,21 @@ extern PGDLLIMPORT Datum documentdb_rum_skip_tids_on_current_entry(PG_FUNCTION_A
 extern PGDLLIMPORT Datum DocumentDBRumOrderedCostEstimate(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_get_meta_page_info(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_prune_empty_entries_on_index(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_repair_incomplete_split_on_index(
+	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_page_get_stats(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_page_get_entries(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_page_get_data_items(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_repair_revive_all_pages_and_tuples(
 	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_repair_unset_multi_key_status(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_test_set_incomplete_split_on_page(
 	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_get_index_stats(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_get_meta_page_info_index(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_page_get_stats_index(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_page_get_entries_index(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_page_get_data_items_index(PG_FUNCTION_ARGS);
 
 /* Built-in rmgr function catalog */
 extern PGDLLIMPORT Datum builtin_rmgr_try_explain_documentdb_rum_index(PG_FUNCTION_ARGS);
@@ -54,15 +61,27 @@ extern PGDLLIMPORT Datum builtin_rmgr_DocumentDBRumOrderedCostEstimate(PG_FUNCTI
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_get_meta_page_info(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_prune_empty_entries_on_index(
 	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_repair_incomplete_split_on_index(
+	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_stats(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_entries(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_data_items(
 	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_repair_revive_all_pages_and_tuples(
 	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_repair_unset_multi_key_status(
+	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_test_set_incomplete_split_on_page(
 	PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_get_index_stats(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_get_meta_page_info_index(
+	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_stats_index(
+	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_entries_index(
+	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_data_items_index(
+	PG_FUNCTION_ARGS);
 
 CoreFunctionCatalog
 GetCoreFunctionCatalog(void)
@@ -82,14 +101,25 @@ GetCoreFunctionCatalog(void)
 			   .documentdb_rum_get_meta_page_info = documentdb_rum_get_meta_page_info,
 			   .documentdb_rum_prune_empty_entries_on_index =
 				   documentdb_rum_prune_empty_entries_on_index,
+			   .documentdb_rum_repair_incomplete_split_on_index =
+				   documentdb_rum_repair_incomplete_split_on_index,
 			   .documentdb_rum_page_get_stats = documentdb_rum_page_get_stats,
 			   .documentdb_rum_page_get_entries = documentdb_rum_page_get_entries,
 			   .documentdb_rum_page_get_data_items = documentdb_rum_page_get_data_items,
 			   .documentdb_rum_repair_revive_all_pages_and_tuples =
 				   documentdb_rum_repair_revive_all_pages_and_tuples,
+			   .documentdb_rum_repair_unset_multi_key_status =
+				   documentdb_rum_repair_unset_multi_key_status,
 			   .documentdb_rum_test_set_incomplete_split_on_page =
 				   documentdb_rum_test_set_incomplete_split_on_page,
 			   .documentdb_rum_get_stats = documentdb_rum_get_index_stats,
+			   .documentdb_rum_get_meta_page_info_index =
+				   documentdb_rum_get_meta_page_info_index,
+			   .documentdb_rum_page_get_stats_index = documentdb_rum_page_get_stats_index,
+			   .documentdb_rum_page_get_entries_index =
+				   documentdb_rum_page_get_entries_index,
+			   .documentdb_rum_page_get_data_items_index =
+				   documentdb_rum_page_get_data_items_index,
 	};
 }
 
@@ -117,6 +147,8 @@ GetBuiltInRmgrFunctionCatalog(void)
 				   builtin_rmgr_documentdb_rum_get_meta_page_info,
 			   .documentdb_rum_prune_empty_entries_on_index =
 				   builtin_rmgr_documentdb_rum_prune_empty_entries_on_index,
+			   .documentdb_rum_repair_incomplete_split_on_index =
+				   builtin_rmgr_documentdb_rum_repair_incomplete_split_on_index,
 			   .documentdb_rum_page_get_stats =
 				   builtin_rmgr_documentdb_rum_page_get_stats,
 			   .documentdb_rum_page_get_entries =
@@ -125,8 +157,18 @@ GetBuiltInRmgrFunctionCatalog(void)
 				   builtin_rmgr_documentdb_rum_page_get_data_items,
 			   .documentdb_rum_repair_revive_all_pages_and_tuples =
 				   builtin_rmgr_documentdb_rum_repair_revive_all_pages_and_tuples,
+			   .documentdb_rum_repair_unset_multi_key_status =
+				   builtin_rmgr_documentdb_rum_repair_unset_multi_key_status,
 			   .documentdb_rum_test_set_incomplete_split_on_page =
 				   builtin_rmgr_documentdb_rum_test_set_incomplete_split_on_page,
 			   .documentdb_rum_get_stats = builtin_rmgr_documentdb_rum_get_index_stats,
+			   .documentdb_rum_get_meta_page_info_index =
+				   builtin_rmgr_documentdb_rum_get_meta_page_info_index,
+			   .documentdb_rum_page_get_stats_index =
+				   builtin_rmgr_documentdb_rum_page_get_stats_index,
+			   .documentdb_rum_page_get_entries_index =
+				   builtin_rmgr_documentdb_rum_page_get_entries_index,
+			   .documentdb_rum_page_get_data_items_index =
+				   builtin_rmgr_documentdb_rum_page_get_data_items_index,
 	};
 }

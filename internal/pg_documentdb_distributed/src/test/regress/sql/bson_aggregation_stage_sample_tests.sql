@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 
 -- CREATE EXTENSION IF NOT EXISTS tsm_system_rows;
@@ -21,7 +24,10 @@ SELECT documentdb_api.insert_one('sampledb','sampleTest',' { "_id" : 6, "product
 -- https://www.postgresql.org/docs/current/tsm-system-rows.html
 
 -- Sample with cursor for unsharded collection not supported - use persisted cursor
+-- Check the legacy connection-backed persisted cursor rather than file fallback.
+SET documentdb.enableDynamicCursors TO off;
 SELECT * FROM documentdb_api.aggregate_cursor_first_page(database => 'sampledb', commandSpec => '{ "aggregate": "sampleTest", "pipeline": [ { "$sample": { "size": 3 } }, { "$project": { "_id": 0 } } ], "cursor": { "batchSize": 1 } }', cursorId => 4294967294);
+RESET documentdb.enableDynamicCursors;
 
 -- Shard orders collection on item 
 SELECT documentdb_api.shard_collection('sampledb','sampleTest', '{"product":"hashed"}', false);
@@ -43,15 +49,6 @@ $Q$);
 SELECT documentdb_distributed_test_helpers.mask_plan_id_from_distributed_subplan($Q$
 EXPLAIN(costs off) SELECT document FROM bson_aggregation_pipeline('sampledb', '{ "aggregate": "sampleTest", "pipeline": [ { "$match": {} }, { "$sample": { "size": 3 } }, { "$project": { "_id": 0 } }, { "$sort": { "_id": 1 } } ] }');
 $Q$);
-
--- Disable fix: empty $match + $sample on sharded collection (no TABLESAMPLE without fix)
-SET documentdb.enableSampleScanFixOnSharded TO off;
-
-SELECT documentdb_distributed_test_helpers.mask_plan_id_from_distributed_subplan($Q$
-EXPLAIN(costs off) SELECT document FROM bson_aggregation_pipeline('sampledb', '{ "aggregate": "sampleTest", "pipeline": [ { "$match": {} }, { "$sample": { "size": 3 } }, { "$project": { "_id": 0 } } ] }');
-$Q$);
-
-RESET documentdb.enableSampleScanFixOnSharded;
 
 -- ============================================================
 -- $match + $sample on sharded collection uses ORDER BY random() LIMIT

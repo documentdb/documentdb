@@ -1,13 +1,9 @@
 \i sql/bson_group_by_dynamic_streaming_tests.sql
 SET search_path TO documentdb_api, documentdb_core, documentdb_api_catalog, documentdb_api_internal, public;
--- enableGroupByDistinctScan is enabled by default starting in v116. Pin it off here
--- so this suite keeps exercising the non-distinct-scan plan shape for accumulator-less
--- $group. Remove this pin when the flag is retired.
-SET documentdb.enableGroupByDistinctScan TO off;
 -- Ensure database 'gbstream_db' exists so that the system.dbSentinel collection
 -- does not consume a test collection id when running in standalone mode.
 SELECT documentdb_api.insert_one('gbstream_db', 'setup_sentinel', '{ "_id": 0 }');
-psql:sql/bson_group_by_dynamic_streaming_tests.sql:10: NOTICE:  creating collection
+psql:sql/bson_group_by_dynamic_streaming_tests.sql:5: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -25,7 +21,7 @@ SET documentdb.next_collection_index_id TO 79000;
 SELECT COUNT(documentdb_api.insert_one('gbstream_db', 'gstream',
     FORMAT('{ "_id": %s, "a": %s, "b": %s }', i, i % 5, i)::documentdb_core.bson))
 FROM generate_series(1, 50) i;
-psql:sql/bson_group_by_dynamic_streaming_tests.sql:19: NOTICE:  creating collection
+psql:sql/bson_group_by_dynamic_streaming_tests.sql:14: NOTICE:  creating collection
  count 
 -------
     50
@@ -45,15 +41,15 @@ ANALYZE;
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 -- ===========================================================================
--- Plan shape: with the feature flag OFF the grouping-only $group must NOT be
--- wrapped by the dynamic cursor scan (the GroupAggregate sits directly on the
--- ordered index only scan).
+-- Plan shape: with dynamic cursors off the grouping-only $group must NOT be
+-- wrapped by the dynamic cursor scan. The distinct scan wraps the ordered
+-- index-only scan below GroupAggregate.
 -- ===========================================================================
 BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enable_group_by_dynamic_streaming TO off;
+SET LOCAL documentdb.enableDynamicCursors TO off;
 SELECT documentdb_test_helpers.run_explain_and_trim($Q$
 EXPLAIN (COSTS OFF, VERBOSE ON)
 SELECT document FROM bson_aggregation_pipeline('gbstream_db',
@@ -64,45 +60,47 @@ $Q$);
  GroupAggregate
    Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))), (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
    Group Key: bson_expression_get(collection.document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
-   ->  Index Only Scan using a_1 on documentdb_data.documents_79000 collection
+   ->  Custom Scan (DocumentDBApiDistinctQueryScan)
          Output: bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
-         Index Cond: (collection.document @<> '{ "a" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
-         Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(7 rows)
-
-ROLLBACK;
--- ===========================================================================
--- Plan shape: with the feature flag ON the grouping-only $group is served by
--- the dynamic cursor scan, producing
---   GroupAggregate -> Custom Scan (DocumentDBApiCursorScan) -> Index Only Scan.
--- ===========================================================================
-BEGIN;
-SET LOCAL enable_seqscan TO off;
-SET LOCAL enable_bitmapscan TO off;
-SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enable_group_by_dynamic_streaming TO on;
-SELECT documentdb_test_helpers.run_explain_and_trim($Q$
-EXPLAIN (COSTS OFF, VERBOSE ON)
-SELECT document FROM bson_aggregation_pipeline('gbstream_db',
-    '{ "aggregate": "gstream", "hint": "a_1", "pipeline": [ { "$group": { "_id": "$a" } } ], "cursor": { "batchSize": 2 } }')
-$Q$);
-                                                                                                                                                  run_explain_and_trim                                                                                                                                                  
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- GroupAggregate
-   Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))), (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
-   Group Key: bson_expression_get(collection.document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
-   ->  Custom Scan (DocumentDBApiCursorScan)
-         Output: bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
-         cursorScanType: Secondary Index Only Scan
-         indexName: a_1
-         indexKey: {"a": 1}
-         isMultiKey: false
-         indexBounds: ["a": (MinKey, MaxKey)]
          ->  Index Only Scan using a_1 on documentdb_data.documents_79000 collection
                Output: document
                Index Cond: (collection.document @<> '{ "a" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
                Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(14 rows)
+(9 rows)
+
+ROLLBACK;
+-- ===========================================================================
+-- Plan shape: with dynamic cursors on the grouping-only $group is served by
+-- the distinct scan over the dynamic cursor scan and ordered index-only scan.
+-- ===========================================================================
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL enable_hashagg TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($Q$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_pipeline('gbstream_db',
+    '{ "aggregate": "gstream", "hint": "a_1", "pipeline": [ { "$group": { "_id": "$a" } } ], "cursor": { "batchSize": 2 } }')
+$Q$);
+                                                                                                                                                  run_explain_and_trim                                                                                                                                                  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))), (bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Group Key: bson_expression_get(collection.document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  Custom Scan (DocumentDBApiDistinctQueryScan)
+         Output: bson_expression_get(document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
+         ->  Custom Scan (DocumentDBApiCursorScan)
+               Output: document
+               cursorScanType: Secondary Index Only Scan
+               indexName: a_1
+               indexKey: {"a": 1}
+               isMultiKey: false
+               indexBounds: ["a": (MinKey, MaxKey)]
+               ->  Index Only Scan using a_1 on documentdb_data.documents_79000 collection
+                     Output: document
+                     Index Cond: (collection.document @<> '{ "a" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+                     Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
+(16 rows)
 
 ROLLBACK;
 -- ===========================================================================
@@ -123,7 +121,6 @@ BEGIN
     SET LOCAL enable_seqscan TO off;
     SET LOCAL enable_bitmapscan TO off;
     SET LOCAL enable_hashagg TO off;
-    SET LOCAL documentdb.enable_group_by_dynamic_streaming TO on;
 
     SELECT fp.cursorPage, fp.continuation, fp.persistConnection
     INTO v_cursor_page, v_continuation, v_persist
@@ -181,10 +178,11 @@ DECLARE
     v_cursor_page documentdb_core.bson;
     v_continuation documentdb_core.bson;
     v_persist bool;
+    v_is_file_cursor bool;
     v_ids text := '';
     v_batch text;
 BEGIN
-    EXECUTE FORMAT('SET LOCAL documentdb.enable_group_by_dynamic_streaming TO %s',
+    EXECUTE FORMAT('SET LOCAL documentdb.enableDynamicCursors TO %s',
                    CASE WHEN p_streaming THEN 'on' ELSE 'off' END);
 
     SELECT fp.cursorPage, fp.continuation, fp.persistConnection
@@ -194,11 +192,15 @@ BEGIN
         commandSpec => FORMAT('{ "aggregate": "gstream", "hint": "a_1", "pipeline": [ { "$group": { "_id": "$a" } } ], "cursor": { "batchSize": %s } }', p_batch_size)::documentdb_core.bson,
         cursorId => 79500) fp;
 
-    IF p_streaming AND v_persist THEN
-        RAISE EXCEPTION 'batchSize=%: expected streaming (persistConnection=false)', p_batch_size;
+    v_is_file_cursor := COALESCE(v_continuation::text::jsonb ? 'qf', false);
+
+    IF p_streaming AND (v_persist OR v_is_file_cursor) THEN
+        RAISE EXCEPTION 'batchSize=%: expected streaming cursor', p_batch_size;
     END IF;
-    IF (NOT p_streaming) AND (NOT v_persist) THEN
-        RAISE EXCEPTION 'batchSize=%: expected persisted cursor (persistConnection=true)', p_batch_size;
+    IF (NOT p_streaming) AND v_continuation IS NOT NULL AND
+       NOT (v_persist OR v_is_file_cursor) THEN
+        RAISE EXCEPTION 'batchSize=%: expected held-portal or file-persisted cursor',
+            p_batch_size;
     END IF;
 
     v_batch := bson_dollar_project(v_cursor_page, '{ "x": "$cursor.firstBatch._id" }') ->> 'x';
@@ -259,7 +261,7 @@ BEGIN
     RAISE NOTICE 'Group-by dynamic streaming: batch sizes 1..7 stream all 5 groups and match the persisted cursor';
 END;
 $$;
-psql:sql/bson_group_by_dynamic_streaming_tests.sql:216: NOTICE:  Group-by dynamic streaming: batch sizes 1..7 stream all 5 groups and match the persisted cursor
+psql:sql/bson_group_by_dynamic_streaming_tests.sql:213: NOTICE:  Group-by dynamic streaming: batch sizes 1..7 stream all 5 groups and match the persisted cursor
 DROP FUNCTION gstream_drain_group(int, bool);
 -- ===========================================================================
 -- Stages layered on top of a fully pushable $group (a trailing $project or a
@@ -282,7 +284,7 @@ DECLARE
     v_continuation documentdb_core.bson;
     v_batch text;
 BEGIN
-    EXECUTE FORMAT('SET LOCAL documentdb.enable_group_by_dynamic_streaming TO %s',
+    EXECUTE FORMAT('SET LOCAL documentdb.enableDynamicCursors TO %s',
                    CASE WHEN p_streaming THEN 'on' ELSE 'off' END);
 
     o_ids := '';
@@ -361,5 +363,5 @@ BEGIN
     RAISE NOTICE 'Group-by dynamic streaming: $group with trailing $project/$match stages matches the persisted cursor across batch sizes';
 END;
 $$;
-psql:sql/bson_group_by_dynamic_streaming_tests.sql:320: NOTICE:  Group-by dynamic streaming: $group with trailing $project/$match stages matches the persisted cursor across batch sizes
+psql:sql/bson_group_by_dynamic_streaming_tests.sql:317: NOTICE:  Group-by dynamic streaming: $group with trailing $project/$match stages matches the persisted cursor across batch sizes
 DROP FUNCTION gstream_drain_pipeline(text, int, bool);

@@ -1,7 +1,7 @@
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
 
 -- ============================================================================
--- Distinct custom scan (enableDistinctCustomScan) skip-scan over a compound
+-- Distinct custom skip-scan over a compound
 -- index whose trailing key carries a filter.
 --
 -- The distinct custom scan (DocumentDBApiDistinctQueryScan) emits one row per
@@ -54,7 +54,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: distinct returns 0..9
@@ -80,7 +79,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: still the same 10 distinct values (0..9)
@@ -115,7 +113,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: distinct returns all of 0..9 (not just the first "a" value).
@@ -144,7 +141,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 
 -- Correctness (and, crucially, termination): distinct returns 0..9.
 SELECT document FROM bson_aggregation_distinct('dtk_db', '{ "distinct": "dloop", "key": "a", "query": { "_id": { "$gt": 5 } }, "hint": { "a": -1, "_id": 1 } }');
@@ -164,7 +160,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: distinct returns all of 0..9.
@@ -203,9 +198,6 @@ SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
 SET LOCAL enable_sort TO off;
-SET LOCAL documentdb.enableGroupByDistinctScan TO on;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: all 9 distinct (b, d) combinations must be returned.
@@ -249,9 +241,6 @@ SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
 SET LOCAL enable_sort TO off;
-SET LOCAL documentdb.enableGroupByDistinctScan TO on;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 SELECT document FROM bson_aggregation_pipeline('dtk_db',
@@ -291,7 +280,6 @@ SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
 SET LOCAL enable_sort TO off;
-SET LOCAL documentdb.enableGroupByDistinctScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 SELECT document FROM bson_aggregation_pipeline('dtk_db',
@@ -334,9 +322,6 @@ SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
 SET LOCAL enable_sort TO off;
-SET LOCAL documentdb.enableGroupByDistinctScan TO on;
-SET LOCAL documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET LOCAL documentdb_core.enableWriteDocumentsInRepath TO on;
 
 SELECT document FROM bson_aggregation_pipeline('dtk_db',
   '{ "aggregate": "dgap9", "hint": "idx9_abcde", "pipeline": [
@@ -376,7 +361,6 @@ BEGIN;
 SET LOCAL enable_seqscan TO off;
 SET LOCAL enable_bitmapscan TO off;
 SET LOCAL enable_hashagg TO off;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableExtendedExplainPlans TO on;
 
 -- Correctness: distinct returns all of 0..9.
@@ -419,7 +403,6 @@ SET LOCAL parallel_tuple_cost TO 0;
 SET LOCAL parallel_setup_cost TO 0;
 SET LOCAL min_parallel_index_scan_size TO 0;
 SET LOCAL min_parallel_table_scan_size TO 0;
-SET LOCAL documentdb.enableDistinctCustomScan TO on;
 SET LOCAL documentdb.enableCompositeParallelIndexScan TO on;
 SET LOCAL documentdb.forceParallelScanIfAvailable TO on;
 

@@ -5,6 +5,7 @@ SET documentdb.next_collection_index_id TO 69200;
 set documentdb.enableOrderByIndexTerm to on;
 \i sql/bson_composite_order_by_index_tests_core.sql
 set documentdb.enableExtendedExplainPlans to on;
+set documentdb.enablePerCollectionPlannerStatistics to on;
 -- if documentdb_extended_rum exists, set alternate index handler
 SELECT pg_catalog.set_config('documentdb.alternate_index_handler_name', 'extended_rum', false), extname FROM pg_extension WHERE extname = 'documentdb_extended_rum';
   set_config  |         extname         
@@ -19,7 +20,7 @@ SELECT documentdb_api.drop_database('comp_ordind_db') IS NOT NULL;
 (1 row)
 
 SELECT documentdb_api.create_collection('comp_ordind_db', 'query_orderby');
-psql:sql/bson_composite_order_by_index_tests_core.sql:8: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:9: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -41,7 +42,7 @@ SELECT collection_id FROM documentdb_api_catalog.collections WHERE collection_na
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_69201" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_69202" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "a", "c" ]', tl='2691'))
+    "documents_rum_index_69202" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "a", "c" ]', tl='2691', mkp='true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '69201'::bigint)
 
@@ -306,7 +307,7 @@ SELECT document FROM bson_aggregation_find('comp_ordind_db', '{ "find": "query_o
 
 -- validate that we use disjoint sets more efficiently
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf_arr", "indexes": [ { "key": { "a": 1, "_id": 1 }, "enableCompositeTerm": true, "name": "a_1_id_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:83: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:84: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -343,13 +344,14 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [-Infinity, 3), "_id": (MinKey, MaxKey)]
          innerScanLoops: 8 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=5 loops=1)
                Index Cond: (document @< '{ "a" : { "$numberInt" : "3" } }'::bson)
-(13 rows)
+(14 rows)
 
 -- now check the performance
 SELECT document FROM bson_aggregation_find('comp_ordind_db', '{ "find": "query_orderby_perf_arr", "filter": { "a": { "$in": [ 3, 49, 90 ] }}, "sort": { "a": 1 } }');
@@ -411,13 +413,14 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [3, 3], "_id": (MinKey, MaxKey)], ["a": [49, 49], "_id": (MinKey, MaxKey)], ["a": [90, 90], "_id": (MinKey, MaxKey)]
          innerScanLoops: 6 loops
          scanType: regular
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 2)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=6 loops=1)
                Index Cond: (document @*= '{ "a" : [ { "$numberInt" : "3" }, { "$numberInt" : "49" }, { "$numberInt" : "90" } ] }'::bson)
-(13 rows)
+(14 rows)
 
 -- scans 1 loop for checking multi-key - then scans 4 loops for entries 0, 1, 2, 3.
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -432,13 +435,14 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [-Infinity, 3), "_id": (MinKey, MaxKey)]
          innerScanLoops: 8 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=5 loops=1)
                Index Cond: (document @< '{ "a" : { "$numberInt" : "3" } }'::bson)
-(13 rows)
+(14 rows)
 
 -- scans 1 loop for checking multi-key - then scans 5 loops for entries 96, 97, 98, 99, 100.
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -453,13 +457,14 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": (96, Infinity], "_id": (MinKey, MaxKey)]
          innerScanLoops: 10 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 7)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=7 loops=1)
                Index Cond: (document @> '{ "a" : { "$numberInt" : "96" } }'::bson)
-(13 rows)
+(14 rows)
 
 -- only pushes filter down
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -474,19 +479,20 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [-Infinity, 3), "_id": (MinKey, MaxKey)], ["a": (96, Infinity], "_id": (MinKey, MaxKey)]
          innerScanLoops: 7 loops
          scanType: regular
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5), (isInequality: true, estimatedEntryCount: 7)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=5 loops=1)
                Index Cond: ((document @< '{ "a" : { "$numberInt" : "3" } }'::bson) AND (document @> '{ "a" : { "$numberInt" : "96" } }'::bson))
-(13 rows)
+(14 rows)
 
 -- test the same for non multi-key index
 ---------------------------------------------------------------------
 -- validate that we use disjoint sets more efficiently
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf", "indexes": [ { "key": { "a": 1, "_id": 1 }, "enableCompositeTerm": true, "name": "a_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:137: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:138: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -863,6 +869,7 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [MinKey, MaxKey], "_id": (MinKey, MaxKey)]
          numDuplicates: 100 entries
          innerScanLoops: 201 loops
@@ -870,10 +877,10 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 201)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=101 loops=1)
                Index Cond: (document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
-(14 rows)
+(15 rows)
 
 EXPLAIN (ANALYZE ON, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$group": { "_id": "$a", "c": { "$count": {} } } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:227: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:228: ERROR:  Could not find any valid index to push down for query
 set enable_bitmapscan to off;
 -- for non-multi-key requires, prefix equality until the min order by key only.
 -- can't push this
@@ -900,7 +907,7 @@ $cmd$);
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:237: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:238: ERROR:  Could not find any valid index to push down for query
 -- can push this
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1014,17 +1021,18 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [1, 1], "_id": (MinKey, MaxKey)], ["a": [2, 2], "_id": (MinKey, MaxKey)]
          innerScanLoops: 4 loops
          scanType: regular
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 2)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=4 loops=1)
                Index Cond: (document @*= '{ "a" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }'::bson)
-(13 rows)
+(14 rows)
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:270: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:271: ERROR:  Could not find any valid index to push down for query
 -- can push this
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1036,6 +1044,7 @@ $cmd$);
    indexName: a_1_id_1
    indexKey: {"a": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a
    indexBounds: ["a": [1, 1], "_id": (MinKey, MaxKey)]
    innerScanLoops: 3 loops
    scanType: ordered
@@ -1043,7 +1052,7 @@ $cmd$);
    ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=2 loops=1)
          Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
          Order By: (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson)
-(11 rows)
+(12 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1055,6 +1064,7 @@ $cmd$);
    indexName: a_1_id_1
    indexKey: {"a": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a
    indexBounds: ["a": (MinKey, MaxKey), "_id": (MinKey, MaxKey)]
    numDuplicates: 100 entries
    innerScanLoops: 201 loops
@@ -1063,7 +1073,7 @@ $cmd$);
    ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=101 loops=1)
          Index Cond: ((document @<> '{ "a" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
          Order By: ((document |<> '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson))
-(12 rows)
+(13 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1075,6 +1085,7 @@ $cmd$);
    indexName: a_1_id_1
    indexKey: {"a": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a
    indexBounds: ["a": (MinKey, MaxKey), "_id": (MinKey, MaxKey)]
    numDuplicates: 100 entries
    innerScanLoops: 201 loops
@@ -1083,7 +1094,7 @@ $cmd$);
    ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=101 loops=1)
          Index Cond: (document @<> '{ "a" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
          Order By: (document |<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(12 rows)
+(13 rows)
 
 -- but not these
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -1099,13 +1110,14 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [1, 1], "_id": (MinKey, MaxKey)], ["a": [2, 2], "_id": (MinKey, MaxKey)]
          innerScanLoops: 4 loops
          scanType: regular
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 2)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=4 loops=1)
                Index Cond: (document @*= '{ "a" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }'::bson)
-(13 rows)
+(14 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1120,6 +1132,7 @@ $cmd$);
          indexName: a_1_id_1
          indexKey: {"a": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [1, Infinity], "_id": (MinKey, MaxKey)]
          numDuplicates: 98 entries
          innerScanLoops: 199 loops
@@ -1127,15 +1140,15 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 198)]
          ->  Index Scan using a_1_id_1 on documents_69202_6920004 collection (actual rows=100 loops=1)
                Index Cond: (document @>= '{ "a" : { "$numberInt" : "1" } }'::bson)
-(14 rows)
+(15 rows)
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$sort": { "_id": 1, "a": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:296: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:297: ERROR:  Could not find any valid index to push down for query
     
 -- now insert composite rows that cause truncation and assert that it gets ordered properly.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf2", "indexes": [ { "key": { "b": 1, "c": 1 }, "enableCompositeTerm": true, "name": "b_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:301: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:302: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -1161,11 +1174,12 @@ $cmd$);
    indexKey: {"b": 1,"c": 1}
    isMultiKey: false
    hasTruncation: true
+   truncatedPaths: b
    indexBounds: ["b": [MinKey, MaxKey], "c": (MinKey, MaxKey)]
    ->  Index Scan using b_1 on documents_69204_6920008 collection
          Index Cond: (document @>= '{ "b" : { "$minKey" : 1 } }'::bson)
          Order By: (document |<> '{ "b" : { "$numberInt" : "1" } }'::bson)
-(9 rows)
+(10 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, BUFFERS OFF) WITH s1 AS (SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf2", "pipeline": [ { "$match": { "b": { "$exists": true } } }, { "$sort": { "b": 1 } } ] }')),
@@ -1182,11 +1196,12 @@ $cmd$, false, false, true);
                      indexKey: {"b": 1,"c": 1}
                      isMultiKey: false
                      hasTruncation: true
+                     truncatedPaths: b
                      indexBounds: ["b": [MinKey, MaxKey], "c": (MinKey, MaxKey)]
                      ->  Index Scan using b_1 on documents_69204_6920008 collection
                            Index Cond: (document @>= '{ "b" : { "$minKey" : 1 } }'::bson)
                            Order By: (document |<> '{ "b" : { "$numberInt" : "1" } }'::bson)
-(12 rows)
+(13 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf2", "pipeline": [ { "$match": { "b": { "$exists": true } } }, { "$sort": { "b": -1 } } ] }')
@@ -1198,11 +1213,12 @@ $cmd$);
    indexKey: {"b": 1,"c": 1}
    isMultiKey: false
    hasTruncation: true
+   truncatedPaths: b
    indexBounds: ["b": [MinKey, MaxKey], "c": (MinKey, MaxKey)]
    ->  Index Scan using b_1 on documents_69204_6920008 collection
          Index Cond: (document @>= '{ "b" : { "$minKey" : 1 } }'::bson)
          Order By: (document |<> '{ "b" : { "$numberInt" : "-1" } }'::bson)
-(9 rows)
+(10 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, BUFFERS OFF) WITH s1 AS (SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf2", "pipeline": [ { "$match": { "b": { "$exists": true } } }, { "$sort": { "b": -1 } } ] }')),
@@ -1219,11 +1235,12 @@ $cmd$, false, false, true);
                      indexKey: {"b": 1,"c": 1}
                      isMultiKey: false
                      hasTruncation: true
+                     truncatedPaths: b
                      indexBounds: ["b": [MinKey, MaxKey], "c": (MinKey, MaxKey)]
                      ->  Index Scan using b_1 on documents_69204_6920008 collection
                            Index Cond: (document @>= '{ "b" : { "$minKey" : 1 } }'::bson)
                            Order By: (document |<> '{ "b" : { "$numberInt" : "-1" } }'::bson)
-(12 rows)
+(13 rows)
 
 -- validate the order is correct
 WITH s1 AS (SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf2", "pipeline": [ { "$match": { "b": { "$exists": true } } }, { "$sort": { "b": 1 } } ] }')),
@@ -1245,7 +1262,7 @@ SELECT MIN(greater_check::int4), MAX(greater_check::int4) FROM s2;
 reset documentdb.forceDisableSeqScan;
 -- add the complex tests that were in the composite filter order by
 select * from documentdb_api.insert_one('comp_ordind_db', 'sortcoll', '{ "_id": 1, "a": { "b": 1 } }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:344: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:345: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1392,6 +1409,7 @@ $cmd$);
    indexName: a.b_1
    indexKey: {"a.b": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": (MinKey, MaxKey), "_id": (MinKey, MaxKey)]
    numDuplicates: 12 entries
    innerScanLoops: 33 loops
@@ -1400,7 +1418,7 @@ $cmd$);
    ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=21 loops=1)
          Index Cond: (document @<> '{ "a.b" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
          Order By: (document |<> '{ "a.b" : { "$numberInt" : "1" } }'::bson)
-(12 rows)
+(13 rows)
 
 SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$sort": { "a.b": 1 } } ] }');
                                                             document                                                             
@@ -1456,7 +1474,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 
 -- can't push this down (no equality prefix)
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:385: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:386: ERROR:  Could not find any valid index to push down for query
 -- can't push order by down here:
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$match": { "a.b": { "$exists": true } } }, { "$sort": { "_id": 1 } } ] }')
@@ -1470,6 +1488,7 @@ $cmd$);
          indexName: a.b_1
          indexKey: {"a.b": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a.b
          indexBounds: ["a.b": [MinKey, MaxKey], "_id": (MinKey, MaxKey)]
          numDuplicates: 12 entries
          innerScanLoops: 33 loops
@@ -1477,7 +1496,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 29)]
          ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=17 loops=1)
                Index Cond: (document @>= '{ "a.b" : { "$minKey" : 1 } }'::bson)
-(14 rows)
+(15 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$match": { "a.b": { "$gt": 5 } } }, { "$sort": { "_id": 1 } } ] }')
@@ -1491,13 +1510,14 @@ $cmd$);
          indexName: a.b_1
          indexKey: {"a.b": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a.b
          indexBounds: ["a.b": (5, Infinity], "_id": (MinKey, MaxKey)]
          innerScanLoops: 1 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 0)]
          ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=0 loops=1)
                Index Cond: (document @> '{ "a.b" : { "$numberInt" : "5" } }'::bson)
-(13 rows)
+(14 rows)
 
 -- but this is okay
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -1509,6 +1529,7 @@ $cmd$);
    indexName: a.b_1
    indexKey: {"a.b": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": [1, 1], "_id": (MinKey, MaxKey)]
    innerScanLoops: 5 loops
    scanType: ordered
@@ -1516,7 +1537,7 @@ $cmd$);
    ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=4 loops=1)
          Index Cond: (document @= '{ "a.b" : { "$numberInt" : "1" } }'::bson)
          Order By: (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson)
-(11 rows)
+(12 rows)
 
 -- this one isn't okay since we need to resort across a.b
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -1531,13 +1552,14 @@ $cmd$);
          indexName: a.b_1
          indexKey: {"a.b": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a.b
          indexBounds: ["a.b": [1, 1], "_id": (MinKey, MaxKey)], ["a.b": [2, 2], "_id": (MinKey, MaxKey)]
          innerScanLoops: 4 loops
          scanType: regular
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4), (isInequality: true, estimatedEntryCount: 1)]
          ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=4 loops=1)
                Index Cond: (document @*= '{ "a.b" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }'::bson)
-(13 rows)
+(14 rows)
 
 -- but this is fine:
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
@@ -1549,6 +1571,7 @@ $cmd$);
    indexName: a.b_1
    indexKey: {"a.b": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": [1, 1], "_id": (MinKey, MaxKey)]
    innerScanLoops: 5 loops
    scanType: ordered
@@ -1556,7 +1579,7 @@ $cmd$);
    ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=4 loops=1)
          Index Cond: (document @= '{ "a.b" : { "$numberInt" : "1" } }'::bson)
          Order By: (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson)
-(11 rows)
+(12 rows)
 
 -- allows incremental sorting
 set enable_sort to off;
@@ -1573,6 +1596,7 @@ $cmd$);
          indexName: a.b_1
          indexKey: {"a.b": 1,"_id": 1}
          isMultiKey: true
+         multiKeyPaths: a.b
          indexBounds: ["a.b": [1, 1], "_id": (MinKey, MaxKey)]
          innerScanLoops: 5 loops
          scanType: ordered
@@ -1580,7 +1604,7 @@ $cmd$);
          ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=4 loops=1)
                Index Cond: (document @= '{ "a.b" : { "$numberInt" : "1" } }'::bson)
                Order By: (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson)
-(15 rows)
+(16 rows)
 
 -- forced order by pushdown respects ordering when there is none.
 set documentdb_rum.forceRumOrderedIndexScan to on;
@@ -1593,6 +1617,7 @@ $cmd$);
    indexName: a.b_1
    indexKey: {"a.b": 1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": [MinKey, MaxKey], "_id": (MinKey, MaxKey)]
    numDuplicates: 12 entries
    innerScanLoops: 33 loops
@@ -1600,7 +1625,7 @@ $cmd$);
    scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 29)]
    ->  Index Scan using "a.b_1" on documents_69205_6920010 collection (actual rows=17 loops=1)
          Index Cond: (document @>= '{ "a.b" : { "$minKey" : 1 } }'::bson)
-(11 rows)
+(12 rows)
 
 SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$match": { "a.b": { "$exists": true } } } ] }');
                                                             document                                                             
@@ -1627,7 +1652,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 -- test order by with primary key _id and composite index on _id with _id filter & order
 reset documentdb.forceDisableSeqScan;
 select COUNT(documentdb_api.insert_one('comp_ordind_db', 'idIndexOrder', FORMAT('{ "_id": %s, "a": %s }', i , i)::bson)) FROM generate_series(1, 100) AS i;
-psql:sql/bson_composite_order_by_index_tests_core.sql:426: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:427: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
@@ -1676,7 +1701,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 -- now repeat sort for nulls with 3 dotted paths
 set documentdb.forceDisableSeqScan to off;
 SELECT * FROM documentdb_api.insert_one('comp_ordind_db', 'sortcoll3', '{ "_id": 1, "a": { "b": { "c": 1 } } }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:439: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:440: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1784,7 +1809,7 @@ SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll3", "f
 -- with forced order by scans, recheck of the index on the runtime needs to happen.
 reset documentdb.forceDisableSeqScan;
 SELECT documentdb_api.insert_one('comp_ordind_db', 'large_keys', FORMAT('{ "_id": 1, "a": "%s" }', repeat('a', 9999) || 'bb')::bson);
-psql:sql/bson_composite_order_by_index_tests_core.sql:466: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:467: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1826,6 +1851,7 @@ $cmd$);
    indexKey: {"a": 1}
    isMultiKey: false
    hasTruncation: true
+   truncatedPaths: a
    indexBounds: ["a": ["", { })], ["a": [{ "$regularExpression" : { "pattern" : ".+b$", "options" : "" } }, { "$regularExpression" : { "pattern" : ".+b$", "options" : "" } }]]
    innerScanLoops: 1 loops
    scanType: ordered
@@ -1834,7 +1860,7 @@ $cmd$);
          Index Cond: (document @~ '{ "a" : { "$regularExpression" : { "pattern" : ".+b$", "options" : "" } } }'::bson)
          Rows Removed by Index Recheck: 1
          Order By: (document |<> '{ "a" : { "$numberInt" : "1" } }'::bson)
-(13 rows)
+(14 rows)
 
 SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "large_keys", "pipeline": [ { "$match": { "a": { "$regex": ".+b$" } } }, { "$sort": { "a": 1 } }, { "$project": { "_id": 1 } } ] }');
               document              
@@ -1867,6 +1893,7 @@ $cmd$);
    indexName: a.b.c_-1
    indexKey: {"a.b.c": -1,"_id": -1}
    isMultiKey: true
+   multiKeyPaths: a.b.c
    indexBounds: ["a.b.c": DESC(MinKey, MaxKey), "_id": DESC(MinKey, MaxKey)]
    numDuplicates: 6 entries
    innerScanLoops: 19 loops
@@ -1875,7 +1902,7 @@ $cmd$);
    ->  Index Scan using "a.b.c_-1" on documents_69207_6920014 collection (actual rows=13 loops=1)
          Index Cond: ((document @<> '{ "a.b.c" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson))
          Order By: ((document |<> '{ "a.b.c" : { "$numberInt" : "-1" } }'::bson) AND (document |<> '{ "_id" : { "$numberInt" : "-1" } }'::bson))
-(12 rows)
+(13 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll", "filter": {}, "sort": { "a.b": -1, "_id": -1 } }')
@@ -1886,6 +1913,7 @@ $cmd$);
    indexName: a.b_-1
    indexKey: {"a.b": -1,"_id": -1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": DESC(MinKey, MaxKey), "_id": DESC(MinKey, MaxKey)]
    numDuplicates: 12 entries
    innerScanLoops: 33 loops
@@ -1894,7 +1922,7 @@ $cmd$);
    ->  Index Scan using "a.b_-1" on documents_69205_6920010 collection (actual rows=21 loops=1)
          Index Cond: ((document @<> '{ "a.b" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson))
          Order By: ((document |<> '{ "a.b" : { "$numberInt" : "-1" } }'::bson) AND (document |<> '{ "_id" : { "$numberInt" : "-1" } }'::bson))
-(12 rows)
+(13 rows)
 
 SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll3", "filter": {}, "sort": { "a.b.c": -1, "_id": -1 } }');
                                                                document                                                               
@@ -1954,6 +1982,7 @@ $cmd$);
          indexName: a.b.c_-1
          indexKey: {"a.b.c": -1,"_id": -1}
          isMultiKey: true
+         multiKeyPaths: a.b.c
          indexBounds: ["a.b.c": DESC(MinKey, MaxKey), "_id": DESC(MinKey, MaxKey)]
          numDuplicates: 6 entries
          innerScanLoops: 19 loops
@@ -1962,7 +1991,7 @@ $cmd$);
          ->  Index Scan using "a.b.c_-1" on documents_69207_6920014 collection (actual rows=13 loops=1)
                Index Cond: ((document @<> '{ "a.b.c" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
                Order By: (document |<> '{ "a.b.c" : { "$numberInt" : "-1" } }'::bson)
-(16 rows)
+(17 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll", "filter": {}, "sort": { "a.b": -1, "_id": 1 } }')
@@ -1977,6 +2006,7 @@ $cmd$);
          indexName: a.b_-1
          indexKey: {"a.b": -1,"_id": -1}
          isMultiKey: true
+         multiKeyPaths: a.b
          indexBounds: ["a.b": DESC(MinKey, MaxKey), "_id": DESC(MinKey, MaxKey)]
          numDuplicates: 12 entries
          innerScanLoops: 33 loops
@@ -1985,7 +2015,7 @@ $cmd$);
          ->  Index Scan using "a.b_-1" on documents_69205_6920010 collection (actual rows=21 loops=1)
                Index Cond: ((document @<> '{ "a.b" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
                Order By: (document |<> '{ "a.b" : { "$numberInt" : "-1" } }'::bson)
-(16 rows)
+(17 rows)
 
 -- mixed asc/desc indexes
 reset documentdb.forceDisableSeqScan;
@@ -2024,6 +2054,7 @@ $cmd$);
    indexName: a.b.c_1_id-1
    indexKey: {"a.b.c": 1,"_id": -1}
    isMultiKey: true
+   multiKeyPaths: a.b.c
    indexBounds: ["a.b.c": (MinKey, MaxKey), "_id": DESC(MinKey, MaxKey)]
    numDuplicates: 6 entries
    innerScanLoops: 19 loops
@@ -2032,7 +2063,7 @@ $cmd$);
    ->  Index Scan using "a.b.c_1_id-1" on documents_69207_6920014 collection (actual rows=13 loops=1)
          Index Cond: ((document @<> '{ "a.b.c" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson))
          Order By: ((document |<> '{ "a.b.c" : { "$numberInt" : "1" } }'::bson) AND (document |<> '{ "_id" : { "$numberInt" : "-1" } }'::bson))
-(12 rows)
+(13 rows)
 
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll", "filter": {}, "sort": { "a.b": -1, "_id": 1 } }')
@@ -2043,6 +2074,7 @@ $cmd$);
    indexName: a.b_-1_id_1
    indexKey: {"a.b": -1,"_id": 1}
    isMultiKey: true
+   multiKeyPaths: a.b
    indexBounds: ["a.b": DESC(MinKey, MaxKey), "_id": (MinKey, MaxKey)]
    numDuplicates: 12 entries
    innerScanLoops: 33 loops
@@ -2051,7 +2083,7 @@ $cmd$);
    ->  Index Scan using "a.b_-1_id_1" on documents_69205_6920010 collection (actual rows=21 loops=1)
          Index Cond: ((document @<> '{ "a.b" : { "orderByScan" : { "$numberInt" : "-1" } } }'::bson) AND (document @<> '{ "_id" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
          Order By: ((document |<> '{ "a.b" : { "$numberInt" : "-1" } }'::bson) AND (document |<> '{ "_id" : { "$numberInt" : "1" } }'::bson))
-(12 rows)
+(13 rows)
 
 SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll3", "filter": {}, "sort": { "a.b.c": 1, "_id": -1 } }');
                                                                document                                                               
@@ -2100,7 +2132,7 @@ SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll", "fi
 -- test order by functionality with group
 reset documentdb.forceDisableSeqScan;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "ordering_groups", "indexes": [ { "key": { "a": 1 }, "enableOrderedIndex": true, "name": "a_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:527: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:528: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2147,7 +2179,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 
 -- sorting on prefix with missing path is not allowed unless it's equality.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "compOrderSkip", "indexes": [ { "key": { "a": 1, "b": 1, "c": 1, "d": 1}, "name": "idx1", "enableOrderedIndex": true } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:543: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:544: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2220,17 +2252,18 @@ $cmd$);
          indexName: idx1
          indexKey: {"a": 1,"b": 1,"c": 1,"d": 1}
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [1, 1], "b": [2, 2], "c": [2, 2], "d": (MinKey, MaxKey)], ["a": [2, 2], "b": [2, 2], "c": [2, 2], "d": (MinKey, MaxKey)], ["a": [1, 1], "b": [3, 3], "c": [2, 2], "d": (MinKey, MaxKey)], ["a": [2, 2], "b": [3, 3], "c": [2, 2], "d": (MinKey, MaxKey)]
          innerScanLoops: 2 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 1), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0), (isInequality: true, estimatedEntryCount: 0)]
          ->  Index Scan using idx1 on documents_69210_6920020 collection (actual rows=1 loops=1)
                Index Cond: ((document @*= '{ "a" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }'::bson) AND (document @*= '{ "b" : [ { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::bson) AND (document @= '{ "c" : { "$numberInt" : "2" } }'::bson))
-(13 rows)
+(14 rows)
 
 --composite index selection with order by.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "index_orderby_selection", "indexes": [ { "key": { "a": 1, "b": 1, "c": 1, "d": 1 }, "enableOrderedIndex": true, "name": "a_b_c_d_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:564: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:565: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2370,7 +2403,7 @@ $cmd$);
 
 -- order by backward scan with unique index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "unique_sort", "indexes": [ { "key": { "a": 1, "b": 1 }, "enableOrderedIndex": true, "name": "a_b_1", "unique": true }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:605: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:606: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2430,6 +2463,13 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db',
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "2" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
 (1 row)
 
+SELECT documentdb_api.coll_mod('comp_ordind_db', 'index_orderby_selection',
+    '{ "collMod": "index_orderby_selection", "enableStats": true }');
+             coll_mod              
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
 SELECT COUNT(*) FROM ( SELECT documentdb_api.insert_one('comp_ordind_db', 'index_orderby_selection',
     FORMAT('{ "_id": %s, "filter1": "filter1-%s", "filter2": "filter2-%s", "filter3": %s, "orderKey": %s, "otherPath": "somePath-%s" }', i, i % 10, i, i % 100, i, i)::bson) FROM generate_series(1, 10000) i) j;
  count 
@@ -2439,6 +2479,27 @@ SELECT COUNT(*) FROM ( SELECT documentdb_api.insert_one('comp_ordind_db', 'index
 
 reset enable_sort;
 ANALYZE documentdb_data.documents_:collection_id_6;
+SHOW documentdb.enablePerCollectionPlannerStatistics;
+ documentdb.enablePerCollectionPlannerStatistics 
+---------------------------------------------------------------------
+ on
+(1 row)
+
+SELECT EXISTS (
+    SELECT 1
+    FROM pg_stats_ext_exprs
+    WHERE schemaname = 'documentdb_data'
+        AND (tablename = FORMAT('documents_%s', :collection_id_6)
+            OR tablename LIKE FORMAT('documents_%s_%%', :collection_id_6))
+    HAVING BOOL_OR(expr LIKE '%filter1%')
+        AND BOOL_OR(expr LIKE '%filter2%')
+        AND BOOL_OR(expr LIKE '%filter3%')
+) AS planner_statistics_exist;
+ planner_statistics_exist 
+---------------------------------------------------------------------
+ t
+(1 row)
+
 -- this has all the paths matching.
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -2460,7 +2521,10 @@ $cmd$);
                Order By: (document |<> '{ "orderKey" : { "$numberInt" : "1" } }'::bson)
 (12 rows)
 
--- this one can't push the order by but should prefer the filter.
+-- With per-collection statistics disabled, toggling the full-scan overrides
+-- leaves the filter index plus a top-N sort cheaper than the sort index.
+SET documentdb.enablePerCollectionPlannerStatistics TO off;
+SET documentdb.enable_full_scan_cost_and_selectivity TO off;
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "index_orderby_selection", "filter": { "filter1": "filter1-5", "filter2": { "$gte": "filter2-55" }, "filter3": { "$gt": 50 } }, "sort": { "orderKey": 1 }, "limit": 10 }')
@@ -2478,9 +2542,56 @@ $cmd$);
                indexBounds: ["filter1": ["filter1-5", "filter1-5"], "filter2": ["filter2-55", { }), "orderKey": (MinKey, MaxKey), "filter3": (50, Infinity]]
                innerScanLoops: 501 loops
                scanType: ordered
-               scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 51)]
+               scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 36)]
                ->  Index Scan using "filterSortIndex_1" on documents_69211_6920022 collection (actual rows=255 loops=1)
                      Index Cond: ((document @= '{ "filter1" : "filter1-5" }'::bson) AND (document @>= '{ "filter2" : "filter2-55" }'::bson) AND (document @> '{ "filter3" : { "$numberInt" : "50" } }'::bson))
+(14 rows)
+
+RESET documentdb.enable_full_scan_cost_and_selectivity;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "index_orderby_selection", "filter": { "filter1": "filter1-5", "filter2": { "$gte": "filter2-55" }, "filter3": { "$gt": 50 } }, "sort": { "orderKey": 1 }, "limit": 10 }')
+$cmd$);
+                                                                                             run_explain_and_trim                                                                                              
+---------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Sort (actual rows=10 loops=1)
+         Sort Key: (bson_orderby_index(document, '{ "orderKey" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+         Sort Method: top-N heapsort  Memory: 28kB
+         ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=255 loops=1)
+               indexName: filterSortIndex_1
+               indexKey: {"filter1": 1,"filter2": 1,"orderKey": 1,"filter3": 1}
+               isMultiKey: false
+               indexBounds: ["filter1": ["filter1-5", "filter1-5"], "filter2": ["filter2-55", { }), "orderKey": (MinKey, MaxKey), "filter3": (50, Infinity]]
+               innerScanLoops: 501 loops
+               scanType: ordered
+               scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 36)]
+               ->  Index Scan using "filterSortIndex_1" on documents_69211_6920022 collection (actual rows=255 loops=1)
+                     Index Cond: ((document @= '{ "filter1" : "filter1-5" }'::bson) AND (document @>= '{ "filter2" : "filter2-55" }'::bson) AND (document @> '{ "filter3" : { "$numberInt" : "50" } }'::bson))
+(14 rows)
+
+RESET documentdb.enablePerCollectionPlannerStatistics;
+-- With per-collection statistics, the sort index remains cheaper with LIMIT 10.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "index_orderby_selection", "filter": { "filter1": "filter1-5", "filter2": { "$gte": "filter2-55" }, "filter3": { "$gt": 50 } }, "sort": { "orderKey": 1 }, "limit": 10 }')
+$cmd$);
+                                                                                        run_explain_and_trim                                                                                         
+---------------------------------------------------------------------
+ Limit (actual rows=10 loops=1)
+   ->  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=10 loops=1)
+         indexName: sortIndex_1
+         indexKey: {"orderKey": 1,"otherPath": 1}
+         isMultiKey: false
+         indexBounds: ["orderKey": (MinKey, MaxKey), "otherPath": (MinKey, MaxKey)]
+         innerScanLoops: 595 loops
+         scanType: ordered
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 595)]
+         ->  Index Scan using "sortIndex_1" on documents_69211_6920022 collection (actual rows=10 loops=1)
+               Index Cond: (document @<> '{ "orderKey" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+               Order By: (document |<> '{ "orderKey" : { "$numberInt" : "1" } }'::bson)
+               Filter: ((document @= '{ "filter1" : "filter1-5" }'::bson) AND (document @>= '{ "filter2" : "filter2-55" }'::bson) AND (document @> '{ "filter3" : { "$numberInt" : "50" } }'::bson))
+               Rows Removed by Filter: 585
 (14 rows)
 
 SELECT documentdb_api.coll_mod('comp_ordind_db', 'index_orderby_selection', '{ "collMod": "index_orderby_selection", "index": { "name": "filterSortIndex_1", "hidden": true }}');
@@ -2489,7 +2600,7 @@ SELECT documentdb_api.coll_mod('comp_ordind_db', 'index_orderby_selection', '{ "
  { "ok" : { "$numberInt" : "1" }, "hidden_old" : false, "hidden_new" : true }
 (1 row)
 
--- now it picks the sort index
+-- hiding the filter index leaves the sort index as the available candidate.
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "index_orderby_selection", "filter": { "filter1": "filter1-5", "filter2": { "$gte": "filter2-55" }, "filter3": { "$gt": 50 } }, "sort": { "orderKey": 1 }, "limit": 10 }')
@@ -2514,7 +2625,7 @@ $cmd$);
 
 -- test filter pushdown with order by scan
 SELECT COUNT(documentdb_api.insert_one('comp_ordind_db', 'testbitmaponorder', FORMAT('{ "_id": %s, "a": "%s%s", "b": "%s%s" }', i, repeat('a', 10000), i, repeat('a', 10000), i)::bson)) FROM generate_series(1, 10000) i;
-psql:sql/bson_composite_order_by_index_tests_core.sql:651: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:682: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
  10000
@@ -2541,7 +2652,7 @@ SELECT collection_id AS collection_id_7 FROM documentdb_api_catalog.collections 
  object_id       | bson   |           | not null | 
  document        | bson   |           | not null | 
 Indexes:
-    "documents_rum_index_69235" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "b", "c", "a" ]', tl='2691'))
+    "documents_rum_index_69235" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "b", "c", "a" ]', tl='2691', mkp='true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '69213'::bigint)
 
@@ -2576,7 +2687,7 @@ SELECT COUNT(*) FROM r1;
 
 -- reverse walk with no prefix.
 SELECT documentdb_api.insert_one('comp_ordind_db', 'no_prefix_scan', '{ "_id": 1, "a": 1, "b": "a" }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:676: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:707: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2630,7 +2741,7 @@ SELECT document FROM bson_aggregation_find('comp_ordind_db', '{ "find": "no_pref
 (2 rows)
 
 SELECT documentdb_api.insert_one('comp_ordind_db', 'basic_sort_order', '{ "_id": 0, "data": [ { "value": { "$minKey": 1 } }, { "value": { "$maxKey": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:691: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:722: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3127,13 +3238,13 @@ SELECT document FROM bson_aggregation_find(
 $cmd$) AS plan(query_plan)
 WHERE query_plan ~ '^\s*Sort( \(actual rows=[0-9.]+ loops=[0-9]+\))?$'
 	OR query_plan ~ '^\s*Task Count: 8$'
-	OR query_plan ~ 'Index Scan using a_1'
+	OR query_plan ~ 'Index (Only )?Scan using a_1'
 	OR query_plan ~ 'Index Cond:.*orderByScan';
                                                                  plan_line                                                                 
 ---------------------------------------------------------------------
  Sort (actual rows=xxx loops=xxx)
  Task Count: 8
- ->  Index Scan using a_1 on documents_x_x collection (actual rows=xxx loops=xxx)
+ ->  Index Only Scan using a_1 on documents_x_x collection (actual rows=xxx loops=xxx)
  Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "a" : { "orderByScan" : { "$numberInt" : "-1" } } }'::documentdb_core.bson)
 (4 rows)
 

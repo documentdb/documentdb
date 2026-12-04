@@ -1,6 +1,6 @@
 -- Tests for dynamic cursor behavior with index scans: validates that streaming
 -- cursors are used for simple ordered index scans with filters, and that
--- skip or limit causes a fallback to persistent cursors.
+-- skip or a non-streamable plan causes a fallback to persistent cursors.
 
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal;
 
@@ -49,6 +49,7 @@ DECLARE
     v_cursor_page documentdb_core.bson;
     v_continuation documentdb_core.bson;
     v_persist bool;
+    v_is_file_cursor bool;
     v_batch_count bigint;
     v_cursor_type int;
     v_page int := 1;
@@ -62,6 +63,8 @@ BEGIN
         cursorId => 538
     ) fp;
 
+    v_is_file_cursor := COALESCE(v_continuation::text::jsonb ? 'qf', false);
+
     SELECT (bson_dollar_project(v_cursor_page,
         '{ "c": { "$size": { "$ifNull": ["$cursor.firstBatch", []] } } }')
         ->> 'c')::bigint INTO v_batch_count;
@@ -70,8 +73,8 @@ BEGIN
         SELECT (bson_dollar_project(v_continuation, '{ "dc.type": 1 }') ->> 'dc.type')::int
             INTO v_cursor_type;
 
-        -- For streaming cursors, validate dc.type is set and matches expected
-        IF NOT v_persist THEN
+        -- For streaming cursors, validate dc.type is set and matches expected.
+        IF NOT (v_persist OR v_is_file_cursor) THEN
             IF v_cursor_type IS NULL THEN
                 RAISE EXCEPTION 'Page 1: streaming cursor but dc.type is NULL';
             END IF;
@@ -106,8 +109,8 @@ BEGIN
             SELECT (bson_dollar_project(v_continuation, '{ "dc.type": 1 }') ->> 'dc.type')::int
                 INTO v_cursor_type;
 
-            -- For streaming cursors, validate dc.type is set and matches expected
-            IF NOT v_persist THEN
+            -- For streaming cursors, validate dc.type is set and matches expected.
+            IF NOT (v_persist OR v_is_file_cursor) THEN
                 IF v_cursor_type IS NULL THEN
                     RAISE EXCEPTION 'Page %: streaming cursor but dc.type is NULL', v_page;
                 END IF;
@@ -359,8 +362,18 @@ FROM find_cursor_first_page(database => 'dyncur_sp_db',
     commandSpec => '{ "find": "sp_coll", "sort": { "val": 1 }, "projection": { "_id": 1, "val": 1 }, "skip": 5, "batchSize": 3 }',
     cursorId => 538);
 
--- persistconnection should be true for persistent cursor
-SELECT cp, persistconnection FROM sp_skip_response;
+-- Report connection and file persistence separately.
+SELECT cp,
+       persistconnection,
+       continuation::text::jsonb ? 'qf' AS file_cursor
+FROM sp_skip_response;
+
+-- Drain the file before reusing cursor id 538 in the next test.
+SELECT continuation IS NULL AS fully_drained
+FROM cursor_get_more(
+    database => 'dyncur_sp_db',
+    getMoreSpec => '{ "getMore": { "$numberLong": "538" }, "collection": "sp_coll", "batchSize": 100 }',
+    continuationSpec => (SELECT continuation FROM sp_skip_response));
 
 DROP TABLE sp_skip_response;
 
@@ -759,6 +772,77 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+CREATE OR REPLACE FUNCTION sp_drain_ordered_limit(
+    p_find text,
+    p_getmore text,
+    p_expected_count int
+) RETURNS TABLE(page_num int, docs documentdb_core.bson, remaining_limit bigint) AS $$
+DECLARE
+    v_page documentdb_core.bson;
+    v_cont documentdb_core.bson;
+    v_persist bool;
+    v_page_num int := 1;
+    v_emitted int;
+    v_batch_count int;
+    v_cursor_type int;
+BEGIN
+    SELECT cursorpage, continuation, persistconnection
+    INTO v_page, v_cont, v_persist
+    FROM find_cursor_first_page('dyncur_sp_db', p_find::bson, 542);
+
+    IF v_persist THEN
+        RAISE EXCEPTION 'Expected sorted limit to use dynamic streaming';
+    END IF;
+
+    v_batch_count :=
+        (bson_dollar_project(v_page,
+            '{ "c": { "$size": { "$ifNull": [ "$cursor.firstBatch", [] ] } } }')
+            ->> 'c')::int;
+    v_emitted := v_batch_count;
+
+    page_num := v_page_num;
+    docs := bson_dollar_project(v_page,
+        '{ "cursor.firstBatch._id": 1, "cursor.firstBatch.a": 1, "cursor.firstBatch.b": 1 }');
+    remaining_limit := CASE WHEN v_cont IS NULL THEN NULL
+        ELSE (bson_dollar_project(v_cont, '{ "lim": 1 }') ->> 'lim')::bigint END;
+    RETURN NEXT;
+
+    WHILE v_cont IS NOT NULL LOOP
+        v_cursor_type :=
+            (bson_dollar_project(v_cont, '{ "dc.type": 1 }') ->> 'dc.type')::int;
+        remaining_limit :=
+            (bson_dollar_project(v_cont, '{ "lim": 1 }') ->> 'lim')::bigint;
+        IF v_cursor_type NOT IN (3, 7) OR
+           remaining_limit IS DISTINCT FROM (p_expected_count - v_emitted)::bigint THEN
+            RAISE EXCEPTION 'Unexpected type %, remaining % after % documents',
+                v_cursor_type, remaining_limit, v_emitted;
+        END IF;
+
+        SELECT cursorpage, continuation
+        INTO v_page, v_cont
+        FROM cursor_get_more('dyncur_sp_db', p_getmore::bson, v_cont);
+
+        v_batch_count :=
+            (bson_dollar_project(v_page,
+                '{ "c": { "$size": { "$ifNull": [ "$cursor.nextBatch", [] ] } } }')
+                ->> 'c')::int;
+        v_emitted := v_emitted + v_batch_count;
+        v_page_num := v_page_num + 1;
+
+        page_num := v_page_num;
+        docs := bson_dollar_project(v_page,
+            '{ "cursor.nextBatch._id": 1, "cursor.nextBatch.a": 1, "cursor.nextBatch.b": 1 }');
+        remaining_limit := CASE WHEN v_cont IS NULL THEN NULL
+            ELSE (bson_dollar_project(v_cont, '{ "lim": 1 }') ->> 'lim')::bigint END;
+        RETURN NEXT;
+    END LOOP;
+
+    IF v_emitted <> p_expected_count THEN
+        RAISE EXCEPTION 'Expected % documents, got %', p_expected_count, v_emitted;
+    END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 
 -- ---------------------------------------------------------------------------
@@ -939,6 +1023,79 @@ SELECT * FROM sp_drain_ordered(
     '{ "getMore": { "$numberLong": "538" }, "collection": "sp_order_coll", "batchSize": 2 }',
     2);
 
+-- ===========================================================================
+-- SECTION G-LIMIT: positive find limits compose with index-provided ordering.
+-- ===========================================================================
+SET documentdb.enable_dynamic_cursor_with_skiplimit TO on;
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "sort": { "a": 1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_a_asc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    7);
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "sort": { "a": -1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_a_desc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    7);
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "sort": { "a": 1, "b": 1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_ab_asc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    7);
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "sort": { "a": 1, "b": -1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_a_asc_b_desc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    7);
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "sort": { "a": -1, "b": -1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_ab_asc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    7);
+
+SELECT * FROM sp_drain_ordered_limit(
+    '{ "find": "sp_order_coll", "filter": { "a": 2 }, "sort": { "b": -1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 2, "batchSize": 1, "hint": "idx_order_ab_asc" }',
+    '{ "getMore": { "$numberLong": "542" }, "collection": "sp_order_coll", "batchSize": 1 }',
+    2);
+
+-- A partial direction mismatch remains persistent even when limit streaming is enabled.
+SELECT * FROM sp_drain_and_report(
+    '{ "find": "sp_order_coll", "sort": { "a": 1, "b": -1 }, "projection": { "_id": 1, "a": 1, "b": 1 }, "limit": 7, "batchSize": 3, "hint": "idx_order_ab_asc" }',
+    '{ "getMore": { "$numberLong": "538" }, "collection": "sp_order_coll", "batchSize": 3 }',
+    3);
+
+-- Recreating the required index with an incompatible definition invalidates
+-- the in-flight ordered cursor rather than silently changing result order.
+SELECT COUNT(documentdb_api.insert_one(
+    'dyncur_sp_db', 'sp_limit_index_recreate',
+    FORMAT('{ "_id": %s, "a": %s, "b": %s }', i, i, 20 - i)::bson))
+FROM generate_series(1, 10) i;
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'dyncur_sp_db',
+    '{ "createIndexes": "sp_limit_index_recreate", "indexes": [ { "key": { "a": 1 }, "name": "limit_order_idx" } ] }',
+    true);
+CREATE TEMP TABLE sorted_limit_index_recreate AS
+SELECT continuation
+FROM find_cursor_first_page(
+    'dyncur_sp_db',
+    '{ "find": "sp_limit_index_recreate", "sort": { "a": 1 }, "hint": "limit_order_idx", "limit": 5, "batchSize": 2 }',
+    544);
+CALL documentdb_api.drop_indexes(
+    'dyncur_sp_db',
+    '{ "dropIndexes": "sp_limit_index_recreate", "index": "limit_order_idx" }');
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'dyncur_sp_db',
+    '{ "createIndexes": "sp_limit_index_recreate", "indexes": [ { "key": { "b": 1 }, "name": "limit_order_idx" } ] }',
+    true);
+SELECT cursorpage
+FROM cursor_get_more(
+    'dyncur_sp_db',
+    '{ "getMore": { "$numberLong": "544" }, "collection": "sp_limit_index_recreate", "batchSize": 2 }',
+    (SELECT continuation FROM sorted_limit_index_recreate));
+SELECT documentdb_api.drop_collection(
+    'dyncur_sp_db', 'sp_limit_index_recreate');
+
+SET documentdb.enable_dynamic_cursor_with_skiplimit TO off;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 
 -- ===========================================================================
@@ -1607,16 +1764,12 @@ SELECT documentdb_api.drop_collection('runtime_sort_db', 'runtime_sort_coll');
 -- and has no resumable scan position). But when the group keys can be provided
 -- in order by a composite (ordered) index, the planner builds a sorted
 -- GroupAggregate over an ordered index-only scan with no blocking Sort, which
--- streams one group at a time. documentdb.enable_group_by_dynamic_streaming
--- gates whether that streamable shape is served by a dynamic (streaming) cursor
--- or falls back to the persistent cursor.
+-- streams one group at a time when dynamic cursors are enabled.
 -- ===========================================================================
 
 -- Composite op class + compound-id pushdown + repath write are what turn the
 -- $group into a GroupAggregate over an ordered index scan (no Sort).
 SET documentdb.defaultUseCompositeOpClass TO on;
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-SET documentdb_core.enableWriteDocumentsInRepath TO on;
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 SET enable_seqscan TO off;
@@ -1660,7 +1813,11 @@ BEGIN
         database => 'dyncur_grp_db', commandSpec => p_agg::documentdb_core.bson,
         cursorId => p_cursor_id) fp;
 
-    cursor_kind := CASE WHEN v_persist THEN 'persistent' ELSE 'streaming' END;
+    cursor_kind := CASE
+        WHEN v_persist OR COALESCE(v_cont::text::jsonb ? 'qf', false)
+        THEN 'persistent'
+        ELSE 'streaming'
+    END;
 
     SELECT (bson_dollar_project(v_page,
         '{ "c": { "$size": { "$ifNull": ["$cursor.firstBatch", []] } } }') ->> 'c')::bigint
@@ -1768,17 +1925,16 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- ---------------------------------------------------------------------------
--- Test I1: GUC on, compound-id $group ({g,s}) -> streaming cursor (type 7),
+-- Test I1: compound-id $group ({g,s}) -> streaming cursor (type 7),
 -- draining all 200 single-row groups across small batches.
 -- ---------------------------------------------------------------------------
-SET documentdb.enable_group_by_dynamic_streaming TO on;
 
 SELECT * FROM grp_drain_kind(
     '{ "aggregate": "grp_coll", "hint": "g_s_1", "pipeline": [ { "$group": { "_id": { "g": "$g", "s": "$s" } } } ], "cursor": { "batchSize": 7 } }',
     7, 5101);
 
 -- ---------------------------------------------------------------------------
--- Test I2: GUC on, multi-row group ({g}) with a $sum accumulator -> streaming
+-- Test I2: multi-row group ({g}) with a $sum accumulator -> streaming
 -- cursor. Exercises the sorted GroupAggregate read-ahead: a group is only
 -- emitted after the first row of the next group is read, so the continuation
 -- must resume at the next group without dropping or duplicating a group.
@@ -1814,36 +1970,35 @@ FROM aggregate_cursor_first_page(
     cursorId => 5103);
 
 -- ---------------------------------------------------------------------------
--- Test I4: GUC off -> the same streamable $group falls back to a persistent
+-- Test I4: dynamic cursors off -> the same streamable $group uses a persistent
 -- cursor, still returning all 5 groups correctly.
 -- ---------------------------------------------------------------------------
-SET documentdb.enable_group_by_dynamic_streaming TO off;
+SET documentdb.enableDynamicCursors TO off;
 
 SELECT * FROM grp_drain_kind(
     '{ "aggregate": "grp_coll", "hint": "g_s_1", "pipeline": [ { "$group": { "_id": { "g": "$g" }, "n": { "$sum": 1 } } } ], "cursor": { "batchSize": 2 } }',
     2, 5104);
 
 -- ---------------------------------------------------------------------------
--- Test I5: GUC on, group with an accumulator on a NON-indexed field ($sum: "$w")
+-- Test I5: group with an accumulator on a NON-indexed field ($sum: "$w")
 -- -> the ordering index still serves the group order, but the scan must fetch
 -- "w" from the heap, so it is a plain (heap-fetching) secondary index scan
 -- (dc.type 3) rather than an index-only scan (dc.type 7). It must still stream.
 -- ---------------------------------------------------------------------------
-SET documentdb.enable_group_by_dynamic_streaming TO on;
+SET documentdb.enableDynamicCursors TO on;
 
 SELECT * FROM grp_drain_kind(
     '{ "aggregate": "grp_coll", "hint": "g_s_1", "pipeline": [ { "$group": { "_id": { "g": "$g" }, "sw": { "$sum": "$w" } } } ], "cursor": { "batchSize": 2 } }',
     2, 5105);
 
 -- ---------------------------------------------------------------------------
--- Test I6: GUC on, compound-id $group ({g,s}) on the secondary index, drained
+-- Test I6: compound-id $group ({g,s}) on the secondary index, drained
 -- with a tiny batch size so the cursor is resumed across many getMore pages.
 -- Asserts the SecondaryIndexOnlyScan branch (dc.type 7) stays streaming on the
 -- first page AND on every getMore page -- i.e. the resumed secondary-index scan
 -- keeps its index ordering and never flips to a persistent cursor mid-stream.
 -- 200 single-row groups over batchSize 3 -> at least ~66 streaming getMore pages.
 -- ---------------------------------------------------------------------------
-SET documentdb.enable_group_by_dynamic_streaming TO on;
 
 SELECT total, (getmore_streaming_pages > 0) AS drained_across_getmores
 FROM grp_drain_assert_streaming(
@@ -1851,7 +2006,7 @@ FROM grp_drain_assert_streaming(
     3, 5106, 7);
 
 -- ---------------------------------------------------------------------------
--- Test I7: GUC on, multi-row group ({g}) with a heap-fetching accumulator
+-- Test I7: multi-row group ({g}) with a heap-fetching accumulator
 -- ($sum: "$w" on a non-indexed field). Asserts the plain SecondaryIndexScan
 -- branch (dc.type 3) also stays streaming across every getMore page while the
 -- read-ahead GroupAggregate resumes group-by-group over the ordered index.
@@ -1865,4 +2020,4 @@ FROM grp_drain_assert_streaming(
 DROP FUNCTION grp_drain_kind(text, int, bigint);
 DROP FUNCTION grp_drain_assert_streaming(text, int, bigint, int);
 SELECT documentdb_api.drop_collection('dyncur_grp_db', 'grp_coll');
-SET documentdb.enable_group_by_dynamic_streaming TO off;
+RESET documentdb.enableDynamicCursors;

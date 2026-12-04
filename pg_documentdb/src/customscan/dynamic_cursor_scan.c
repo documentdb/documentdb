@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * SPDX-License-Identifier: MIT
  *
  * src/customscan/dynamic_cursor_scan.c
  *
@@ -15,6 +16,7 @@
 #include <nodes/extensible.h>
 #include <nodes/makefuncs.h>
 #include <nodes/nodeFuncs.h>
+#include <nodes/supportnodes.h>
 #include <nodes/tidbitmap.h>
 #include <access/htup_details.h>
 #include <access/heapam.h>
@@ -170,6 +172,9 @@ typedef struct ExtensionCursorScanState
 
 	/* The core scan method to fetch tuples */
 	ExecScanAccessMtd execScanMethod;
+
+	/* The maximum batch size for fetching tuples */
+	int currentBatchCount;
 } ExtensionCursorScanState;
 
 /* --------------------------------------------------------- */
@@ -190,6 +195,7 @@ static void ExtensionCursorScanReScanCustomScan(CustomScanState *node);
 static void ExtensionCursorScanExplainCustomScan(CustomScanState *node, List *ancestors,
 												 ExplainState *es);
 static TupleTableSlot * ExtensionCursorScanNext(CustomScanState *node);
+static TupleTableSlot * ExtensionCursorScanNextWithBatchSize(CustomScanState *node);
 static bool ExtensionCursorScanNextRecheck(ScanState *state, TupleTableSlot *slot);
 static void CopyNodeDynamicCursorContinuation(ExtensibleNode *target_node, const
 											  ExtensibleNode *source_node);
@@ -210,24 +216,23 @@ static Path * GeneratePathFromContinuation(ParsedContinuationState *tempState,
 										   RangeTblEntry *rte,
 										   PathTarget *baseRelPathTarget,
 										   ReplaceExtensionFunctionContext *indexContext);
-static void WriteContinuationBasedOnScanTypeAndState(ScanState *ps, pgbson_writer *writer,
+static bool WriteContinuationBasedOnScanTypeAndState(ScanState *ps, pgbson_writer *writer,
 													 QueryScanType scanType);
-static void AddOrderByRequiredClausesIfNecessary(IndexPath *indexPath, PlannerInfo *root,
-												 RelOptInfo *rel);
-static void AddContinuationQualsToIndexPath(PlannerInfo *root, RelOptInfo *rel,
-											IndexPath *resumePath,
-											ParsedContinuationState *state);
 static bool IsGroupByFullyPushableForStreaming(PlannerInfo *root);
+static List * GetRequiredStreamingPathKeys(PlannerInfo *root);
+static bool PathProvidesRequiredStreamingOrder(PlannerInfo *root, Path *path);
+static bool IsFindProjectionWrapper(PlannerInfo *root);
 
 PG_FUNCTION_INFO_V1(command_cursor_tracker);
+PG_FUNCTION_INFO_V1(command_cursor_tracker_support);
 
 extern bool EnableRumCursorDynamicIndexScans;
 extern bool EnableRumDynamicIndexScansSkipToTid;
-extern bool EnableOrderByIdOnCostFunction;
 extern bool EnableMergeSortForInPrefix;
-extern bool EnableDynamicPersistentCursorsWithStats;
-extern bool EnableGroupByDynamicStreaming;
 extern bool EnableDynamicCursorMultiKeyBitmap;
+extern bool EnableSkipParallelPlansWithoutStats;
+extern bool EnablePerCollectionPlannerStatistics;
+extern int DynamicCursorMaxBatchSize;
 
 /* Declaration of extensibility paths for query processing (See extensible.h) */
 static const struct CustomPathMethods DynamicExtensionCursorScanMethods = {
@@ -270,6 +275,37 @@ command_cursor_tracker(PG_FUNCTION_ARGS)
 }
 
 
+Datum
+command_cursor_tracker_support(PG_FUNCTION_ARGS)
+{
+	Node *supportRequest = (Node *) PG_GETARG_POINTER(0);
+
+	/*
+	 * The planner removes this marker, so it must not affect cardinality or cost.
+	 */
+	if (IsA(supportRequest, SupportRequestSelectivity))
+	{
+		SupportRequestSelectivity *request =
+			(SupportRequestSelectivity *) supportRequest;
+
+		request->selectivity = 1.0;
+		PG_RETURN_POINTER(request);
+	}
+
+	if (IsA(supportRequest, SupportRequestCost))
+	{
+		SupportRequestCost *request =
+			(SupportRequestCost *) supportRequest;
+
+		request->per_tuple = 1e-9;
+		request->startup = 0;
+		PG_RETURN_POINTER(request);
+	}
+
+	PG_RETURN_POINTER(NULL);
+}
+
+
 /*
  * Registers any custom nodes that the Extension Scan produces.
  * This is for any items present in the custom_private field.
@@ -308,22 +344,50 @@ IsStreamableGroupingPlan(Plan *plan)
 
 
 bool
-IsDynamicCustomScanPath(Plan *plan)
+IsDynamicCursorCustomPath(CustomPath *path)
+{
+	if (strcmp(path->methods->CustomName,
+			   DynamicExtensionCursorScanMethods.CustomName) == 0 &&
+		path->methods == &DynamicExtensionCursorScanMethods)
+	{
+		return true;
+	}
+
+	return false;
+}
+
+
+bool
+IsDynamicCustomScanPath(Plan *plan, bool allowOffsetLimitNode)
 {
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
 	if (IsA(plan, CustomScan))
 	{
 		CustomScan *scan = (CustomScan *) plan;
-		return strcmp(scan->methods->CustomName,
-					  DynamicExtensionCursorScanMethods.CustomName) == 0 &&
-			   scan->methods == &ExtensionCursorScanMethods;
+		if (strcmp(scan->methods->CustomName,
+				   DynamicExtensionCursorScanMethods.CustomName) == 0 &&
+			scan->methods == &ExtensionCursorScanMethods)
+		{
+			return true;
+		}
+
+		/* We support custom distinct scan as a parent */
+		if (IsCustomDistinctScanPath(scan))
+		{
+			Plan *childPlan = GetCustomDistinctScanChildPlan(scan);
+			return childPlan != NULL &&
+				   IsDynamicCustomScanPath(childPlan, allowOffsetLimitNode);
+		}
+
+		return false;
 	}
 
 	if (IsA(plan, SubqueryScan))
 	{
 		SubqueryScan *subqueryScan = (SubqueryScan *) plan;
-		return IsDynamicCustomScanPath(subqueryScan->subplan);
+		return IsDynamicCustomScanPath(subqueryScan->subplan,
+									   allowOffsetLimitNode);
 	}
 
 	/*
@@ -336,7 +400,22 @@ IsDynamicCustomScanPath(Plan *plan)
 	 */
 	if (IsStreamableGroupingPlan(plan))
 	{
-		return outerPlan(plan) != NULL && IsDynamicCustomScanPath(outerPlan(plan));
+		return outerPlan(plan) != NULL &&
+			   IsDynamicCustomScanPath(outerPlan(plan),
+									   allowOffsetLimitNode);
+	}
+
+	/*
+	 * Descend through LIMIT only when its limit or offset was authorized for this
+	 * plan. The explicit authorization also lets existing cursors outlive GUC
+	 * changes.
+	 */
+	if (allowOffsetLimitNode &&
+		IsA(plan, Limit))
+	{
+		return outerPlan(plan) != NULL &&
+			   IsDynamicCustomScanPath(outerPlan(plan),
+									   allowOffsetLimitNode);
 	}
 
 	return false;
@@ -374,6 +453,18 @@ GetDynamicStreamingCustomScanState(PlanState *planState, bool *isGroupReadAhead)
 			return scanState;
 		}
 
+		/*
+		 * Descend through a distinct custom scan (see IsDynamicCustomScanPath).
+		 * Its child is registered in custom_ps rather than as an outer plan
+		 * state.
+		 */
+		PlanState *distinctChild = GetCustomDistinctScanChildState(scanState);
+		if (distinctChild != NULL)
+		{
+			return GetDynamicStreamingCustomScanState(distinctChild,
+													  isGroupReadAhead);
+		}
+
 		return NULL;
 	}
 
@@ -395,6 +486,17 @@ GetDynamicStreamingCustomScanState(PlanState *planState, bool *isGroupReadAhead)
 			*isGroupReadAhead = true;
 		}
 
+		return GetDynamicStreamingCustomScanState(outerPlanState(planState),
+												  isGroupReadAhead);
+	}
+
+	/*
+	 * Planning already authorized this LIMIT wrapper; execution must ignore
+	 * later GUC changes.
+	 */
+	if (IsA(planState, LimitState) &&
+		outerPlanState(planState) != NULL)
+	{
 		return GetDynamicStreamingCustomScanState(outerPlanState(planState),
 												  isGroupReadAhead);
 	}
@@ -440,8 +542,14 @@ GetContinuationFromCustomScan(CustomScanState *scan)
 	const char *tableName = get_rel_name(cursorScanState->tableOid);
 	PgbsonWriterAppendUtf8(&writer, "tbl", 3, tableName);
 
+	bool hasValidContinuation =
+		WriteContinuationBasedOnScanTypeAndState(ps, &writer, cursorScanState->scanType);
+	if (!hasValidContinuation)
+	{
+		PgbsonWriterFree(&writer);
+		return NULL;
+	}
 
-	WriteContinuationBasedOnScanTypeAndState(ps, &writer, cursorScanState->scanType);
 	return PgbsonWriterGetPgbson(&writer);
 }
 
@@ -473,6 +581,10 @@ CreateCustomScanPathForStreaming(PlannerInfo *root, RelOptInfo *rel, Path *input
 	path->rows = inputPath->rows;
 	path->startup_cost = inputPath->startup_cost;
 	path->total_cost = inputPath->total_cost;
+
+#if PG_VERSION_NUM >= 180000
+	path->disabled_nodes = inputPath->disabled_nodes;
+#endif
 
 	/* For now the custom path is not parallel safe */
 	path->parallel_safe = false;
@@ -569,7 +681,7 @@ GetIndexSupportsGetIndexKey(Oid relam, Oid opfamily)
  * and deduplicate across cursor pages by carrying their dedup state forward in
  * the continuation token.
  */
-static bool
+bool
 MultiKeyIndexRequiresBitmapScan(IndexOptInfo *indexInfo)
 {
 	if (!EnableDynamicCursorMultiKeyBitmap)
@@ -733,7 +845,11 @@ UpdateAndClassifyPath(Path *inputPath, PlannerInfo *root, RelOptInfo *rel,
 				BitmapAndPath *bitmapAndPath = (BitmapAndPath *) bitmapQualPath;
 				if (collectionId != 0)
 				{
+					/* TODO: Dynamic cursors don't support sharded yet */
+					/* Pass false so this rewrite does not remove sharded hash quals. */
+					bool hasShardedShardPathClause = false;
 					Path *newPath = OptimizeAndTrimBitmapQualsForBitmapAnd(bitmapAndPath,
+																		   hasShardedShardPathClause,
 																		   collectionId);
 					if (newPath != NULL && newPath != (Path *) bitmapAndPath)
 					{
@@ -847,11 +963,7 @@ WalkRelPathsAndCreateCustomPathsForFirstPage(PlannerInfo *root, RelOptInfo *rel,
 		 * pushable $group (no ORDER BY) the GroupAggregate needs the index to
 		 * provide the grouping order, i.e. group_pathkeys.
 		 */
-		List *orderingPathKeys = root->sort_pathkeys;
-		if (orderingPathKeys == NIL && IsGroupByFullyPushableForStreaming(root))
-		{
-			orderingPathKeys = root->group_pathkeys;
-		}
+		List *orderingPathKeys = GetRequiredStreamingPathKeys(root);
 
 		if (orderingPathKeys != NIL)
 		{
@@ -861,11 +973,8 @@ WalkRelPathsAndCreateCustomPathsForFirstPage(PlannerInfo *root, RelOptInfo *rel,
 				case QueryScanType_SecondaryIndexScan:
 				case QueryScanType_SecondaryIndexOnlyScan:
 				{
-					IndexPath *ipath = (IndexPath *) inputPath;
-					if (list_length(ipath->indexorderbys) != list_length(
-							orderingPathKeys))
+					if (!PathProvidesRequiredStreamingOrder(root, inputPath))
 					{
-						/* The pathkeys required by the query are not provided by the index order by - we can't use this path for streaming */
 						isSupportedPath = false;
 					}
 					break;
@@ -878,16 +987,14 @@ WalkRelPathsAndCreateCustomPathsForFirstPage(PlannerInfo *root, RelOptInfo *rel,
 					/* By default we don't add orderby for _id indexes until after the query is fully optimized.
 					 * We need to attempt that here before deciding to bail on the _id index.
 					 */
-					if (!EnableOrderByIdOnCostFunction &&
+					if (!ShouldEnableOrderByIdOnCostFunction(root, rel) &&
 						list_length(root->query_pathkeys) == 1)
 					{
 						ConsiderBtreeOrderByPushdown(root, ipath);
 					}
 
-					if (list_length(ipath->path.pathkeys) != list_length(
-							orderingPathKeys))
+					if (!PathProvidesRequiredStreamingOrder(root, inputPath))
 					{
-						/* The pathkeys required by the query are not provided by the index order by - we can't use this path for streaming */
 						isSupportedPath = false;
 					}
 					break;
@@ -928,7 +1035,7 @@ WalkRelPathsAndCreateCustomPathsForFirstPage(PlannerInfo *root, RelOptInfo *rel,
 		customPlanPaths = lappend(customPlanPaths, customPath);
 	}
 
-	if (list_length(customPlanPaths) > 0 && EnableDynamicPersistentCursorsWithStats)
+	if (list_length(customPlanPaths) > 0)
 	{
 		/* If we created at least 1 streaming path and we have alternative paths to consider
 		 * add them to the global paths (see comment above about operator selectivity).
@@ -955,15 +1062,99 @@ WalkRelPathsAndCreateCustomPathsForFirstPage(PlannerInfo *root, RelOptInfo *rel,
 static bool
 IsGroupByFullyPushableForStreaming(PlannerInfo *root)
 {
-	return EnableGroupByDynamicStreaming &&
-		   root->group_pathkeys != NIL &&
+	return root->group_pathkeys != NIL &&
 		   root->query_pathkeys != NIL &&
-		   list_length(root->group_pathkeys) == list_length(root->query_pathkeys);
+		   list_length(root->group_pathkeys) == list_length(root->query_pathkeys) &&
+		   pathkeys_contained_in(root->group_pathkeys, root->query_pathkeys);
+}
+
+
+/* Returns the explicit sort order, or the index-backed grouping order. */
+static List *
+GetRequiredStreamingPathKeys(PlannerInfo *root)
+{
+	if (root->sort_pathkeys != NIL)
+	{
+		return root->sort_pathkeys;
+	}
+
+	return IsGroupByFullyPushableForStreaming(root) ?
+		   root->group_pathkeys : NIL;
+}
+
+
+/*
+ * Compare pathkeys semantically: equal lengths can have different collations,
+ * while a longer index ordering may satisfy the required prefix.
+ */
+static bool
+PathProvidesRequiredStreamingOrder(PlannerInfo *root, Path *path)
+{
+	List *requiredPathKeys = GetRequiredStreamingPathKeys(root);
+	return requiredPathKeys == NIL ||
+		   pathkeys_contained_in(requiredPathKeys, path->pathkeys);
 }
 
 
 static bool
-IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root)
+IsFindProjectionWrapper(PlannerInfo *root)
+{
+	/*
+	 * The only supported parent shape is the synthetic projection-only wrapper
+	 * created by MigrateQueryToSubQuery and HandleProjectFind
+	 */
+	PlannerInfo *parent = root->parent_root;
+	if (parent == NULL || parent->parent_root != NULL)
+	{
+		return false;
+	}
+
+	Query *parentQuery = parent->parse;
+	if (parentQuery->commandType != CMD_SELECT ||
+		list_length(parentQuery->rtable) != 1 ||
+		list_length(parentQuery->targetList) != 1 ||
+		parentQuery->jointree == NULL ||
+		list_length(parentQuery->jointree->fromlist) != 1 ||
+		parentQuery->jointree->quals != NULL ||
+		parentQuery->cteList != NIL ||
+		parentQuery->rowMarks != NIL ||
+		parentQuery->limitCount != NULL ||
+		parentQuery->limitOffset != NULL ||
+		parentQuery->sortClause != NIL ||
+		parentQuery->groupClause != NIL ||
+		parentQuery->groupingSets != NIL ||
+		parentQuery->distinctClause != NIL ||
+		parentQuery->windowClause != NIL ||
+		parentQuery->havingQual != NULL ||
+		parentQuery->setOperations != NULL ||
+		parentQuery->hasAggs ||
+		parentQuery->hasWindowFuncs)
+	{
+		return false;
+	}
+
+	RangeTblEntry *rte = linitial(parentQuery->rtable);
+	Node *fromItem = linitial(parentQuery->jointree->fromlist);
+	TargetEntry *targetEntry = linitial(parentQuery->targetList);
+	if (rte->rtekind != RTE_SUBQUERY ||
+		!IsA(fromItem, RangeTblRef) ||
+		((RangeTblRef *) fromItem)->rtindex != 1 ||
+		targetEntry->resjunk ||
+		!IsA(targetEntry->expr, FuncExpr))
+	{
+		return false;
+	}
+
+	Oid functionId = ((FuncExpr *) targetEntry->expr)->funcid;
+	return functionId == BsonDollarProjectFindFunctionOid() ||
+		   functionId == BsonDollarProjectFindWithLetFunctionOid() ||
+		   functionId == BsonDollarProjectFindWithLetAndCollationFunctionOid();
+}
+
+
+static bool
+IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root,
+										bool allowOffsetLimitNode)
 {
 	check_stack_depth();
 	CHECK_FOR_INTERRUPTS();
@@ -981,6 +1172,7 @@ IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root)
 	bool allowGroupByPushdown = IsGroupByFullyPushableForStreaming(root);
 
 	if (root->hasJoinRTEs || root->hasRecursion || root->hasLateralRTEs ||
+		root->parse->setOperations != NULL ||
 		(root->group_pathkeys != NIL && !allowGroupByPushdown) ||
 		root->distinct_pathkeys != NIL ||
 		(root->agginfos != NIL && !allowGroupByPushdown) ||
@@ -991,21 +1183,42 @@ IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root)
 		return false;
 	}
 
+	ListCell *cell;
+	foreach(cell, root->append_rel_list)
+	{
+		CHECK_FOR_INTERRUPTS();
+		AppendRelInfo *appendRelInfo = lfirst_node(AppendRelInfo, cell);
+
+		/* Flattened UNION ALL has no parent table, unlike inheritance. */
+		if (!OidIsValid(appendRelInfo->parent_reloid))
+		{
+			return false;
+		}
+	}
+
 	if (root->parse->commandType == CMD_MERGE)
 	{
 		/* $merge and $out do not support dynamic cursors */
 		return false;
 	}
 
+	bool allowOffsetLimitOnThisQuery = allowOffsetLimitNode &&
+									   (root->parent_root == NULL ||
+										IsFindProjectionWrapper(root));
+
 	if (root->parse->limitCount != NULL)
 	{
-		/* Dynamic streaming requires limit 1 */
+		/*
+		 * Values above 1 require per-plan authorization. The count may belong
+		 * to the generated subquery below a find projection.
+		 */
 		if (IsA(root->parse->limitCount, Const))
 		{
 			Const *limitConst = (Const *) root->parse->limitCount;
-			if (DatumGetInt64(limitConst->constvalue) != 1)
+			int64 limitValue = DatumGetInt64(limitConst->constvalue);
+			if (limitValue != 1 &&
+				!(allowOffsetLimitOnThisQuery && limitValue > 1))
 			{
-				/* Dynamic streaming cursors only support limit 1 */
 				return false;
 			}
 		}
@@ -1018,13 +1231,14 @@ IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root)
 
 	if (root->parse->limitOffset != NULL)
 	{
-		/* Dynamic streaming requires offset 0 */
+		/* Positive offsets require the same per-plan authorization. */
 		if (IsA(root->parse->limitOffset, Const))
 		{
 			Const *offsetConst = (Const *) root->parse->limitOffset;
-			if (DatumGetInt64(offsetConst->constvalue) != 0)
+			int64 offsetValue = DatumGetInt64(offsetConst->constvalue);
+			if (offsetValue != 0 &&
+				!(allowOffsetLimitOnThisQuery && offsetValue > 0))
 			{
-				/* Dynamic streaming cursors only support offset 0 */
 				return false;
 			}
 		}
@@ -1036,7 +1250,8 @@ IsPlannerInfoValidForDynamicCursorPlans(PlannerInfo *root)
 	}
 
 	if (root->parent_root != NULL &&
-		!IsPlannerInfoValidForDynamicCursorPlans(root->parent_root))
+		!IsPlannerInfoValidForDynamicCursorPlans(root->parent_root,
+												 false /* allowOffsetLimitNode */))
 	{
 		/* In an unsupported subquery - use persisted cursors */
 		return false;
@@ -1154,7 +1369,28 @@ UpdatePathsWithDynamicStreamingCursorPlans(PlannerInfo *root, RelOptInfo *rel,
 		return false;
 	}
 
-	if (!IsPlannerInfoValidForDynamicCursorPlans(root))
+	bson_iter_t offsetLimitNodeAuthorizationIter;
+	bool hasOffsetLimitNodeAuthorization = PgbsonInitIteratorAtPath(
+		continuation, "allowOffsetLimitNode",
+		&offsetLimitNodeAuthorizationIter);
+	if (!hasOffsetLimitNodeAuthorization ||
+		!BSON_ITER_HOLDS_BOOL(&offsetLimitNodeAuthorizationIter))
+	{
+		ereport(ERROR, (errmsg("Invalid dynamic cursor planning authorization.")));
+	}
+
+	bool allowOffsetLimitNode = bson_iter_bool(
+		&offsetLimitNodeAuthorizationIter);
+
+	/* Apply before falling back to a persistent cursor, including unsupported query shapes. */
+	if (EnableSkipParallelPlansWithoutStats &&
+		(!EnablePerCollectionPlannerStatistics || rel->statlist == NIL))
+	{
+		rel->partial_pathlist = NIL;
+	}
+
+	if (!IsPlannerInfoValidForDynamicCursorPlans(
+			root, allowOffsetLimitNode))
 	{
 		/* The planner info is not valid for dynamic cursor plans - use persisted */
 		return false;
@@ -1478,6 +1714,14 @@ ExtensionCursorScanCreateCustomScanState(CustomScan *cscan)
 		}
 	}
 
+	if (DynamicCursorMaxBatchSize > 0 &&
+		scanState->execScanMethod == (ExecScanAccessMtd) ExtensionCursorScanNext)
+	{
+		scanState->currentBatchCount = 0;
+		scanState->execScanMethod =
+			(ExecScanAccessMtd) ExtensionCursorScanNextWithBatchSize;
+	}
+
 	return (Node *) cscanstate;
 }
 
@@ -1581,9 +1825,12 @@ ExtensionCursorScanExplainCustomScan(CustomScanState *node, List *ancestors,
 							 0, es);
 	}
 
+	HTAB *indexNameHash = CreateExplainIndexNameHash();
 	ExplainOpenGroup("custom_scan", "IndexDetails", false, es);
-	WalkAndExplainScanState((PlanState *) extensionCursorScanState->innerScanState, es);
+	WalkAndExplainScanState((PlanState *) extensionCursorScanState->innerScanState, es,
+							indexNameHash);
 	ExplainCloseGroup("custom_scan", "IndexDetails", false, es);
+	hash_destroy(indexNameHash);
 }
 
 
@@ -1630,13 +1877,50 @@ ExtensionCursorScanNext(CustomScanState *node)
 
 
 static TupleTableSlot *
+ExtensionCursorScanNextWithBatchSize(CustomScanState *node)
+{
+	Assert(DynamicCursorMaxBatchSize > 0);
+	ExtensionCursorScanState *extensionCursorScanState =
+		(ExtensionCursorScanState *) node;
+
+	if (extensionCursorScanState->currentBatchCount >= DynamicCursorMaxBatchSize)
+	{
+		return NULL;
+	}
+
+	TupleTableSlot *slot = ExtensionCursorScanNext(node);
+	if (TupIsNull(slot))
+	{
+		return slot;
+	}
+
+	extensionCursorScanState->currentBatchCount++;
+	return slot;
+}
+
+
+inline static void
+SetNextScanMethodOnContinuation(ExtensionCursorScanState *scanState)
+{
+	scanState->execScanMethod = (ExecScanAccessMtd) ExtensionCursorScanNext;
+	if (DynamicCursorMaxBatchSize > 0)
+	{
+		scanState->currentBatchCount = 0;
+		scanState->execScanMethod =
+			(ExecScanAccessMtd) ExtensionCursorScanNextWithBatchSize;
+	}
+}
+
+
+static TupleTableSlot *
 ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 {
 	ExtensionCursorScanState *scanState =
 		(ExtensionCursorScanState *) node;
 
 	/* From the next round, just use the vanilla next function */
-	scanState->execScanMethod = (ExecScanAccessMtd) ExtensionCursorScanNext;
+	SetNextScanMethodOnContinuation(scanState);
+
 	if (!ItemPointerIsValid(&scanState->userContinuationState))
 	{
 		return scanState->execScanMethod((ScanState *) node);
@@ -1648,12 +1932,12 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 	TupleTableSlot *slot = NULL;
 	IndexScanDesc scanDesc = NULL;
 	PGFunction skipTidsFunc = NULL;
+	ScanDirection indexScanDirection = ForwardScanDirection;
 	double numSkipped = 0;
 
 	/*
-	 * Dynamic cursor scans always use ForwardScanDirection. The comparison
-	 * logic below relies on this: cmp > 0 means we've passed the
-	 * continuation, cmp < 0 means we're before it.
+	 * The executor runs forward, but the access method can traverse index keys
+	 * backward to satisfy an ORDER BY.
 	 */
 	Assert(ScanDirectionIsForward(ps->ps.state->es_direction));
 
@@ -1686,6 +1970,12 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 				scanDesc->indexRelation->rd_rel->relam,
 				scanDesc->indexRelation->
 				rd_opfamily[0]);
+			if (scanDesc->numberOfOrderBys > 0)
+			{
+				indexScanDirection = GetOrderByScanDirectionFromDatum(
+					scanDesc->indexRelation->rd_opcoptions[0],
+					scanDesc->orderByData[0].sk_argument);
+			}
 		}
 
 		bytea **dedupBytes = NULL;
@@ -1693,10 +1983,32 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 		bytea *currentKeyBytes = DatumGetByteaP(currentKey);
 
 		const char *collation = NULL;
+		const bool copyIndexOptions = false;
+		bytea **indexOptions = RelationGetIndexAttOptions(scanDesc->indexRelation,
+														  copyIndexOptions);
+		if (indexOptions != NULL && indexOptions[0] != NULL)
+		{
+			const char *indexCollation = NULL;
+			uint32_t indexCollationLength = 0;
+			Get_Index_Collation_Option(
+				(BsonGinIndexOptionsBase *) indexOptions[0],
+				collation, indexCollation, indexCollationLength);
+			if (indexCollationLength > 0)
+			{
+				collation = indexCollation;
+			}
+		}
+
 		bool isComparisonValidIgnore = false;
 		int cmp = CompareSerializedBsonIndexTerms(currentKeyBytes,
 												  scanState->indexContinuation,
 												  collation, &isComparisonValidIgnore);
+		if (ScanDirectionIsBackward(indexScanDirection))
+		{
+			/* The term comparator follows physical index order. */
+			cmp = -cmp;
+		}
+
 		if (cmp > 0)
 		{
 			/* We passed the continuation (continuation point got deleted) */
@@ -1711,7 +2023,8 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 			continue;
 		}
 
-		/* Still at the same key - skip forward if TID < required TID
+		/* TIDs within a key remain ascending even when keys are scanned backward.
+		 * Still at the same key - skip forward if TID < required TID
 		 * We use the indexscan's TID here since we do not have HOT here.
 		 * TODO: Revisit with HOT (since the Heap's TID can be disjoint from
 		 * the index's TID in the case of HOT).
@@ -1742,6 +2055,11 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 		node->ss.ps.instrument->ntuples2 = numSkipped;
 	}
 
+	if (DynamicCursorMaxBatchSize > 0)
+	{
+		scanState->currentBatchCount++;
+	}
+
 	TupleTableSlot *ourSlot = node->ss.ss_ScanTupleSlot;
 	return ExecCopySlot(ourSlot, slot);
 }
@@ -1755,7 +2073,7 @@ ExtensionCursorScanNextWithContinuation(CustomScanState *node)
 	TupleTableSlot *slot = NULL;
 
 	/* From the next round, just use the vanilla next function */
-	scanState->execScanMethod = (ExecScanAccessMtd) ExtensionCursorScanNext;
+	SetNextScanMethodOnContinuation(scanState);
 	if (ItemPointerIsValid(&scanState->userContinuationState))
 	{
 		bool returnOnEquality = true;
@@ -1771,12 +2089,17 @@ ExtensionCursorScanNextWithContinuation(CustomScanState *node)
 
 		if (slot != NULL)
 		{
+			if (DynamicCursorMaxBatchSize > 0)
+			{
+				scanState->currentBatchCount++;
+			}
+
 			TupleTableSlot *ourSlot = node->ss.ss_ScanTupleSlot;
 			return ExecCopySlot(ourSlot, slot);
 		}
 	}
 
-	return ExtensionCursorScanNext(node);
+	return scanState->execScanMethod((ScanState *) node);
 }
 
 
@@ -1992,7 +2315,7 @@ RecurseAndWriteBitmapContinuation(pgbson_array_writer *arrayWriter,
 }
 
 
-static void
+static bool
 WriteContinuationBasedOnScanTypeAndState(ScanState *ps, pgbson_writer *writer,
 										 QueryScanType scanType)
 {
@@ -2083,6 +2406,11 @@ WriteContinuationBasedOnScanTypeAndState(ScanState *ps, pgbson_writer *writer,
 
 			bytea *dedupState = NULL;
 			Datum currentKey = DocumentDBRumGetCurrentIndexKey(scanDesc, &dedupState);
+			if (currentKey == (Datum) 0)
+			{
+				return false;
+			}
+
 			bytea *buffer = DatumGetByteaP(currentKey);
 			bson_value_t bufferBinary = { 0 };
 			bufferBinary.value_type = BSON_TYPE_BINARY;
@@ -2131,6 +2459,8 @@ WriteContinuationBasedOnScanTypeAndState(ScanState *ps, pgbson_writer *writer,
 			break;
 		}
 	}
+
+	return true;
 }
 
 
@@ -2364,16 +2694,16 @@ ParseContinuationDocument(pgbson *continuation, ParsedContinuationState *state)
 }
 
 
-static Path *
+Path *
 PlanWithIndexAndGetPath(PlannerInfo *root, RelOptInfo *rel,
-						ParsedContinuationState *state)
+						List *indexOids)
 {
 	List *indexList = NIL;
 	ListCell *indexCell;
 	foreach(indexCell, rel->indexlist)
 	{
 		IndexOptInfo *index = lfirst_node(IndexOptInfo, indexCell);
-		if (list_member_oid(state->indexOids, index->indexoid))
+		if (list_member_oid(indexOids, index->indexoid))
 		{
 			indexList = lappend(indexList, index);
 		}
@@ -2381,7 +2711,7 @@ PlanWithIndexAndGetPath(PlannerInfo *root, RelOptInfo *rel,
 
 	if (indexList == NIL)
 	{
-		if (state->indexOids == NIL)
+		if (indexOids == NIL)
 		{
 			ereport(ERROR, (errmsg(
 								"Continuation document is missing index information for bitmap scan")));
@@ -2425,8 +2755,21 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 							 PathTarget *baseRelPathTarget,
 							 ReplaceExtensionFunctionContext *indexContext)
 {
+	/*
+	 * The saved position (a TID, a primary key, or an index key) is only
+	 * meaningful in the table that the previous page read. The query is planned
+	 * again by collection name, so if the collection was dropped and created
+	 * again, or another collection was renamed onto its name, this is a
+	 * different table. That holds for every scan type, so check it once here.
+	 */
+	if (state->tableOid != rte->relid)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
+						errmsg(
+							"Cannot resume the cursor since its collection has been replaced.")));
+	}
+
 	inputContinuation->scanType = state->scanType;
-	inputContinuation->queryTableId = state->tableOid;
 	switch (state->scanType)
 	{
 		case QueryScanType_PrimaryKeyScan:
@@ -2476,8 +2819,7 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			 * WalkRelPathsAndCreateCustomPathsForFirstPage).
 			 */
 			bool needsOrderingPushdown =
-				root->sort_pathkeys != NIL ||
-				IsGroupByFullyPushableForStreaming(root);
+				GetRequiredStreamingPathKeys(root) != NIL;
 			if (existingPkPath != NULL)
 			{
 				if (needsOrderingPushdown && existingPkPath->path.pathkeys == NIL)
@@ -2523,6 +2865,19 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 						inputPath->indexinfo->indrestrictinfo, indexContext);
 			}
 
+			/*
+			 * The continuation should reproduce the original ordering. Fail
+			 * closed if the index or plan shape changed.
+			 */
+			if (!PathProvidesRequiredStreamingOrder(root, (Path *) inputPath))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
+								errmsg(
+									"Cannot resume primary key scan with the required ordering."),
+								errdetail_log(
+									"The resumed primary key path no longer provides the ordering required by the query; the index or plan shape changed since the cursor's first page.")));
+			}
+
 			return (Path *) CreateCustomScanPathForStreaming(root, rel,
 															 (Path *) inputPath,
 															 inputContinuation,
@@ -2531,16 +2886,7 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 
 		case QueryScanType_TidRangeScan:
 		{
-			/* Create a TIDRange scan against the relation resuming at the said TID
-			 * Note: We can't resume if the table's OID changed.
-			 */
-			if (state->tableOid != inputContinuation->queryTableId)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
-								errmsg(
-									"Cannot resume a TID range scan since the table ID has changed.")));
-			}
-
+			/* Create a TIDRange scan against the relation resuming at the said TID */
 			ItemPointer tidLowerPointPointer = palloc0(sizeof(ItemPointerData));
 			Const *tidLowerBoundConst = makeConst(TIDOID, -1, InvalidOid,
 												  sizeof(ItemPointerData),
@@ -2581,12 +2927,6 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 				&state->userContinuationState);
 			inputContinuation->indexContinuation = DatumGetByteaP(state->cursorDatums[0]);
 			inputContinuation->indexDedupState = state->dedupState;
-			if (state->tableOid != inputContinuation->queryTableId)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
-								errmsg(
-									"Cannot resume a secondary index scan since the table ID has changed.")));
-			}
 
 			ListCell *cell;
 			IndexPath *resumePath = NULL;
@@ -2620,7 +2960,7 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			if (resumePath == NULL)
 			{
 				/* Here we need to plan a path that uses this index with that continuation */
-				Path *finalPath = PlanWithIndexAndGetPath(root, rel, state);
+				Path *finalPath = PlanWithIndexAndGetPath(root, rel, state->indexOids);
 				if (finalPath == NULL)
 				{
 					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
@@ -2668,7 +3008,8 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			}
 
 			/* Here we need to add the operators to skip based on continuation */
-			AddContinuationQualsToIndexPath(root, rel, resumePath, state);
+			AddContinuationQualsToIndexPath(root, rel, resumePath, state->cursorDatums[0],
+											state->dedupState);
 
 			/* Note: The query can change state across continuations (what started as an indexonlyscan
 			 * can become indexscans and vice versa. Allow this to happen as writes happen since
@@ -2683,6 +3024,19 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			{
 				state->scanType = QueryScanType_SecondaryIndexScan;
 				AddOrderByRequiredClausesIfNecessary(resumePath, root, rel);
+			}
+
+			/* Defensive; see the primary key scan resume above. */
+			if (!PathProvidesRequiredStreamingOrder(root, (Path *) resumePath))
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
+								errmsg(
+									"Cannot resume secondary index scan with the required ordering."),
+								errdetail_log(
+									"The resumed secondary index path on \"%s\" no longer provides the ordering required by the query; the index or plan shape changed since the cursor's first page.",
+									resumePath->indexinfo != NULL ?
+									get_rel_name(resumePath->indexinfo->indexoid) :
+									"<unknown>")));
 			}
 
 			inputContinuation->scanType = state->scanType;
@@ -2702,12 +3056,6 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			 */
 			inputContinuation->itemPointerAsUint64 = ItemPointerToUint64(
 				&state->userContinuationState);
-			if (state->tableOid != inputContinuation->queryTableId)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_QUERYPLANKILLED),
-								errmsg(
-									"Cannot resume a secondary index bitmap scan since the table ID has changed.")));
-			}
 
 			/* First check if any of the existing paths match the bitmap path */
 			ListCell *indexCell;
@@ -2775,7 +3123,7 @@ GeneratePathFromContinuation(ParsedContinuationState *state,
 			}
 
 			/* If we got here, we didn't find a bitmap or index path already created */
-			Path *finalPath = PlanWithIndexAndGetPath(root, rel, state);
+			Path *finalPath = PlanWithIndexAndGetPath(root, rel, state->indexOids);
 			if (IsA(finalPath, BitmapHeapPath))
 			{
 				return (Path *) CreateCustomScanPathForStreaming(root, rel,
@@ -2831,7 +3179,7 @@ MakeSimpleIndexClause(PlannerInfo *root, OpExpr *expr)
  * an ordered scan. Otherwise, the index layer may choose a fast/regular scan
  * which may violate the assumptions made for ordered scans.
  */
-static void
+void
 AddOrderByRequiredClausesIfNecessary(IndexPath *indexPath, PlannerInfo *root,
 									 RelOptInfo *rel)
 {
@@ -2858,16 +3206,16 @@ AddOrderByRequiredClausesIfNecessary(IndexPath *indexPath, PlannerInfo *root,
 }
 
 
-static void
+void
 AddContinuationQualsToIndexPath(PlannerInfo *root, RelOptInfo *rel, IndexPath *resumePath,
-								ParsedContinuationState *state)
+								Datum continuationDatum, const bytea *dedupState)
 {
-	if (state->cursorDatums[0] == (Datum) 0)
+	if (continuationDatum == (Datum) 0)
 	{
 		ereport(ERROR, (errmsg("Invalid continuation provided - missing cursor state")));
 	}
 
-	bytea *continuationBuffer = DatumGetByteaPP(state->cursorDatums[0]);
+	bytea *continuationBuffer = DatumGetByteaPP(continuationDatum);
 
 	/* We add this as a min operator on this index */
 	const char *firstPath = GetCompositeFirstIndexPath(
@@ -2886,13 +3234,13 @@ AddContinuationQualsToIndexPath(PlannerInfo *root, RelOptInfo *rel, IndexPath *r
 	/* When the continuation carried a serialized dedup state, embed it so the
 	 * ordered scan can restore its dedup tracker and suppress documents already
 	 * returned on earlier pages. */
-	if (state->dedupState != NULL)
+	if (dedupState != NULL)
 	{
 		bson_value_t dedupValue = { 0 };
 		dedupValue.value_type = BSON_TYPE_BINARY;
 		dedupValue.value.v_binary.subtype = 0;
-		dedupValue.value.v_binary.data = (uint8_t *) state->dedupState;
-		dedupValue.value.v_binary.data_len = VARSIZE_ANY(state->dedupState);
+		dedupValue.value.v_binary.data = (uint8_t *) dedupState;
+		dedupValue.value.v_binary.data_len = VARSIZE_ANY(dedupState);
 		PgbsonWriterAppendValue(&childWriter, "dedupState", 10, &dedupValue);
 	}
 

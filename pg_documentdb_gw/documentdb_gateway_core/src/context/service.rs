@@ -9,8 +9,9 @@
 use std::{sync::Arc, time::Duration};
 
 use crate::{
+    auth::AuthenticationManager,
     configuration::{DynamicConfiguration, SetupConfiguration},
-    context::{CursorStore, SessionManager, TransactionStore},
+    context::{CursorStore, SessionManager, SessionResourceMetrics, TransactionStore},
     postgres::{conn_mgmt::PoolManager, QueryCatalog},
     service::TlsProvider,
 };
@@ -21,8 +22,9 @@ pub struct ServiceContextInner {
     pub dynamic_configuration: Arc<dyn DynamicConfiguration>,
     pub connection_pool_manager: Arc<PoolManager>,
     pub tls_provider: TlsProvider,
-    pub request_metrics_enabled: bool,
+    request_metrics_enabled: bool,
     session_manager: SessionManager,
+    authentication_manager: AuthenticationManager,
 }
 
 #[derive(Debug, Clone)]
@@ -35,16 +37,29 @@ impl ServiceContext {
         dynamic_configuration: Arc<dyn DynamicConfiguration>,
         connection_pool_manager: Arc<PoolManager>,
         tls_provider: TlsProvider,
+        authentication_manager: AuthenticationManager,
     ) -> Self {
         let request_metrics_enabled = setup_configuration
             .telemetry_settings()
             .request_metrics_enabled();
-        let timeout_secs = setup_configuration.transaction_timeout_secs();
-        let cursor_store = CursorStore::with_reaper(Arc::clone(&dynamic_configuration), true);
-        let transaction_store = TransactionStore::new(Duration::from_secs(timeout_secs));
+
+        // Session Resource Metrics Are Managed Separately
+        let session_resource_metrics =
+            SessionResourceMetrics::new(dynamic_configuration.enable_request_metrics());
+        let timeout_secs = dynamic_configuration.transaction_timeout_sec();
+        let cursor_store = CursorStore::with_reaper(
+            Arc::clone(&dynamic_configuration),
+            session_resource_metrics.clone(),
+            true,
+        );
+        let transaction_store = TransactionStore::new(
+            Duration::from_secs(timeout_secs),
+            session_resource_metrics.clone(),
+        );
         let session_manager = SessionManager::new(
             transaction_store,
             cursor_store,
+            session_resource_metrics,
             Duration::from_secs(timeout_secs) / 2,
         );
 
@@ -55,6 +70,7 @@ impl ServiceContext {
             tls_provider,
             request_metrics_enabled,
             session_manager,
+            authentication_manager,
         };
         Self(Arc::new(inner))
     }
@@ -67,6 +83,11 @@ impl ServiceContext {
     #[must_use]
     pub fn transaction_store(&self) -> &TransactionStore {
         self.0.session_manager.transactions()
+    }
+
+    #[must_use]
+    pub fn session_manager(&self) -> &SessionManager {
+        &self.0.session_manager
     }
 
     #[must_use]
@@ -97,5 +118,10 @@ impl ServiceContext {
     #[must_use]
     pub fn request_metrics_enabled(&self) -> bool {
         self.0.request_metrics_enabled
+    }
+
+    #[must_use]
+    pub fn authentication_manager(&self) -> &AuthenticationManager {
+        &self.0.authentication_manager
     }
 }

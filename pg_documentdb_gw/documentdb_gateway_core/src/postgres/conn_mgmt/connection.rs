@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * documentdb_gateway_core/src/postgres/conn_mgmt/connection.rs
  *
@@ -18,8 +19,6 @@ use tokio_postgres::{
 };
 
 use crate::postgres::{conn_mgmt::PoolConnection, PgDocument};
-#[cfg(feature = "postgres-sql-commenter")]
-use crate::telemetry::sql_commenter;
 
 /// Failure executing a SQL statement against the backend: either the backend
 /// rejected the statement or the connection's deadline expired first.
@@ -97,6 +96,22 @@ pub struct Connection {
     default_command_deadline: Duration,
 }
 
+/// Discard a connection if the caller drops a statement before it completes.
+struct StatementGuard<'a> {
+    abandoned: &'a AtomicU64,
+    deadline: Duration,
+    completed: bool,
+}
+
+impl Drop for StatementGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.abandoned
+                .store(duration_to_nanos(self.deadline).max(1), Ordering::Relaxed);
+        }
+    }
+}
+
 impl Connection {
     #[must_use]
     pub fn new(
@@ -135,6 +150,22 @@ impl Connection {
         self.in_transaction
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+    }
+
+    /// Requests a session reset before this connection serves another pool
+    /// borrower.
+    ///
+    /// Call before issuing a session-level statement whose effect must not
+    /// outlive the current borrower, such as `SET statement_timeout`. Marking
+    /// first keeps the reset armed when the statement is cancelled or fails.
+    /// Transaction-scoped state (`SET LOCAL`) does not need it.
+    pub fn mark_session_state_modified(&self) {
+        self.client().mark_session_state_modified();
+    }
+
+    /// Whether a session reset is pending before this connection's next borrower.
+    pub fn session_state_modified(&self) -> bool {
+        self.client().session_state_modified()
     }
 
     /// The pooled connection backing this handle.
@@ -185,11 +216,15 @@ impl Connection {
         }
 
         let deadline = self.command_deadline();
+        let mut guard = StatementGuard {
+            abandoned: &self.abandoned_deadline_nanos,
+            deadline,
+            completed: false,
+        };
         let Ok(result) = tokio::time::timeout(deadline, statement).await else {
-            self.abandoned_deadline_nanos
-                .store(duration_to_nanos(deadline), Ordering::Relaxed);
             return Err(StatementError::Timeout(deadline));
         };
+        guard.completed = true;
         result
     }
 
@@ -226,27 +261,6 @@ impl Connection {
         parameter_types: &[Type],
         params: &[&(dyn ToSql + Sync)],
     ) -> std::result::Result<Vec<Row>, StatementError> {
-        #[cfg(feature = "postgres-sql-commenter")]
-        if parameter_types.len() == params.len() {
-            if let Some(comment) = sql_commenter::current_comment() {
-                // A per-request comment changes the statement text, so execute it
-                // as an ephemeral unnamed statement rather than caching it. This
-                // keeps the prepared-statement cache free of high-cardinality,
-                // single-use entries while still binding parameters by type.
-                let commented = format!("{query} {comment}");
-                let typed_params: Vec<(&(dyn ToSql + Sync), Type)> = params
-                    .iter()
-                    .copied()
-                    .zip(parameter_types.iter().cloned())
-                    .collect();
-                return self
-                    .client()
-                    .query_typed(&commented, &typed_params)
-                    .await
-                    .map_err(StatementError::Postgres);
-            }
-        }
-
         let statement = self
             .client()
             .prepare_typed_cached(query, parameter_types)
@@ -292,8 +306,9 @@ impl Connection {
 }
 
 impl Drop for Connection {
-    /// `RecyclingMethod::Fast` only checks that the socket is open, so this is
-    /// the last place a connection unsafe to reuse can be caught.
+    /// `RecyclingMethod::Fast` only checks that the socket is open, and the
+    /// session reset on checkout does not end a transaction, so this is the
+    /// last place a connection unsafe to reuse can be caught.
     ///
     /// An abandoned statement is closed — that aborts the backend's work,
     /// including any open transaction. An open transaction alone is rolled back
@@ -488,5 +503,125 @@ mod tests {
             rendered.contains(&format!("{deadline:?}")),
             "Display should include the deadline, got {rendered:?}"
         );
+    }
+
+    fn deadline_connection() -> Connection {
+        Connection {
+            inner: None,
+            in_transaction: AtomicBool::new(false),
+            abandoned_deadline_nanos: AtomicU64::new(0),
+            command_deadline_nanos: AtomicU64::new(duration_to_nanos(Duration::from_secs(30))),
+            default_command_deadline: Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_statement_marks_the_connection_unusable() {
+        let connection = deadline_connection();
+        let result = tokio::time::timeout(
+            Duration::from_millis(5),
+            connection.with_command_deadline(std::future::pending::<Result<(), StatementError>>()),
+        )
+        .await;
+        result.unwrap_err();
+        assert!(connection.abandoned_deadline().is_some());
+        let retried = connection
+            .with_command_deadline(async {
+                panic!("an abandoned connection must not start another operation");
+                #[expect(unreachable_code, reason = "the assertion must not be reached")]
+                Ok::<(), StatementError>(())
+            })
+            .await;
+        assert!(matches!(retried, Err(StatementError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn completed_statements_do_not_abandon_the_connection() {
+        let connection = deadline_connection();
+        connection
+            .with_command_deadline(async { Ok::<_, StatementError>(()) })
+            .await
+            .unwrap();
+        assert!(connection.abandoned_deadline().is_none());
+        assert!(connection
+            .with_command_deadline(async {
+                Err::<(), _>(StatementError::Timeout(Duration::from_secs(1)))
+            })
+            .await
+            .is_err());
+        assert!(connection.abandoned_deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_executing_query_removes_its_pooled_connection() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::oneshot,
+        };
+
+        use crate::{
+            configuration::DocumentDBSetupConfiguration,
+            postgres::{
+                conn_mgmt::{ConnectionPool, PgPoolSettings},
+                create_query_catalog,
+            },
+            testing::test_setup_configuration,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started, observed) = oneshot::channel();
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let length = socket.read_u32().await.unwrap();
+            let mut startup = vec![0; usize::try_from(length - 4).unwrap()];
+            socket.read_exact(&mut startup).await.unwrap();
+            socket
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+            let length = socket.read_u32().await.unwrap();
+            let mut query = vec![0; usize::try_from(length - 4).unwrap()];
+            socket.read_exact(&mut query).await.unwrap();
+            started.send(()).unwrap();
+            let mut rest = Vec::new();
+            socket.read_to_end(&mut rest).await.unwrap();
+        });
+        let setup = DocumentDBSetupConfiguration {
+            postgres_host_name: Some("127.0.0.1".to_owned()),
+            postgres_port: Some(port),
+            ..test_setup_configuration()
+        };
+        let pool = ConnectionPool::new_with_user(
+            &setup,
+            &create_query_catalog(),
+            "user",
+            None,
+            "test",
+            PgPoolSettings::system_pool_settings(1).with_connect_timeout(Duration::from_secs(1)),
+        )
+        .unwrap();
+        let connection = Connection::new(
+            pool.acquire_connection().await.unwrap(),
+            false,
+            Duration::from_secs(30),
+        );
+        {
+            let query = connection.batch_execute("SELECT 1");
+            tokio::pin!(query);
+            tokio::select! {
+                result = &mut query => panic!("backend must remain blocked: {result:?}"),
+                result = observed => result.unwrap(),
+            }
+        }
+        assert!(connection.abandoned_deadline().is_some());
+        drop(connection);
+        assert_eq!(pool.status().status().size, 0);
+        tokio::time::timeout(Duration::from_secs(2), backend)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

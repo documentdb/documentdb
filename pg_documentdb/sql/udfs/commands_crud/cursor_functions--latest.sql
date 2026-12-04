@@ -1,3 +1,12 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
+CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.cursor_state_support(internal)
+ RETURNS internal
+ LANGUAGE c
+ IMMUTABLE STRICT PARALLEL SAFE
+AS 'MODULE_PATHNAME', $function$command_cursor_state_support$function$;
+
 DROP FUNCTION IF EXISTS __API_SCHEMA_V2__.current_cursor_state(__CORE_SCHEMA_V2__.bson);
 
 DROP FUNCTION IF EXISTS __API_SCHEMA_V2__.cursor_state(__CORE_SCHEMA_V2__.bson, __CORE_SCHEMA_V2__.bson);
@@ -9,13 +18,21 @@ CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.current_cursor_state(__COR
  RETURNS __CORE_SCHEMA_V2__.bson
  LANGUAGE c
  STABLE
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_state_support
 AS 'MODULE_PATHNAME', $function$command_current_cursor_state$function$;
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.cursor_state(__CORE_SCHEMA_V2__.bson, __CORE_SCHEMA_V2__.bson)
  RETURNS bool
  LANGUAGE c
  IMMUTABLE STRICT
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_state_support
 AS 'MODULE_PATHNAME', $function$command_cursor_state$function$;
+
+CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.cursor_tracker_support(internal)
+ RETURNS internal
+ LANGUAGE c
+ IMMUTABLE STRICT PARALLEL SAFE
+AS 'MODULE_PATHNAME', $function$command_cursor_tracker_support$function$;
 
 -- PARALLEL SAFE so the continuation qual it injects onto the base scan does
 -- not disable parallel query plans. It performs a deterministic, side-effect
@@ -24,6 +41,7 @@ CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.cursor_tracker(__CORE_SCHE
  RETURNS bool
  LANGUAGE c
  IMMUTABLE STRICT PARALLEL SAFE
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_tracker_support
 AS 'MODULE_PATHNAME', $function$command_cursor_tracker$function$;
 
 -- Worker-side UDF for remote dynamic cursor pushdown.
@@ -66,12 +84,14 @@ CREATE OR REPLACE FUNCTION documentdb_api_internal_readonly.cursor_state(__CORE_
  RETURNS bool
  LANGUAGE c
  IMMUTABLE STRICT
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_state_support
 AS 'MODULE_PATHNAME', $function$command_cursor_state$function$;
 
 CREATE OR REPLACE FUNCTION documentdb_api_internal_readonly.current_cursor_state(__CORE_SCHEMA__.bson)
  RETURNS __CORE_SCHEMA__.bson
  LANGUAGE c
  STABLE
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_state_support
 AS 'MODULE_PATHNAME', $function$command_current_cursor_state$function$;
 
 
@@ -79,5 +99,6 @@ CREATE OR REPLACE FUNCTION documentdb_api_internal_readonly.cursor_tracker(__COR
  RETURNS bool
  LANGUAGE c
  IMMUTABLE STRICT PARALLEL SAFE
+ SUPPORT __API_SCHEMA_INTERNAL_V2__.cursor_tracker_support
 AS 'MODULE_PATHNAME', $function$command_cursor_tracker$function$;
 #endif

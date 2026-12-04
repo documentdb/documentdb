@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Licensed under the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * include/commands/update.h
  *
@@ -12,9 +14,11 @@
 
 #include <postgres.h>
 
+#include "collation/collation.h"
 #include "metadata/collection.h"
 #include "operators/bson_expr_eval.h"
 
+extern bool EnableUpdateQueryAst;
 
 /*
  * UpdateReturnValue specifies whether an update should return
@@ -58,6 +62,12 @@ typedef struct
 
 	/* parsed variable spec */
 	const bson_value_t *variableSpec;
+
+	/* collation string for document selection */
+	char collationString[MAX_ICU_COLLATION_LENGTH];
+
+	/* whether collation was explicitly specified, including "simple" */
+	bool hasExplicitCollation;
 } UpdateOneParams;
 
 

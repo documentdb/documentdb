@@ -795,7 +795,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson)
@@ -810,7 +810,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson)
@@ -826,7 +826,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -841,7 +841,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -857,7 +857,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -872,7 +872,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -888,7 +888,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) IS NOT NULL) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) IS NOT NULL) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2ds_ageo_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -903,7 +903,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint)) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
+         Query: SELECT document FROM documentdb_data.documents_5230_523006 collection WHERE (((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '5230'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))) ORDER BY (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523006 collection
                Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1475,7 +1475,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL)
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist" }'::documentdb_core.bson)
@@ -1492,7 +1492,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" } }'::documentdb_core.bson))
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberInt" : "5" }, "maxDistance" : { "$numberInt" : "8" }, "distanceField" : "dist" }'::documentdb_core.bson)
@@ -1510,7 +1510,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL)
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1527,7 +1527,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson))
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1545,7 +1545,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL)
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1562,7 +1562,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson))
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2d_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geometry(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ], "minDistance" : { "$numberDouble" : "0.80000000000000004441" }, "maxDistance" : { "$numberInt" : "1" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1580,7 +1580,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) IS NOT NULL)
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) IS NOT NULL) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2ds_ageo_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.geo'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.geo", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1597,7 +1597,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('db',
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson))
+               Query: SELECT document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson) AS distance FROM documentdb_data.documents_5230_523016 collection WHERE ((documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) IS NOT NULL) AND (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_internal.@|><|) '{ "a.b" : { "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true } }'::documentdb_core.bson) AND documentdb_api_internal.bson_indexopt_scan(document))
                Node: host=localhost port=58070 dbname=regression
                ->  Index Scan using my_2ds_ab_idx on documentdb_data.documents_5230_523016 collection
                      Output: document, (documentdb_api_catalog.bson_validate_geography(document, 'a.b'::text) OPERATOR(documentdb_api_catalog.<|-|>) '{ "key" : "a.b", "near" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] }, "minDistance" : { "$numberInt" : "500000" }, "maxDistance" : { "$numberInt" : "1500000" }, "distanceField" : "dist", "spherical" : true }'::documentdb_core.bson)
@@ -1699,9 +1699,219 @@ SELECT document FROM bson_aggregation_distinct('db', '{ "distinct": "near_sphere
 SELECT documentdb_api.find_and_modify('db', '{"findAndModify": "near_sphere_distinct", "query": { "loc.coordinates": { "$near": [0, 0], "$maxDistance": 1} }, "sort": {"_id": -1}, "update": {"a": 10}, "fields": {"_id": 1}}');
 ERROR:  Operators $geoNear, $near, and $nearSphere cannot be used in this particular context
 CONTEXT:  SQL statement "SELECT ctid, object_id, document, tableoid FROM documentdb_data.documents_5231_523025 WHERE  documentdb_api_internal.bson_query_match(document, $1::documentdb_core.bson, $2::documentdb_core.bson, $3::text) ORDER BY documentdb_api_catalog.bson_orderby(document, $4::documentdb_core.bson) DESC LIMIT 1 FOR UPDATE"
-SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5231 WHERE shard_key_value = 5231"
+SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5231 WHERE shard_key_value = $2"
 -- If no sort clause then near decides the ordering
 SELECT documentdb_api.find_and_modify('db', '{"findAndModify": "near_sphere_distinct", "query": { "loc.coordinates": { "$near": [30, 30]} }, "update": {"a": 10}, "fields": {"_id": 1}}');
 ERROR:  Operators $geoNear, $near, and $nearSphere cannot be used in this particular context
 CONTEXT:  SQL statement "SELECT ctid, object_id, document, tableoid FROM documentdb_data.documents_5231_523025 WHERE  documentdb_api_internal.bson_query_match(document, $1::documentdb_core.bson, $2::documentdb_core.bson, $3::text) LIMIT 1 FOR UPDATE"
-SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5231 WHERE shard_key_value = 5231"
+SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5231 WHERE shard_key_value = $2"
+-- Longitudes 180 and -180 describe the same meridian. A document indexed under one
+-- representation must not break the ordering of a nearest neighbour index scan that is
+-- anchored at the other representation.
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 1, "loc": { "type": "Point", "coordinates": [180, -0.25]} }', NULL);
+NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 2, "loc": { "type": "Point", "coordinates": [-180, 0]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 3, "loc": { "type": "Point", "coordinates": [179.5, 0]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 4, "loc": { "type": "Point", "coordinates": [-179, 0]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 5, "loc": { "type": "Point", "coordinates": [180, 45]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_antimeridian','{ "_id": 6, "loc": { "type": "Point", "coordinates": [-180, -60]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "near_antimeridian", "indexes": [{"key": {"loc": "2dsphere"}, "name": "my_2ds_antimeridian_idx" }]}', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.drop_primary_key('db','near_antimeridian');
+ drop_primary_key 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+-- Reference point on the meridian, expressed either way
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [180, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [-180, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+-- Legacy coordinate pair on the meridian
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$nearSphere": [180, 0] } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+-- Reference point on the meridian away from the equator
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [180, 45] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+-- Bounded by maxDistance, so a reference point written one way must find a location on
+-- the meridian written the other way at zero distance.
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [180, 0] }, "$maxDistance": 1 } } } }');
+                                                                document                                                                 
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [-180, -0.25] }, "$maxDistance": 1 } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+(1 row)
+
+-- A reference point just off the meridian still orders correctly
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [179.9, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+-- The same disagreement is reachable from a reference point that is merely very close to
+-- the meridian rather than exactly on it, in either direction.
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [179.9999999, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [-179.9999999, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_antimeridian", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [179.99999999999997, 0] } } } } }');
+                                                                   document                                                                    
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberDouble" : "-0.25" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "179.5" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "4" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-179" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "5" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "180" }, { "$numberInt" : "45" } ] } }
+ { "_id" : { "$numberInt" : "6" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "-180" }, { "$numberInt" : "-60" } ] } }
+(6 rows)
+
+-- Two locations closer together than the exact distance computation can resolve are
+-- reported as coincident while their index bounding boxes still separate them, so the
+-- index bound must not exceed the exact distance there either.
+SELECT documentdb_api.insert_one('db','near_coincident','{ "_id": 1, "loc": { "type": "Point", "coordinates": [0, 0]} }', NULL);
+NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_coincident','{ "_id": 2, "loc": { "type": "Point", "coordinates": [0.5, 0.5]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','near_coincident','{ "_id": 3, "loc": { "type": "Point", "coordinates": [-0.5, -0.5]} }', NULL);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "near_coincident", "indexes": [{"key": {"loc": "2dsphere"}, "name": "my_2ds_coincident_idx" }]}', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.drop_primary_key('db','near_coincident');
+ drop_primary_key 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_coincident", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [0.000000000001, 0.000000000001] } } } } }');
+                                                                     document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "0.5" }, { "$numberDouble" : "0.5" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "-0.5" }, { "$numberDouble" : "-0.5" } ] } }
+(3 rows)
+
+SELECT document FROM bson_aggregation_find('db', '{ "find": "near_coincident", "filter": { "loc": { "$near": { "$geometry": { "type": "Point", "coordinates": [-0.000000000001, -0.000000000001] } } } } }');
+                                                                     document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberInt" : "0" }, { "$numberInt" : "0" } ] } }
+ { "_id" : { "$numberInt" : "3" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "-0.5" }, { "$numberDouble" : "-0.5" } ] } }
+ { "_id" : { "$numberInt" : "2" }, "loc" : { "type" : "Point", "coordinates" : [ { "$numberDouble" : "0.5" }, { "$numberDouble" : "0.5" } ] } }
+(3 rows)
+

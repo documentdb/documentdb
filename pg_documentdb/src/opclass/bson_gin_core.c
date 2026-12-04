@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * src/opclass/bson_gin_core.c
  *
@@ -127,7 +128,6 @@ typedef struct DollarExistsQueryData
 } DollarExistsQueryData;
 
 extern bool EnableGenerateNonExistsTerm;
-extern bool EnableSkipDottedFieldIndexTerms;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -184,6 +184,8 @@ static int32_t GinBsonComparePartialBitsWiseOperator(BsonIndexTerm *queryValue,
 													 bitsCompareFunc);
 static void ProcessExtractQueryForRegex(pgbsonelement *element,
 										bool *partialmatch, Pointer *extra_data);
+static Datum GenerateRegexValueTerm(pgbsonelement *element,
+									const IndexTermCreateMetadata *metadata);
 static Datum GenerateEmptyArrayTerm(pgbsonelement *filterElement, const
 									IndexTermCreateMetadata *metadata);
 static inline Datum * GenerateNullEqualityIndexTerms(int32 *nentries, bool **partialmatch,
@@ -1124,6 +1126,7 @@ GenerateTermsForPath(pgbson *bson, GenerateTermsContext *context)
 		pathData->hasTruncatedTerms = false;
 		pathData->hasArrayAncestors = false;
 		pathData->hasArrayValues = false;
+		pathData->hasEmptyArrayValues = false;
 	}
 
 	bool inArrayContext = false;
@@ -1536,8 +1539,7 @@ GenerateTermPath(bson_iter_t *bsonIter, const char *basePath,
 				NotifyHasArrayAncestors(context, pathIndex, option);
 			}
 
-			if (EnableSkipDottedFieldIndexTerms && !isArrayTerm &&
-				strchr(fieldName, '.') != NULL)
+			if (!isArrayTerm && strchr(fieldName, '.') != NULL)
 			{
 				/* Field names with dotted path fields are not directly indexed since they can interfere with
 				 * queries for the same field.
@@ -1552,8 +1554,7 @@ GenerateTermPath(bson_iter_t *bsonIter, const char *basePath,
 		case IndexTraverse_MatchAndRecurse:
 		case IndexTraverse_Match:
 		{
-			if (EnableSkipDottedFieldIndexTerms && !isArrayTerm &&
-				strchr(fieldName, '.') != NULL)
+			if (!isArrayTerm && strchr(fieldName, '.') != NULL)
 			{
 				/* Field names with dotted path fields are not directly indexed since they can interfere with
 				 * queries for the same field.
@@ -1604,11 +1605,12 @@ GenerateTermPath(bson_iter_t *bsonIter, const char *basePath,
 			GinEntryPathData *pathData = context->getPathDataFunc(context->pathDataState,
 																  pathIndex);
 
-			/* An empty array makes the path multi-key; record it when per-path
-			 * multi-key metadata tracking is enabled. */
-			if (isEmptyArrayMatch && context->markEmptyArrayAsMultiKey)
+			/* An empty array is indexed as undefined, so index only scans can't
+			 * reconstruct the original [] value. Record it so the caller can mark
+			 * the path multi-key. */
+			if (isEmptyArrayMatch)
 			{
-				pathData->hasArrayValues = true;
+				pathData->hasEmptyArrayValues = true;
 			}
 
 			if (pathData->skipGenerateTopLevelDocumentTerm &&
@@ -2503,6 +2505,11 @@ GinBsonExtractQueryIn(BsonExtractQueryArgs *args)
 
 		inArraySize++;
 		arrayHasNull = arrayHasNull || arrayValue->value_type == BSON_TYPE_NULL;
+		if (arrayValue->value_type == BSON_TYPE_REGEX)
+		{
+			/* A regex also gets an exact term for the regex itself. */
+			inArraySize++;
+		}
 	}
 
 	if (arrayHasNull)
@@ -2543,8 +2550,10 @@ GinBsonExtractQueryIn(BsonExtractQueryArgs *args)
 		element.pathLength = queryElement.pathLength;
 		element.bsonValue = *bson_iter_value(&arrayIter);
 
+		Datum regexValueTerm = (Datum) 0;
 		if (element.bsonValue.value_type == BSON_TYPE_REGEX)
 		{
+			regexValueTerm = GenerateRegexValueTerm(&element, &args->termMetadata);
 			ProcessExtractQueryForRegex(&element, &partialMatchArray[index],
 										&extraDataArray[index]);
 			inQueryData->arrayHasRegex = true;
@@ -2558,6 +2567,11 @@ GinBsonExtractQueryIn(BsonExtractQueryArgs *args)
 		inQueryData->arrayHasTruncation = inQueryData->arrayHasTruncation ||
 										  serializedTerm.isIndexTermTruncated;
 		index++;
+
+		if (regexValueTerm != (Datum) 0)
+		{
+			entries[index++] = regexValueTerm;
+		}
 	}
 
 	inQueryData->inTermCount = index;
@@ -2630,6 +2644,11 @@ GinBsonExtractQueryNotIn(BsonExtractQueryArgs *args)
 								"cannot nest $ under $in")));
 		}
 		termCount++;
+		if (arrayValue->value_type == BSON_TYPE_REGEX)
+		{
+			/* A regex also gets an exact term for the regex itself. */
+			termCount++;
+		}
 	}
 
 	/* we generate 5 more possible terms 1 for the root term, root exists term,
@@ -2666,9 +2685,11 @@ GinBsonExtractQueryNotIn(BsonExtractQueryArgs *args)
 		element.pathLength = queryElement.pathLength;
 		element.bsonValue = *bson_iter_value(&arrayIter);
 
+		Datum regexValueTerm = (Datum) 0;
 		if (element.bsonValue.value_type == BSON_TYPE_REGEX)
 		{
 			/* TODO(Truncation) */
+			regexValueTerm = GenerateRegexValueTerm(&element, &args->termMetadata);
 			ProcessExtractQueryForRegex(&element, &partialMatchArray[index],
 										&extraDataArray[index]);
 			queryData->arrayHasRegex = true;
@@ -2684,6 +2705,11 @@ GinBsonExtractQueryNotIn(BsonExtractQueryArgs *args)
 		queryData->arrayHasTruncation = serialized.isIndexTermTruncated;
 
 		index++;
+
+		if (regexValueTerm != (Datum) 0)
+		{
+			entries[index++] = regexValueTerm;
+		}
 	}
 
 	queryData->inTermCount = index;
@@ -4111,6 +4137,24 @@ ProcessExtractQueryForRegex(pgbsonelement *element, bool *partialmatch,
 	element->bsonValue.value_type = BSON_TYPE_UTF8;
 	element->bsonValue.value.v_utf8.str = "";
 	element->bsonValue.value.v_utf8.len = 0;
+}
+
+
+/*
+ * GenerateRegexValueTerm returns the index term of a regex element of a
+ * $in or $nin array as a value: the exact term of the regex itself.
+ * A regex in $in/$nin matches a string the pattern matches and also a value
+ * that is that same regex (same pattern and options), as $regex does
+ * (CompareRegexTextMatch); the partial match ProcessExtractQueryForRegex sets
+ * up only enumerates the path's strings, so the regex-valued terms need this
+ * exact term, as GinBsonExtractQueryRegex adds for a regex value.  Call it
+ * before ProcessExtractQueryForRegex, which turns the element into a string.
+ */
+static Datum
+GenerateRegexValueTerm(pgbsonelement *element, const IndexTermCreateMetadata *metadata)
+{
+	Assert(element->bsonValue.value_type == BSON_TYPE_REGEX);
+	return PointerGetDatum(SerializeBsonIndexTerm(element, metadata).indexTermVal);
 }
 
 

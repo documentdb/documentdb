@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/create_indexes_background.c
  *
@@ -15,6 +16,7 @@
 #include <access/xact.h>
 #include <catalog/dependency.h>
 #include <catalog/namespace.h>
+#include <commands/async.h>
 #include <executor/executor.h>
 #include <executor/spi.h>
 #include <lib/stringinfo.h>
@@ -27,10 +29,13 @@
 #include <tcop/pquery.h>
 #include <tcop/utility.h>
 #include <utils/builtins.h>
+#include <utils/inval.h>
 #include <utils/lsyscache.h>
 #include <utils/ruleutils.h>
 #include <utils/snapmgr.h>
 #include <utils/syscache.h>
+#include <utils/timestamp.h>
+#include <utils/wait_event.h>
 #include "utils/backend_status.h"
 #include "catalog/pg_authid.h"
 #include "commands/defrem.h"
@@ -57,6 +62,7 @@
 #include "utils/guc_utils.h"
 #include "utils/list_utils.h"
 #include "utils/query_utils.h"
+#include "utils/role_utils.h"
 #include "utils/feature_counter.h"
 #include "utils/index_utils.h"
 #include "utils/version_utils.h"
@@ -68,6 +74,7 @@
 
 #define FinishKey "finish"
 #define FinishKeyLength 6
+#define IndexQueueNotifyChannel "documentdb_index_queue"
 
 
 /*
@@ -113,6 +120,12 @@ typedef enum BackgroundIndexRunStatus
 	RunStatus_IndexBuildDone = 4,
 } BackgroundIndexRunStatus;
 
+typedef struct BackgroundIndexBuildState
+{
+	uint64 collectionId;
+	TimestampTz startedAt;
+} BackgroundIndexBuildState;
+
 bool ShouldSetupIndexQueueInUdf = true;
 extern int MaxIndexBuildAttempts;
 extern int IndexQueueEvictionIntervalInSec;
@@ -121,6 +134,9 @@ extern bool EnableDropInvalidIndexesOnReadOnly;
 extern bool SkipIndexCleanupOnFailure;
 extern bool SkipIndexCleanupOnReindex;
 extern bool EnableUniqueReindex;
+extern bool EnableBackgroundIndexBuildNotify;
+extern int IndexBuildScheduleInSec;
+extern char *CurrentOpApplicationName;
 
 /*
  * IndexBuildFailurePoint: test-only GUC to inject failures at specific points
@@ -174,9 +190,7 @@ static IndexJobOpId * GetIndexBuildJobOpId(void);
 static void MarkIndexAsValid(int indexId);
 static bool IsSkippableError(int targetErrorCode, char *errMsg);
 static LockAcquireResult AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(
-	uint64 collectionId);
-static void ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(uint64
-																		collectionId);
+	uint64 collectionId, BackgroundIndexBuildState *buildState);
 static LOCKTAG CreateLockTagAdvisoryForCreateIndexBackground(uint64 collectionId);
 
 static BuildIndexesResult * CheckForIndexCmdToFinish(const List *indexIdList, char
@@ -193,15 +207,36 @@ static void TryDropCollectionIndex(int indexId, bool isReindex);
 static void TryDropCollectionIndexFromIndexDetails(IndexDetails *indexDetails, bool
 												   isReindex);
 static void TryDropReindexedCollectionIndex(IndexDetails *indexDetails);
-static bool PruneSkippableIndexes(MemoryContext mcxt);
+static bool PruneSkippableIndexes(MemoryContext mcxt,
+								  BackgroundIndexBuildState *buildState);
 static BackgroundIndexRunStatus build_index_concurrently_from_indexqueue_core(
-	MemoryContext stableContext);
+	MemoryContext stableContext, BackgroundIndexBuildState *buildState);
+static IndexCmdRequest * GetNextBackgroundIndexBuildRequest(MemoryContext stableContext,
+															BackgroundIndexBuildState *
+															buildState);
+static void ReleaseBackgroundIndexBuildLock(BackgroundIndexBuildState *buildState);
+static bool WaitForIndexCreateNotification(BackgroundIndexBuildState *buildState);
+static inline void SetIndexBuildApplicationName(const char *applicationName);
 static Datum build_index_background_core(PG_FUNCTION_ARGS);
 static void PostProcessIndexForReIndex(int64 collectionId, IndexDetails *details, bool
 									   isReindexViaCreate);
+static void UpdatePostgresIndexForBackgroundOperation(uint64_t collectionId, int indexId,
+													  int operation, bool value,
+													  const char *indexNameSuffix);
 static void PostProcessIndexForCreateUnique(int64 collectionId, IndexDetails *details);
 static bool IndexSpecsAreEquivalentForUniqueness(const IndexSpec *leftIndexSpec,
 												 const IndexSpec *rightIndexSpec);
+
+
+void
+NotifyBackgroundIndexBuild(void)
+{
+	if (EnableBackgroundIndexBuildNotify)
+	{
+		/* PostgreSQL delivers the notification only if the enqueue commits. */
+		Async_Notify(IndexQueueNotifyChannel, "");
+	}
+}
 
 
 /*
@@ -224,6 +259,26 @@ Datum
 command_build_index_background(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_VOID();
+}
+
+
+/*
+ * Use a session setting: physical creation and unique post-processing commit
+ * internally, so a SET LOCAL GUC is reset before validation even with
+ * a new GUC nest level. Use the same helper to restore the previous name.
+ * NULL means no override was made; an empty original name still needs restoring.
+ */
+static inline void
+SetIndexBuildApplicationName(const char *applicationName)
+{
+	if (applicationName != NULL)
+	{
+		const bool changeValue = true;
+		const bool isReload = false;
+		set_config_option("application_name", applicationName,
+						  PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SET,
+						  changeValue, 0, isReload);
+	}
 }
 
 
@@ -252,23 +307,230 @@ build_index_background_core(PG_FUNCTION_ARGS)
 		PG_RETURN_VOID();
 	}
 
+	int jobIndex = PG_ARGISNULL(0) ? 0 : PG_GETARG_INT32(0);
 	BackgroundIndexRunStatus runStatus = RunStatus_NoValidIndexFound;
 	MemoryContext createContext = AllocSetContextCreate(fcinfo->flinfo->fn_mcxt,
 														"Create Index Child context",
 														ALLOCSET_DEFAULT_SIZES);
+	BackgroundIndexBuildState buildState = { .startedAt = GetCurrentTimestamp() };
 	do {
-		runStatus = build_index_concurrently_from_indexqueue_core(createContext);
+		/*
+		 * Physical creation uses a helper connection, but unique validation runs
+		 * in this job session. Name the job for currentOp rather than adding a
+		 * special admission exception to the collector. Keep the saved name in
+		 * createContext so it survives the core's commits.
+		 *
+		 * Restore on normal return, including errors handled inside the core.
+		 * An escaping error tears down this dedicated session, so no additional
+		 * PG_TRY/PG_CATCH or volatile restoration state is needed here.
+		 */
+		char *previousApplicationName = NULL;
+		if (CurrentOpApplicationName != NULL && CurrentOpApplicationName[0] != '\0')
+		{
+			previousApplicationName = MemoryContextStrdup(createContext,
+														  application_name);
+			SetIndexBuildApplicationName(CurrentOpApplicationName);
+		}
+		runStatus = build_index_concurrently_from_indexqueue_core(createContext,
+																  &buildState);
+		SetIndexBuildApplicationName(previousApplicationName);
+		ReleaseBackgroundIndexBuildLock(&buildState);
 
 		/* Commit and start before doing another round */
 		PopAllActiveSnapshots();
 		CommitTransactionCommand();
 		StartTransactionCommand();
 		MemoryContextReset(createContext);
+
+		if (runStatus == RunStatus_NoValidIndexFound &&
+			EnableBackgroundIndexBuildNotify &&
+			jobIndex == 1 &&
+			WaitForIndexCreateNotification(&buildState))
+		{
+			runStatus = RunStatus_IndexBuildDone;
+		}
 	} while (runStatus == RunStatus_IndexBuildDone);
 
 	/* Clean up the memory context. */
 	MemoryContextDelete(createContext);
 	PG_RETURN_VOID();
+}
+
+
+/* Returns a request with its collection's background-build lock held. */
+static IndexCmdRequest *
+GetNextBackgroundIndexBuildRequest(MemoryContext stableContext,
+								   BackgroundIndexBuildState *buildState)
+{
+	IndexCmdRequest *volatile indexCmdRequest = NULL;
+	Assert(buildState->collectionId == 0);
+
+	PG_TRY();
+	{
+		List *excludeCollectionIds = NIL;
+		uint64 *collectionIds = GetCollectionIdsForIndexBuild(excludeCollectionIds);
+		while (collectionIds != NULL && collectionIds[0] != 0 && !indexCmdRequest)
+		{
+			CHECK_FOR_INTERRUPTS();
+
+			/* iterate over collectionIds array */
+			for (int i = 0; i < MaxNumActiveUsersIndexBuilds; i++)
+			{
+				if (collectionIds[i] == 0)
+				{
+					break;
+				}
+				uint64 collectionId = collectionIds[i];
+				if (AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(
+						collectionId, buildState) != LOCKACQUIRE_NOT_AVAIL)
+				{
+					indexCmdRequest = GetRequestFromIndexQueue(collectionId,
+															   stableContext);
+					if (indexCmdRequest)
+					{
+						break;
+					}
+
+					ReleaseBackgroundIndexBuildLock(buildState);
+				}
+
+				uint64 *collectionIdPtr = palloc(sizeof(uint64));
+				*collectionIdPtr = collectionId;
+				excludeCollectionIds = lappend(excludeCollectionIds, collectionIdPtr);
+
+				ereport(DEBUG1,
+						(errmsg("Excluded collectionId "UINT64_FORMAT, collectionId),
+						 errdetail_log("Excluded collectionId "UINT64_FORMAT,
+									   collectionId)));
+			}
+
+			if (indexCmdRequest || excludeCollectionIds == NIL)
+			{
+				break;
+			}
+
+			pfree(collectionIds);
+			collectionIds = GetCollectionIdsForIndexBuild(excludeCollectionIds);
+		}
+
+		if (collectionIds != NULL)
+		{
+			pfree(collectionIds);
+		}
+		list_free_deep(excludeCollectionIds);
+	}
+	PG_CATCH();
+	{
+		ReleaseBackgroundIndexBuildLock(buildState);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return indexCmdRequest;
+}
+
+
+static void
+ReleaseBackgroundIndexBuildLock(BackgroundIndexBuildState *buildState)
+{
+	if (buildState->collectionId != 0)
+	{
+		bool sessionLock = true;
+		LOCKTAG locktag = CreateLockTagAdvisoryForCreateIndexBackground(
+			buildState->collectionId);
+		(void) LockRelease(&locktag, ShareUpdateExclusiveLock, sessionLock);
+		buildState->collectionId = 0;
+	}
+}
+
+
+static bool
+WaitForIndexCreateNotification(BackgroundIndexBuildState *buildState)
+{
+	if (TimestampDifferenceExceeds(buildState->startedAt, GetCurrentTimestamp(),
+								   IndexBuildScheduleInSec * 1000))
+	{
+		return false;
+	}
+
+	/* Not volatile: the catch path rethrows rather than returning this value. */
+	bool workAvailable = false;
+	PG_TRY();
+	{
+		Async_Listen(IndexQueueNotifyChannel);
+		PopAllActiveSnapshots();
+		CommitTransactionCommand();
+
+		for (;;)
+		{
+			long remaining_ms = IndexBuildScheduleInSec * 1000L -
+								TimestampDifferenceMilliseconds(buildState->startedAt,
+																GetCurrentTimestamp());
+			if (remaining_ms <= 0)
+			{
+				break;
+			}
+
+			/* Reset before checking the queue to avoid losing a committed request. */
+			ResetLatch(MyLatch);
+			ProcessNotifyInterrupt(false);
+			CHECK_FOR_INTERRUPTS();
+			StartTransactionCommand();
+
+			/* LISTEN has committed; recheck before sleeping to close the enqueue race. */
+			IndexCmdRequest *indexCmdRequest =
+				GetNextBackgroundIndexBuildRequest(CurrentMemoryContext, buildState);
+			ReleaseBackgroundIndexBuildLock(buildState);
+			workAvailable = indexCmdRequest != NULL;
+			if (workAvailable)
+			{
+				pfree(indexCmdRequest->cmd);
+				if (indexCmdRequest->comment != NULL)
+				{
+					pfree(indexCmdRequest->comment);
+				}
+				pfree(indexCmdRequest);
+			}
+			PopAllActiveSnapshots();
+			CommitTransactionCommand();
+			if (workAvailable)
+			{
+				break;
+			}
+
+			remaining_ms = IndexBuildScheduleInSec * 1000L -
+						   TimestampDifferenceMilliseconds(buildState->startedAt,
+														   GetCurrentTimestamp());
+			if (remaining_ms <= 0)
+			{
+				break;
+			}
+
+			/* Do not retain a transaction or snapshot while waiting. */
+			WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					  remaining_ms, PG_WAIT_EXTENSION);
+		}
+
+		StartTransactionCommand();
+		Async_Unlisten(IndexQueueNotifyChannel);
+		CommitTransactionCommand();
+		StartTransactionCommand();
+	}
+	PG_CATCH();
+	{
+		ReleaseBackgroundIndexBuildLock(buildState);
+
+		/* UNLISTEN is transactional; detach even when the caller keeps its session. */
+		AbortCurrentTransaction();
+		StartTransactionCommand();
+		Async_Unlisten(IndexQueueNotifyChannel);
+		CommitTransactionCommand();
+		StartTransactionCommand();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return workAvailable;
 }
 
 
@@ -303,80 +565,28 @@ TryCleanupRequestFromQueue(IndexCmdRequest *request, bool skipIndexCleanup)
 
 
 static BackgroundIndexRunStatus
-build_index_concurrently_from_indexqueue_core(MemoryContext stableContext)
+build_index_concurrently_from_indexqueue_core(MemoryContext stableContext,
+											  BackgroundIndexBuildState *buildState)
 {
+	HTAB *indexNameCache = NULL;
+
 	/* Prioritize pruning the index queue for old indexes */
-	if (PruneSkippableIndexes(stableContext))
+	if (PruneSkippableIndexes(stableContext, buildState))
 	{
 		ereport(LOG, (errmsg(
 						  "Pruned skippable indexes. Retrying index checks in another round.")));
 		return RunStatus_PrunedSkippableIndexes;
 	}
 
-	List *excludeCollectionIds = NIL;
-	uint64 *collectionIds = GetCollectionIdsForIndexBuild(excludeCollectionIds);
-
-	volatile uint64_t collectionId = 0;
-	IndexCmdRequest *volatile indexCmdRequest = NULL;
-
-	while (collectionIds != NULL && collectionIds[0] != 0 && !indexCmdRequest)
-	{
-		/* iterate over collectionIds array */
-		for (int i = 0; i < MaxNumActiveUsersIndexBuilds; i++)
-		{
-			if (collectionIds[i] == 0)
-			{
-				break;
-			}
-			collectionId = collectionIds[i];
-			if (AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(
-					collectionId) != LOCKACQUIRE_NOT_AVAIL)
-			{
-				indexCmdRequest = GetRequestFromIndexQueue(collectionId, stableContext);
-				if (!indexCmdRequest)
-				{
-					/* Could not get any index requests for this collection, skip it for this round */
-					uint64 *collectionIdPtr = palloc(sizeof(uint64));
-					*collectionIdPtr = collectionId;
-					excludeCollectionIds = lappend(excludeCollectionIds, collectionIdPtr);
-
-					ereport(DEBUG1,
-							(errmsg("Excluded collectionId "UINT64_FORMAT, collectionId),
-							 errdetail_log("Excluded collectionId "UINT64_FORMAT,
-										   collectionId)));
-					ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(
-						collectionId);
-					continue;
-				}
-				break;
-			}
-			else
-			{
-				uint64 *collectionIdPtr = palloc(sizeof(uint64));
-				*collectionIdPtr = collectionId;
-				excludeCollectionIds = lappend(excludeCollectionIds, collectionIdPtr);
-
-				ereport(DEBUG1,
-						(errmsg("Excluded collectionId "UINT64_FORMAT, collectionId),
-						 errdetail_log("Excluded collectionId "UINT64_FORMAT,
-									   collectionId)));
-			}
-		}
-
-		if (excludeCollectionIds == NIL)
-		{
-			break;
-		}
-
-		/* excluded collectionids so far */
-		collectionIds = GetCollectionIdsForIndexBuild(excludeCollectionIds);
-	}
+	IndexCmdRequest *volatile indexCmdRequest =
+		GetNextBackgroundIndexBuildRequest(stableContext, buildState);
 
 	if (!indexCmdRequest)
 	{
 		return RunStatus_NoValidIndexFound;
 	}
 
+	volatile uint64_t collectionId = indexCmdRequest->collectionId;
 	if (indexCmdRequest->attemptCount >= MaxIndexBuildAttempts)
 	{
 		/* mark the request as skipped (pruned at a later point) */
@@ -499,6 +709,9 @@ build_index_concurrently_from_indexqueue_core(MemoryContext stableContext)
 		bool concurrently = true;
 		ExecuteCreatePostgresIndexCmd(cmd, concurrently, indexCmdRequest->userOid,
 									  useSerialExecution);
+
+		/* Refresh cached lookups after the other backend creates the index. */
+		AcceptInvalidationMessages();
 		indexCreated = true;
 	}
 	PG_CATCH();
@@ -686,7 +899,8 @@ build_index_concurrently_from_indexqueue_core(MemoryContext stableContext)
 		int errorCodeInternal = 0;
 		char *errorMessageInternal = NULL;
 		if (TryGetErrorMessageAndCode((ErrorData *) edata, &errorCodeInternal,
-									  &errorMessageInternal))
+									  &errorMessageInternal, stableContext,
+									  &indexNameCache))
 		{
 			errorCode = errorCodeInternal;
 			errorMessage = errorMessageInternal;
@@ -743,7 +957,7 @@ build_index_concurrently_from_indexqueue_core(MemoryContext stableContext)
 		PgbsonWriterAppendInt32(&writer, ErrCodeKey, ErrCodeLength, errorCode);
 		pgbson *newComment = PgbsonWriterGetPgbson(&writer);
 
-		if (indexCmdRequest->attemptCount > MaxIndexBuildAttempts)
+		if (indexCmdRequest->attemptCount >= MaxIndexBuildAttempts)
 		{
 			elog_unredacted("Removing request permanently index_id: %d and collectionId: "
 							UINT64_FORMAT,
@@ -804,7 +1018,6 @@ build_index_concurrently_from_indexqueue_core(MemoryContext stableContext)
 		TryDropReindexedCollectionIndex(indexDetails);
 	}
 
-	ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(collectionId);
 	return RunStatus_IndexBuildDone;
 }
 
@@ -984,7 +1197,8 @@ ParseReindexSpec(pgbson *reindexSpec, char **collectionName, bool *updateOptions
 
 static char *
 GenerateIndexCreateSpecForUpdateOptions(IndexDetails *indexDef, bool
-										buildAsUniqueForPrepareUnique)
+										buildAsUniqueForPrepareUnique,
+										const bson_value_t *defaultCollation)
 {
 	/* First convert indexSpec to bson */
 	pgbson *indexSpecBson = IndexSpecAsBson(&indexDef->indexSpec);
@@ -994,20 +1208,26 @@ GenerateIndexCreateSpecForUpdateOptions(IndexDetails *indexDef, bool
 	bson_iter_t indexSpecIter;
 	PgbsonInitIterator(indexSpecBson, &indexSpecIter);
 	bool ignoreUnknownIndexOptions = true;
+	const bool useTTLIndexInvalidOptionsError = false;
+
 	IndexDef *indexDefinition = ParseIndexDefDocumentInternal(&indexSpecIter,
 															  specJsonRepresentation,
 															  ignoreUnknownIndexOptions,
-															  buildAsUniqueForPrepareUnique);
+															  buildAsUniqueForPrepareUnique,
+															  useTTLIndexInvalidOptionsError,
+															  defaultCollation);
 
 	bool isBackgroundBuild = true;
 	bool createIndexesConcurrently = true;
 	bool isTempCollection = false;
+	bool isUpgradeOptionsCommand = true;
 	char *indexBuildCmd = CreatePostgresIndexCreationCmd(indexDef->collectionId,
 														 indexDefinition,
 														 indexDef->indexId,
 														 createIndexesConcurrently,
 														 isTempCollection,
-														 isBackgroundBuild);
+														 isBackgroundBuild,
+														 isUpgradeOptionsCommand);
 	return indexBuildCmd;
 }
 
@@ -1034,6 +1254,8 @@ command_reindex_index_background_internal(PG_FUNCTION_ARGS)
 	}
 
 	uint64 collectionId = collection->collectionId;
+	const bson_value_t *defaultCollation =
+		FetchAndCloneCollationSpecForCollection(collection);
 
 	/*
 	 * Please note that the advisory lock will be released after first transaction commit.
@@ -1070,6 +1292,12 @@ command_reindex_index_background_internal(PG_FUNCTION_ARGS)
 		}
 
 		StringInfo cmdStr = makeStringInfo();
+
+		/*
+		 * TODO_COLLATION: reindexing _id_ rebuilds only the primary key; the
+		 * collated unique index of a collection created with a collation is not
+		 * rebuilt, and updateOptions for it is only rejected through collMod.
+		 */
 		if (indexDef->indexSpec.indexUnique == BoolIndexOption_True)
 		{
 			if (!EnableUniqueReindex)
@@ -1090,7 +1318,8 @@ command_reindex_index_background_internal(PG_FUNCTION_ARGS)
 			{
 				bool buildAsUnique = true;
 				indexBuildCmd = GenerateIndexCreateSpecForUpdateOptions(indexDef,
-																		buildAsUnique);
+																		buildAsUnique,
+																		defaultCollation);
 			}
 			else
 			{
@@ -1143,7 +1372,8 @@ command_reindex_index_background_internal(PG_FUNCTION_ARGS)
 		{
 			bool buildAsUnique = false;
 			const char *indexBuildCmd = GenerateIndexCreateSpecForUpdateOptions(indexDef,
-																				buildAsUnique);
+																				buildAsUnique,
+																				defaultCollation);
 
 			const char *suffix = strstr(indexBuildCmd, "USING");
 			if (!suffix)
@@ -1222,17 +1452,38 @@ command_create_indexes_background_internal(PG_FUNCTION_ARGS)
 	CreateIndexesResult *result = palloc0(sizeof(CreateIndexesResult));
 	MemoryContext savedMemoryContext = CurrentMemoryContext;
 	ResourceOwner oldOwner = CurrentResourceOwner;
+	pgbson *volatile response = NULL;
 
-	/* use a subtransaction to correctly handle failures */
+	/*
+	 * Keep parsing and execution in a subtransaction so every failure retains
+	 * the established background response shape.
+	 */
 	BeginInternalSubTransaction(NULL);
 	PG_TRY();
 	{
-		bool buildAsUniqueForPrepareUnique = false;
-		CreateIndexesArg createIndexesArg = ParseCreateIndexesArg(&dbNameDatum,
-																  arg,
-																  buildAsUniqueForPrepareUnique);
-		*result = SubmitCreateIndexesRequest(dbNameDatum, createIndexesArg, snapshotSet);
+		CreateIndexesArg createIndexesArg = ParseCreateIndexesArg(&dbNameDatum, arg);
 
+		MemoryContextSwitchTo(savedMemoryContext);
+
+		pgbson *innerResponse = NULL;
+		if (IsClusterVersionAtleast(DocDB_V1, 2, 0))
+		{
+			bool skipCollectionCreateCheck = true;
+			innerResponse = RunCreateIndexesWithPrivilegeChecks(
+				dbNameDatum, createIndexesArg.collectionName, arg,
+				CreateIndexesPrivilegeMode_Background,
+				skipCollectionCreateCheck);
+		}
+		else
+		{
+			List *optionalIndexList = NIL;
+			CreateIndexesResult innerResult =
+				SubmitCreateIndexesRequest(
+					dbNameDatum, createIndexesArg, snapshotSet, optionalIndexList);
+			innerResponse = MakeCreateIndexesMsg(&innerResult);
+		}
+
+		response = innerResponse;
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(savedMemoryContext);
 		CurrentResourceOwner = oldOwner;
@@ -1244,6 +1495,7 @@ command_create_indexes_background_internal(PG_FUNCTION_ARGS)
 		 */
 		MemoryContextSwitchTo(savedMemoryContext);
 		ErrorData *edata = CopyErrorDataAndFlush();
+		response = NULL;
 		result->errcode = edata->sqlerrcode;
 		result->errmsg = edata->message;
 
@@ -1262,7 +1514,14 @@ command_create_indexes_background_internal(PG_FUNCTION_ARGS)
 	}
 	PG_END_TRY();
 
-	PG_RETURN_POINTER(MakeCreateIndexesMsg(result));
+	pfree(snapshotSet);
+
+	if (response == NULL)
+	{
+		response = MakeCreateIndexesMsg(result);
+	}
+
+	PG_RETURN_POINTER((pgbson *) response);
 }
 
 
@@ -1451,6 +1710,22 @@ setup_index_queue_table(PG_FUNCTION_ARGS)
 									&isNull);
 	}
 
+	if (majorVersion == DocDB_V1 &&
+		minorVersion == 2 &&
+		patchVersion == 0)
+	{
+		StringInfo grantStr = makeStringInfo();
+		bool isNull = false;
+		bool readOnly = false;
+		appendStringInfo(grantStr,
+						 "GRANT INSERT ON TABLE %s TO %s",
+						 quote_qualified_identifier(ApiCatalogSchemaNameV2,
+													GetIndexQueueTableName()),
+						 quote_identifier(API_RBAC_API_INDEX_CREATE_ROLE));
+		ExtensionExecuteQueryViaSPI(grantStr->data, readOnly, SPI_OK_UTILITY,
+									&isNull);
+	}
+
 	PG_RETURN_VOID();
 }
 
@@ -1461,7 +1736,8 @@ setup_index_queue_table(PG_FUNCTION_ARGS)
  */
 CreateIndexesResult
 SubmitCreateIndexesRequest(Datum dbNameDatum,
-						   CreateIndexesArg createIndexesArg, bool *volatile snapshotSet)
+						   CreateIndexesArg createIndexesArg, bool *volatile snapshotSet,
+						   List *optionalIndexDefList)
 {
 	char *collectionName = createIndexesArg.collectionName;
 	Datum collectionNameDatum = CStringGetTextDatum(collectionName);
@@ -1470,6 +1746,7 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 		.ok = true /* we will throw an error otherwise */
 	};
 
+	bool buildAsUniqueForPrepareUnique = false;
 	MongoCollection *collection =
 		GetMongoCollectionByNameDatum(dbNameDatum, collectionNameDatum,
 									  AccessShareLock);
@@ -1479,9 +1756,29 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 	}
 	else
 	{
-		/* collection does not exist, create it (or race for creating it) */
+		/*
+		 * Validate before implicit collection creation, then parse again below
+		 * with the collection metadata that wins any creation race.
+		 */
+		const bson_value_t *defaultCollationForValidation = NULL;
+		if (optionalIndexDefList == NIL)
+		{
+			List *indexDefListTemp =
+				GetIndexesDefList(&createIndexesArg.indexesValue,
+								  createIndexesArg.ignoreUnknownIndexOptions,
+								  buildAsUniqueForPrepareUnique,
+								  defaultCollationForValidation);
+			list_free_deep(indexDefListTemp);
+		}
+
+		/*
+		 * collection does not exist, create it (or race for creating it).
+		 * The creation is implicit to this command, so it may be carried
+		 * separately and committed before the index work that follows.
+		 */
+		bool canUseLibPq = true;
 		result.createdCollectionAutomatically =
-			CreateCollection(dbNameDatum, collectionNameDatum);
+			CreateCollection(dbNameDatum, collectionNameDatum, canUseLibPq);
 
 		collection = GetMongoCollectionByNameDatum(dbNameDatum, collectionNameDatum,
 												   AccessShareLock);
@@ -1496,7 +1793,31 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 		}
 	}
 
+	EnsureCollectionOwner(collection);
+
 	uint64 collectionId = collection->collectionId;
+	const bson_value_t *defaultCollation =
+		FetchAndCloneCollationSpecForCollection(collection);
+
+	List *indexDefList = NIL;
+	if (optionalIndexDefList != NIL)
+	{
+		if (createIndexesArg.indexesValue.value_type != BSON_TYPE_EOD)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
+							errmsg(
+								"Cannot specify both optionalIndexDefList and indexes array in createIndexesArg")));
+		}
+
+		indexDefList = optionalIndexDefList;
+	}
+	else
+	{
+		indexDefList = GetIndexesDefList(&createIndexesArg.indexesValue,
+										 createIndexesArg.ignoreUnknownIndexOptions,
+										 buildAsUniqueForPrepareUnique,
+										 defaultCollation);
+	}
 
 	/*
 	 * Please note that the advisory lock will be released after first transaction commit.
@@ -1524,21 +1845,20 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 	 * some of them due to an identical index.
 	 */
 
-	int nindexesRequested = list_length(createIndexesArg.indexDefList);
+	int nindexesRequested = list_length(indexDefList);
 
 	List *indexIdList = NIL;
-	createIndexesArg.indexDefList =
+	indexDefList =
 		CheckForConflictsAndPruneExistingIndexes(collectionId,
-												 createIndexesArg.indexDefList,
+												 indexDefList,
 												 &indexIdList);
 
 	result.numIndexesBefore = CollectionIdGetIndexCount(collectionId);
 
-	if (result.numIndexesBefore + list_length(createIndexesArg.indexDefList) >
-		MaxIndexesPerCollection)
+	if (result.numIndexesBefore + list_length(indexDefList) > MaxIndexesPerCollection)
 	{
 		int reportIndexDefIdx = MaxIndexesPerCollection - result.numIndexesBefore;
-		const IndexDef *reportIndexDef = list_nth(createIndexesArg.indexDefList,
+		const IndexDef *reportIndexDef = list_nth(indexDefList,
 												  reportIndexDefIdx);
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CANNOTCREATEINDEX),
 						errmsg("add index fails, too many indexes for %s.%s key:%s",
@@ -1567,18 +1887,26 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 
 		bool uniqueIndexOnly = false;
 		bool skipCheckCollectionCreate = true;
+		CreateIndexesArg parsedCreateIndexesArg = createIndexesArg;
+		if (list_length(indexDefList) > 0)
+		{
+			parsedCreateIndexesArg.indexesValue.value_type = BSON_TYPE_EOD;
+		}
+
 		CreateIndexesResult innerResult = create_indexes_non_concurrently(dbNameDatum,
-																		  createIndexesArg,
+																		  parsedCreateIndexesArg,
 																		  skipCheckCollectionCreate,
-																		  uniqueIndexOnly);
+																		  uniqueIndexOnly,
+																		  buildAsUniqueForPrepareUnique,
+																		  indexDefList);
 		innerResult.createdCollectionAutomatically = true;
 		return innerResult;
 	}
 
-	foreach(indexDefCell, createIndexesArg.indexDefList)
+	foreach(indexDefCell, indexDefList)
 	{
 		IndexDef *indexDef = (IndexDef *) lfirst(indexDefCell);
-		const IndexSpec indexSpec = MakeIndexSpecForIndexDef(indexDef);
+		const IndexSpec indexSpec = MakeIndexSpecFromIndexDef(indexDef);
 		bool indexIsValid = false;
 		int indexId = RecordCollectionIndex(collectionId, &indexSpec, indexIsValid);
 
@@ -1592,12 +1920,22 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 		}
 
 		bool isBackgroundBuild = true;
+		bool isUpgradeOptionsCommand = false;
 		char *cmd = CreatePostgresIndexCreationCmd(collectionId, indexDef, indexId,
 												   createIndexesConcurrently,
 												   isTempCollection,
-												   isBackgroundBuild);
+												   isBackgroundBuild,
+												   isUpgradeOptionsCommand);
 
-		Oid userOid = GetAuthenticatedUserId();
+		/*
+		 * A privileged request must be replayed as the index-create role so the
+		 * background worker can alter relations owned by the collection-owner
+		 * role. Ordinary requests retain their authenticated identity.
+		 */
+		Oid createIndexesRoleOid = CreateIndexesRoleOid();
+		Oid currentUserOid = GetUserId();
+		Oid userOid = currentUserOid == createIndexesRoleOid ?
+					  currentUserOid : GetAuthenticatedUserId();
 		AddRequestInIndexQueue(cmd, indexId, collectionId, CREATE_INDEX_COMMAND_TYPE,
 							   userOid);
 		indexIdList = lappend_int(indexIdList, indexId);
@@ -1606,7 +1944,7 @@ SubmitCreateIndexesRequest(Datum dbNameDatum,
 	ereport(DEBUG1, (errmsg(
 						 "Submitted all requests for collection indexes creation successfully")));
 	result.ok = true;
-	int indexCount = list_length(createIndexesArg.indexDefList);
+	int indexCount = list_length(indexDefList);
 
 	/*
 	 * Set "note" field of the response message based on whether we
@@ -1724,16 +2062,6 @@ PostProcessIndexForReIndex(int64 collectionId, IndexDetails *details, bool
 	if (details->indexSpec.indexUnique == BoolIndexOption_True)
 	{
 		/* Unique index being reindexed - need to update the constraint properties */
-		Oid indexOid = get_relname_relid(reindex_indexname, ApiDataNamespaceOid());
-
-		List *indexOidList = list_make1_oid(indexOid);
-
-		/* Add any additional shard OIDs needed for this */
-		bool ignoreMissingShards = false;
-		indexOidList = list_concat(indexOidList,
-								   GetShardIndexOids(collectionId, indexOid,
-													 ignoreMissingShards));
-
 		/* Failure injection point 4: Before prepareUnique during reindex */
 		if (IndexBuildFailurePoint == 4)
 		{
@@ -1744,7 +2072,10 @@ PostProcessIndexForReIndex(int64 collectionId, IndexDetails *details, bool
 		}
 
 		bool prepareUnique = true;
-		UpdatePostgresIndexesForPrepareUnique(indexOidList, prepareUnique);
+		UpdatePostgresIndexWithOverride(
+			collectionId, details->indexId,
+			INDEX_METADATA_UPDATE_OPERATION_PREPARE_UNIQUE, prepareUnique, "_ccnew",
+			UpdatePostgresIndexForBackgroundOperation);
 
 		/* Failure injection point 5: After prepareUnique, before first rename during reindex */
 		if (IndexBuildFailurePoint == 5)
@@ -1777,6 +2108,35 @@ PostProcessIndexForReIndex(int64 collectionId, IndexDetails *details, bool
 		psprintf("ALTER INDEX %s.%s RENAME to %s", ApiDataSchemaName, reindex_indexname,
 				 base_indexname),
 		readOnly, SPI_OK_UTILITY, &isNullIgnore);
+
+	/*
+	 * The renames swap only the names, so objects that depend on the original
+	 * index (e.g. the planner statistics object, which has an auto dependency
+	 * on it) are still attached to what is now the "_ccold" index. Move them to
+	 * the rebuilt index the same way REINDEX CONCURRENTLY does when it swaps
+	 * indexes. Otherwise dropping "_ccold" cascades to those objects, which
+	 * removes them from the rebuilt index and makes DROP INDEX CONCURRENTLY fail
+	 * with "must be first action in transaction" since the cascaded drop
+	 * assigns a transaction id before the index itself is dropped.
+	 */
+	Oid oldIndexOid = get_relname_relid(old_indexname, ApiDataNamespaceOid());
+	Oid newIndexOid = get_relname_relid(base_indexname, ApiDataNamespaceOid());
+	if (OidIsValid(oldIndexOid) && OidIsValid(newIndexOid))
+	{
+		changeDependenciesOn(RelationRelationId, oldIndexOid, newIndexOid);
+		CommandCounterIncrement();
+	}
+}
+
+
+static void
+UpdatePostgresIndexForBackgroundOperation(uint64_t collectionId, int indexId,
+										  int operation, bool value,
+										  const char *indexNameSuffix)
+{
+	bool ignoreMissingShards = false;
+	UpdatePostgresIndexCoreWithSuffix(collectionId, indexId, operation, value,
+									  indexNameSuffix, ignoreMissingShards);
 }
 
 
@@ -1909,14 +2269,6 @@ PostProcessIndexForCreateUnique(int64 collectionId, IndexDetails *details)
 		UINT64_FORMAT,
 		details->indexId, collectionId);
 
-	List *indexOidList = list_make1_oid(indexOid);
-
-	/* Add any additional shard OIDs needed for this */
-	bool ignoreMissingShards = false;
-	indexOidList = list_concat(indexOidList,
-							   GetShardIndexOids(collectionId, indexOid,
-												 ignoreMissingShards));
-
 	/* Failure injection point 1: Before registering exclusion constraint */
 	if (IndexBuildFailurePoint == 1)
 	{
@@ -1928,7 +2280,11 @@ PostProcessIndexForCreateUnique(int64 collectionId, IndexDetails *details)
 
 	/* Step 1: Register the exclusion constraint (unvalidated) so new writes are protected */
 	bool prepareUnique = true;
-	UpdatePostgresIndexesForPrepareUnique(indexOidList, prepareUnique);
+	const char *indexNameSuffix = NULL;
+	UpdatePostgresIndexWithOverride(
+		collectionId, details->indexId,
+		INDEX_METADATA_UPDATE_OPERATION_PREPARE_UNIQUE, prepareUnique, indexNameSuffix,
+		UpdatePostgresIndexForBackgroundOperation);
 
 	/* Failure injection point 2: After registering constraint, before commit */
 	if (IndexBuildFailurePoint == 2)
@@ -1989,9 +2345,11 @@ PostProcessIndexForCreateUnique(int64 collectionId, IndexDetails *details)
 	if (!skipTableWalk)
 	{
 		/* Validate uniqueness for existing rows (table walk) */
-		UpdatePostgresIndexCore(collectionId, details->indexId,
-								INDEX_METADATA_UPDATE_OPERATION_UNIQUE, true,
-								ignoreMissingShards);
+		bool unique = true;
+		UpdatePostgresIndexWithOverride(
+			collectionId, details->indexId,
+			INDEX_METADATA_UPDATE_OPERATION_UNIQUE, unique, indexNameSuffix,
+			UpdatePostgresIndexForBackgroundOperation);
 
 		/* Failure injection point 3: After table walk completes */
 		if (IndexBuildFailurePoint == 3)
@@ -2055,26 +2413,22 @@ IsSkippableError(int targetErrorCode, char *errMsg)
  * advisory lock that we acquire in AcquireAdvisoryExclusiveLockForCreateIndexes because of field4 tag.
  */
 static LockAcquireResult
-AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(uint64 collectionId)
+AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(uint64 collectionId,
+															BackgroundIndexBuildState *
+															buildState)
 {
+	Assert(buildState->collectionId == 0);
 	bool dontWait = true;
 	bool sessionLock = true;
 	LOCKTAG locktag = CreateLockTagAdvisoryForCreateIndexBackground(
 		collectionId);
-	return LockAcquire(&locktag, ShareUpdateExclusiveLock, sessionLock, dontWait);
-}
-
-
-/**
- * ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground releases the lock acquired by AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground
- */
-static void
-ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(uint64 collectionId)
-{
-	bool sessionLock = true;
-	LOCKTAG locktag = CreateLockTagAdvisoryForCreateIndexBackground(
-		collectionId);
-	(void) LockRelease(&locktag, ShareUpdateExclusiveLock, sessionLock);
+	LockAcquireResult result = LockAcquire(&locktag, ShareUpdateExclusiveLock,
+										   sessionLock, dontWait);
+	if (result != LOCKACQUIRE_NOT_AVAIL)
+	{
+		buildState->collectionId = collectionId;
+	}
+	return result;
 }
 
 
@@ -2095,12 +2449,9 @@ CreateLockTagAdvisoryForCreateIndexBackground(uint64 collectionId)
 
 /*
  * CheckForIndexCmdToFinish checks for the index command to finish for all indexIds present in indexIdList.
- * The count(indexId) will match the length(indexIdList) only if for each indexId in indexIdList, any one of following conditions are met:
- * 1. Request is already picked second time (attempt count >= 2) by cron-job before CheckForIndexCmdToFinish function could check its failure status.
- * 2. Request is not there in ApiCatalogSchemaName.{ExtensionObjectPrefix}_index_queue, which means it is completed successfully.
- * 3. Request is there in ApiCatalogSchemaName.{ExtensionObjectPrefix}_index_queue and index_cmd_status >= 3 (Failed, Skippable).
- * 4. Request is there in ApiCatalogSchemaName.{ExtensionObjectPrefix}_index_queue and index_cmd_status = 2 (InProgress)
- *    and corresponding global_pid (opid) is not present in pg_stat_activity. This means that process was abruptly failed.
+ * A skippable queue status reports an error immediately. Any other queue status
+ * remains pending. If no requested indexes remain in the queue, the metadata
+ * table determines whether the command completed successfully.
  */
 static BuildIndexesResult *
 CheckForIndexCmdToFinish(const List *indexIdList, char cmdType)
@@ -2113,14 +2464,14 @@ CheckForIndexCmdToFinish(const List *indexIdList, char cmdType)
 
 
 	/*  WITH query AS
-	 *      (SELECT index_cmd_status::int4, comment, attempt
+	 *      (SELECT index_cmd_status::int4, comment
 	 *      FROM ApiCatalogSchemaName.{ExtensionObjectPrefix}_index_queue piq
 	 *      WHERE cmd_type = 'C' AND index_id =ANY(ARRAY[32001, 32002, 32003, 32004, 32005, 32006])
 	 *  )
 	 *  SELECT COALESCE(CATALOG_SCHEMA.bson_array_agg(CoreSchemaNameV2.row_get_bson(query), ''), '{ "": [] }'::CORE_SCHEMA.bson) FROM query
 	 */
 	const char *query =
-		FormatSqlQuery("WITH query AS (SELECT index_cmd_status::int4, comment, attempt"
+		FormatSqlQuery("WITH query AS (SELECT index_cmd_status::int4, comment"
 					   " FROM %s piq "
 					   " WHERE cmd_type = $1 AND index_id =ANY($2)) "
 					   " SELECT COALESCE(%s.bson_array_agg(%s.row_get_bson(query), ''), '{ \"\": [] }'::%s) FROM query",
@@ -2168,7 +2519,6 @@ CheckForIndexCmdToFinish(const List *indexIdList, char cmdType)
 
 		int cmdStatus = IndexCmdStatus_Unknown;
 		bson_value_t comment = { 0 };
-		int attemptCount = 0;
 		while (bson_iter_next(&docIterator))
 		{
 			const char *key = bson_iter_key(&docIterator);
@@ -2180,33 +2530,19 @@ CheckForIndexCmdToFinish(const List *indexIdList, char cmdType)
 			{
 				comment = *bson_iter_value(&docIterator);
 			}
-			else if (strcmp(key, "attempt") == 0)
-			{
-				attemptCount = BsonValueAsInt32(bson_iter_value(&docIterator));
-			}
 		}
 
-		if (cmdStatus >= IndexCmdStatus_Failed)
+		if (cmdStatus == IndexCmdStatus_Skippable)
 		{
-			failedIndexComment = comment;
 			isAnyIndexFailed = true;
-		}
-
-		maxCmdStatus = Max(maxCmdStatus, cmdStatus);
-
-		if (attemptCount > MaxIndexBuildAttempts)
-		{
-			if (comment.value_type != BSON_TYPE_EOD)
+			if (comment.value_type != BSON_TYPE_EOD &&
+				!IsBsonValueEmptyDocument(&comment))
 			{
 				failedIndexComment = comment;
 			}
-			else
-			{
-				result->errmsg = "Failed to create index";
-				result->errcode = ERRCODE_DOCUMENTDB_INTERNALERROR;
-			}
-			isAnyIndexFailed = true;
 		}
+
+		maxCmdStatus = Max(maxCmdStatus, cmdStatus);
 
 		numIndexBuilds++;
 	}
@@ -2644,93 +2980,100 @@ RunIndexCommandOnMetadataCoordinator(const char *query, int expectedSpiOk)
 
 
 static bool
-PruneSkippableIndexes(MemoryContext mcxt)
+PruneSkippableIndexes(MemoryContext mcxt, BackgroundIndexBuildState *buildState)
 {
-	bool prunedIndexes = false;
-	List *excludeCollectionIds = NIL;
-	IndexCmdRequest *volatile request = GetSkippableRequestFromIndexQueue(
-		IndexQueueEvictionIntervalInSec, excludeCollectionIds, mcxt);
+	volatile bool prunedIndexes = false;
+	Assert(buildState->collectionId == 0);
 
-	while (request != NULL)
+	PG_TRY();
 	{
-		CHECK_FOR_INTERRUPTS();
-		if (EnableDropInvalidIndexesOnReadOnly)
+		List *excludeCollectionIds = NIL;
+		IndexCmdRequest *volatile request = GetSkippableRequestFromIndexQueue(
+			IndexQueueEvictionIntervalInSec, excludeCollectionIds, mcxt);
+
+		while (request != NULL)
 		{
-			if (XactReadOnly)
+			CHECK_FOR_INTERRUPTS();
+			if (EnableDropInvalidIndexesOnReadOnly)
 			{
-				/* This happens if default_transaction_readonly gets set to true
-				 * in this case, start a new transaction with read-write semantics
-				 * so that the drop index below can succeed.
-				 */
+				if (XactReadOnly)
+				{
+					/* This happens if default_transaction_readonly gets set to true
+					 * in this case, start a new transaction with read-write semantics
+					 * so that the drop index below can succeed.
+					 */
+					PopAllActiveSnapshots();
+					CommitTransactionCommand();
+					StartTransactionCommand();
+					SetGUCLocally("transaction_read_only", "false");
+				}
+			}
+
+			/* Acquire the lock to drop the index */
+			if (AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(
+					request->collectionId, buildState) != LOCKACQUIRE_NOT_AVAIL)
+			{
+				prunedIndexes = true;
+				elog_unredacted(
+					"Removing skippable request permanently index_id: %d and collectionId: "
+					UINT64_FORMAT,
+					request->indexId, request->collectionId);
+
+				if (request->cmdType == CREATE_INDEX_COMMAND_TYPE)
+				{
+					/* remove any stale entry from PG */
+					bool isReindex = false;
+					TryDropCollectionIndex(request->indexId, isReindex);
+
+					/* remove the request permanently */
+					RemoveRequestFromIndexQueue(request->indexId,
+												request->cmdType);
+					DeleteCollectionIndexRecord(request->collectionId, request->indexId);
+				}
+				else
+				{
+					bool isReindex = request->cmdType == REINDEX_COMMAND_TYPE;
+					TryDropCollectionIndex(request->indexId, isReindex);
+
+					/* remove the request permanently */
+					RemoveRequestFromIndexQueue(request->indexId,
+												request->cmdType);
+				}
+
+				ReleaseBackgroundIndexBuildLock(buildState);
+
+				/* Commit the delete before asking for the next one */
 				PopAllActiveSnapshots();
 				CommitTransactionCommand();
 				StartTransactionCommand();
-				SetGUCLocally("transaction_read_only", "false");
-			}
-		}
-
-		/* Acquire the lock to drop the index */
-		if (AcquireAdvisoryExclusiveSessionLockForCreateIndexBackground(
-				request->collectionId) != LOCKACQUIRE_NOT_AVAIL)
-		{
-			prunedIndexes = true;
-			elog_unredacted(
-				"Removing skippable request permanently index_id: %d and collectionId: "
-				UINT64_FORMAT,
-				request->indexId, request->collectionId);
-
-			if (request->cmdType == CREATE_INDEX_COMMAND_TYPE)
-			{
-				/* remove any stale entry from PG */
-				bool isReindex = false;
-				TryDropCollectionIndex(request->indexId, isReindex);
-
-				/* remove the request permanently */
-				RemoveRequestFromIndexQueue(request->indexId,
-											request->cmdType);
-				DeleteCollectionIndexRecord(request->collectionId, request->indexId);
 			}
 			else
 			{
-				bool isReindex = request->cmdType == REINDEX_COMMAND_TYPE;
-				TryDropCollectionIndex(request->indexId, isReindex);
-
-				/* remove the request permanently */
-				RemoveRequestFromIndexQueue(request->indexId,
-											request->cmdType);
+				/* We hit this due to a concurrent lock acquisition
+				 * We will try again next time
+				 */
+				MemoryContext oldContext = MemoryContextSwitchTo(mcxt);
+				uint64_t *collectionid = palloc0(sizeof(uint64_t));
+				*collectionid = request->collectionId;
+				excludeCollectionIds = lappend(excludeCollectionIds, collectionid);
+				MemoryContextSwitchTo(oldContext);
 			}
 
-			ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(
-				request->collectionId);
+			pfree(request);
 
-			/* Commit the delete before asking for the next one */
-			PopAllActiveSnapshots();
-			CommitTransactionCommand();
-			StartTransactionCommand();
-		}
-		else
-		{
-			/* We hit this due to a concurrent lock acquisition
-			 * We will try again next time
-			 */
-			ReleaseAdvisoryExclusiveSessionLockForCreateIndexBackground(
-				request->collectionId);
-			MemoryContext oldContext = MemoryContextSwitchTo(mcxt);
-			uint64_t *collectionid = palloc0(sizeof(uint64_t));
-			*collectionid = request->collectionId;
-			excludeCollectionIds = lappend(excludeCollectionIds, collectionid);
-			MemoryContextSwitchTo(oldContext);
+			/* Check for more prunable requests */
+			request = GetSkippableRequestFromIndexQueue(
+				IndexQueueEvictionIntervalInSec, excludeCollectionIds, mcxt);
 		}
 
-		pfree(request);
-
-		/* Check for more prunable requests */
-		request = GetSkippableRequestFromIndexQueue(
-			IndexQueueEvictionIntervalInSec, excludeCollectionIds, mcxt);
+		list_free_deep(excludeCollectionIds);
 	}
-
-	list_free_deep(excludeCollectionIds);
-	excludeCollectionIds = NIL;
+	PG_CATCH();
+	{
+		ReleaseBackgroundIndexBuildLock(buildState);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 
 	return prunedIndexes;
 }

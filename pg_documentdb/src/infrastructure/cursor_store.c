@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/infrastructure/cursor_store.c
  *
@@ -18,6 +19,8 @@
  */
 
 #include <postgres.h>
+#include <access/xlog.h>
+#include <catalog/pg_type_d.h>
 #include <miscadmin.h>
 #include <storage/sharedfileset.h>
 #include <storage/dsm.h>
@@ -40,15 +43,21 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <utime.h>
 
 #include "metadata/metadata_cache.h"
 #include "utils/documentdb_errors.h"
 #include "io/bson_core.h"
+#include "background_worker/background_worker_job.h"
 #include "infrastructure/cursor_store.h"
+#include "infrastructure/job_management.h"
+#include "utils/version_utils.h"
 
 extern char *ApiGucPrefix;
-extern bool UseFileBasedPersistedCursors;
+extern bool EnableBackgroundWorker;
+extern bool EnableCursorCleanupBackground;
+extern bool EnableCursorCleanupInRecovery;
 extern bool CleanupCursorFiles;
 extern int MaxAllowedCursorIntermediateFileSizeMB;
 extern int DefaultCursorExpiryTimeLimitSeconds;
@@ -98,6 +107,14 @@ typedef struct CursorFileState
 } CursorFileState;
 
 
+typedef struct CursorFileSize
+{
+	/* Negative size means the file was successfully deleted. */
+	int64_t sizeBytes;
+	int64_t allocatedBlocks;
+} CursorFileSize;
+
+
 /*
  * Shared memory state for the cursor store
  * This is used to track the number of cursors
@@ -116,10 +133,13 @@ typedef struct CursorStoreSharedData
 
 	int64_t cleanupCursorFileCount;
 	int64_t cleanupTotalCursorSize;
+
+	/* Allocated bytes retained by the most recent cleanup pass. */
+	int64_t cursorDirectorySizeOnDiskBytes;
 } CursorStoreSharedData;
 
-
 PG_FUNCTION_INFO_V1(cursor_directory_cleanup);
+PG_FUNCTION_INFO_V1(cursor_directory_cleanup_background);
 
 
 static void FlushBuffer(CursorFileState *cursorFileState);
@@ -129,7 +149,11 @@ static void DecrementCursorCount(void);
 static bool IncrementCursorCount(void);
 
 static void TryCleanUpAndReserveCursor(void);
-static int64_t TryDeleteCursorFile(struct dirent *de, int64_t expirtyTimeLimitSeconds);
+static CursorFileSize TryDeleteCursorFile(struct dirent *de,
+										  int64_t expiryTimeLimitSeconds);
+static void CursorDirectoryCleanupCore(int64_t expiryTimeLimitSeconds);
+static bool BackgroundWorkerOwnsPrimaryCursorCleanup(void);
+static bool ShouldScheduleCursorCleanupOnBackgroundWorker(void);
 
 
 static CursorStoreSharedData *CursorStoreSharedState = NULL;
@@ -152,19 +176,47 @@ static const char *cursor_directory = "pg_documentdb_cursor_files";
 Datum
 cursor_directory_cleanup(PG_FUNCTION_ARGS)
 {
-	if (!cursor_set_initialized || !CleanupCursorFiles)
+	if (!RecoveryInProgress() && BackgroundWorkerOwnsPrimaryCursorCleanup())
 	{
 		PG_RETURN_VOID();
 	}
 
-	int64_t expiryTimeLimitSeconds = 0;
-	if (PG_ARGISNULL(0))
+	int64_t expiryTimeLimitSeconds = PG_ARGISNULL(0) ?
+									 DefaultCursorExpiryTimeLimitSeconds :
+									 PG_GETARG_INT64(0);
+
+	CursorDirectoryCleanupCore(expiryTimeLimitSeconds);
+	PG_RETURN_VOID();
+}
+
+
+/*
+ * Runs cursor cleanup when the background worker owns the current role.
+ */
+Datum
+cursor_directory_cleanup_background(PG_FUNCTION_ARGS)
+{
+	bool inRecovery = RecoveryInProgress();
+	if (inRecovery ? !EnableCursorCleanupInRecovery :
+		!BackgroundWorkerOwnsPrimaryCursorCleanup())
 	{
-		expiryTimeLimitSeconds = DefaultCursorExpiryTimeLimitSeconds;
+		PG_RETURN_VOID();
 	}
-	else
+
+	CursorDirectoryCleanupCore(DefaultCursorExpiryTimeLimitSeconds);
+	PG_RETURN_VOID();
+}
+
+
+/*
+ * Runs the common cursor directory cleanup implementation.
+ */
+static void
+CursorDirectoryCleanupCore(int64_t expiryTimeLimitSeconds)
+{
+	if (!cursor_set_initialized || !CleanupCursorFiles)
 	{
-		expiryTimeLimitSeconds = PG_GETARG_INT64(0);
+		return;
 	}
 
 	DIR *dirdesc;
@@ -176,22 +228,24 @@ cursor_directory_cleanup(PG_FUNCTION_ARGS)
 		/* Skip if dir doesn't exist appropriate */
 		if (errno == ENOENT)
 		{
-			PG_RETURN_VOID();
+			CursorStoreSharedState->cursorDirectorySizeOnDiskBytes = 0;
+			return;
 		}
 	}
 
 	Size totalCursorSize = 0;
+	int64_t totalCursorAllocatedBlocks = 0;
 	int32_t totalCursorCount = 0;
 	while ((de = ReadDir(dirdesc, cursor_directory)) != NULL)
 	{
-		int64_t deleteRes = TryDeleteCursorFile(de, expiryTimeLimitSeconds);
+		CursorFileSize deleteRes = TryDeleteCursorFile(de, expiryTimeLimitSeconds);
 
-		if (deleteRes == 0)
+		if (deleteRes.sizeBytes == 0)
 		{
 			/* Invalid file or concurrent delete */
 			continue;
 		}
-		else if (deleteRes < 0)
+		else if (deleteRes.sizeBytes < 0)
 		{
 			/* Successfully deleted */
 			DecrementCursorCount();
@@ -199,7 +253,8 @@ cursor_directory_cleanup(PG_FUNCTION_ARGS)
 		else
 		{
 			/* Live cursor */
-			totalCursorSize += deleteRes;
+			totalCursorSize += deleteRes.sizeBytes;
+			totalCursorAllocatedBlocks += deleteRes.allocatedBlocks;
 		}
 
 		totalCursorCount++;
@@ -211,9 +266,68 @@ cursor_directory_cleanup(PG_FUNCTION_ARGS)
 	CursorStoreSharedState->cleanupCursorFileCount += totalCursorCount;
 	CursorStoreSharedState->cleanupTotalCursorSize += totalCursorSize;
 
+	/* st_blocks uses 512-byte units, independently of the filesystem block size. */
+	CursorStoreSharedState->cursorDirectorySizeOnDiskBytes =
+		totalCursorAllocatedBlocks * 512;
+
 	ereport(DEBUG1, (errmsg("Total size of cursor files: %ld, count %d", totalCursorSize,
 							totalCursorCount)));
-	PG_RETURN_VOID();
+}
+
+
+/*
+ * Registers node-local cursor cleanup for both server roles.
+ */
+void
+RegisterCursorCleanupBackgroundWorkerJob(void)
+{
+	if (!EnableBackgroundWorker)
+	{
+		return;
+	}
+
+	BackgroundWorkerJob cursorCleanupJob = {
+		.jobId = DOCUMENTDB_CURSOR_CLEANUP_JOBID,
+		.jobName = "documentdb_cursor_cleanup_background_job",
+		.roleExecutionProfile = BackgroundWorkerJobRoleExecutionProfile_RecoveryEligible,
+		.command = {
+			.schema = ApiInternalSchemaNameV2,
+			.name = "cursor_directory_cleanup_background"
+		},
+		.get_schedule_interval_in_seconds_hook = NULL,
+		.argument = {
+			.argType = VOIDOID,
+			.argValue = "0",
+			.isNull = true
+		},
+		.timeoutInSeconds = 300,
+		.toBeExecutedOnMetadataCoordinatorOnly = false,
+		.is_job_enabled_hook = ShouldScheduleCursorCleanupOnBackgroundWorker
+	};
+
+	RegisterBackgroundWorkerJob(cursorCleanupJob);
+}
+
+
+static bool
+BackgroundWorkerOwnsPrimaryCursorCleanup(void)
+{
+	return EnableBackgroundWorker && EnableBackgroundWorkerJobs &&
+		   EnableBgWorkerPromotionBarrier && EnableCursorCleanupBackground &&
+		   IsClusterVersionAtleast(DocDB_V1, 1, 0);
+}
+
+
+static bool
+ShouldScheduleCursorCleanupOnBackgroundWorker(void)
+{
+	if (!IsClusterVersionAtleast(DocDB_V1, 1, 0))
+	{
+		return false;
+	}
+
+	return RecoveryInProgress() ? EnableCursorCleanupInRecovery :
+		   BackgroundWorkerOwnsPrimaryCursorCleanup();
 }
 
 
@@ -374,26 +488,29 @@ WriteToCursorFile(CursorFileState *cursorFileState, pgbson *dataBson)
 
 void
 GetCurrentCursorCount(int32_t *currentCursorCount, int32_t *measuredCursorCount,
-					  int64_t *lastCursorSize)
+					  int64_t *lastCursorSize, int64_t *cursorDirectorySizeOnDiskBytes)
 {
-	if (!cursor_set_initialized || !UseFileBasedPersistedCursors ||
-		!CleanupCursorFiles)
+	if (!cursor_set_initialized || !CleanupCursorFiles)
 	{
 		*currentCursorCount = 0;
 		*measuredCursorCount = 0;
 		*lastCursorSize = 0;
+		*cursorDirectorySizeOnDiskBytes = 0;
+		return;
 	}
 
 	*currentCursorCount = CursorStoreSharedState->currentCursorCount;
 	*measuredCursorCount = CursorStoreSharedState->cleanupCursorFileCount;
 	*lastCursorSize = CursorStoreSharedState->cleanupTotalCursorSize;
+	*cursorDirectorySizeOnDiskBytes =
+		CursorStoreSharedState->cursorDirectorySizeOnDiskBytes;
 }
 
 
 void
 DeletePendingCursorFiles(void)
 {
-	if (!UseFileBasedPersistedCursors || !cursor_set_initialized)
+	if (!cursor_set_initialized)
 	{
 		return;
 	}
@@ -678,6 +795,7 @@ InitializeFileCursorShmem(void)
 
 	if (!found)
 	{
+		CursorStoreSharedState->cursorDirectorySizeOnDiskBytes = 0;
 		CursorStoreSharedState->sharedCursorStoreTrancheName = "Cursor Store Tranche";
 #if PG_VERSION_NUM >= 190000
 		CursorStoreSharedState->sharedCursorStoreTrancheId = LWLockNewTrancheId(
@@ -752,8 +870,9 @@ TryCleanUpAndReserveCursor(void)
 	bool deleted = false;
 	while ((de = ReadDir(dirdesc, cursor_directory)) != NULL)
 	{
-		int64_t deleteRes = TryDeleteCursorFile(de, DefaultCursorExpiryTimeLimitSeconds);
-		if (deleteRes < 0)
+		CursorFileSize deleteRes = TryDeleteCursorFile(de,
+													   DefaultCursorExpiryTimeLimitSeconds);
+		if (deleteRes.sizeBytes < 0)
 		{
 			/* Successfully deleted an expired cursor */
 			deleted = true;
@@ -775,16 +894,17 @@ TryCleanUpAndReserveCursor(void)
 }
 
 
-static int64_t
+static CursorFileSize
 TryDeleteCursorFile(struct dirent *de, int64_t expiryTimeLimitSeconds)
 {
 	char path[MAXPGPATH * 2];
 	struct stat attrib;
+	CursorFileSize fileSize = { 0 };
 
 	/* Skip hidden files */
 	if (de->d_name[0] == '.')
 	{
-		return 0;
+		return fileSize;
 	}
 
 	/* Get the file info */
@@ -794,7 +914,7 @@ TryDeleteCursorFile(struct dirent *de, int64_t expiryTimeLimitSeconds)
 		/* Ignore concurrently-deleted files, else complain */
 		if (errno == ENOENT)
 		{
-			return 0;
+			return fileSize;
 		}
 
 		ereport(ERROR,
@@ -805,8 +925,11 @@ TryDeleteCursorFile(struct dirent *de, int64_t expiryTimeLimitSeconds)
 	/* Ignore anything but regular files */
 	if (!S_ISREG(attrib.st_mode))
 	{
-		return 0;
+		return fileSize;
 	}
+
+	fileSize.sizeBytes = attrib.st_size;
+	fileSize.allocatedBlocks = attrib.st_blocks;
 
 	TimestampTz lastModified = time_t_to_timestamptz(attrib.st_mtime);
 	TimestampTz currentTime = GetCurrentTimestamp();
@@ -818,15 +941,9 @@ TryDeleteCursorFile(struct dirent *de, int64_t expiryTimeLimitSeconds)
 		bool deleted = PathNameDeleteTemporaryFile(path, errorOnFailure);
 		if (deleted)
 		{
-			return -attrib.st_size;
-		}
-		else
-		{
-			return attrib.st_size;
+			fileSize.sizeBytes = -fileSize.sizeBytes;
 		}
 	}
-	else
-	{
-		return attrib.st_size;
-	}
+
+	return fileSize;
 }

@@ -543,6 +543,12 @@ rumtuple_get_key(RumState *rumstate, IndexTuple tuple,
  * Allocate a new page (either by recycling, or by extending the index file)
  * The returned buffer is already pinned and exclusive-locked
  * Caller is responsible for initializing the page by calling RumInitBuffer
+ *
+ * Outside of an index build, the caller must WAL-log the page as a full image
+ * (GENERIC_XLOG_FULL_IMAGE), never as a delta: a page that was just extended is
+ * all-zero on disk, and redo skips a delta against it, which with
+ * full_page_writes = off leaves an all-zero page in the tree after crash
+ * recovery.
  */
 Buffer
 RumNewBuffer(Relation index)
@@ -576,7 +582,13 @@ RumNewBuffer(Relation index)
 			}
 			if (RumPageIsDeleted(page))
 			{
-				if (RumEnableEmitReusePageOnRecycle &&
+				/*
+				 * TODO: Make the reuse-page WAL conflict record mandatory for
+				 * logged relations before page deletion is enabled by default.
+				 * Without it, a streaming standby can retain a stale physical
+				 * reference when this block is overwritten for reuse.
+				 */
+				if (RelationNeedsWAL(index) && RumEnableEmitReusePageOnRecycle &&
 					XLogStandbyInfoActive())
 				{
 					RumLogReusePage(index, buffer);
@@ -1243,6 +1255,30 @@ rumUpdateOpclassMetadataInMetapage(Relation index, uint64_t opClassMetadata,
 	{
 		END_CRIT_SECTION();
 	}
+}
+
+
+/*
+ * Sets or clears the index level multi-key flag on the meta page.
+ * The caller must hold an exclusive lock on the meta page buffer.
+ */
+extern void
+rumWriteMultiKeyStatusInMetapage(Relation index, Buffer metaBuffer, bool isMultiKey)
+{
+	GenericXLogState *state = GenericXLogStart(index);
+	Page metapage = GenericXLogRegisterBuffer(state, metaBuffer, 0);
+	RumMetaPageData *metadata = RumPageGetMeta(metapage);
+
+	if (isMultiKey)
+	{
+		metadata->nPendingHeapTuples |= 1;
+	}
+	else
+	{
+		metadata->nPendingHeapTuples &= ~((int64) 1);
+	}
+
+	GenericXLogFinish(state);
 }
 
 

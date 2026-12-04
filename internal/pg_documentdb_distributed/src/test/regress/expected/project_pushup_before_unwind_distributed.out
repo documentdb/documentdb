@@ -2,8 +2,6 @@ SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,pg_cata
 SET citus.next_shard_id TO 87100000;
 SET documentdb.next_collection_id TO 87100;
 SET documentdb.next_collection_index_id TO 87100;
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 -- ============================================================================
 -- Project push-up before $unwind (with $group) — distributed tests
 --
@@ -124,11 +122,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 34_1
+   ->  Distributed Subplan 38_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2
                Group Key: remote_scan.c2
@@ -137,7 +135,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE (collection.document OPERATOR(documentdb_api_catalog.#=) '{ "regionId" : "north" }'::documentdb_core.bsonquery)) agg_stage_3 WHERE (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "regionId" : "north" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_3 WHERE (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
                                  Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
@@ -153,11 +151,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2 FROM read_intermediate_result('34_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson)) agg_stage_4
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2 FROM read_intermediate_result('38_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson)) agg_stage_4
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2)
-               Function Call: read_intermediate_result('34_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('38_1'::text, 'binary'::citus_copy_format)
 (32 rows)
 
 -- D1.2 Sharded by ownerId (the group key) — co-located group. Each worker
@@ -230,11 +228,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 64_1
+   ->  Distributed Subplan 72_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson)
                Group Key: remote_scan.c2
@@ -243,10 +241,10 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'total'::text AS c3, worker_partial_agg('documentdb_api_catalog.bsonsum(documentdb_core.bson)'::regprocedure, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c4 FROM (SELECT agg_stage_2.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87102_87100014 collection) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'total'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM (SELECT agg_stage_2.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87102_87100014 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
-                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'total'::text, worker_partial_agg('xxxx'::oid, documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'total'::text, worker_partial_agg('xxxx'::oid, ROW(agg_stage_2.document, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
                                  Group Key: documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                  ->  Subquery Scan on agg_stage_2
                                        Output: documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), agg_stage_2.document
@@ -257,11 +255,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('64_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_2
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('72_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_2
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
-               Function Call: read_intermediate_result('64_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('72_1'::text, 'binary'::citus_copy_format)
 (30 rows)
 
 -- D1.3 Sharded by _id, grouping by a non-shard-key (ownerId). Citus must
@@ -306,11 +304,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 71_1
+   ->  Distributed Subplan 79_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson)
                Group Key: remote_scan.c2
@@ -319,10 +317,10 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'total'::text AS c3, worker_partial_agg('documentdb_api_catalog.bsonsum(documentdb_core.bson)'::regprocedure, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c4 FROM (SELECT agg_stage_2.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'total'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM (SELECT agg_stage_2.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
-                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'total'::text, worker_partial_agg('xxxx'::oid, documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'total'::text, worker_partial_agg('xxxx'::oid, ROW(agg_stage_2.document, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
                                  Group Key: documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                  ->  Subquery Scan on agg_stage_2
                                        Output: documentdb_api_internal.bson_expression_get(agg_stage_2.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), agg_stage_2.document
@@ -333,11 +331,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('71_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_2
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('79_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_2
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
-               Function Call: read_intermediate_result('71_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('79_1'::text, 'binary'::citus_copy_format)
 (30 rows)
 
 -- D1.4 Sharded by _id, universal aggregate ($group _id: null). Every
@@ -378,7 +376,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
 ---------------------------------------------------------------------
  HashAggregate
    Output: bson_repath_and_build('_id'::text, '{ "" : null }'::bson, 'n'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)), remote_scan.c2
@@ -388,7 +386,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document, documentdb_api_internal.bson_expression_get('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+               Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document, documentdb_api_internal.bson_expression_get('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                Node: host=localhost port=58070 dbname=regression
                ->  GroupAggregate
                      Output: worker_partial_agg('xxxx'::oid, 1), ('{ "" : null }'::documentdb_core.bson)
@@ -431,14 +429,14 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_3_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100011 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND (collection.object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))) agg_stage_3_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_3_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_3
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_3_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100011 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(collection.document, '{ "_id" : "hashed" }'::documentdb_core.bson, collection.shard_key_value) AND (collection.object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_3_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_3_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_3
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_3
                Output: documentdb_core.bson_repath_and_build(agg_stage_3.c1, agg_stage_3.c2)
@@ -488,23 +486,23 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 87_1
+   ->  Distributed Subplan 95_1
          ->  Custom Scan (Citus Adaptive)
                Output: remote_scan.document, remote_scan.lookup_filter
                Task Count: 8
                Tasks Shown: One of 8
                ->  Task
-                     Query: SELECT document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(document, '{ "ownerId" : "ownerId" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_87101_87100004 collection WHERE true
+                     Query: SELECT document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(document, '{ "ownerId" : "ownerId" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_87101_87100004 collection WHERE documentdb_api_internal.bson_indexopt_scan(document)
                      Node: host=localhost port=58070 dbname=regression
                      ->  Seq Scan on documentdb_data.documents_87101_87100004 collection
                            Output: document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(document, '{ "ownerId" : "ownerId" }'::documentdb_core.bson)
-   ->  Distributed Subplan 87_2
+   ->  Distributed Subplan 95_2
          ->  Custom Scan (Citus Adaptive)
                Output: remote_scan.document
                Task Count: 1
                Tasks Shown: All
                ->  Task
-                     Query: SELECT document FROM documentdb_data.documents_87103_87100022 collection_0_1 WHERE (shard_key_value OPERATOR(pg_catalog.=) '87103'::bigint)
+                     Query: SELECT document FROM documentdb_data.documents_87103_87100022 collection_0_1 WHERE ((shard_key_value OPERATOR(pg_catalog.=) '87103'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
                      Node: host=localhost port=58070 dbname=regression
                      ->  Bitmap Heap Scan on documentdb_data.documents_87103_87100022 collection_0_1
                            Output: document
@@ -514,7 +512,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_1.document, '$items'::text) AS document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT intermediate_result.document, intermediate_result.lookup_filter FROM read_intermediate_result('87_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson, lookup_filter documentdb_core.bson)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('87_2'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'ownerId'::text)) "lookupRight_stage_1" ON (true))) agg_stage_1) agg_stage_2_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_2
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_1.document, '$items'::text) AS document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT intermediate_result.document, intermediate_result.lookup_filter FROM read_intermediate_result('95_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson, lookup_filter documentdb_core.bson)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('95_2'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'ownerId'::text)) "lookupRight_stage_1" ON (true))) agg_stage_1) agg_stage_2_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_2
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_2
                Output: documentdb_core.bson_repath_and_build(agg_stage_2.c1, agg_stage_2.c2)
@@ -529,12 +527,12 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                                        Output: intermediate_result.document, (COALESCE(documentdb_api_catalog.bson_array_agg(intermediate_result_1.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson))
                                        ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                                              Output: intermediate_result.document, intermediate_result.lookup_filter
-                                             Function Call: read_intermediate_result('87_1'::text, 'binary'::citus_copy_format)
+                                             Function Call: read_intermediate_result('95_1'::text, 'binary'::citus_copy_format)
                                        ->  Aggregate
                                              Output: COALESCE(documentdb_api_catalog.bson_array_agg(intermediate_result_1.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson)
                                              ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result_1
                                                    Output: intermediate_result_1.document
-                                                   Function Call: read_intermediate_result('87_2'::text, 'binary'::citus_copy_format)
+                                                   Function Call: read_intermediate_result('95_2'::text, 'binary'::citus_copy_format)
                                                    Filter: documentdb_api_internal.bson_dollar_lookup_join_filter(intermediate_result_1.document, intermediate_result.lookup_filter, 'ownerId'::text)
 (50 rows)
 
@@ -548,52 +546,52 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                      
+                                                                                                                                                                                                                                                                                                                                                                                                                                      QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                       
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 92_1
+   ->  Distributed Subplan 100_1
          ->  Custom Scan (Citus Adaptive)
                Output: remote_scan.document
                Task Count: 8
                Tasks Shown: One of 8
                ->  Task
-                     Query: SELECT document FROM documentdb_data.documents_87101_87100004 collection WHERE true
+                     Query: SELECT document FROM documentdb_data.documents_87101_87100004 collection WHERE documentdb_api_internal.bson_indexopt_scan(document)
                      Node: host=localhost port=58070 dbname=regression
                      ->  Seq Scan on documentdb_data.documents_87101_87100004 collection
                            Output: document
-   ->  Distributed Subplan 92_2
+   ->  Distributed Subplan 100_2
          ->  Custom Scan (Citus Adaptive)
                Output: remote_scan.document
                Task Count: 1
                Tasks Shown: All
                ->  Task
-                     Query: SELECT document FROM documentdb_data.documents_87103_87100022 collection_0_1 WHERE (shard_key_value OPERATOR(pg_catalog.=) '87103'::bigint)
+                     Query: SELECT document FROM documentdb_data.documents_87103_87100022 collection_0_1 WHERE ((shard_key_value OPERATOR(pg_catalog.=) '87103'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
                      Node: host=localhost port=58070 dbname=regression
                      ->  Bitmap Heap Scan on documentdb_data.documents_87103_87100022 collection_0_1
                            Output: document
                            Recheck Cond: (collection_0_1.shard_key_value = '87103'::bigint)
                            ->  Bitmap Index Scan on _id_
                                  Index Cond: (collection_0_1.shard_key_value = '87103'::bigint)
-   ->  Distributed Subplan 92_3
+   ->  Distributed Subplan 100_3
          ->  Custom Scan (Citus Adaptive)
                Output: remote_scan.document
                Task Count: 1
                Tasks Shown: All
                ->  Task
-                     Query: SELECT intermediate_result.document FROM read_intermediate_result('92_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson) UNION ALL SELECT intermediate_result.document FROM read_intermediate_result('92_2'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)
+                     Query: SELECT intermediate_result.document FROM read_intermediate_result('100_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson) UNION ALL SELECT intermediate_result.document FROM read_intermediate_result('100_2'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)
                      Node: host=localhost port=58070 dbname=regression
                      ->  Append
                            ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                                  Output: intermediate_result.document
-                                 Function Call: read_intermediate_result('92_1'::text, 'binary'::citus_copy_format)
+                                 Function Call: read_intermediate_result('100_1'::text, 'binary'::citus_copy_format)
                            ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result_1
                                  Output: intermediate_result_1.document
-                                 Function Call: read_intermediate_result('92_2'::text, 'binary'::citus_copy_format)
+                                 Function Call: read_intermediate_result('100_2'::text, 'binary'::citus_copy_format)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_0.document, '$items'::text) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('92_3'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_0) agg_stage_2_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_2
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2) AS document FROM (SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_0.document, '$items'::text) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('100_3'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) agg_stage_0) agg_stage_2_1 GROUP BY (documentdb_api_internal.bson_expression_get(agg_stage_2_1.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) agg_stage_2
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_2
                Output: documentdb_core.bson_repath_and_build(agg_stage_2.c1, agg_stage_2.c2)
@@ -606,7 +604,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                                  Output: documentdb_api_catalog.bson_dollar_unwind(intermediate_result.document, '$items'::text)
                                  ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                                        Output: intermediate_result.document
-                                       Function Call: read_intermediate_result('92_3'::text, 'binary'::citus_copy_format)
+                                       Function Call: read_intermediate_result('100_3'::text, 'binary'::citus_copy_format)
 (57 rows)
 
 -- ============================================================================
@@ -711,11 +709,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 123_1
+   ->  Distributed Subplan 135_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson)
                Group Key: remote_scan.c2
@@ -724,10 +722,10 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, worker_partial_agg('documentdb_api_catalog.bsonsum(documentdb_core.bson)'::regprocedure, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c4 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$tags'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "tags" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection) agg_stage_2) agg_stage_3) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$tags'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "tags" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2) agg_stage_3) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
-                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, ROW(agg_stage_3.document, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
                                  Group Key: documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                  ->  Subquery Scan on agg_stage_3
                                        Output: documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), agg_stage_3.document
@@ -740,11 +738,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('123_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_3
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('135_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_3
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
-               Function Call: read_intermediate_result('123_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('135_1'::text, 'binary'::citus_copy_format)
 (32 rows)
 
 -- D5.2 A $match sits between the two $unwind stages. The intermediate match's
@@ -794,11 +792,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 129_1
+   ->  Distributed Subplan 141_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson)
                Group Key: remote_scan.c2
@@ -807,10 +805,10 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, worker_partial_agg('documentdb_api_catalog.bsonsum(documentdb_core.bson)'::regprocedure, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c4 FROM (SELECT agg_stage_4.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$tags'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "tags" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection) agg_stage_2 WHERE (agg_stage_2.document OPERATOR(documentdb_api_catalog.#=) '{ "tags" : "red" }'::documentdb_core.bsonquery)) agg_stage_4) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM (SELECT agg_stage_4.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$tags'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "tags" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2 WHERE (agg_stage_2.document OPERATOR(documentdb_api_catalog.#=) '{ "tags" : "red" }'::documentdb_core.bsonquery)) agg_stage_4) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
-                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_4.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, documentdb_api_internal.bson_expression_get(agg_stage_4.document, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_4.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, ROW(agg_stage_4.document, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
                                  Group Key: documentdb_api_internal.bson_expression_get(agg_stage_4.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                  ->  Subquery Scan on agg_stage_4
                                        Output: documentdb_api_internal.bson_expression_get(agg_stage_4.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), agg_stage_4.document
@@ -826,11 +824,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('129_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_4
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('141_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_4
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
-               Function Call: read_intermediate_result('129_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('141_1'::text, 'binary'::citus_copy_format)
 (35 rows)
 
 -- D5.3 The second $unwind targets a nested path under the first $unwind's
@@ -880,11 +878,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     ],
     "cursor": {}
 }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
-   ->  Distributed Subplan 135_1
+   ->  Distributed Subplan 147_1
          ->  HashAggregate
                Output: remote_scan.c1, remote_scan.c2, remote_scan.c3, coord_combine_agg('xxxx'::oid, remote_scan.c4, NULL::bson)
                Group Key: remote_scan.c2
@@ -893,10 +891,10 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                      Task Count: 8
                      Tasks Shown: One of 8
                      ->  Task
-                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, worker_partial_agg('documentdb_api_catalog.bsonsum(documentdb_core.bson)'::regprocedure, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)) AS c4 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$items.qty'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection) agg_stage_2) agg_stage_3) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                           Query: SELECT '_id'::text AS c1, documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS c2, 'totalQty'::text AS c3, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW(worker_column_1, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS c4 FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_2.document, '$items.qty'::text) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87104_87100026 collection WHERE documentdb_api_internal.bson_indexopt_scan(collection.document)) agg_stage_2) agg_stage_3) worker_subquery GROUP BY (documentdb_api_internal.bson_expression_get(worker_column_1, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                            Node: host=localhost port=58070 dbname=regression
                            ->  HashAggregate
-                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$items.qty" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+                                 Output: '_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'totalQty'::text, worker_partial_agg('xxxx'::oid, ROW(agg_stage_3.document, '{ "" : "$items.qty" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text))
                                  Group Key: documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
                                  ->  Subquery Scan on agg_stage_3
                                        Output: documentdb_api_internal.bson_expression_get(agg_stage_3.document, '{ "" : "$ownerId" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), agg_stage_3.document
@@ -909,11 +907,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('135_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_3
+         Query: SELECT documentdb_core.bson_repath_and_build(c1, c2, c3, c4) AS document FROM (SELECT intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4 FROM read_intermediate_result('147_1'::text, 'binary'::citus_copy_format) intermediate_result(c1 text, c2 documentdb_core.bson, c3 text, c4 documentdb_core.bson)) agg_stage_3
          Node: host=localhost port=58070 dbname=regression
          ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
-               Function Call: read_intermediate_result('135_1'::text, 'binary'::citus_copy_format)
+               Function Call: read_intermediate_result('147_1'::text, 'binary'::citus_copy_format)
 (32 rows)
 
 -- ============================================================================

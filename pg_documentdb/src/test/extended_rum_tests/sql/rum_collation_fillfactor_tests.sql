@@ -1,7 +1,16 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- SPDX-License-Identifier: MIT
+
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 
 SET documentdb.next_collection_id TO 2100;
 SET documentdb.next_collection_index_id TO 2100;
+
+-- PG15 writes each accumulator batch directly to the index, so keep this
+-- fixture in one batch. Newer versions can globally sort with a smaller budget.
+SELECT CASE WHEN current_setting('server_version_num')::integer < 160000
+            THEN '64MB' ELSE '1MB' END AS reindex_work_mem \gset
 
 SET documentdb.defaultUseCompositeOpClass TO on;
 SET documentdb_core.enableCollation TO on;
@@ -64,7 +73,7 @@ FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 -- verify reindex also keeps fill factor 100
-SET maintenance_work_mem TO '1024';
+SET maintenance_work_mem TO :'reindex_work_mem';
 REINDEX INDEX documentdb_data.documents_rum_index_2102;
 
 WITH r1 AS (
@@ -134,7 +143,7 @@ FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 -- verify by reindexing with fill factor still 100
-SET maintenance_work_mem TO '1024';
+SET maintenance_work_mem TO :'reindex_work_mem';
 REINDEX INDEX documentdb_data.documents_rum_index_2104;
 
 WITH r1 AS (
@@ -234,7 +243,7 @@ FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 -- reindex recovers fill factor since serial build sorts entries
-SET maintenance_work_mem TO '1024';
+SET maintenance_work_mem TO :'reindex_work_mem';
 REINDEX INDEX documentdb_data.documents_rum_index_2106;
 
 WITH r1 AS (
@@ -305,7 +314,7 @@ FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 -- reindex recovers fill factor since serial build sorts entries
-SET maintenance_work_mem TO '1024';
+SET maintenance_work_mem TO :'reindex_work_mem';
 REINDEX INDEX documentdb_data.documents_rum_index_2108;
 
 WITH r1 AS (
@@ -380,7 +389,7 @@ FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 -- verify reindex also keeps fill factor 100
-SET maintenance_work_mem TO '1024';
+SET maintenance_work_mem TO :'reindex_work_mem';
 REINDEX INDEX documentdb_data.documents_rum_index_2110;
 
 WITH r1 AS (
@@ -429,15 +438,11 @@ WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
 RESET documentdb_rum.enable_page_fill_factor;
 
--- verify that with fill factor 100 but compare function fmgr disabled,
--- inserts don't benefit from the optimized compare path → fill factor drops
+-- Verify that inserts respect fill factor 100 with numeric collation.
 SET documentdb_rum.rum_default_page_fill_factor TO 100;
-SET documentdb_rum.enable_compare_function_fmgr TO off;
 
--- delete all docs and reinsert with fmgr disabled
-SELECT documentdb_api.delete('collff_db', '{"delete": "collff_numeric", "deletes": [{"q": {}, "limit": 0}]}');
-
-VACUUM (FREEZE ON, INDEX_CLEANUP ON) documentdb_data.documents_2105;
+-- start with an empty index so retained pages do not affect the insert path
+TRUNCATE documentdb_data.documents_2105;
 
 SELECT COUNT(documentdb_api.insert_one('collff_db', 'collff_numeric',
     bson_build_document('_id', i, 'a', i::text, 'c', repeat('a', 1024))))
@@ -457,13 +462,12 @@ r2 AS (
 r3 AS (
     SELECT page_num, page_stats FROM r2 WHERE page_stats->>'flagsStr' = 'LEAF')
 SELECT CASE
-    WHEN percentile_cont(0.5) WITHIN GROUP (ORDER BY (page_stats->>'nEntries')::int4) BETWEEN 40 AND 65
-    THEN 'PASS: fill factor low with numeric collation when fmgr disabled'
-    ELSE 'FAIL: fill factor unexpectedly high with numeric collation when fmgr disabled - test invalid'
+    WHEN percentile_cont(0.5) WITHIN GROUP (ORDER BY (page_stats->>'nEntries')::int4) BETWEEN 90 AND 130
+    THEN 'PASS: fill factor 100 respected on inserts with numeric collation'
+    ELSE 'FAIL: fill factor 100 NOT respected on inserts with numeric collation - test invalid'
 END AS fillfactor_check,
 percentile_cont(0.5) WITHIN GROUP (ORDER BY (page_stats->>'nEntries')::int4) AS median_nentries
 FROM r3
 WHERE page_num < (SELECT MAX(page_num) FROM r3);
 
-RESET documentdb_rum.enable_compare_function_fmgr;
 RESET maintenance_work_mem;

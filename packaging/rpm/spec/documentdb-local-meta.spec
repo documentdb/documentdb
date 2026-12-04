@@ -23,20 +23,22 @@ recommended install target for new users: sudo dnf install documentdb.
 The stand-alone stack depends on PGDG-provided PostgreSQL extension packages
 (pgvector, pg_cron, postgis36). On RHEL/Rocky/AlmaLinux, enable the PGDG,
 EPEL, and CodeReady Builder (CRB) repositories BEFORE installing so dependency
-resolution succeeds (adjust the EL major and arch in the PGDG URL for your
-host; use 'powertools' instead of 'crb' on EL8):
+resolution succeeds (the '||' lines fall back to the subscribed-RHEL form; RHUI
+images use their codeready-builder-for-rhel-9-<arch>-rhui-rpms id; adjust the
+EL major and arch for your host; use 'powertools' instead of 'crb' on EL8):
 
   sudo dnf install -y dnf-plugins-core
   sudo dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
-  sudo dnf install -y epel-release
-  sudo dnf config-manager --set-enabled crb
+  sudo dnf install -y epel-release || sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+  sudo dnf config-manager --set-enabled crb || sudo subscription-manager repos --enable codeready-builder-for-rhel-9-x86_64-rpms
   sudo dnf -qy module disable postgresql
 
 To install a specific PG major, use: sudo dnf install documentdb-N
 
 To fully uninstall, run:
   sudo dnf remove documentdb documentdb-%{default_pg_major} documentdb-common \
-                  documentdb-gateway documentdb-postgresql-tools
+                  documentdb-gateway documentdb-postgresql-tools \
+                  postgresql%{default_pg_major}-documentdb
 
 'dnf remove documentdb' alone only removes this meta package; the
 per-major stand-alone package, the gateway runtime, and the
@@ -124,6 +126,11 @@ echo "first-user bootstrap, and enables documentdb-local.target so the stack sur
 # host), so unconditional removal is safe.
 if [ "$1" -eq 0 ]; then
     if command -v systemctl >/dev/null 2>&1; then
+        # setup enabled only the alias; enable the per-major target it pulled
+        # in so the stack still starts at boot without it. Mirrors the DEB postrm.
+        if [ -L /etc/systemd/system/multi-user.target.wants/documentdb-local.target ]; then
+            systemctl enable "documentdb-local@%{default_pg_major}.target" >/dev/null 2>&1 || true
+        fi
         # Disable before deleting the unit; systemctl reads [Install]
         # metadata from the unit file to locate enablement symlinks.
         systemctl disable documentdb-local.target >/dev/null 2>&1 || true
@@ -160,7 +167,8 @@ if [ "$1" -eq 0 ]; then
     for pkg in "documentdb-%{default_pg_major}" \
                "documentdb-common" \
                "documentdb-gateway" \
-               "documentdb-postgresql-tools"; do
+               "documentdb-postgresql-tools" \
+               "postgresql%{default_pg_major}-documentdb"; do
         if rpm -q "$pkg" >/dev/null 2>&1; then
             remaining_pkgs="${remaining_pkgs} $pkg"
         fi

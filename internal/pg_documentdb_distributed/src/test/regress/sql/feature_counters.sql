@@ -1,3 +1,7 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- SPDX-License-Identifier: MIT
+
 SET search_path TO documentdb_api_catalog, documentdb_core, documentdb_api, public;
 SET citus.next_shard_id TO 6750000;
 SET documentdb.next_collection_id TO 67500;
@@ -13,6 +17,54 @@ WITH deleted AS (
 
 -- Reset the counters by making a call to the counter and discarding the results
 select count(*)*0 as count from documentdb_api_internal.command_feature_counter_stats(true);
+
+-- Cursor deletion counts each non-null cursor ID.
+SELECT documentdb_api_internal.delete_cursors(ARRAY[67501, 67502, NULL]::bigint[]);
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- Empty role creation increments only the general createRole counter.
+SET documentdb.enableRoleCrud TO ON;
+SELECT documentdb_api.create_role('{"createRole":"featureCounterEmptyRole", "roles":[], "privileges":[], "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- Parent-role inheritance increments its dedicated counter.
+SELECT documentdb_api.create_role('{"createRole":"featureCounterParentRole", "roles":["readAnyDatabase"], "privileges":[], "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- Reusing an existing role name exercises the input-specific counters before
+-- the duplicate-role failure.
+SELECT documentdb_api.create_role('{"createRole":"featureCounterEmptyRole", "roles":[], "privileges":[{"resource":{"db":"featureCounterDb","collection":"featureCounterCollection"},"actions":["find"]}], "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+SELECT documentdb_api.create_role('{"createRole":"featureCounterParentRole", "roles":["readAnyDatabase"], "privileges":[{"resource":{"db":"featureCounterDb","collection":"featureCounterCollection"},"actions":["find"]}], "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- User creation with a custom role excludes built-in role assignments.
+SELECT documentdb_api.create_user('{"createUser":"featureCounterCustomUser", "pwd":"Valid$123Pass", "roles":[{"role":"featureCounterParentRole","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"featureCounterBuiltinUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- Password expiration attempts count even when the feature flag rejects them.
+SET documentdb.enable_user_password_expiration TO OFF;
+SELECT documentdb_api.create_user('{"createUser":"featureCounterExpirationUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterBuiltinUser", "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+SET documentdb.enable_user_password_expiration TO ON;
+SELECT documentdb_api.create_user('{"createUser":"featureCounterExpirationUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterExpirationUser", "customData":{"validUntil":{"$date":"2501-01-01T00:00:00.456Z"}}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterExpirationUser", "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+RESET documentdb.enable_user_password_expiration;
+
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterExpirationUser", "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterCustomUser", "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterBuiltinUser", "$db":"admin"}');
+SELECT documentdb_api.drop_role('{"dropRole":"featureCounterEmptyRole", "$db":"admin"}');
+SELECT documentdb_api.drop_role('{"dropRole":"featureCounterParentRole", "$db":"admin"}');
+RESET documentdb.enableRoleCrud;
+SELECT count(*) * 0 AS reset_count FROM documentdb_api_internal.command_feature_counter_stats(true);
 
 -- vector index creation error
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "feature_counter_col", "indexes": [ { "key": { "a": "cosmosSearch"}, "name": "foo_1"  } ] }', true);
@@ -71,25 +123,17 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 -- sortByCount
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$sortByCount": { "$eq": [ { "$mod": [ { "$toInt": "$_id" }, 2 ] }, 0  ] } }, { "$sort": { "_id": 1 } }], "cursor": {} }');
 -- $group
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
--- $group with $count with non-empty arg (tracks group_count_with_arg feature counter)
+-- $group with $count with non-empty arg errors (requires 0 arguments)
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "e": { "$count": 1 } } }], "cursor": {} }');
 
 -- $group scalar aggregate: constant _id with a simple $field accumulator (tracks group_scalar_agg_index_pushdown feature counter)
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col", "pipeline": [ { "$group": { "_id": null, "m": { "$max": "$a" } } }], "cursor": {} }');
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$sum": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
 -- $group with first/last
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$first": "$_id" }, "e": { "$last":  "$_id" } } }], "cursor": {} }');
@@ -101,16 +145,11 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 SET documentdb_core.enablecollation TO on;
 SELECT document FROM bson_aggregation_find('db', '{ "find": "feature_counter_col2", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "a": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1} }');
 SELECT document FROM bson_aggregation_find('db', '{ "find": "feature_counter_col2", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 10, "collation": { "locale": "fr_CA", "strength" : 3 } }');
--- $group accumulator that cannot honor the collation. The WithExpr accumulators
--- must be on to get past the stage check, and skipFailOnCollation lets the
--- accumulator run so the counter is reported without the error.
-SET documentdb.enableNewMinMaxAccumulators TO on;
-SET documentdb.enableNewWithExprAccumulators TO on;
+-- $group accumulator that cannot honor the collation. skipFailOnCollation lets
+-- the accumulator run so the counter is reported without the error.
 SET documentdb.skipFailOnCollation TO on;
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$addToSet": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$push": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
 RESET documentdb.skipFailOnCollation;
-RESET documentdb.enableNewMinMaxAccumulators;
-RESET documentdb.enableNewWithExprAccumulators;
 RESET documentdb_core.enablecollation;
 
 
@@ -118,7 +157,7 @@ RESET documentdb_core.enablecollation;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "feature_counter_col2", "indexes": [{"key": {"ttl": 1}, "name": "ttl_index", "v" : 1, "expireAfterSeconds": 5}]}', true);
 
 -- Run validate command
-SELECT documentdb_api.validate('db', '{ "validate" : "validatecoll", "repair" : true }' );
+SELECT documentdb_api.validate('db', '{ "validate" : "feature_counter_col2", "repair" : true }' );
 
 -- Print without resetting the counters
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(false);
@@ -127,6 +166,12 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(false);
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+
+-- A supported accumulator reports its own counter, not an unsupported collation.
+SET documentdb_core.enablecollation TO on;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$addToSet": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+RESET documentdb_core.enablecollation;
 
 -- check other two vector indexes
 SET client_min_messages TO WARNING;
@@ -173,6 +218,19 @@ BEGIN;
 SET LOCAL documentdb.enableVectorPreFilter = on;
 SET local enable_seqscan = off;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorIndexCollFC", "pipeline": [ { "$search": { "cosmosSearch": { "vector": [ 3.0, 4.9, 1.0, 1.0 ], "k": 2, "path": "vector_hnsw", "efSearch": 5, "filter": { "elem": { "$gt": "some p" } }  }}} ], "cursor": {} }');
+ROLLBACK;
+
+BEGIN;
+SET LOCAL documentdb.enableVectorPreFilter = on;
+SET LOCAL documentdb.vector_auto_filter_selectivity_threshold = 1.0;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorIndexCollFC", "pipeline": [ { "$search": { "cosmosSearch": { "vector": [ 3.0, 4.9, 1.0 ], "k": 2, "path": "vector_ivf", "nProbes": 10, "filter": { "elem": { "$gt": "some p" } }, "filterMode": "autoSelect" } } } ], "cursor": {} }');
+ROLLBACK;
+
+BEGIN;
+SET LOCAL documentdb.enableVectorPreFilter = on;
+SET LOCAL default_statistics_target = 10000;
+SET LOCAL documentdb.vector_auto_filter_selectivity_threshold = 0;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorIndexCollFC", "pipeline": [ { "$search": { "cosmosSearch": { "vector": [ 3.0, 4.9, 1.0 ], "k": 2, "path": "vector_ivf", "nProbes": 10, "filter": { "elem": { "$gt": "some p" } }, "filterMode": "autoSelect" } } } ], "cursor": {} }');
 ROLLBACK;
 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
@@ -355,6 +413,8 @@ SELECT document FROM bson_aggregation_find('topo_db', '{"find": "unshard_coll", 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- Local unsharded: getMore path
+-- Keep coverage of the legacy streaming counter independent of the default.
+SET documentdb.enableDynamicCursors TO off;
 CREATE TEMP TABLE topo_first_page AS
 SELECT continuation FROM find_cursor_first_page(database => 'topo_db',
     commandSpec => '{"find": "unshard_coll", "filter": {}, "batchSize": 1}', cursorId => 4294967294);
@@ -364,6 +424,7 @@ SELECT cursorPage FROM cursor_get_more(database => 'topo_db',
     continuationSpec => :'r1_continuation');
 DROP TABLE topo_first_page;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+RESET documentdb.enableDynamicCursors;
 
 -- Sharded with shard key equality (first page)
 SELECT documentdb_api.shard_collection('topo_db', 'shard_coll', '{"sk": "hashed"}', false);
@@ -418,11 +479,9 @@ SELECT documentdb_api.drop_database('topo_db');
 SELECT COUNT(*) FROM (SELECT documentdb_api.insert_one('feature_counter_hs_db', 'sampleHeapSkipColl', FORMAT('{ "_id": %s, "a": %s }', g, g)::documentdb_core.bson) FROM generate_series(1, 40) g) ig;
 -- Reset the counters by making a call to the counter and discarding the results
 SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
-SET documentdb.enableDollarSampleReservoirScan TO on;
 SET documentdb.enableDollarSampleHeapSkipReservoirScan TO on;
 SELECT document FROM bson_aggregation_pipeline('feature_counter_hs_db', '{ "aggregate": "sampleHeapSkipColl", "pipeline": [ { "$match": { "_id": { "$gte": 0 } } }, { "$sample": { "size": 40 } }, { "$sort": { "_id": 1 } }, { "$limit": 3 }, { "$project": { "_id": 1 } } ], "cursor": {} }');
 RESET documentdb.enableDollarSampleHeapSkipReservoirScan;
-RESET documentdb.enableDollarSampleReservoirScan;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- $sample heap skip eligibility counter: when the heap skip flag is off but the plan is
@@ -430,7 +489,6 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 -- sample_heap_skip_eligible records the query as a candidate for turning the flag on.
 -- Reset the counters by making a call to the counter and discarding the results
 SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
-SET documentdb.enableDollarSampleReservoirScan TO on;
 SET documentdb.enableDollarSampleHeapSkipReservoirScan TO off;
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
@@ -438,7 +496,6 @@ SELECT document FROM bson_aggregation_pipeline('feature_counter_hs_db', '{ "aggr
 RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET documentdb.enableDollarSampleHeapSkipReservoirScan;
-RESET documentdb.enableDollarSampleReservoirScan;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 SELECT documentdb_api.drop_database('feature_counter_hs_db');
@@ -469,15 +526,68 @@ SELECT documentdb_api.update('db', '{"update": "updateMany", "updates":[{"q": {"
 SELECT documentdb_api.update('db', '{"update": "updateMany", "updates":[{"q": {"_id": {"$lte": 11}},"u":{"$set":{"b": "change" }},"multi":true}]}');
 
 -- index_only_scan_for_find_project_candidate: with enableIndexOnlyScanForFindProject
--- disabled (default) a find with a covered projection over an ordered index is
--- recorded as a candidate so accounts that would benefit can be identified.
+-- disabled a find with a covered projection over an ordered index is recorded as a
+-- candidate so accounts that would benefit can be identified.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "updateMany", "indexes": [ { "key": { "c": 1 }, "storageEngine": { "enableOrderedIndex": true }, "name": "iosfp_c_1" } ] }', true);
+SET documentdb.enableIndexOnlyScanForFindProject TO off;
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
 SELECT document FROM bson_aggregation_find('db', '{ "find": "updateMany", "filter": { "c": { "$gte": 1 } }, "projection": { "c": 1, "_id": 0 } }');
 RESET enable_seqscan;
 RESET enable_bitmapscan;
+RESET documentdb.enableIndexOnlyScanForFindProject;
 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 SELECT documentdb_api.drop_collection('db', 'updateMany');
+
+-- Ordered $first distinct-scan candidates suppressed by the feature flag.
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 1, "x": "a", "y": 10 }');
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 2, "x": "a", "y": 20 }');
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 3, "x": "b", "y": 30 }');
+SET documentdb.defaultUseCompositeOpClass TO on;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "orderedFirstCandidate", "indexes": [ { "key": { "x": 1, "y": -1 }, "name": "idx_x_y_desc" } ] }', true);
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+
+SET documentdb.enable_distinct_scan_for_ordered_group_first TO off;
+SET enable_seqscan TO off;
+SET enable_bitmapscan TO off;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "orderedFirstCandidate", "hint": "idx_x_y_desc", "pipeline": [ { "$sort": { "x": 1, "y": -1 } }, { "$group": { "_id": "$x", "f": { "$first": "$y" } } }, { "$sort": { "_id": 1 } } ] }');
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET documentdb.enable_distinct_scan_for_ordered_group_first;
+RESET documentdb.defaultUseCompositeOpClass;
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+SELECT documentdb_api.drop_collection('db', 'orderedFirstCandidate');
+
+-- Collated term truncation is counted even when rejection is disabled.
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET documentdb.indexTermLimitOverride TO 50;
+SET documentdb.fail_on_collated_index_term_truncation TO off;
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'db',
+    '{"createIndexes":"collatedTruncationCounter","indexes":[{"key":{"a":1},"name":"collated_a_1","collation":{"locale":"en","strength":1},"enableCompositeTerm":true}]}',
+    true);
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+SELECT documentdb_api.insert_one(
+    'db', 'collatedTruncationCounter',
+    format('{"_id":1,"a":"%s"}', repeat('a', 80))::documentdb_core.bson);
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+RESET documentdb.fail_on_collated_index_term_truncation;
+RESET documentdb.indexTermLimitOverride;
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+RESET documentdb_core.enableCollation;
+SELECT documentdb_api.drop_collection('db', 'collatedTruncationCounter');
+
+-- An empty array marks a composite index without per-path multi-key tracking as
+-- multi-key, which is counted when the empty array is the only array value.
+SET documentdb.enableIndexMetadataGlobalTracking TO off;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "emptyArrayMultiKey", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', true);
+SELECT documentdb_api.insert_one('db', 'emptyArrayMultiKey', '{ "_id": 1, "val": 1 }');
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+SELECT documentdb_api.insert_one('db', 'emptyArrayMultiKey', '{ "_id": 2, "val": [] }');
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+RESET documentdb.enableIndexMetadataGlobalTracking;
+SELECT documentdb_api.drop_collection('db', 'emptyArrayMultiKey');

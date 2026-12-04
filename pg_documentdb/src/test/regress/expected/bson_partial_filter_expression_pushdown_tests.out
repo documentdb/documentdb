@@ -641,6 +641,8 @@ SELECT document FROM bson_aggregation_find('pfedb', '{ "find": "pfecoll", "filte
 SELECT documentdb_api_internal.create_indexes_non_concurrently('pfedb', '{ "createIndexes": "pfecoll", "indexes": [{ "key": { "s12_name": 1 }, "name": "s12_name_no_tags_pfe", "partialFilterExpression": { "s5_tags": { "$exists": false } } }] }', true);
 ERROR:  Error in specification { "key" : { "s12_name" : 1 }, "name" : "s12_name_no_tags_pfe", "partialFilterExpression" : { "s5_tags" : { "$exists" : false } } }:Expression not supported in partial index: s5_tags $exists false
 
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 -- =============================================
 -- Section 13: PFE interaction with $regex queries
 -- =============================================
@@ -767,6 +769,17 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('pfedb', '{ "find
  Index Scan using label_string_pfe on documents_87101 collection
    Index Cond: (document @= '{ "label" : "test" }'::bson)
 (2 rows)
+
+-- =============================================
+-- Section 17: CLUSTER on a collection that has partial filter indexes
+-- =============================================
+-- CLUSTER costs the sort with a query that has no jointree; this must not crash
+CLUSTER documentdb_data.documents_87101 USING collection_pk_87101;
+SELECT COUNT(*) FROM documentdb_api.collection('pfedb', 'pfecoll');
+ count 
+-------
+    10
+(1 row)
 
 -- =============================================
 -- Cleanup

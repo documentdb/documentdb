@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/commands/validate.c
  *
@@ -17,7 +18,9 @@
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <funcapi.h>
+#include <utils/acl.h>
 #include <utils/builtins.h>
+#include <utils/lsyscache.h>
 
 #include "utils/documentdb_errors.h"
 #include "commands/commands_common.h"
@@ -26,6 +29,7 @@
 #include "metadata/index.h"
 #include "utils/feature_counter.h"
 #include "utils/query_utils.h"
+#include "utils/role_utils.h"
 #include "commands/parse_error.h"
 
 PG_FUNCTION_INFO_V1(command_validate);
@@ -41,11 +45,14 @@ typedef struct
 	/* if full validation is required, currently a no-op*/
 	bool full;
 
-	/* if repair is required, currently a no-op */
+	/* if baseline collection privileges should be repaired */
 	bool repair;
 
 	/* if ONLY metadata validation is required, currently a no-op */
 	bool metadata;
+
+	/* if document conformance validation is required, currently a no-op */
+	bool checkBsonConformance;
 } ValidateSpec;
 
 typedef struct
@@ -112,6 +119,7 @@ command_validate(PG_FUNCTION_ARGS)
 								errmsg(
 									"Collection name contains an invalid object type")));
 			}
+
 			EnsureTopLevelFieldType("validate", &validateIter, BSON_TYPE_UTF8);
 			ValidateNamespaceStringForEmbeddedNull(value->value.v_utf8.str,
 												   value->value.v_utf8.len);
@@ -133,12 +141,17 @@ command_validate(PG_FUNCTION_ARGS)
 		{
 			validateSpec.metadata = BsonValueAsBool(value);
 		}
+		else if (StringViewEqualsCString(&keyView, "checkBSONConformance"))
+		{
+			validateSpec.checkBsonConformance = BsonValueAsBool(value);
+		}
 	}
 
 	if (databaseNameDatum == (Datum) 0)
 	{
 		ereport(ERROR, (errmsg("Database name must not be NULL")));
 	}
+
 	validateSpec.databaseName = TextDatumGetCString(databaseNameDatum);
 
 	if (validateSpec.collectionName == NULL || strlen(validateSpec.collectionName) == 0)
@@ -156,19 +169,20 @@ command_validate(PG_FUNCTION_ARGS)
 							"Running the validate command with { metadata: true } is not supported with any other options")));
 	}
 
-	if (validateSpec.repair)
+	if (validateSpec.checkBsonConformance && validateSpec.repair)
 	{
-		ReportFeatureUsage(FEATURE_COMMAND_VALIDATE_REPAIR);
-		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS), errmsg(
-							"Running the validate command with { repair: true } is not supported yet.")));
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+						errmsg(
+							"Cannot specify both { checkBSONConformance: true } and { repair: true }")));
 	}
 
 	MongoCollection *collection =
-		GetMongoCollectionByNameDatum(PointerGetDatum(cstring_to_text(
-														  validateSpec.databaseName)),
-									  PointerGetDatum(cstring_to_text(
-														  validateSpec.collectionName)),
-									  AccessShareLock);
+		GetMongoCollectionOrViewByNameDatum(PointerGetDatum(cstring_to_text(
+																validateSpec.databaseName)),
+											PointerGetDatum(cstring_to_text(
+																validateSpec.
+																collectionName)),
+											AccessShareLock);
 
 	if (collection == NULL)
 	{
@@ -177,16 +191,85 @@ command_validate(PG_FUNCTION_ARGS)
 							validateSpec.databaseName, validateSpec.collectionName)));
 	}
 
+	if (collection->viewDefinition != NULL)
+	{
+		if (validateSpec.repair)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+							errmsg(
+								"Running the validate command with { repair: true } is not supported on views.")));
+		}
+
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTEDONVIEW),
+						errmsg(
+							"The namespace %s.%s refers to a view object rather than a collection",
+							collection->name.databaseName,
+							collection->name.collectionName)));
+	}
+
+	/* TODO: This should happen before checking for views, however EnsureCollectionOwner can't do that yet. */
+	EnsureCollectionOwner(collection);
+
+	char retryTableName[NAMEDATALEN] = { 0 };
+	pg_snprintf(retryTableName, NAMEDATALEN, "retry_" INT64_FORMAT,
+				collection->collectionId);
+	Oid retryTableOid = get_relname_relid(retryTableName, ApiDataNamespaceOid());
+
+	bool isRepaired = false;
+	List *warnings = NIL;
+	if (validateSpec.repair)
+	{
+		ReportFeatureUsage(FEATURE_COMMAND_VALIDATE_REPAIR);
+
+		if (CollectionRbacBaselineReadRoleOid() == InvalidOid ||
+			CollectionRbacBaselineWriteRoleOid() == InvalidOid)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED), errmsg(
+								"Running the validate command with { repair: true } is not supported yet.")));
+		}
+
+		isRepaired = true;
+		bool includeRetryTable = OidIsValid(retryTableOid);
+		GrantCollectionPrivilegesToBaselineRoles(collection->collectionId,
+												 includeRetryTable);
+	}
+	else if (collection != NULL && collection->viewDefinition == NULL)
+	{
+		Oid baselineReadRole = CollectionRbacBaselineReadRoleOid();
+		Oid baselineWriteRole = CollectionRbacBaselineWriteRoleOid();
+		if (OidIsValid(baselineReadRole) && OidIsValid(baselineWriteRole))
+		{
+			bool hasValidAcl = HasBaselineRolePrivileges(collection->relationId,
+														 baselineReadRole,
+														 baselineWriteRole);
+			if (OidIsValid(retryTableOid))
+			{
+				hasValidAcl = HasBaselineRolePrivileges(retryTableOid,
+														baselineReadRole,
+														baselineWriteRole) &&
+							  hasValidAcl;
+			}
+
+			if (!hasValidAcl)
+			{
+				StringInfo warning = makeStringInfo();
+				appendStringInfoString(warning,
+									   "Collection is missing readWriteAnyDatabase access, run repair to fix it.");
+				warnings = lappend(warnings, warning);
+			}
+		}
+	}
+
 	StringInfo namespaceString = makeStringInfo();
 	appendStringInfo(namespaceString, "%s.%s", validateSpec.databaseName,
 					 validateSpec.collectionName);
 
 	ValidateResult result;
 	result.ns = namespaceString->data;
-	result.isValid = true;
-	result.isRepaired = false;
+	result.isValid = list_length(warnings) == 0;
+	result.isRepaired = isRepaired;
 	result.indexDetailsPgbson = NULL;
-	result.warnings = NIL;
+	result.warnings = warnings;
 	result.errors = NIL;
 	result.ok = 1;
 
@@ -233,6 +316,15 @@ validateCollection(MongoCollection *collection, ValidateResult *result)
 static void
 CheckIndisvalid(uint64 collectionId, ValidateResult *result)
 {
+	/*
+	 * A collated _id_ has a binary primary key and a collated unique RUM backing.
+	 * Require both to exist and be valid, and report one logical index.
+	 */
+	IndexDetails *idIndex = IndexNameGetReadyIndexDetails(collectionId, "_id_");
+	int collatedIdIndexId = idIndex != NULL &&
+							IsCollatedBuiltinIdIndex(&idIndex->indexSpec) ?
+							idIndex->indexId : INVALID_INDEX_ID;
+
 	StringInfo cmdStr = makeStringInfo();
 	appendStringInfo(cmdStr,
 					 "WITH collection_pg_indexes AS "
@@ -248,12 +340,17 @@ CheckIndisvalid(uint64 collectionId, ValidateResult *result)
 					 "JOIN pg_class as i ON i.oid = idx.indexrelid "
 					 "where indrelid::REGCLASS = '%s.documents_"UINT64_FORMAT
 					 "'::REGCLASS ORDER BY idx.indrelid) "
-					 "SELECT (index_spec).index_name, cpi.indisvalid "
-					 "FROM collection_pg_indexes cpi "
-					 "JOIN %s.collection_indexes ci ON ci.index_id = cpi.indexId "
-					 "ORDER BY cpi.indexId;",
+					 "SELECT (index_spec).index_name, "
+					 "COALESCE(bool_and(cpi.indisvalid), false) AND "
+					 "(ci.index_id <> %d OR count(cpi.relname) = 2) "
+					 "FROM %s.collection_indexes ci "
+					 "LEFT JOIN collection_pg_indexes cpi ON ci.index_id = cpi.indexId "
+					 "WHERE ci.collection_id = "UINT64_FORMAT
+					 " AND (cpi.indexId IS NOT NULL OR ci.index_id = %d) "
+					 "GROUP BY ci.index_id, (index_spec).index_name ORDER BY ci.index_id;",
 					 collectionId, ApiCatalogSchemaName, collectionId,
-					 ApiDataSchemaName, collectionId, ApiCatalogSchemaName);
+					 ApiDataSchemaName, collectionId, collatedIdIndexId,
+					 ApiCatalogSchemaName, collectionId, collatedIdIndexId);
 
 	pgbson_writer indexValidityWriter;
 	PgbsonWriterInit(&indexValidityWriter);

@@ -1,6 +1,8 @@
 EXTENSION = documentdb
 MODULE_big = pg_$(EXTENSION)
 
+.DEFAULT_GOAL := all
+
 SQL_DEPDIR=.deps/sql
 SQL_BUILDDIR=build/sql
 
@@ -8,6 +10,7 @@ template_sql_files = $(wildcard sql/*.sql)
 generated_sql_files = $(patsubst %,build/%,$(template_sql_files))
 DATA_built = $(generated_sql_files)
 sql_file_inputs = $(wildcard sql/**/*.sql)
+version_file_inputs = documentdb.control $(OSS_SRC_DIR)/scripts/generate_extension_version.sh
 
 BUILD_SCRIPT_DIR = ../
 OSS_SRC_DIR = ../
@@ -43,6 +46,14 @@ include $(OSS_SRC_DIR)/Makefile.cflags
 SOURCES = $(wildcard src/*.c) $(wildcard src/**/*.c)
 
 OBJS = $(patsubst %.c,%.o,$(SOURCES))
+
+ERROR_CONVERSION_SOURCE = src/utils/documentdb_conversion_codes.c
+ERROR_CONVERSION_GENERATOR = $(OSS_SRC_DIR)/scripts/generate_wire_protocol_values.sh
+
+$(ERROR_CONVERSION_SOURCE): $(OSS_SRC_DIR)/pg_documentdb_core/include/utils/documentdb_codes.txt $(OSS_SRC_DIR)/error_mappings.csv $(ERROR_CONVERSION_GENERATOR)
+	$(ERROR_CONVERSION_GENERATOR) $(OSS_SRC_DIR)/pg_documentdb_core/include/utils/documentdb_codes.txt $(OSS_SRC_DIR)/error_mappings.csv $@
+
+generate_wire_error_values: $(ERROR_CONVERSION_SOURCE)
 
 # Update to notify roaring to use the C atomics implementation (as opposed to c++): See roaring.h CROARING_ATOMIC_IMPL_C
 PG_CFLAGS += -DCROARING_ATOMIC_IMPL=3
@@ -88,6 +99,9 @@ check-extended-rum-builtin-rmgr:
 
 check-extended-rum-recovery:
 	$(MAKE) -C src/test/extended_rum_recovery_tests all
+
+check-recovery:
+	$(MAKE) -C src/test/recovery_tests all
 
 check-isolation:
 	$(MAKE) -C src/test/regress check-isolation

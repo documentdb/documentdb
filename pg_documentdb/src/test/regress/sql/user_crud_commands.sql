@@ -18,6 +18,57 @@ SELECT documentdb_api.create_user('{"createUser":"newBlock2_user", "pwd":"test_p
 
 RESET documentdb.blockedRolePrefixList;
 
+-- Passwords that fail SASLprep must not create or change native users.
+
+SELECT documentdb_api.create_user('{"createUser":"saslprep_rejected_emoji", "pwd":"Valid\ud83e\uddeaPass123!", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+\echo :SQLSTATE
+SELECT documentdb_api.create_user('{"createUser":"saslprep_rejected_private_use", "pwd":"Valid\ue000Pass123!", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"saslprep_rejected_bidi", "pwd":"Valid\u05d0Pass123!", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"saslprep_rejected_empty", "pwd":"\u00ad", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+
+-- Raw BSON reaches password validation without the JSON decoder rejecting UTF-8.
+WITH input AS (
+    SELECT documentdb_core.bson_to_bytea('{"createUser":"saslprep_rejected_utf8", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}') AS command
+)
+SELECT documentdb_api.create_user(documentdb_core.bson_from_bytea(
+    set_byte(command, position(convert_to('test_password', 'UTF8') IN command) - 1, 255)))
+FROM input;
+\echo :SQLSTATE
+
+SELECT count(*) AS rejected_users_created
+FROM pg_authid
+WHERE rolname LIKE 'saslprep_rejected_%';
+
+SET client_min_messages TO WARNING;
+DROP ROLE IF EXISTS saslprep_rejected_emoji, saslprep_rejected_private_use,
+    saslprep_rejected_bidi, saslprep_rejected_empty, saslprep_rejected_utf8;
+RESET client_min_messages;
+
+SELECT documentdb_api.create_user('{"createUser":"saslprep_update_user", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT rolpassword AS saslprep_original_password
+FROM pg_authid
+WHERE rolname = 'saslprep_update_user' \gset
+
+SELECT documentdb_api.update_user('{"updateUser":"saslprep_update_user", "pwd":"Valid\ud83e\uddeaPass123!", "$db":"admin"}');
+\echo :SQLSTATE
+SELECT documentdb_api.update_user('{"updateUser":"saslprep_update_user", "pwd":"Valid\ue000Pass123!", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"saslprep_update_user", "pwd":"Valid\u05d0Pass123!", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"saslprep_update_user", "pwd":"\u00ad", "$db":"admin"}');
+
+WITH input AS (
+    SELECT documentdb_core.bson_to_bytea('{"updateUser":"saslprep_update_user", "pwd":"test_password", "$db":"admin"}') AS command
+)
+SELECT documentdb_api.update_user(documentdb_core.bson_from_bytea(
+    set_byte(command, position(convert_to('test_password', 'UTF8') IN command) - 1, 255)))
+FROM input;
+\echo :SQLSTATE
+
+SELECT rolpassword = :'saslprep_original_password' AS password_unchanged
+FROM pg_authid
+WHERE rolname = 'saslprep_update_user';
+SELECT pg_has_role('saslprep_update_user', 'documentdb_readonly_role', 'MEMBER') AS membership_unchanged;
+SELECT documentdb_api.drop_user('{"dropUser":"saslprep_update_user", "$db":"admin"}');
+
 --Enable DB admin requirement feature flag
 SET documentdb.enableUsersAdminDBCheck TO ON;
 
@@ -320,9 +371,6 @@ SELECT documentdb_api.drop_user('{"dropUser":"test_user_injection_attack", "$db"
 SELECT documentdb_api.drop_user('{"dropUser":"readOnlyUser", "$db":"admin"}');
 SELECT documentdb_api.drop_user('{"dropUser":"adminUser", "$db":"admin"}');
 
--- Reset the max user limit to 500
-SET documentdb.maxUserLimit TO 500;
-
 -- ***** Regression: readWriteAnyDatabase-only users must count toward the user limit *****
 -- The user count previously only considered members of the admin and read-only
 -- roles, so a user granted only readWriteAnyDatabase was never counted and could
@@ -355,6 +403,16 @@ SELECT documentdb_api.drop_user('{"dropUser":"rwLimitUser3", "$db":"admin"}');
 SET documentdb.maxUserLimit TO 500;
 RESET documentdb.enable_readwrite_any_database_role_enforcement;
 
+-- ***** Role membership limit for createUser *****
+-- The minimum limit allows each user to receive one role. It limits roles per
+-- user, not the number of users that may share the same parent role.
+SET documentdb.max_roles_per_role TO 1;
+SELECT documentdb_api.create_user('{"createUser":"membershipLimitUser1", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"membershipLimitUser2", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"membershipLimitUser1", "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"membershipLimitUser2", "$db":"admin"}');
+RESET documentdb.max_roles_per_role;
+
 -- ***** Role-combination gating for createUser *****
 -- Only the exact accepted built-in role combinations map to a PG role. Any
 -- other combination is rejected rather than silently reduced to one role.
@@ -368,23 +426,57 @@ SELECT documentdb_api.create_user('{"createUser":"gatingUserRwRo", "pwd":"test_p
 -- Case 3: the accepted clusterAdmin + readWriteAnyDatabase combination still succeeds.
 SELECT documentdb_api.create_user('{"createUser":"gatingUserAdmin", "pwd":"test_password", "roles":[{"role":"clusterAdmin","db":"admin"},{"role":"readWriteAnyDatabase","db":"admin"}], "$db":"admin"}');
 
--- Case 4: readWriteAnyDatabase on its own is rejected while the flag is off, with a
--- message that points at the required pairing rather than listing it as allowed.
+-- Add the standalone read-write backing membership so both it and the admin
+-- backing role expand to readWriteAnyDatabase.
+GRANT documentdb_rbac_readwrite_anydb_role TO "gatingUserAdmin";
+SELECT (LENGTH(gating_admin_info) -
+        LENGTH(REPLACE(gating_admin_info, '"role" : "readWriteAnyDatabase"', ''))) /
+       LENGTH('"role" : "readWriteAnyDatabase"')
+    AS read_write_any_database_role_count
+FROM (SELECT documentdb_core.bson_to_json_string(
+        documentdb_api.users_info('{"usersInfo":"gatingUserAdmin", "$db":"admin"}'))::text
+        AS gating_admin_info) gating_admin;
+
+SET ROLE "gatingUserAdmin";
+SELECT (LENGTH(gating_admin_conn) -
+        LENGTH(REPLACE(gating_admin_conn, '"role" : "readWriteAnyDatabase"', ''))) /
+       LENGTH('"role" : "readWriteAnyDatabase"')
+    AS connection_status_read_write_any_database_role_count
+FROM (SELECT documentdb_core.bson_to_json_string(
+        documentdb_api.connection_status('{"connectionStatus":1, "$db":"admin"}'))::text
+        AS gating_admin_conn) gating_admin_conn_row;
+RESET ROLE;
+
+-- Case 4: readWriteAnyDatabase on its own remains unavailable while the
+-- enforcement feature is disabled.
+SET documentdb.enable_readwrite_any_database_role_enforcement TO OFF;
 SELECT documentdb_api.create_user('{"createUser":"gatingUserRwOnly", "pwd":"test_password", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}], "$db":"admin"}');
 
--- Case 5: clusterAdmin on its own stays rejected regardless of the flag.
-SELECT documentdb_api.create_user('{"createUser":"gatingUserClusterOnly", "pwd":"test_password", "roles":[{"role":"clusterAdmin","db":"admin"}], "$db":"admin"}');
-
--- Case 6: turning the flag on accepts readWriteAnyDatabase on its own, which is how
--- a read-write-only user is provisioned, and widens the message for other cases.
+-- Case 5: enabling enforcement permits standalone readWriteAnyDatabase.
 SET documentdb.enable_readwrite_any_database_role_enforcement TO ON;
 SELECT documentdb_api.create_user('{"createUser":"gatingUserRwOnly", "pwd":"test_password", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT pg_has_role(
+    'gatingUserRwOnly',
+    'documentdb_rbac_readwrite_anydb_role',
+    'MEMBER');
+SELECT documentdb_api.create_collection('gating_user_db', 'gating_user_collection');
+SET ROLE "gatingUserRwOnly";
+SELECT documentdb_api.insert_one(
+    'gating_user_db',
+    'gating_user_collection',
+    '{"_id":1,"value":"standalone"}');
+SELECT documentdb_api.count_query(
+    'gating_user_db',
+    '{"count":"gating_user_collection","query":{"value":"standalone"}}');
+RESET ROLE;
+
+-- Case 6: clusterAdmin on its own stays rejected.
 SELECT documentdb_api.create_user('{"createUser":"gatingUserClusterOnly", "pwd":"test_password", "roles":[{"role":"clusterAdmin","db":"admin"}], "$db":"admin"}');
+
+-- Cleanup the users created by the accepted cases.
+SELECT documentdb_api.drop_user('{"dropUser":"gatingUserAdmin", "$db":"admin"}');
 SELECT documentdb_api.drop_user('{"dropUser":"gatingUserRwOnly", "$db":"admin"}');
 RESET documentdb.enable_readwrite_any_database_role_enforcement;
-
--- Cleanup the user created by the accepted case.
-SELECT documentdb_api.drop_user('{"dropUser":"gatingUserAdmin", "$db":"admin"}');
 
 -- ***** Granting a custom role via createUser *****
 -- A custom role created through createRole can be granted to a user, provided
@@ -396,19 +488,15 @@ SELECT documentdb_api.create_role('{"createRole":"customUserRole", "roles":["rea
 
 -- Granting the custom role to a new user succeeds.
 SELECT documentdb_api.create_user('{"createUser":"customRoleUser", "pwd":"test_password", "roles":[{"role":"customUserRole","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_api.grant_roles_to_user('{"grantRolesToUser":"customRoleUser", "roles":["readAnyDatabase"], "$db":"admin"}');
 
 -- Combining the custom role with a built-in role is rejected: a user resolves
 -- to exactly one role.
 SELECT documentdb_api.create_user('{"createUser":"customRoleUser2", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"},{"role":"customUserRole","db":"admin"}], "$db":"admin"}');
 
--- Same input with readWriteAnyDatabase, whose standalone support is gated.
--- With the flag off the gate is reported first; with it on, standalone
--- readWriteAnyDatabase is allowed and the custom-role conflict is reported.
--- Either way the request is rejected.
+-- Same input with readWriteAnyDatabase is rejected because a user resolves to
+-- exactly one role.
 SELECT documentdb_api.create_user('{"createUser":"customRoleUser2", "pwd":"test_password", "roles":[{"role":"readWriteAnyDatabase","db":"admin"},{"role":"customUserRole","db":"admin"}], "$db":"admin"}');
-SET documentdb.enable_readwrite_any_database_role_enforcement TO ON;
-SELECT documentdb_api.create_user('{"createUser":"customRoleUser2", "pwd":"test_password", "roles":[{"role":"readWriteAnyDatabase","db":"admin"},{"role":"customUserRole","db":"admin"}], "$db":"admin"}');
-RESET documentdb.enable_readwrite_any_database_role_enforcement;
 
 -- Specifying more than one custom role is rejected.
 SELECT documentdb_api.create_role('{"createRole":"customUserRole2", "roles":["readAnyDatabase"], "privileges":[], "$db":"admin"}');
@@ -428,9 +516,44 @@ SELECT documentdb_api.create_user('{"createUser":"customRoleUser3", "pwd":"test_
 -- in, so they may not be granted through createUser.
 SELECT documentdb_api.create_user('{"createUser":"customRoleUser3", "pwd":"test_password", "roles":[{"role":"pg_read_all_data","db":"admin"}], "$db":"admin"}');
 
--- Verify the membership was actually created. usersInfo only reports built-in
--- roles, so the custom role does not appear there.
+-- Verify the membership was actually created and usersInfo reports the
+-- directly assigned custom role.
 SELECT pg_has_role('customRoleUser', 'customUserRole', 'MEMBER');
+SELECT documentdb_api.users_info('{"usersInfo":"customRoleUser", "$db":"admin"}');
+SELECT documentdb_core.bson_to_json_string(
+        documentdb_api.users_info('{"usersInfo":1, "$db":"admin"}'))::text
+    LIKE '%"role" : "customUserRole"%' AS custom_role_reported;
+
+-- An admin querying another user receives custom roles through system.users.
+CREATE ROLE customRoleAdminReader LOGIN;
+GRANT documentdb_admin_role TO customRoleAdminReader;
+SET ROLE customRoleAdminReader;
+SELECT documentdb_core.bson_to_json_string(
+        documentdb_api.users_info('{"usersInfo":"customRoleUser", "$db":"admin"}'))::text
+    LIKE '%"role" : "customUserRole"%' AS other_user_custom_role_reported \gset
+\echo :other_user_custom_role_reported
+RESET ROLE;
+REVOKE documentdb_admin_role FROM customRoleAdminReader;
+DROP ROLE customRoleAdminReader;
+
+-- system.users is the authoritative source for non-admin custom-role output.
+SET ROLE "customRoleUser";
+SELECT document
+FROM documentdb_api_catalog.bson_aggregation_find(
+        'admin', '{"find":"system.users"}');
+SELECT documentdb_api.users_info(
+        '{"usersInfo":"customRoleUser", "$db":"admin"}') AS custom_users_info \gset
+SELECT :'custom_users_info' LIKE '%"role" : "customUserRole"%'
+    AS custom_role_reported_by_users_info;
+SELECT :'custom_users_info' LIKE '%"role" : "readAnyDatabase"%'
+    AS built_in_role_reported_by_users_info;
+SELECT documentdb_api.connection_status(
+        '{"connectionStatus":1, "$db":"admin"}') AS custom_connection_status \gset
+SELECT :'custom_connection_status' LIKE '%"role" : "customUserRole"%'
+    AS custom_role_reported_by_connection_status;
+SELECT :'custom_connection_status' LIKE '%"role" : "readAnyDatabase"%'
+    AS built_in_role_reported_by_connection_status;
+RESET ROLE;
 
 -- Cleanup
 SELECT documentdb_api.drop_user('{"dropUser":"customRoleUser", "$db":"admin"}');
@@ -459,6 +582,11 @@ SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_api_find_r
 SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_api_insert_role');
 SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_api_remove_role');
 SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_api_update_role');
+SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_rbac_api_access_role');
+SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_rbac_baseline_read_role');
+SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_rbac_baseline_write_role');
+SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_rbac_readwrite_anydb_role');
+SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_rbac_privilege_reader_role');
 
 -- IS_SYSTEM_LOGIN_ROLE: system login roles should be reserved
 SELECT documentdb_test_helpers.test_is_reserved_role_name('documentdb_bg_worker_role');
@@ -476,3 +604,188 @@ SELECT documentdb_api.update_user('{"updateUser":"documentdb_readonly_role", "pw
 SELECT documentdb_api.users_info('{"usersInfo":"documentdb_readonly_role", "$db":"admin"}');
 
 DROP FUNCTION documentdb_test_helpers.test_is_reserved_role_name(text);
+-- A role that a user merely created must not be reported as a role the user holds.
+-- PostgreSQL 16 and later records a membership for the role that runs CREATE ROLE
+-- carrying ADMIN OPTION but neither INHERIT nor SET, so it confers none of the new
+-- role's privileges. connectionStatus must filter that membership while preserving
+-- every role the user actually holds.
+SET documentdb.enableRoleCrud TO ON;
+SET documentdb.enableRolesAdminDBCheck TO ON;
+
+CREATE ROLE "connStatusRoleCreator" LOGIN CREATEROLE;
+GRANT documentdb_admin_role TO "connStatusRoleCreator";
+GRANT SELECT ON documentdb_api_catalog.roles TO "connStatusRoleCreator";
+
+-- Baseline: the creator reports readWriteAnyDatabase and clusterAdmin.
+SET ROLE "connStatusRoleCreator";
+SELECT documentdb_api.connection_status('{"connectionStatus": 1, "$db":"admin"}');
+
+-- aaaConnStatusCreatedRole sorts before documentdb_admin_role, so an unfiltered
+-- membership would win the ordering and blank out the reported roles.
+SELECT documentdb_api.create_role(
+    '{"createRole":"aaaConnStatusCreatedRole", "roles":[], "privileges":[], "$db":"admin"}');
+
+-- The reported roles must be identical to the baseline above.
+SELECT documentdb_api.connection_status('{"connectionStatus": 1, "$db":"admin"}');
+RESET ROLE;
+
+SELECT documentdb_api.drop_role('{"dropRole":"aaaConnStatusCreatedRole", "$db":"admin"}');
+REVOKE SELECT ON documentdb_api_catalog.roles FROM "connStatusRoleCreator";
+REVOKE documentdb_admin_role FROM "connStatusRoleCreator";
+DROP ROLE "connStatusRoleCreator";
+
+-- Positive control: a membership granted WITH ADMIN OPTION does confer the role,
+-- so it must still be reported. Filtering on ADMIN OPTION alone would wrongly
+-- hide it, which is why the filter tests INHERIT and SET instead.
+CREATE ROLE "connStatusAdminOptionUser" LOGIN;
+GRANT documentdb_readonly_role TO "connStatusAdminOptionUser" WITH ADMIN OPTION;
+SET ROLE "connStatusAdminOptionUser";
+SELECT documentdb_api.connection_status('{"connectionStatus": 1, "$db":"admin"}');
+RESET ROLE;
+REVOKE documentdb_readonly_role FROM "connStatusAdminOptionUser";
+DROP ROLE "connStatusAdminOptionUser";
+
+RESET documentdb.enableRoleCrud;
+RESET documentdb.enableRolesAdminDBCheck;
+
+-- dropUser and updateUser must reject user names of NAMEDATALEN (64) bytes or more before
+-- PostgreSQL truncates them to 63 bytes, so a longer name cannot act on an existing user whose
+-- name is its 63-byte prefix.
+SET documentdb.enableUsersAdminDBCheck TO ON;
+SELECT documentdb_api.create_user('{"createUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+CREATE TEMP TABLE long_user_password_before AS SELECT rolpassword FROM pg_authid WHERE rolname = 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu';
+
+SET documentdb.enableUsernamePasswordConstraints TO ON;
+SELECT documentdb_api.drop_user('{"dropUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "pwd":"new_password", "$db":"admin"}');
+
+SET documentdb.enableUsernamePasswordConstraints TO OFF;
+SELECT documentdb_api.drop_user('{"dropUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "pwd":"new_password", "$db":"admin"}');
+RESET documentdb.enableUsernamePasswordConstraints;
+
+-- The limit is in bytes: 32 two-byte characters are 64 bytes and are rejected too.
+SELECT documentdb_api.drop_user('{"dropUser":"éééééééééééééééééééééééééééééééé", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"éééééééééééééééééééééééééééééééé", "pwd":"new_password", "$db":"admin"}');
+
+-- The 63-byte user still exists with its original password, and its exact name still works.
+SELECT rolname FROM pg_roles WHERE rolname = 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu';
+SELECT a.rolpassword = b.rolpassword AS password_unchanged FROM pg_authid a, long_user_password_before b WHERE a.rolname = 'uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu';
+SELECT documentdb_api.drop_user('{"dropUser":"uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu", "$db":"admin"}');
+SELECT count(*) FROM pg_roles WHERE rolname LIKE 'uuuuuuuuuu%';
+DROP TABLE long_user_password_before;
+RESET documentdb.enableUsersAdminDBCheck;
+
+-- Password expiry is enforced during authentication, not role switching.
+CREATE FUNCTION documentdb_test_helpers.password_expiry_auth(text, text)
+RETURNS boolean LANGUAGE C AS 'pg_documentdb', 'command_authenticate_with_pwd';
+CREATE FUNCTION documentdb_test_helpers.password_expiry_proof(text, text)
+RETURNS documentdb_core.bson LANGUAGE C AS 'pg_documentdb', 'command_generate_auth_message_client_proof_for_test';
+
+-- All supplied deadlines require the feature flag, including null.
+SET documentdb.enable_user_password_expiration TO OFF;
+SELECT documentdb_api.create_user('{"createUser":"expiry_user", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"expiry_user", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"expiry_user", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+SELECT documentdb_core.bson_to_json_string(documentdb_api.users_info('{"usersInfo":"expiry_user", "$db":"admin"}'))::text
+    NOT LIKE '%"validUntil"%' AS non_expiring;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SET documentdb.enable_user_password_expiration TO ON;
+
+-- Reject invalid types and dates outside the SQL timestamp range.
+SELECT documentdb_api.create_user('{"createUser":"expiry_invalid", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":"2500-01-01"}, "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"expiry_invalid", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"IdentityProvider":{"type":"MicrosoftEntraID"},"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":1}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":{"$numberLong":"9223372036854775807"}}}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":{"$numberLong":"-9223372036854775808"}}}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "$db":"admin"}');
+
+-- Deadlines belong inside a document-valued customData field.
+SELECT documentdb_api.create_user('{"createUser":"expiry_invalid", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "validUntil":null, "$db":"admin"}');
+SELECT documentdb_api.create_user('{"createUser":"expiry_invalid", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":null, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "validUntil":null, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":null, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":[], "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"unsupported":true}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{}, "$db":"admin"}');
+
+-- The last occurrence wins, including an explicit null that clears expiration.
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2000-01-01T00:00:00Z"}, "validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT rolvaliduntil = timestamptz '2500-01-01T00:00:00.123Z' AS last_deadline_used
+FROM pg_authid WHERE rolname = 'expiry_user';
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2000-01-01T00:00:00Z"}, "validUntil":null}, "$db":"admin"}');
+SELECT rolvaliduntil = 'infinity'::timestamptz AS last_null_clears_deadline
+FROM pg_authid WHERE rolname = 'expiry_user';
+
+SELECT rolpassword AS expiry_original_password FROM pg_authid WHERE rolname = 'expiry_user' \gset
+SET timezone TO 'Asia/Kolkata';
+SET datestyle TO 'SQL, DMY';
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT rolpassword = :'expiry_original_password' AS password_unchanged,
+       rolvaliduntil = timestamptz '2500-01-01T00:00:00.123Z' AS deadline_preserved
+FROM pg_authid WHERE rolname = 'expiry_user';
+SELECT documentdb_api.users_info('{"usersInfo":"expiry_user", "$db":"admin"}');
+SELECT documentdb_core.bson_to_json_string(documentdb_api.users_info('{"usersInfo":1, "$db":"admin"}'))::text
+    LIKE '%"validUntil"%' AS all_users_includes_deadline;
+RESET timezone;
+RESET datestyle;
+
+-- A proof captured before expiry must also fail when verified after expiry.
+SELECT documentdb_core.bson_to_json_string(documentdb_test_helpers.password_expiry_proof('expiry_user', 'Valid$123Pass'))::text::jsonb AS expiry_proof \gset
+SELECT documentdb_api_internal.authenticate_with_scram_sha256('expiry_user',
+    :'expiry_proof'::jsonb->>'AuthMessage', :'expiry_proof'::jsonb->>'ClientProof') OPERATOR(documentdb_api_catalog.@=) '{"ok":1}' AS scram_valid;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2000-01-01T00:00:00.000Z"}}, "$db":"admin"}');
+SELECT documentdb_api_internal.scram_sha256_get_salt_and_iterations('expiry_user') OPERATOR(documentdb_api_catalog.@=) '{"ok":0}' AS expired_challenge_rejected;
+SELECT documentdb_api_internal.authenticate_with_scram_sha256('expiry_user',
+    :'expiry_proof'::jsonb->>'AuthMessage', :'expiry_proof'::jsonb->>'ClientProof') OPERATOR(documentdb_api_catalog.@=) '{"ok":0}' AS expired_proof_rejected;
+SELECT documentdb_test_helpers.password_expiry_auth('expiry_user', 'Valid$123Pass') AS expired_password_valid;
+SET ROLE expiry_user;
+SELECT current_user = 'expiry_user' AS role_still_usable;
+\set VERBOSITY sqlstate
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":null}, "$db":"admin"}');
+\set VERBOSITY terse
+RESET ROLE;
+
+-- Changing only the password preserves expiry; invalid renewal changes neither field.
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "pwd":"Renewed$123Pass", "$db":"admin"}');
+SELECT documentdb_test_helpers.password_expiry_auth('expiry_user', 'Renewed$123Pass') AS password_only_still_expired;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "pwd":"", "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "pwd":"Renewed$456Pass", "customData":{"validUntil":"invalid"}, "$db":"admin"}');
+SELECT rolvaliduntil = timestamptz '2000-01-01T00:00:00Z' AS expiry_unchanged
+FROM pg_authid WHERE rolname = 'expiry_user';
+
+-- Disabling the field rejects renewal, rotation, and clearing without changing the user.
+SELECT rolpassword AS expiry_password_before_disabled FROM pg_authid WHERE rolname = 'expiry_user' \gset
+SET documentdb.enable_user_password_expiration TO OFF;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "pwd":"Rotated$123Pass", "customData":{"validUntil":{"$date":"2501-01-01T00:00:00.456Z"}}, "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT rolpassword = :'expiry_password_before_disabled' AS password_unchanged,
+       rolvaliduntil = timestamptz '2000-01-01T00:00:00Z' AS deadline_preserved
+FROM pg_authid WHERE rolname = 'expiry_user';
+SELECT documentdb_api.users_info('{"usersInfo":"expiry_user", "$db":"admin"}');
+
+SET documentdb.enable_user_password_expiration TO ON;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_test_helpers.password_expiry_auth('expiry_user', 'Renewed$123Pass') AS renewed_password_valid,
+       documentdb_test_helpers.password_expiry_auth('expiry_user', 'Renewed$456Pass') AS invalid_update_password_valid;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "pwd":"Rotated$123Pass", "customData":{"validUntil":{"$date":"2501-01-01T00:00:00.456Z"}}, "$db":"admin"}');
+SELECT documentdb_test_helpers.password_expiry_auth('expiry_user', 'Rotated$123Pass') AS rotated_password_valid,
+       documentdb_test_helpers.password_expiry_auth('expiry_user', 'Renewed$123Pass') AS old_password_valid;
+SELECT documentdb_api.users_info('{"usersInfo":"expiry_user", "$db":"admin"}');
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":null}, "$db":"admin"}');
+SELECT documentdb_core.bson_to_json_string(documentdb_api.users_info('{"usersInfo":"expiry_user", "$db":"admin"}'))::text
+    NOT LIKE '%"validUntil"%' AS cleared_deadline_omitted;
+SET documentdb.enable_user_password_expiration TO OFF;
+SELECT documentdb_api.update_user('{"updateUser":"expiry_user", "customData":{"validUntil":{"$date":"2500-01-01T00:00:00Z"}}, "$db":"admin"}');
+
+-- Creation with a deadline uses the same validation and storage as renewal.
+RESET documentdb.enable_user_password_expiration;
+SELECT documentdb_api.create_user('{"createUser":"expiry_created", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":null, "validUntil":{"$date":"2000-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+SELECT documentdb_test_helpers.password_expiry_auth('expiry_created', 'Valid$123Pass') AS created_expired_password_valid;
+SELECT documentdb_api.users_info('{"usersInfo":"expiry_created", "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"expiry_created", "$db":"admin"}');
+SELECT documentdb_api.drop_user('{"dropUser":"expiry_user", "$db":"admin"}');
+DROP FUNCTION documentdb_test_helpers.password_expiry_auth(text, text);
+DROP FUNCTION documentdb_test_helpers.password_expiry_proof(text, text);
+RESET documentdb.enable_user_password_expiration;

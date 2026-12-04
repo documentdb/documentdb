@@ -3,7 +3,7 @@
  *
  * include/api_hooks.h
  *
- * Exports related to hooks for the public API surface that enable distribution.
+ * Exports related to extension hooks for the public API surface.
  *
  *-------------------------------------------------------------------------
  */
@@ -18,6 +18,7 @@
 
 #include "api_hooks_common.h"
 #include "metadata/collection.h"
+#include "utils/string_view.h"
 
 
 /* Section: General Extension points */
@@ -34,6 +35,21 @@ bool IsMetadataCoordinator(void);
  */
 bool IsClusterInitialized(void);
 
+MongoCollection * GetEmptyMergeSourceCollection(MongoCollection *targetCollection);
+
+
+/*
+ * Invoked after collection metadata is invalidated so registered consumers can
+ * refresh state derived from it. No-op when no consumer is registered.
+ */
+void NotifyCollectionMetadataInvalidated(void);
+
+/*
+ * Invoked when a specific relation is invalidated so registered consumers can
+ * discard state derived from that relation. No-op when none is registered.
+ */
+void NotifyCollectionRelationInvalidated(Oid relationId);
+
 
 /*
  * Runs a command on the MetadataCoordinator if the current node is not a
@@ -44,6 +60,14 @@ bool IsClusterInitialized(void);
  * If failed, then this contains the error string from the failure.
  */
 DistributedRunCommandResult RunCommandOnMetadataCoordinator(const char *query);
+
+/* Invoke a BSON function on the metadata coordinator in the caller's transaction. */
+pgbson * ExecuteTransactionalCommandOnMetadataCoordinator(Oid nodeFunction,
+														  pgbson *argument,
+														  bool readOnly);
+
+/* Invoke an admin-write BSON worker once per server within the caller's transaction. */
+void ExecuteAdminWriteCommandOnAllNodes(Oid nodeFunction, pgbson *argument);
 
 /*
  * Runs a query via SPI with commutative writes on for distributed scenarios.
@@ -66,6 +90,11 @@ void RunMultiValueQueryWithCommutativeWrites(const char *query, SPIPlanPtr plan,
 											 int nargs, Oid *argTypes,
 											 Datum *argValues, char *argNulls,
 											 bool readOnly, long maxTupleCount);
+
+/*
+ * Enables commutative writes for the current transaction when supported.
+ */
+void AllowCommutativeWritesInCurrentTransaction(void);
 
 
 /*
@@ -92,9 +121,15 @@ Datum RunQueryWithSequentialModification(const char *query, int expectedSPIOK,
 /*
  * Whether or not the the base tables have sharding with distribution (true if DistributePostgresTable
  * is run).
- * the documents table name and the substring where the collectionId was found is provided as an input.
+ * The relation name and the end of its logical-table name prefix are provided.
  */
 bool IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer);
+
+/* Checks the relation's shard suffix at logicalNameLength after its logical name
+ * has matched.
+ * Without a provider, no shard suffix is required.
+ */
+bool IsShardTableForRelation(const StringView *relName, size_t logicalNameLength);
 
 
 /* Whether or not non-blocking unique index build is supported */
@@ -148,11 +183,6 @@ const pgbson * GetUserInfoFromExternalIdentityProvider(const char *userName);
  */
 bool IsPasswordValid(const char *username, const char *password);
 
-/*
- * Default username validation implementation
- * Returns true if username is valid, false otherwise
- */
-bool IsUsernameValid(const char *username);
 
 /*
  * Hook for handling colocation of tables
@@ -262,8 +292,9 @@ bool ShouldScheduleIndexBuildJobs(void);
 List * GetShardIndexOids(uint64_t collectionId, Oid indexOid, bool ignoreMissing);
 
 void UpdatePostgresIndexWithOverride(uint64_t collectionId, int indexId, int operation,
-									 bool value,
-									 void (*default_update)(uint64_t, int, int, bool));
+									 bool value, const char *indexNameSuffix,
+									 void (*default_update)(uint64_t, int, int, bool,
+															const char *));
 
 const char * GetOperationCancellationQuery(int64 shardId, StringView *opIdStringView,
 										   int *nargs, Oid **argTypes, Datum **argValues,
@@ -278,7 +309,11 @@ const char * GetOperationCancellationQuery(int64 shardId, StringView *opIdString
 																			argNulls));
 
 bool ShouldUseCompositeOpClassByDefault(void);
+bool ShouldEnableCompositeUniqueOptionalKey(void);
+bool ShouldEnableIndexMetadataGlobalTracking(void);
 bool ShouldEnablePlannerStatisticsNewCollections(void);
+bool ShouldEnableIndexOnlyScanForFindProject(void);
+bool ShouldEnableDynamicCursors(void);
 
 
 /*

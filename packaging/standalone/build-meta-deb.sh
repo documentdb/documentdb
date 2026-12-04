@@ -16,6 +16,13 @@ source "${SCRIPT_DIR}/../deb-common.sh"
 
 VERSION=""
 DEFAULT_PG_MAJOR="18"
+# The gateway port the postinst hint prints, read from its owner so the hint
+# cannot drift from documentdb-setup's default. A subshell keeps the library's
+# functions out of this script.
+# shellcheck source=../../documentdb-local/scripts/documentdb-tools-lib.sh
+GATEWAY_PORT="$(. "${SCRIPT_DIR}/../../documentdb-local/scripts/documentdb-tools-lib.sh" \
+    && printf '%s' "${DOCUMENTDB_DEFAULT_GATEWAY_PORT}")"
+[ -n "${GATEWAY_PORT}" ] || { echo "ERROR: DOCUMENTDB_DEFAULT_GATEWAY_PORT is not set by documentdb-tools-lib.sh" >&2; exit 1; }
 OUTPUT_DIR="."
 
 # die comes from deb-common.sh (sourced above).
@@ -89,7 +96,8 @@ Description: Stand-alone meta package for DocumentDB
  To fully uninstall, run:
  .
    sudo apt purge documentdb documentdb-${DEFAULT_PG_MAJOR} documentdb-common \\
-       documentdb-gateway documentdb-postgresql-tools
+       documentdb-gateway documentdb-postgresql-tools \\
+       postgresql-${DEFAULT_PG_MAJOR}-documentdb
  .
  'apt purge documentdb' alone only removes this meta package; the
  per-major stand-alone package, the gateway runtime, and the
@@ -184,7 +192,7 @@ DROPIN2
         echo "Pass --no-enable to defer the start-at-boot step.)"
         echo ""
         echo "When the wizard finishes, connect via mongosh:"
-        echo "  mongosh 'mongodb://admin:<password>@127.0.0.1:10260/mydb?tls=true&tlsAllowInvalidCertificates=true'"
+        echo "  mongosh 'mongodb://admin:<password>@127.0.0.1:${GATEWAY_PORT}/mydb?tls=true&tlsAllowInvalidCertificates=true'"
         echo "  (Replace <password> with the admin password you set during setup.)"
         ;;
 esac
@@ -202,6 +210,11 @@ DEFAULT_PG_MAJOR="${DEFAULT_PG_MAJOR}"
 case "\$1" in
     purge|remove)
         if command -v systemctl >/dev/null 2>&1; then
+            # setup enabled only the alias; enable the per-major target it
+            # pulled in so the stack still starts at boot without it.
+            if [ -L /etc/systemd/system/multi-user.target.wants/documentdb-local.target ]; then
+                systemctl enable "documentdb-local@\${DEFAULT_PG_MAJOR}.target" >/dev/null 2>&1 || true
+            fi
             # Disable before deleting the unit; systemctl reads [Install]
             # metadata from the unit file to locate enablement symlinks.
             systemctl disable documentdb-local.target >/dev/null 2>&1 || true
@@ -239,7 +252,8 @@ case "\$1" in
         for pkg in "documentdb-\${DEFAULT_PG_MAJOR}" \\
                    "documentdb-common" \\
                    "documentdb-gateway" \\
-                   "documentdb-postgresql-tools"; do
+                   "documentdb-postgresql-tools" \\
+                   "postgresql-\${DEFAULT_PG_MAJOR}-documentdb"; do
             status=\$(dpkg-query -W -f='\${db:Status-Status}\\n' "\$pkg" 2>/dev/null || true)
             case "\$status" in
                 installed|half-installed|unpacked|half-configured|triggers-awaited|triggers-pending|config-files)

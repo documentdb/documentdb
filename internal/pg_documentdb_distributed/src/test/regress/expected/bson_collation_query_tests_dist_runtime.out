@@ -265,7 +265,7 @@ SELECT documentdb_api.delete('coll_q_dist_db', '{ "delete": "coll_delete_d", "de
 SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_delete_d');
             document            
 ---------------------------------------------------------------------
- { "_id" : "CAT", "a" : "CAT" }
+ { "_id" : "cat", "a" : "cat" }
  { "_id" : "dog", "a" : "dog" }
  { "_id" : "DOG", "a" : "DOG" }
 (3 rows)
@@ -639,6 +639,697 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_dist_db', '{ "aggregate":
 
 END;
 -- ======================================================================
+-- SECTION: distinct with collation across shards
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_d', '{ "_id": 1, "a": "cafe", "nested": { "a": "cafe" }, "arr": [ "cafe", "tea" ], "group": "one" }');
+psql:sql/bson_collation_query_tests_dist_core.sql:296: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_d', '{ "_id": 2, "a": "CAFE", "nested": { "a": "CAFE" }, "arr": [ "CAFE" ], "group": "ONE" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_d', '{ "_id": 3, "a": "tea", "nested": { "a": "tea" }, "arr": [ "TEA", "coffee" ], "group": "two" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_d', '{ "_id": 4, "a": "TEA", "nested": { "a": "TEA" }, "arr": [ "tea" ], "group": "TWO" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_visible_d', '{ "_id": 1, "a": "cafe" }');
+psql:sql/bson_collation_query_tests_dist_core.sql:300: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_visible_d', '{ "_id": 2, "a": "caf\u00e9" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_visible_d', '{ "_id": 3, "a": "th\u00e9" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_dist_db', 'coll_distinct_d', '{ "_id": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_dist_db', 'coll_distinct_visible_d', '{ "_id": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET LOCAL citus.enable_local_execution TO off;
+-- Scalar values in separate equivalence classes have a stable full response.
+SELECT document FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_visible_d", "key": "a", "collation": { "locale": "fr", "strength": 2 } }');
+                                   document                                   
+---------------------------------------------------------------------
+ { "values" : [ "cafe", "café", "thé" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Collated equivalence classes are combined after gathering rows from all shards.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "a", "collation": { "locale": "en", "strength": 1 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+-- Strength 2 still folds case for these unaccented values.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "a", "collation": { "locale": "en", "strength": 2 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+-- The command collation applies to both the query predicate and distinct values.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "a", "query": { "group": "ONE" }, "collation": { "locale": "en", "strength": 1 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "1" } }
+(1 row)
+
+-- Dotted and array paths are deduplicated again after gathering shard results.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "nested.a", "collation": { "locale": "en", "strength": 1 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "arr", "collation": { "locale": "en", "strength": 1 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "3" } }
+(1 row)
+
+-- Collated range filtering runs before global distinct deduplication.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "group", "query": { "a": { "$gte": "cafe", "$lt": "tea" } }, "collation": { "locale": "en", "strength": 1 } }');
+         bson_dollar_project          
+---------------------------------------------------------------------
+ { "count" : { "$numberInt" : "1" } }
+(1 row)
+
+-- Binary comparison keeps case variants separate.
+SELECT document AS uncollated_distinct_document
+FROM documentdb_api.distinct_query(
+  'coll_q_dist_db',
+  '{ "distinct": "coll_distinct_d", "key": "a" }') \gset
+SELECT jsonb_array_length(actual_values) = 4
+       AND actual_values @> '["CAFE", "TEA", "cafe", "tea"]'::jsonb
+       AND actual_values <@ '["CAFE", "TEA", "cafe", "tea"]'::jsonb AS values_match
+FROM (
+  SELECT (:'uncollated_distinct_document'::jsonb) -> 'values' AS actual_values
+) response;
+ values_match 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+END;
+-- deleteOne without a shard-key filter uses the _id filter to find the shard.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET LOCAL enable_seqscan TO OFF;
+SELECT documentdb_api.delete('coll_q_dist_db', '{ "delete": "coll_delete_d", "deletes": [ { "q": {"_id": "CaT" }, "limit": 1, "collation": { "locale": "en", "strength" : 1}}]}');
+                                         delete                                         
+---------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+-- ======================================================================
+-- SECTION: update document selection with collation on sharded collections
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_select_d', '{ "_id": "cat", "name": "cat", "bucket": 1, "rank": 10, "tags": [ "cat" ], "pipelineValue": "cat" }');
+psql:sql/bson_collation_query_tests_dist_core.sql:377: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_select_d', '{ "_id": "CAT", "name": "CAT", "bucket": 1, "rank": 1, "tags": [ "CAT" ], "pipelineValue": "CAT" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_select_d', '{ "_id": "dog", "name": "dog", "bucket": 2, "rank": 5, "tags": [ "dog" ], "pipelineValue": "dog" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_dist_db', 'coll_update_select_d', '{ "name": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_worker_one_d', '{ "_id": 1, "shard": 1, "name": "cat", "values": [ "cat", "CAT", "dog" ] }');
+psql:sql/bson_collation_query_tests_dist_core.sql:382: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_worker_one_d', '{ "_id": 2, "shard": 2, "name": "dog" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_dist_db', 'coll_update_worker_one_d', '{ "shard": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_unsharded_d', '{ "_id": 1, "name": "cat" }');
+psql:sql/bson_collation_query_tests_dist_core.sql:386: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_unsharded_d', '{ "_id": 2, "name": "CAT" }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- The unsharded batch path parses collation before constructing the worker request.
+SET documentdb_core.enableCollation TO on;
+SET documentdb.useLocalExecutionShardQueries TO off;
+CALL documentdb_api.update_bulk(
+    'coll_q_dist_db',
+    '{ "update": "coll_update_unsharded_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "selected": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                  p_result                                                  | p_success 
+---------------------------------------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" }, "nModified" : { "$numberInt" : "2" }, "n" : { "$numberInt" : "2" } } | t
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_unsharded_d') ORDER BY object_id;
+                               document                                
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "cat", "selected" : true }
+ { "_id" : { "$numberInt" : "2" }, "name" : "CAT", "selected" : true }
+(2 rows)
+
+-- Invalid collation fails the entire unordered command without applying
+-- either the preceding or following updates.
+CALL documentdb_api.update_bulk(
+    'coll_q_dist_db',
+    '{ "update": "coll_update_unsharded_d", "ordered": false, "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "beforeError": true } }, "multi": false }, { "q": { "_id": 1 }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": 2 }, "u": { "$set": { "afterError": true } }, "multi": false } ] }');
+psql:sql/bson_collation_query_tests_dist_core.sql:401: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+RESET documentdb.useLocalExecutionShardQueries;
+RESET documentdb_core.enableCollation;
+-- A collation-sensitive shard-key equality must fan out rather than prune to
+-- the shard selected by the query literal's binary hash.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enable_update_many_worker_pushdown TO off;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "selected": "coordinator" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                                    document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT", "selected" : "coordinator" }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat", "selected" : "coordinator" }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+(3 rows)
+
+ROLLBACK;
+-- The update-many worker path preserves the collation and has the same fanout.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enable_update_many_worker_pushdown TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "selected": "worker" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                                  document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT", "selected" : "worker" }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat", "selected" : "worker" }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+(3 rows)
+
+ROLLBACK;
+-- Both update-many execution paths propagate collation into update effects.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enable_update_many_worker_pushdown TO off;
+SELECT documentdb_api.update(
+  'coll_q_dist_db',
+  '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "CaT" }, "u": [ { "$set": { "pipelineEqual": { "$eq": [ "$pipelineValue", "CAT" ] } } } ], "multi": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                                  document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT", "pipelineEqual" : true }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat", "pipelineEqual" : true }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+(3 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enable_update_many_worker_pushdown TO on;
+SELECT documentdb_api.update(
+  'coll_q_dist_db',
+  '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$addToSet": { "tags": "cAt" } }, "multi": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                      document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT" }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat" }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+(3 rows)
+
+ROLLBACK;
+-- Invalid collation aborts this update-many transaction.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enable_update_many_worker_pushdown TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "ordered": false, "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "workerBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "name": "CaT" }, "u": { "$set": { "workerInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "name": "cat" }, "u": { "$set": { "workerAfterError": true } }, "multi": true } ] }');
+psql:sql/bson_collation_query_tests_dist_core.sql:445: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+ROLLBACK;
+-- The global _id lookup applies the requested sort before choosing a shard.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedWithoutSort": true } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_one_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "selectedWithoutSort": true }';
+ selected_one_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedBySort": "ascending" } }, "sort": { "rank": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "CAT", "selectedBySort": "ascending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedBySort": "descending" } }, "sort": { "rank": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selectedBySort": "descending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedBySort": "compound" } }, "sort": { "bucket": 1, "rank": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selectedBySort": "compound" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- Global string ordering must use the operation collation, not binary ordering.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "sortName": "apple" } }, "multi": false }, { "q": { "_id": "CAT" }, "u": { "$set": { "sortName": "Zebra" } }, "multi": false } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('coll_q_dist_db', '{ "find": "coll_update_select_d", "filter": { "_id": { "$in": [ "cat", "CAT" ] } }, "sort": { "sortName": 1 }, "limit": 1 }');
+                                                                                 document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT", "sortName" : "Zebra" }
+(1 row)
+
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedByStringSort": "ascending" } }, "sort": { "sortName": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selectedByStringSort": "ascending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "selectedByStringSort": "descending" } }, "sort": { "sortName": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "CAT", "selectedByStringSort": "descending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- Additional predicates and command variables participate in global
+-- candidate selection before the shard is chosen.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT", "rank": { "$gte": 5 } }, "u": { "$set": { "selectedBySort": "filtered" } }, "sort": { "rank": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selectedBySort": "filtered" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "CaT", "$expr": { "$eq": [ "$rank", "$$targetRank" ] } }, "u": { "$set": { "selectedBySort": "variable" } }, "sort": { "rank": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ], "let": { "targetRank": 10 } }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selectedBySort": "variable" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- A single-document update cannot route only by a collation-sensitive shard key.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "selected": "one" } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                                                                                                                                                                         update                                                                                                                                                                                                         
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""536870941"" }, ""errmsg"" : ""A {multi:false} update on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type)."" } ] }",f)
+(1 row)
+
+ROLLBACK;
+-- A numeric shard-key equality routes to one worker, which must preserve the
+-- collation while selecting the matching document there.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_worker_one_d", "updates": [ { "q": { "shard": 1, "name": "CAT" }, "u": { "$set": { "selected": true } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_worker_one_d') ORDER BY object_id;
+                                                                  document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "shard" : { "$numberInt" : "1" }, "name" : "cat", "values" : [ "cat", "CAT", "dog" ], "selected" : true }
+ { "_id" : { "$numberInt" : "2" }, "shard" : { "$numberInt" : "2" }, "name" : "dog" }
+(2 rows)
+
+ROLLBACK;
+-- Single-worker updates and upserts propagate collation into update effects.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update(
+  'coll_q_dist_db',
+  '{ "update": "coll_update_worker_one_d", "updates": [ { "q": { "shard": 1, "name": "CAT" }, "u": { "$pull": { "values": "cAt" } }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_worker_one_d') ORDER BY object_id;
+                                                  document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "shard" : { "$numberInt" : "1" }, "name" : "cat", "values" : [ "dog" ] }
+ { "_id" : { "$numberInt" : "2" }, "shard" : { "$numberInt" : "2" }, "name" : "dog" }
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update(
+  'coll_q_dist_db',
+  '{ "update": "coll_update_worker_one_d", "updates": [ { "q": { "_id": 3, "shard": 3, "seed": "cat" }, "u": [ { "$set": { "pipelineEqual": { "$eq": [ "$seed", "CAT" ] } } } ], "multi": false, "upsert": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                                                                                 update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""3"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_worker_one_d') ORDER BY object_id;
+                                                         document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "shard" : { "$numberInt" : "1" }, "name" : "cat", "values" : [ "cat", "CAT", "dog" ] }
+ { "_id" : { "$numberInt" : "2" }, "shard" : { "$numberInt" : "2" }, "name" : "dog" }
+ { "_id" : { "$numberInt" : "3" }, "shard" : { "$numberInt" : "3" }, "seed" : "cat", "pipelineEqual" : true }
+(3 rows)
+
+ROLLBACK;
+-- A non-string _id uses exact routing even when the operation also supplies
+-- a collation and sort.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_worker_one_d", "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "selectedById": true } }, "sort": { "name": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_worker_one_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": 1, "selectedById": true }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- Simple collation is binary and preserves exact shard-key routing for
+-- single-document updates and upserts.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "name": "cat" }, "u": { "$set": { "selected": "simple" } }, "multi": false, "collation": { "locale": "simple" } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                                  document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT" }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat", "selected" : "simple" }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+(3 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "selected": "simple-id-sort" } }, "sort": { "rank": 1 }, "multi": false, "collation": { "locale": "simple" } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "cat", "selected": "simple-id-sort" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- Exact _id values can repeat on different shards, so candidate selection
+-- must apply the requested sort before choosing a shard.
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_duplicate_id_d', '{ "_id": "duplicate", "name": 1, "rank": 10 }');
+psql:sql/bson_collation_query_tests_dist_core.sql:575: NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_dist_db', 'coll_update_duplicate_id_d', '{ "name": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_duplicate_id_d', '{ "_id": "duplicate", "name": 2, "rank": 1 }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+BEGIN;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_duplicate_id_d", "updates": [ { "q": { "_id": "duplicate" }, "u": { "$set": { "selectedByExactIdSort": "ascending" } }, "sort": { "rank": 1 }, "multi": false } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_duplicate_id_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "duplicate", "name": 2, "selectedByExactIdSort": "ascending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_duplicate_id_d", "updates": [ { "q": { "_id": "duplicate" }, "u": { "$set": { "selectedByExactIdSort": "descending" } }, "sort": { "rank": -1 }, "multi": false } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_duplicate_id_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "duplicate", "name": 1, "selectedByExactIdSort": "descending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_duplicate_id_d", "updates": [ { "q": { "_id": "duplicate" }, "u": { "$set": { "selectedByExactIdSort": "simple-descending" } }, "sort": { "rank": -1 }, "multi": false, "collation": { "locale": "simple" } } ] }');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_expected_document
+FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_duplicate_id_d')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "_id": "duplicate", "name": 1, "selectedByExactIdSort": "simple-descending" }';
+ selected_expected_document 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "updates": [ { "q": { "_id": "simple-upsert", "name": "fox" }, "u": { "$set": { "selected": "simple-upsert" } }, "multi": false, "upsert": true, "collation": { "locale": "simple" } } ] }');
+                                                                                                             update                                                                                                             
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : ""simple-upsert"" } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_select_d') ORDER BY object_id;
+                                                                      document
+---------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "1" }, "tags" : [ "CAT" ], "pipelineValue" : "CAT" }
+ { "_id" : "cat", "name" : "cat", "bucket" : { "$numberInt" : "1" }, "rank" : { "$numberInt" : "10" }, "tags" : [ "cat" ], "pipelineValue" : "cat" }
+ { "_id" : "dog", "name" : "dog", "bucket" : { "$numberInt" : "2" }, "rank" : { "$numberInt" : "5" }, "tags" : [ "dog" ], "pipelineValue" : "dog" }
+ { "_id" : "simple-upsert", "name" : "fox", "selected" : "simple-upsert" }
+(4 rows)
+
+ROLLBACK;
+-- ======================================================================
 -- CLEANUP
 -- ======================================================================
 SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_agg_d');
@@ -654,6 +1345,18 @@ SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_minmax_d');
 (1 row)
 
 SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_delete_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_distinct_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_distinct_visible_d');
  drop_collection 
 ---------------------------------------------------------------------
  t
@@ -689,8 +1392,172 @@ SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_qm_d');
  t
 (1 row)
 
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_update_select_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_update_duplicate_id_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_update_unsharded_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_update_worker_one_d');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
 SELECT documentdb_api.drop_collection('coll_q_dist_db', 'single_field_d');
  drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- ======================================================================
+-- findAndModify with collation
+-- ======================================================================
+-- Unsharded execution preserves collation for matching, sorting, and projection.
+SELECT documentdb_api.insert_one(
+  'coll_q_dist_db', 'coll_find_modify_d',
+  '{"_id": 1, "group": "pet", "name": "Zulu", "state": "old"}');
+psql:sql/bson_collation_query_tests_dist_core.sql:633: NOTICE:  creating collection
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+  'coll_q_dist_db', 'coll_find_modify_d',
+  '{"_id": 2, "group": "PET", "name": "alpha", "state": "old"}');
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_d", "query": {"group": "PeT"}, "sort": {"name": 1}, "update": {"$set": {"state": "updated"}}, "new": true, "fields": {"_id": 1, "name": 1, "state": 1}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                  find_and_modify
+---------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""name"" : ""alpha"", ""state"" : ""updated"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+-- A numeric shard-key equality routes to one worker with the command collation.
+SELECT documentdb_api.insert_one(
+  'coll_q_dist_db', 'coll_find_modify_sharded_d',
+  '{"_id": 1, "tenant": 1, "name": "cat", "state": "old"}');
+psql:sql/bson_collation_query_tests_dist_core.sql:647: NOTICE:  creating collection
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+  'coll_q_dist_db', 'coll_find_modify_sharded_d',
+  '{"_id": 2, "tenant": 1, "name": "dog", "state": "old"}');
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection(
+  'coll_q_dist_db', 'coll_find_modify_sharded_d', '{"tenant":"hashed"}', false);
+ shard_collection
+---------------------------------------------------------------------
+
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_sharded_d", "query": {"tenant": 1, "name": "CAT"}, "update": {"$set": {"state": "updated"}}, "new": true, "fields": {"_id": 1, "name": 1, "state": 1}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                 find_and_modify
+---------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""name"" : ""cat"", ""state"" : ""updated"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_sharded_d", "query": {"tenant": 1, "name": "DOG"}, "remove": true, "fields": {"_id": 1, "name": 1}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                      find_and_modify
+---------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" } }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""name"" : ""dog"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+-- A non-simple collation cannot route through a string shard-key hash.
+SELECT documentdb_api.insert_one(
+  'coll_q_dist_db', 'coll_find_modify_string_shard_d',
+  '{"_id": 1, "tenant": "alpha", "state": "old"}');
+psql:sql/bson_collation_query_tests_dist_core.sql:669: NOTICE:  creating collection
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection(
+  'coll_q_dist_db', 'coll_find_modify_string_shard_d', '{"tenant":"hashed"}', false);
+ shard_collection
+---------------------------------------------------------------------
+
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_string_shard_d", "query": {"tenant": "ALPHA"}, "update": {"$set": {"state": "updated"}}, "collation": {"locale": "en", "strength": 1}}');
+psql:sql/bson_collation_query_tests_dist_core.sql:676: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_string_shard_d", "query": {"tenant": "ALPHA"}, "remove": true, "collation": {"locale": "en", "strength": 1}}');
+psql:sql/bson_collation_query_tests_dist_core.sql:682: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
+ROLLBACK;
+-- Explicit simple collation retains exact string shard-key routing.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_dist_db',
+  '{"findAndModify": "coll_find_modify_string_shard_d", "query": {"tenant": "alpha"}, "update": {"$set": {"state": "simple"}}, "new": true, "fields": {"_id": 1, "tenant": 1, "state": 1}, "collation": {"locale": "simple"}}');
+                                                                                                                  find_and_modify
+---------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""tenant"" : ""alpha"", ""state"" : ""simple"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_find_modify_d');
+ drop_collection
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_find_modify_sharded_d');
+ drop_collection
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_find_modify_string_shard_d');
+ drop_collection
 ---------------------------------------------------------------------
  t
 (1 row)

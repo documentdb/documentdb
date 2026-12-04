@@ -1,6 +1,7 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/postgres/conn_mgmt/query_dispatch.rs
  *
  * Retry and transaction query dispatch logic
@@ -10,12 +11,16 @@
 
 use std::{future::Future, io, sync::Arc};
 
+use deadpool_postgres::{PoolError, TimeoutType};
 use tokio::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 
 use crate::{
+    configuration::DynamicConfiguration,
     context::RequestContext,
-    error::{DocumentDBError, ErrorCode, Result},
+    error::{
+        backend_io_error_kind, is_transient_backend_io_error, DocumentDBError, ErrorCode, Result,
+    },
     postgres::conn_mgmt::{
         connection::{Connection, QueryOptions, RequestOptions},
         retry_policies::{LongRetryPolicy, RetryPolicyBuilder, ShortRetryPolicy},
@@ -46,6 +51,46 @@ pub enum ConnectionSource<'a> {
     Transaction(Arc<Connection>),
 }
 
+impl ConnectionSource<'_> {
+    #[must_use]
+    pub const fn is_transaction(&self) -> bool {
+        matches!(self, Self::Transaction(_))
+    }
+
+    /// Acquires a pooled connection or reuses a retained connection.
+    ///
+    /// # Errors
+    /// Returns an acquisition error.
+    pub async fn acquire(&self, tracker: &RequestTracker) -> Result<Arc<Connection>> {
+        match self {
+            Self::Pool(pool) => {
+                let started = Instant::now();
+                let acquired = pool.acquire_connection().await;
+                tracker.record_duration(RequestIntervalKind::OpenBackendConnection, started);
+
+                match acquired {
+                    Ok(connection) => Ok(Arc::new(Connection::new(
+                        connection,
+                        false,
+                        pool.command_deadline(),
+                    ))),
+                    Err(error) => Err(DocumentDBError::from(error)),
+                }
+            }
+            Self::Cursor(connection) | Self::Transaction(connection) => Ok(Arc::clone(connection)),
+        }
+    }
+}
+
+/// Whether a failure returns to the caller or follows the retry policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryFailureAction {
+    /// Apply the normal retry, timeout and shutdown-conversion rules.
+    UseRetryPolicy,
+    /// Return the current error without retrying or applying terminal conversion.
+    Return,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum Retry {
     Long,
@@ -60,42 +105,12 @@ struct RetryContext {
     long_retry_policy: Option<LongRetryPolicy>,
 }
 
-const fn is_transient_io_error(kind: io::ErrorKind) -> bool {
-    matches!(
-        kind,
-        io::ErrorKind::TimedOut
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof
-    )
-}
-
 fn is_connectivity_error(error: &tokio_postgres::Error) -> bool {
-    use std::error::Error;
-
-    let mut source = error.source();
-    while let Some(err) = source {
-        if let Some(io_err) = err.downcast_ref::<io::Error>() {
-            return is_transient_io_error(io_err.kind());
-        }
-        source = err.source();
-    }
-    false
+    backend_io_error_kind(error).is_some_and(is_transient_backend_io_error)
 }
 
 fn is_timeout_error(error: &tokio_postgres::Error) -> bool {
-    use std::error::Error;
-
-    let mut source = error.source();
-    while let Some(err) = source {
-        if let Some(io_err) = err.downcast_ref::<io::Error>() {
-            return io_err.kind() == io::ErrorKind::TimedOut;
-        }
-        source = err.source();
-    }
-    false
+    backend_io_error_kind(error).is_some_and(|kind| kind == io::ErrorKind::TimedOut)
 }
 
 fn classify_retry(
@@ -120,6 +135,7 @@ fn classify_retry(
             })
         }
         Some(code) if code == SqlState::ADMIN_SHUTDOWN.code() => Some(Retry::Long),
+        Some(code) if code == SqlState::CANNOT_CONNECT_NOW.code() => Some(Retry::Long),
         // Peer authentication failed for user
         Some(code) if code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION.code() => {
             Some(Retry::Long)
@@ -182,6 +198,27 @@ fn retry_policy(
     )
 }
 
+/// How a failure should be retried, or `None` when it carries nothing to
+/// classify and the request must end.
+fn retry_for(
+    error: &DocumentDBError,
+    query_options: QueryOptions,
+    request_options: RequestOptions,
+) -> Option<Retry> {
+    if let Some(pg_error) = extract_pg_error(error) {
+        return Some(retry_policy(pg_error, query_options, request_options));
+    }
+
+    // Giving up while building a connection carries no backend error, because
+    // the attempt never got far enough to produce one. It is still a transport
+    // timeout, so it takes the policy one would get from the socket.
+    matches!(
+        error.as_pool_error(),
+        Some(PoolError::Timeout(TimeoutType::Create))
+    )
+    .then_some(Retry::Short)
+}
+
 /// Extracts a `tokio_postgres::Error` from a `DocumentDBError`, if present.
 ///
 /// Works for both pool-related errors and direct postgres errors
@@ -201,6 +238,20 @@ fn extract_pg_error(error: &DocumentDBError) -> Option<&tokio_postgres::Error> {
     }
 
     None
+}
+
+fn map_shutdown_connectivity_error(
+    postgres_error: Option<&tokio_postgres::Error>,
+    dynamic_configuration: &dyn DynamicConfiguration,
+) -> Option<DocumentDBError> {
+    (dynamic_configuration.send_shutdown_responses()
+        && postgres_error.is_some_and(is_connectivity_error))
+    .then(|| {
+        DocumentDBError::documentdb_error(
+            ErrorCode::ShutdownInProgress,
+            "Graceful shutdown requested".to_owned(),
+        )
+    })
 }
 
 /// Returns the retry interval for the given retry classification, or `None` if exhausted.
@@ -301,6 +352,9 @@ async fn set_statement_timeout(
     let set_cmd = if use_transaction {
         format!("set local statement_timeout to {max_time_ms}")
     } else {
+        // A session-level setting outlives this request, so the pool must
+        // reset it before the connection serves another borrower.
+        connection.mark_session_state_modified();
         format!("set statement_timeout to {max_time_ms}")
     };
 
@@ -320,20 +374,56 @@ async fn set_statement_timeout(
     Ok(use_transaction)
 }
 
-/// Unified query execution with connection resolution, gateway timeout, and retry logic.
-///
-/// - Resolves a connection via [`ConnectionSource`]
-/// - Applies gateway timeout if needed
-/// - Executes the query closure
-/// - Commits gateway transaction if one was started
-/// - On error, classifies and retries
+/// Executes a query with default acquisition, timeout and retry handling.
 ///
 /// # Errors
-/// Returns an error if the query fails after exhausting all retry attempts,
-/// or if the command timeout is exceeded.
+/// Returns the terminal acquisition or statement error.
+pub fn run_request_with_retries<'a, 'request, T, F, Fut>(
+    source: ConnectionSource<'a>,
+    query_options: QueryOptions,
+    request_options: RequestOptions,
+    max_time: Duration,
+    dynamic_configuration: &'a dyn DynamicConfiguration,
+    request_context: &'a RequestContext<'request>,
+    run_func: F,
+) -> impl Future<Output = Result<T>> + use<'a, 'request, T, F, Fut>
+where
+    F: Fn(Arc<Connection>) -> Fut,
+    Fut: Future<Output = std::result::Result<T, StatementError>>,
+{
+    run_request_with_retries_using(
+        query_options,
+        request_options,
+        max_time,
+        dynamic_configuration,
+        request_context,
+        source.is_transaction(),
+        source,
+        async |source: &ConnectionSource<'_>, _, tracker: &RequestTracker| {
+            source.acquire(tracker).await
+        },
+        run_func,
+        |_| QueryFailureAction::UseRetryPolicy,
+    )
+}
+
+/// Executes a query with caller-supplied acquisition and failure handling.
+///
+/// Owns the acquisition state and borrows it on each attempt.
+/// `QueryFailureAction::Return` bypasses retries and terminal timeout/shutdown conversion.
+/// Acquisition errors and mapped statement errors both reach the failure policy;
+/// the original backend error remains available through the error's source.
+///
+/// The caller must preserve retained connection ownership, supply the correct
+/// transaction state, and honor the requested timeout-pool choice. Returning a
+/// failure does not itself authorize replay against another connection.
+/// Request authentication remains the caller's responsibility.
+///
+/// # Errors
+/// Returns an acquisition, statement or timeout error.
 #[expect(
-    clippy::too_many_lines,
-    reason = "complex logic that would be harder to read if split across multiple functions"
+    clippy::too_many_arguments,
+    reason = "keeps acquisition and failure policies independent of execution inputs"
 )]
 #[cfg_attr(
     feature = "request-tracing",
@@ -349,17 +439,23 @@ async fn set_statement_timeout(
         )
     )
 )]
-pub async fn run_request_with_retries<T, F, Fut>(
-    source: ConnectionSource<'_>,
+pub async fn run_request_with_retries_using<T, F, Fut, S, A, H>(
     query_options: QueryOptions,
     request_options: RequestOptions,
     max_time: Duration,
+    dynamic_configuration: &dyn DynamicConfiguration,
     request_context: &RequestContext<'_>,
-    run_func: F,
+    in_transaction: bool,
+    acquisition_state: S,
+    acquire: A,
+    mut run_func: F,
+    on_failure: H,
 ) -> Result<T>
 where
-    F: Fn(Arc<Connection>) -> Fut,
+    F: FnMut(Arc<Connection>) -> Fut,
     Fut: Future<Output = std::result::Result<T, StatementError>>,
+    A: AsyncFn(&S, bool, &RequestTracker) -> Result<Arc<Connection>>,
+    H: Fn(&DocumentDBError) -> QueryFailureAction,
 {
     let overall_command_timeout = request_options.command_timeout().unwrap_or(max_time);
 
@@ -370,155 +466,29 @@ where
         long_retry_policy: None,
     };
 
-    let in_transaction = matches!(source, ConnectionSource::Transaction(_));
-
     // Pre-compute whether set_statement_timeout can ever apply. When false
     // (the common path) we skip the function call entirely on every iteration.
     let needs_gateway_timeout = request_options.command_timeout().is_some()
         && !in_transaction
         && !query_options.supports_backend_timeout();
-
-    // Use the timeout pool only when session-level SET statement_timeout will
-    // be issued (no transaction wrapping). SET LOCAL auto-reverts on COMMIT so
-    // the primary pool is safe for that path.
     let needs_timeout_pool = needs_gateway_timeout && !query_options.supports_transaction_timeout();
+    let tracker = request_context.tracker;
 
     loop {
-        let result: std::result::Result<T, DocumentDBError> = 'attempt: {
-            let connection = match &source {
-                // Use the timeout pool when session-level
-                // SET statement_timeout will be issued, so the connection state
-                // is reset on return and won't leak the setting to other requests.
-                ConnectionSource::Pool(pool) => {
-                    let open_backend_connection_start = Instant::now();
-                    let acquire = if needs_timeout_pool {
-                        pool.acquire_timeout_connection().await
-                    } else {
-                        pool.acquire_connection().await
-                    };
-                    request_context.tracker.record_duration(
-                        RequestIntervalKind::OpenBackendConnection,
-                        open_backend_connection_start,
-                    );
-
-                    match acquire {
-                        Ok(pool_conn) => {
-                            Arc::new(Connection::new(pool_conn, false, pool.command_deadline()))
-                        }
-                        Err(e) => {
-                            if needs_timeout_pool {
-                                tracing::warn!(
-                                    "Failed to acquire connection from timeout pool: {e:?}"
-                                );
-                            }
-
-                            break 'attempt Err(DocumentDBError::from(e));
-                        }
-                    }
-                }
-                ConnectionSource::Cursor(conn) | ConnectionSource::Transaction(conn) => {
-                    Arc::clone(conn)
-                }
-            };
-
-            // Applied per attempt because a cursor or transaction connection
-            // outlives the request that opened it and must not keep serving
-            // later requests under a bound they never asked for.
-            connection.set_command_deadline(request_options.command_timeout());
-
-            // Set statement timeout (only when needed)
-            let in_gateway_txn = if needs_gateway_timeout {
-                match set_statement_timeout(
-                    &connection,
-                    request_options.command_timeout(),
-                    &query_options,
+        let result = match acquire(&acquisition_state, needs_timeout_pool, tracker).await {
+            Ok(connection) => {
+                execute_on_connection(
+                    connection,
+                    query_options,
+                    request_options,
                     in_transaction,
-                    request_context.tracker,
+                    needs_gateway_timeout,
+                    request_context,
+                    &mut run_func,
                 )
                 .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        break 'attempt Err(map_statement_error(
-                            e,
-                            in_transaction,
-                            request_options.in_replica_cluster_mode(),
-                            request_context.activity_id,
-                        ))
-                    }
-                }
-            } else {
-                false
-            };
-
-            // Execute the query
-            let request_start = Instant::now();
-            if in_gateway_txn {
-                // Gateway transaction active — clone Arc because we need
-                // the connection afterwards for COMMIT/ROLLBACK.
-                let query_result = run_func(Arc::clone(&connection)).await;
-                request_context
-                    .tracker
-                    .record_duration(RequestIntervalKind::ProcessRequest, request_start);
-
-                match query_result {
-                    Ok(value) => {
-                        let commit_start = Instant::now();
-                        match connection.batch_execute("COMMIT").await {
-                            Ok(()) => {
-                                connection.set_in_transaction(false);
-                                request_context.tracker.record_duration(
-                                    RequestIntervalKind::PostgresCommitTransaction,
-                                    commit_start,
-                                );
-                                Ok(value)
-                            }
-                            Err(e) => {
-                                // The gateway owns this transaction and nothing
-                                // else will touch the connection, so clear
-                                // unconditionally.
-                                connection.set_in_transaction(false);
-                                let mapped_error = map_statement_error(
-                                    e,
-                                    in_transaction,
-                                    request_options.in_replica_cluster_mode(),
-                                    request_context.activity_id,
-                                );
-                                Err(mapped_error)
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        // Only clear the flag once the ROLLBACK is acknowledged,
-                        // so a failed ROLLBACK still leaves the backstop armed.
-                        if connection.batch_execute("ROLLBACK").await.is_ok() {
-                            connection.set_in_transaction(false);
-                        }
-                        let mapped_error = map_statement_error(
-                            e,
-                            in_transaction,
-                            request_options.in_replica_cluster_mode(),
-                            request_context.activity_id,
-                        );
-                        Err(mapped_error)
-                    }
-                }
-            } else {
-                // No gateway transaction -> move the Arc directly into the
-                // closure call, avoiding an Arc::clone + drop pair.
-                let query_result = run_func(connection).await;
-                request_context
-                    .tracker
-                    .record_duration(RequestIntervalKind::ProcessRequest, request_start);
-                query_result.map_err(|e| {
-                    map_statement_error(
-                        e,
-                        in_transaction,
-                        request_options.in_replica_cluster_mode(),
-                        request_context.activity_id,
-                    )
-                })
             }
+            Err(error) => Err(error),
         };
 
         // Handle result / retry
@@ -526,26 +496,49 @@ where
             Ok(value) => return Ok(value),
 
             Err(error) => {
+                if on_failure(&error) == QueryFailureAction::Return {
+                    mark_span_error(&tracing::Span::current());
+                    return Err(error);
+                }
                 tracing::error!("Error executing postgres request: {error}");
 
                 // a request is retriable if:
                 // - it is a retriable error,
                 // - we haven't exhausted retries
                 // - it is retriable on a transient error, which means that it's not in a transaction.
-                if let Some(pg_error) = extract_pg_error(&error) {
-                    let retry = retry_policy(pg_error, query_options, request_options);
-
+                if let Some(retry) = retry_for(&error, query_options, request_options) {
                     if in_transaction {
                         if !matches!(retry, Retry::None) {
                             tracing::info!(
                                 "Error is retriable ({retry:?}), but not getting retried \
-                                 due to the request being in a transaction."
+                                     due to the request being in a transaction."
                             );
                         }
                     } else if query_options.retry_request()
                         && retry_context.stopwatch.elapsed() < overall_command_timeout
                     {
                         if let Some(interval) = get_retry_interval(&retry, &mut retry_context) {
+                            // The point where a retry is due is also the point
+                            // where it can be sent elsewhere. A caller that has
+                            // somewhere else to send it takes over here rather
+                            // than spending the rest of the deadline on a
+                            // backend that just failed.
+                            if dynamic_configuration.defer_retries_to_caller() {
+                                tracing::warn!(
+                                    attempted = retry_context.retry_count + 1,
+                                    elapsed_ms = u64::try_from(
+                                        retry_context.stopwatch.elapsed().as_millis()
+                                    )
+                                    .unwrap_or(u64::MAX),
+                                    "Not retrying here so the request can be reissued elsewhere: {error}"
+                                );
+                                mark_span_error(&tracing::Span::current());
+                                return Err(DocumentDBError::documentdb_error(
+                                    ErrorCode::ShutdownInProgress,
+                                    "Graceful shutdown requested".to_owned(),
+                                ));
+                            }
+
                             retry_context.retry_count += 1;
                             tracing::Span::current()
                                 .record("retry.count", retry_context.retry_count);
@@ -573,15 +566,468 @@ where
                 }
 
                 mark_span_error(&tracing::Span::current());
-                return Err(error);
+                return Err(map_shutdown_connectivity_error(
+                    extract_pg_error(&error),
+                    dynamic_configuration,
+                )
+                .unwrap_or(error));
             }
         }
     }
 }
 
+async fn execute_on_connection<T, F, Fut>(
+    connection: Arc<Connection>,
+    query_options: QueryOptions,
+    request_options: RequestOptions,
+    in_transaction: bool,
+    needs_gateway_timeout: bool,
+    request_context: &RequestContext<'_>,
+    run_func: &mut F,
+) -> Result<T>
+where
+    F: FnMut(Arc<Connection>) -> Fut,
+    Fut: Future<Output = std::result::Result<T, StatementError>>,
+{
+    let result = 'attempt: {
+        connection.set_command_deadline(request_options.command_timeout());
+        let in_gateway_txn = if needs_gateway_timeout {
+            match set_statement_timeout(
+                &connection,
+                request_options.command_timeout(),
+                &query_options,
+                in_transaction,
+                request_context.tracker,
+            )
+            .await
+            {
+                Ok(started) => started,
+                Err(error) => {
+                    break 'attempt Err(map_statement_error(
+                        error,
+                        in_transaction,
+                        request_options.in_replica_cluster_mode(),
+                        request_context.activity_id,
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+
+        let started = Instant::now();
+        if !in_gateway_txn {
+            let result = run_func(connection).await;
+            request_context
+                .tracker
+                .record_duration(RequestIntervalKind::ProcessRequest, started);
+            break 'attempt result.map_err(|error| {
+                map_statement_error(
+                    error,
+                    in_transaction,
+                    request_options.in_replica_cluster_mode(),
+                    request_context.activity_id,
+                )
+            });
+        }
+
+        let result = run_func(Arc::clone(&connection)).await;
+        request_context
+            .tracker
+            .record_duration(RequestIntervalKind::ProcessRequest, started);
+        match result {
+            Ok(value) => {
+                let commit_start = Instant::now();
+                let committed = connection.batch_execute("COMMIT").await;
+                connection.set_in_transaction(false);
+                match committed {
+                    Ok(()) => {
+                        request_context.tracker.record_duration(
+                            RequestIntervalKind::PostgresCommitTransaction,
+                            commit_start,
+                        );
+                        Ok(value)
+                    }
+                    Err(error) => Err(map_statement_error(
+                        error,
+                        in_transaction,
+                        request_options.in_replica_cluster_mode(),
+                        request_context.activity_id,
+                    )),
+                }
+            }
+            Err(error) => {
+                if connection.batch_execute("ROLLBACK").await.is_ok() {
+                    connection.set_in_transaction(false);
+                }
+                Err(map_statement_error(
+                    error,
+                    in_transaction,
+                    request_options.in_replica_cluster_mode(),
+                    request_context.activity_id,
+                ))
+            }
+        }
+    };
+    result
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use bson::rawdoc;
+    use tokio::net::TcpListener;
+    use tokio_postgres::NoTls;
+
     use super::*;
+    use crate::{
+        error::ErrorKind,
+        requests::{RequestExecutionMode, RequestType, WireRequest},
+        testing::TestDynamicConfiguration,
+    };
+
+    fn execution_request() -> WireRequest<'static> {
+        WireRequest::from_owned_command_document(
+            RequestType::Ping,
+            RequestExecutionMode::Normal,
+            None,
+            rawdoc! { "ping": 1, "$db": "admin" },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn extraction_preserves_send_only_query_closures() {
+        fn require_send<T: Send>(value: T) -> T {
+            value
+        }
+
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        let count = Cell::new(0);
+        let future = run_request_with_retries_using(
+            QueryOptions::default(),
+            RequestOptions::new(false, Some(1_000)),
+            Duration::from_secs(1),
+            &configuration,
+            &context,
+            false,
+            (),
+            |(): &(), _, _: &RequestTracker| {
+                std::future::ready(Err(DocumentDBError::bad_value("stop".to_owned())))
+            },
+            move |_| {
+                count.set(count.get() + 1);
+                std::future::ready(Err::<(), _>(StatementError::Timeout(Duration::ZERO)))
+            },
+            |_| QueryFailureAction::Return,
+        );
+        assert!(require_send(future).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn execution_reacquires_for_each_retry_without_dispatching_on_open_failure() {
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let queries = AtomicUsize::new(0);
+        let result = run_request_with_retries_using(
+            QueryOptions::default(),
+            RequestOptions::new(false, Some(1_000)),
+            Duration::from_secs(1),
+            &configuration,
+            &context,
+            false,
+            Arc::clone(&acquisitions),
+            async |state: &Arc<AtomicUsize>, _, _: &RequestTracker| {
+                tokio::task::yield_now().await;
+                if state.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(DocumentDBError::from(PoolError::Timeout(
+                        TimeoutType::Create,
+                    )))
+                } else {
+                    Err(DocumentDBError::bad_value(
+                        "terminal acquisition error".to_owned(),
+                    ))
+                }
+            },
+            |_| async {
+                queries.fetch_add(1, Ordering::Relaxed);
+                Err::<(), _>(StatementError::Timeout(Duration::ZERO))
+            },
+            |_| QueryFailureAction::UseRetryPolicy,
+        )
+        .await;
+        assert_eq!(acquisitions.load(Ordering::Relaxed), 2);
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            result.unwrap_err().error_message_user(),
+            "terminal acquisition error"
+        );
+    }
+
+    #[test]
+    fn dropping_execution_releases_owned_acquisition_state() {
+        use std::task::{Context, Waker};
+
+        struct AcquisitionState(Arc<AtomicUsize>);
+
+        impl Drop for AcquisitionState {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+
+        for poll_once in [false, true] {
+            let dropped = Arc::new(AtomicUsize::new(0));
+            let acquired = AtomicBool::new(false);
+            {
+                let future = run_request_with_retries_using(
+                    QueryOptions::default(),
+                    RequestOptions::new(false, None),
+                    Duration::from_secs(1),
+                    &configuration,
+                    &context,
+                    false,
+                    AcquisitionState(Arc::clone(&dropped)),
+                    async |state: &AcquisitionState, _, _: &RequestTracker| {
+                        acquired.store(true, Ordering::Relaxed);
+                        std::future::pending::<()>().await;
+                        assert_eq!(state.0.load(Ordering::Relaxed), 0);
+                        Err(DocumentDBError::bad_value("unreachable".to_owned()))
+                    },
+                    |_| async { Ok(42) },
+                    |_| QueryFailureAction::UseRetryPolicy,
+                );
+                let mut future = std::pin::pin!(future);
+                assert!(!acquired.load(Ordering::Relaxed));
+                assert_eq!(dropped.load(Ordering::Relaxed), 0);
+                if poll_once {
+                    assert!(future
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending());
+                    assert!(acquired.load(Ordering::Relaxed));
+                }
+            }
+            assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn unpolled_local_execution_is_send_and_does_not_acquire() {
+        use crate::{
+            postgres::{conn_mgmt::PgPoolSettings, create_query_catalog},
+            testing::test_setup_configuration,
+        };
+
+        fn require_send<T: Send>(value: T) -> T {
+            value
+        }
+
+        let setup = test_setup_configuration();
+        let pool = ConnectionPool::new_with_user(
+            &setup,
+            &create_query_catalog(),
+            "user",
+            None,
+            "test",
+            PgPoolSettings::system_pool_settings(1),
+        )
+        .unwrap();
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        let count = Cell::new(0);
+        let future = require_send(run_request_with_retries(
+            ConnectionSource::Pool(&pool),
+            QueryOptions::default(),
+            RequestOptions::new(false, None),
+            Duration::from_secs(1),
+            &configuration,
+            &context,
+            move |_| {
+                count.set(count.get() + 1);
+                std::future::ready(Ok(42))
+            },
+        ));
+        assert_eq!(pool.status().connections_created(), 0);
+        drop(future);
+        assert_eq!(pool.status().connections_created(), 0);
+    }
+
+    #[tokio::test]
+    async fn returning_a_failure_preserves_its_source_and_does_not_retry_or_defer() {
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        configuration.set_defer_retries_to_caller(true);
+        let acquisitions = AtomicUsize::new(0);
+        let error = run_request_with_retries_using(
+            QueryOptions::default(),
+            RequestOptions::new(false, Some(0)),
+            Duration::ZERO,
+            &configuration,
+            &context,
+            false,
+            (),
+            |(): &(), _, _: &RequestTracker| async {
+                acquisitions.fetch_add(1, Ordering::Relaxed);
+                Err(DocumentDBError::from(PoolError::Timeout(
+                    TimeoutType::Create,
+                )))
+            },
+            |_| async { Err::<(), _>(StatementError::Timeout(Duration::ZERO)) },
+            |_| QueryFailureAction::Return,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            error.as_pool_error(),
+            Some(PoolError::Timeout(TimeoutType::Create))
+        ));
+        assert_ne!(error.error_code(), ErrorCode::ShutdownInProgress);
+        assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+        assert_eq!(error.kind(), &ErrorKind::Pool);
+        assert_eq!(
+            error.error_message_user(),
+            "Timed out while acquiring a database connection."
+        );
+    }
+
+    #[tokio::test]
+    async fn default_failure_policy_preserves_shutdown_handoff() {
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        configuration.set_defer_retries_to_caller(true);
+        let error = run_request_with_retries_using(
+            QueryOptions::default(),
+            RequestOptions::new(false, Some(1_000)),
+            Duration::from_secs(1),
+            &configuration,
+            &context,
+            false,
+            (),
+            |(): &(), _, _: &RequestTracker| async {
+                Err(DocumentDBError::from(PoolError::Timeout(
+                    TimeoutType::Create,
+                )))
+            },
+            |_| async { Err::<(), _>(StatementError::Timeout(Duration::ZERO)) },
+            |_| QueryFailureAction::UseRetryPolicy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::ShutdownInProgress);
+        assert_eq!(error.error_message_user(), "Graceful shutdown requested");
+    }
+
+    #[tokio::test]
+    async fn transactions_and_nonretryable_commands_do_not_reacquire() {
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        for (in_transaction, retry_request) in [(true, true), (false, false)] {
+            let acquisitions = AtomicUsize::new(0);
+            let error = run_request_with_retries_using(
+                QueryOptions::builder().retry_request(retry_request).build(),
+                RequestOptions::new(false, Some(1_000)),
+                Duration::from_secs(1),
+                &configuration,
+                &context,
+                in_transaction,
+                (),
+                |(): &(), _, _: &RequestTracker| async {
+                    acquisitions.fetch_add(1, Ordering::Relaxed);
+                    Err(DocumentDBError::from(PoolError::Timeout(
+                        TimeoutType::Create,
+                    )))
+                },
+                |_| async { Err::<(), _>(StatementError::Timeout(Duration::ZERO)) },
+                |_| QueryFailureAction::UseRetryPolicy,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
+            assert!(error.as_pool_error().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn acquisition_receives_the_existing_timeout_source_choice() {
+        let request = execution_request();
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+        let configuration = TestDynamicConfiguration::default();
+        for (backend_timeout, transaction_timeout, timeout_ms, in_transaction, expected) in [
+            (true, false, Some(100), false, false),
+            (false, true, Some(100), false, false),
+            (false, false, Some(100), false, true),
+            (false, false, None, false, false),
+            (false, false, Some(100), true, false),
+        ] {
+            let observed = AtomicBool::new(!expected);
+            let result = run_request_with_retries_using(
+                QueryOptions::builder()
+                    .supports_backend_timeout(backend_timeout)
+                    .supports_transaction_timeout(transaction_timeout)
+                    .build(),
+                RequestOptions::new(false, timeout_ms),
+                Duration::from_secs(1),
+                &configuration,
+                &context,
+                in_transaction,
+                (),
+                |(): &(), use_timeout_pool, _: &RequestTracker| {
+                    observed.store(use_timeout_pool, Ordering::Relaxed);
+                    async { Err(DocumentDBError::bad_value("stop".to_owned())) }
+                },
+                |_| async { Err::<(), _>(StatementError::Timeout(Duration::ZERO)) },
+                |_| QueryFailureAction::Return,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(observed.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    async fn mapped_connectivity_error() -> DocumentDBError {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+
+        let connection_string = format!("host=127.0.0.1 port={port} user=test connect_timeout=1");
+        let Err(pg_error) = tokio_postgres::connect(&connection_string, NoTls).await else {
+            panic!("connection should fail when the server closes during startup");
+        };
+        accept_task.await.unwrap();
+        assert!(is_connectivity_error(&pg_error));
+
+        map_pg_error(pg_error, false, false, "")
+    }
 
     fn default_query_context() -> QueryOptions {
         QueryOptions::default()
@@ -599,56 +1045,107 @@ mod tests {
         RequestOptions::new(true, Some(30))
     }
 
+    #[test]
+    fn giving_up_while_building_a_connection_is_retried_like_a_transport_timeout() {
+        let error = DocumentDBError::from(PoolError::Timeout(TimeoutType::Create));
+
+        assert!(matches!(
+            retry_for(&error, default_query_context(), non_replica_options()),
+            Some(Retry::Short)
+        ));
+    }
+
+    #[test]
+    fn waiting_for_a_free_connection_still_ends_the_request() {
+        let error = DocumentDBError::from(PoolError::Timeout(TimeoutType::Wait));
+
+        assert!(retry_for(&error, default_query_context(), non_replica_options()).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_connectivity_error_when_enabled_returns_shutdown_in_progress() {
+        let error = mapped_connectivity_error().await;
+        let dynamic_configuration = TestDynamicConfiguration::default();
+        dynamic_configuration.set_send_shutdown_responses(true);
+
+        let error =
+            map_shutdown_connectivity_error(extract_pg_error(&error), &dynamic_configuration)
+                .expect("connectivity error should be mapped when shutdown responses are enabled");
+
+        assert_eq!(error.error_code(), ErrorCode::ShutdownInProgress);
+        assert_eq!(error.error_message_user(), "Graceful shutdown requested");
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_connectivity_error_when_disabled_preserves_error() {
+        let error = mapped_connectivity_error().await;
+        let dynamic_configuration = TestDynamicConfiguration::default();
+
+        let shutdown_error =
+            map_shutdown_connectivity_error(extract_pg_error(&error), &dynamic_configuration);
+
+        assert!(shutdown_error.is_none());
+        assert_eq!(error.error_code(), ErrorCode::InternalError);
+        assert_eq!(error.kind(), &ErrorKind::Gateway);
+        assert!(error.as_postgres_error().is_some());
+    }
+
     // ── is_transient_io_error ──────────────────────────────────────────
 
     #[test]
     fn test_is_transient_io_error_with_timed_out_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::TimedOut));
+        assert!(is_transient_backend_io_error(io::ErrorKind::TimedOut));
     }
 
     #[test]
     fn test_is_transient_io_error_with_connection_reset_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::ConnectionReset));
+        assert!(is_transient_backend_io_error(
+            io::ErrorKind::ConnectionReset
+        ));
     }
 
     #[test]
     fn test_is_transient_io_error_with_connection_aborted_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::ConnectionAborted));
+        assert!(is_transient_backend_io_error(
+            io::ErrorKind::ConnectionAborted
+        ));
     }
 
     #[test]
     fn test_is_transient_io_error_with_not_connected_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::NotConnected));
+        assert!(is_transient_backend_io_error(io::ErrorKind::NotConnected));
     }
 
     #[test]
     fn test_is_transient_io_error_with_broken_pipe_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::BrokenPipe));
+        assert!(is_transient_backend_io_error(io::ErrorKind::BrokenPipe));
     }
 
     #[test]
     fn test_is_transient_io_error_with_unexpected_eof_returns_true() {
-        assert!(is_transient_io_error(io::ErrorKind::UnexpectedEof));
+        assert!(is_transient_backend_io_error(io::ErrorKind::UnexpectedEof));
     }
 
     #[test]
     fn test_is_transient_io_error_with_permission_denied_returns_false() {
-        assert!(!is_transient_io_error(io::ErrorKind::PermissionDenied));
+        assert!(!is_transient_backend_io_error(
+            io::ErrorKind::PermissionDenied
+        ));
     }
 
     #[test]
     fn test_is_transient_io_error_with_not_found_returns_false() {
-        assert!(!is_transient_io_error(io::ErrorKind::NotFound));
+        assert!(!is_transient_backend_io_error(io::ErrorKind::NotFound));
     }
 
     #[test]
     fn test_is_transient_io_error_with_addr_in_use_returns_false() {
-        assert!(!is_transient_io_error(io::ErrorKind::AddrInUse));
+        assert!(!is_transient_backend_io_error(io::ErrorKind::AddrInUse));
     }
 
     #[test]
     fn test_is_transient_io_error_with_would_block_returns_false() {
-        assert!(!is_transient_io_error(io::ErrorKind::WouldBlock));
+        assert!(!is_transient_backend_io_error(io::ErrorKind::WouldBlock));
     }
 
     // ── classify_retry: closed connection ──────────────────────────────

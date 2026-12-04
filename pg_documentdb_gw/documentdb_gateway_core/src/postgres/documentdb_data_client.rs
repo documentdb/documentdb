@@ -13,13 +13,13 @@ use bson::RawDocument;
 use tokio_postgres::{error::SqlState, types::Type, Row};
 
 use crate::{
-    auth::AuthState,
+    auth::UserAuthState,
     context::{ConnectionContext, Cursor, RequestContext, ServiceContext},
     error::{DocumentDBError, Result},
     explain::Verbosity,
     postgres::{
         conn_mgmt::{Connection, ConnectionPool, PoolConnection, PullConnection, QueryOptions},
-        PgDataClient, PgDocument, ScopedTransaction,
+        privileged_connection_status_request, PgDataClient, PgDocument, ScopedTransaction,
     },
     requests::ExplainTarget,
     responses::{PgResponse, Response},
@@ -147,14 +147,17 @@ impl DocumentDBDataClient {
 
 #[async_trait]
 impl PgDataClient for DocumentDBDataClient {
-    fn new_authorized(service_context: &ServiceContext, authorization: &AuthState) -> Result<Self> {
-        let user = authorization.username()?;
-        let dynamic_configuration = service_context.dynamic_configuration();
+    fn new_authorized(
+        service_context: &ServiceContext,
+        authorization: &UserAuthState,
+    ) -> Result<Self> {
+        let name = authorization.principal()?.name();
+        let data_pool_settings = authorization.data_pool_settings()?;
 
         let connection_pool = Some(
             service_context
                 .connection_pool_manager()
-                .get_data_pool(user, dynamic_configuration.as_ref())?,
+                .get_data_pool_with_settings(name, data_pool_settings)?,
         );
 
         Ok(Self {
@@ -979,6 +982,22 @@ impl PgDataClient for DocumentDBDataClient {
         .await
     }
 
+    async fn execute_custom_action(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context.query_catalog().custom_action(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+    }
+
     async fn execute_kill_op(
         &self,
         request_context: &RequestContext<'_>,
@@ -1290,6 +1309,34 @@ impl PgDataClient for DocumentDBDataClient {
         .await
     }
 
+    async fn execute_privileged_connection_status(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        let request = privileged_connection_status_request();
+        let query = self.service_context.query_catalog().connection_status();
+
+        let run_privilege_query = |conn: Arc<Connection>| {
+            let request = PgDocument(&request);
+            async move {
+                let rows = conn.query(query, &[Type::BYTEA], &[&request]).await?;
+                Ok(Response::Pg(PgResponse::new(rows)))
+            }
+        };
+
+        self.run_query(
+            request_context,
+            connection_context,
+            PullConnection::PoolOrTransaction,
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+            run_privilege_query,
+        )
+        .await
+    }
+
     async fn execute_compact(
         &self,
         request_context: &RequestContext<'_>,
@@ -1422,6 +1469,158 @@ impl PgDataClient for DocumentDBDataClient {
                 .build(),
         )
         .await
+    }
+
+    async fn execute_grant_roles_to_role(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context.query_catalog().grant_roles_to_role(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::role_not_found,
+                "The specified role does not exist.",
+            )
+        })
+    }
+
+    async fn execute_grant_privileges_to_role(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context
+                .query_catalog()
+                .grant_privileges_to_role(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::role_not_found,
+                "The specified role does not exist.",
+            )
+        })
+    }
+
+    async fn execute_grant_roles_to_user(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context.query_catalog().grant_roles_to_user(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::user_not_found,
+                "The specified user does not exist.",
+            )
+        })
+    }
+
+    async fn execute_revoke_roles_from_role(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context
+                .query_catalog()
+                .revoke_roles_from_role(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::role_not_found,
+                "The specified role does not exist.",
+            )
+        })
+    }
+
+    async fn execute_revoke_privileges_from_role(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context
+                .query_catalog()
+                .revoke_privileges_from_role(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::role_not_found,
+                "The specified role does not exist.",
+            )
+        })
+    }
+
+    async fn execute_revoke_roles_from_user(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+    ) -> Result<Response> {
+        self.run_doc_only(
+            request_context,
+            connection_context,
+            self.service_context
+                .query_catalog()
+                .revoke_roles_from_user(),
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+        )
+        .await
+        .map_err(|e| {
+            remap_error(
+                e,
+                &SqlState::UNDEFINED_OBJECT,
+                DocumentDBError::user_not_found,
+                "The specified user does not exist.",
+            )
+        })
     }
 
     async fn execute_balancer_start(

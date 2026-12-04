@@ -2,11 +2,6 @@ SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 
 SET documentdb.next_collection_id TO 3500;
 SET documentdb.next_collection_index_id TO 3500;
-SET documentdb.failOnNonEmptyGroupCountArg TO on;
-SET documentdb.failOnGroupIdDuplicate TO on;
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
-
 
 SELECT documentdb_api.insert_one('db','aggregation_pipeline','{"_id":"1", "int": 10, "a" : { "b" : [ "x", 1, 2.0, true ] } }', NULL);
 SELECT documentdb_api.insert_one('db','aggregation_pipeline','{"_id":"2", "double": 2.0, "a" : { "b" : {"c": 3} } }', NULL);
@@ -113,28 +108,15 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 -- $group
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
 -- $group $count with arguments should error
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": "invalid" } } }], "cursor": {} }');
 
--- $group $count with arguments should succeed when flag is off
-SET documentdb.failOnNonEmptyGroupCountArg TO off;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
-SET documentdb.failOnNonEmptyGroupCountArg TO on;
 
-SET documentdb.enableNewMinMaxAccumulators TO on;
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
-SET documentdb.enableNewMinMaxAccumulators TO off;
-
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$sum": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
 -- $group with duplicate _id should error
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": "$int", "_id": "$a" } }], "cursor": {} }');
@@ -545,6 +527,16 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT * from documentdb_data.documents_3508 whe
 SELECT documentdb_api.create_collection('db', 'bsonFirstNLastNCrashEmptyCollection');
 SELECT BSONLASTNONSORTED(NULL, 3) FROM documentdb_api.collection('db', 'bsonFirstNLastNCrashEmptyCollection');
 
+-- Regression test: firstN/lastN no-sort final over values whose serialized
+-- size is a multiple of 64 previously crashed (or returned nulls) because the
+-- value's varlena header first byte is 0 and was misread as a NULL marker.
+-- Insert rows so the aggregate builds its state buffer from storage-backed
+-- 64-byte pgbson values, matching the path that exposed the invalid marker check.
+SELECT documentdb_api.create_collection('db', 'bsonFirstNLastNMultipleOf64');
+SELECT COUNT(documentdb_api.insert_one('db', 'bsonFirstNLastNMultipleOf64', ('{"_id":' || g || ',"v":"' || repeat('x', 38) || '"}')::documentdb_core.bson)) FROM generate_series(1, 8) g;
+SELECT bson_expression_get(bson_repath_and_build('arr'::text, BSONFIRSTNONSORTED(document, 8)), '{ "": "$arr._id" }'::bson, true) AS firstn_ids FROM documentdb_api.collection('db', 'bsonFirstNLastNMultipleOf64');
+SELECT bson_expression_get(bson_repath_and_build('arr'::text, BSONLASTNONSORTED(document, 4)), '{ "": "$arr._id" }'::bson, true) AS lastn_ids FROM documentdb_api.collection('db', 'bsonFirstNLastNMultipleOf64');
+
 -- $documents + $group: non-constant _id
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$documents": [ { "category": "A", "val": 10 }, { "category": "B", "val": 20 }, { "category": "A", "val": 30 } ] }, { "$group": { "_id": "$category", "total": { "$sum": "$val" } } } ], "cursor": {}}');
 
@@ -557,5 +549,3 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipelin
 -- $group over $documents produces correct results
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$documents": [ { "category": "A", "val": 10 }, { "category": "B", "val": 20 }, { "category": "A", "val": 30 } ] }, { "$group": { "_id": "$category", "total": { "$sum": "$val" } } } ], "cursor": {}}');
 
-RESET documentdb.failOnNonEmptyGroupCountArg;
-RESET documentdb.failOnGroupIdDuplicate;

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * src/api_hooks.c
  *
@@ -24,15 +25,30 @@
 #include "customscan/bson_custom_query_scan.h"
 
 extern bool DefaultUseCompositeOpClass;
+extern bool EnableCompositeUniqueOptionalKey;
+extern bool EnableIndexMetadataGlobalTracking;
 extern bool EnableExtendedIndexes;
 extern bool EnablePlannerStatisticsNewCollections;
+extern bool EnableIndexOnlyScanForFindProject;
+extern bool EnableDynamicCursors;
 
 IsMetadataCoordinator_HookType is_metadata_coordinator_hook = NULL;
 IsClusterInitialized_HookType is_cluster_initialized_hook = NULL;
+NotifyCollectionMetadataInvalidated_HookType
+	notify_collection_metadata_invalidated_hook = NULL;
+NotifyCollectionRelationInvalidated_HookType
+	notify_collection_relation_invalidated_hook = NULL;
 RunCommandOnMetadataCoordinator_HookType run_command_on_metadata_coordinator_hook = NULL;
+ExecuteTransactionalCommandOnMetadataCoordinator_HookType
+	execute_transactional_command_on_metadata_coordinator_hook = NULL;
+const char *CoordinatorRoutingTableName = NULL;
+ExecuteAdminWriteCommandOnAllNodes_HookType
+	execute_admin_write_command_on_all_nodes_hook = NULL;
 RunQueryWithCommutativeWrites_HookType run_query_with_commutative_writes_hook = NULL;
 RunMultiValueQueryWithCommutativeWrites_HookType
 	run_multi_value_query_with_commutative_writes_hook = NULL;
+AllowCommutativeWritesInCurrentTransaction_HookType
+	allow_commutative_writes_in_current_transaction_hook = NULL;
 RunQueryWithSequentialModification_HookType
 	run_query_with_sequential_modification_mode_hook = NULL;
 DistributePostgresTable_HookType distribute_postgres_table_hook = NULL;
@@ -41,10 +57,12 @@ RunQueryWithNestedDistribution_HookType run_query_with_nested_distribution_hook 
 AllowNestedDistributionInCurrentTransaction_HookType
 	allow_nested_distribution_in_current_transaction_hook = NULL;
 IsShardTableForDocumentDbTable_HookType is_shard_table_for_documentdb_table_hook = NULL;
+IsShardTableForRelation_HookType is_shard_table_for_relation_hook = NULL;
 HandleColocation_HookType handle_colocation_hook = NULL;
 RewriteListCollectionsQueryForDistribution_HookType rewrite_list_collections_query_hook =
 	NULL;
 RewriteListExtendedIndexesQuery_HookType rewrite_list_extended_indexes_query_hook = NULL;
+GetEmptyMergeSourceCollection_HookType get_empty_merge_source_collection_hook = NULL;
 RewriteConfigQueryForDistribution_HookType rewrite_config_shards_query_hook = NULL;
 RewriteConfigQueryForDistribution_HookType rewrite_config_chunks_query_hook = NULL;
 TryGetShardNameForUnshardedCollection_HookType
@@ -81,16 +99,26 @@ GetShardIndexOids_HookType get_shard_index_oids_hook = NULL;
 UpdatePostgresIndex_HookType update_postgres_index_hook = NULL;
 GetOperationCancellationQuery_HookType get_operation_cancellation_query_hook = NULL;
 
-UserNameValidation_HookType
-	username_validation_hook = NULL;
 PasswordValidation_HookType
 	password_validation_hook = NULL;
 
 DefaultEnableCompositeOpClass_HookType
 	default_enable_composite_op_class_hook = NULL;
 
+DefaultEnableCompositeUniqueOptionalKey_HookType
+	default_enable_composite_unique_optional_key_hook = NULL;
+
+DefaultEnableIndexMetadataGlobalTracking_HookType
+	default_enable_index_metadata_global_tracking_hook = NULL;
+
 DefaultEnableStatsCreationOnNewCollections_HookType
 	default_enable_stats_creation_on_new_collections_hook = NULL;
+
+DefaultEnableIndexOnlyScanForFindProject_HookType
+	default_enable_index_only_scan_for_find_project_hook = NULL;
+
+DefaultEnableDynamicCursors_HookType
+	default_enable_dynamic_cursors_hook = NULL;
 
 ExtendedSearchOperatorDefByName_HookType
 	extended_search_operator_def_by_name_hook = NULL;
@@ -143,6 +171,34 @@ IsClusterInitialized(void)
 
 
 /*
+ * Notifies registered consumers that collection metadata was invalidated.
+ * No-op when no consumer is registered.
+ */
+void
+NotifyCollectionMetadataInvalidated(void)
+{
+	if (notify_collection_metadata_invalidated_hook != NULL)
+	{
+		notify_collection_metadata_invalidated_hook();
+	}
+}
+
+
+/*
+ * Notifies registered consumers that one relation was invalidated so they can
+ * discard state derived from it. No-op when none is registered.
+ */
+void
+NotifyCollectionRelationInvalidated(Oid relationId)
+{
+	if (notify_collection_relation_invalidated_hook != NULL)
+	{
+		notify_collection_relation_invalidated_hook(relationId);
+	}
+}
+
+
+/*
  * Runs a command on the cluster's metadata holding coordinator node.
  */
 DistributedRunCommandResult
@@ -156,6 +212,38 @@ RunCommandOnMetadataCoordinator(const char *query)
 	ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
 					errmsg("Unexpected. Should not call RunCommandOnMetadataCoordinator"
 						   "When the node is a MetadataCoordinator")));
+}
+
+
+pgbson *
+ExecuteTransactionalCommandOnMetadataCoordinator(Oid nodeFunction, pgbson *argument, bool
+												 readOnly)
+{
+	if (execute_transactional_command_on_metadata_coordinator_hook != NULL)
+	{
+		return execute_transactional_command_on_metadata_coordinator_hook(nodeFunction,
+																		  argument,
+																		  readOnly);
+	}
+
+	ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+					errmsg(
+						"Unexpected. Should not call ExecuteTransactionalCommandOnMetadataCoordinator"
+						"When the node is a MetadataCoordinator")));
+}
+
+
+void
+ExecuteAdminWriteCommandOnAllNodes(Oid nodeFunction, pgbson *argument)
+{
+	if (execute_admin_write_command_on_all_nodes_hook != NULL)
+	{
+		execute_admin_write_command_on_all_nodes_hook(nodeFunction, argument);
+	}
+	else
+	{
+		OidFunctionCall1(nodeFunction, PointerGetDatum(argument));
+	}
 }
 
 
@@ -222,6 +310,19 @@ RunQueryWithCommutativeWrites(const char *query, int nargs, Oid *argTypes,
 
 
 /*
+ * Enables commutative writes for the current transaction.
+ */
+void
+AllowCommutativeWritesInCurrentTransaction(void)
+{
+	if (allow_commutative_writes_in_current_transaction_hook != NULL)
+	{
+		allow_commutative_writes_in_current_transaction_hook();
+	}
+}
+
+
+/*
  * Sets the system to allow nested query execution.
  */
 void
@@ -281,7 +382,7 @@ RunQueryWithSequentialModification(const char *query, int expectedSPIOK, bool *i
 /*
  * Whether or not the the base tables have sharding with distribution (true if DistributePostgresTable
  * is run).
- * the documents table name and the substring where the collectionId was found is provided as an input.
+ * The relation name and the end of its logical-table name prefix are provided.
  */
 bool
 IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer)
@@ -292,6 +393,18 @@ IsShardTableForDocumentDbTable(const char *relName, const char *numEndPointer)
 	}
 
 	/* Without distribution all documents_ tables are shard tables */
+	return true;
+}
+
+
+bool
+IsShardTableForRelation(const StringView *relName, size_t logicalNameLength)
+{
+	if (is_shard_table_for_relation_hook != NULL)
+	{
+		return is_shard_table_for_relation_hook(relName, logicalNameLength);
+	}
+
 	return true;
 }
 
@@ -408,22 +521,6 @@ IsPasswordValid(const char *username, const char *password)
 }
 
 
-/*
- * Default username validation implementation
- * Returns true if username is valid, false otherwise
- */
-bool
-IsUsernameValid(const char *username)
-{
-	if (username_validation_hook != NULL)
-	{
-		return username_validation_hook(username);
-	}
-
-	return true;
-}
-
-
 void
 HandleColocation(MongoCollection *collection, const bson_value_t *colocationOptions)
 {
@@ -444,6 +541,18 @@ MutateListCollectionsQueryForDistribution(Query *listCollectionsQuery)
 	}
 
 	return listCollectionsQuery;
+}
+
+
+MongoCollection *
+GetEmptyMergeSourceCollection(MongoCollection *targetCollection)
+{
+	if (get_empty_merge_source_collection_hook != NULL)
+	{
+		return get_empty_merge_source_collection_hook(targetCollection);
+	}
+
+	return NULL;
 }
 
 
@@ -701,16 +810,18 @@ GetShardIndexOids(uint64_t collectionId, Oid indexOid, bool ignoreMissing)
 
 void
 UpdatePostgresIndexWithOverride(uint64_t collectionId, int indexId, int operation, bool
-								value,
-								void (*default_update)(uint64_t, int, int, bool))
+								value, const char *indexNameSuffix,
+								void (*default_update)(uint64_t, int, int, bool,
+													   const char *))
 {
 	if (update_postgres_index_hook != NULL)
 	{
-		update_postgres_index_hook(collectionId, indexId, operation, value);
+		update_postgres_index_hook(collectionId, indexId, operation, value,
+								   indexNameSuffix);
 	}
 	else
 	{
-		default_update(collectionId, indexId, operation, value);
+		default_update(collectionId, indexId, operation, value, indexNameSuffix);
 	}
 }
 
@@ -748,6 +859,30 @@ ShouldUseCompositeOpClassByDefault(void)
 
 
 bool
+ShouldEnableCompositeUniqueOptionalKey(void)
+{
+	if (default_enable_composite_unique_optional_key_hook != NULL)
+	{
+		return default_enable_composite_unique_optional_key_hook();
+	}
+
+	return EnableCompositeUniqueOptionalKey;
+}
+
+
+bool
+ShouldEnableIndexMetadataGlobalTracking(void)
+{
+	if (default_enable_index_metadata_global_tracking_hook != NULL)
+	{
+		return default_enable_index_metadata_global_tracking_hook();
+	}
+
+	return EnableIndexMetadataGlobalTracking;
+}
+
+
+bool
 ShouldEnablePlannerStatisticsNewCollections(void)
 {
 	if (default_enable_stats_creation_on_new_collections_hook != NULL)
@@ -756,6 +891,38 @@ ShouldEnablePlannerStatisticsNewCollections(void)
 	}
 
 	return EnablePlannerStatisticsNewCollections;
+}
+
+
+/*
+ * Returns whether a find with a projection that is fully covered by an index
+ * should be planned as an index-only scan. Extensions can override the default
+ * (e.g. to gate it on the cluster's initialized version) via the hook.
+ */
+bool
+ShouldEnableIndexOnlyScanForFindProject(void)
+{
+	if (default_enable_index_only_scan_for_find_project_hook != NULL)
+	{
+		return default_enable_index_only_scan_for_find_project_hook();
+	}
+
+	return EnableIndexOnlyScanForFindProject;
+}
+
+
+/*
+ * Returns whether dynamic cursors are enabled for the current request.
+ */
+bool
+ShouldEnableDynamicCursors(void)
+{
+	if (default_enable_dynamic_cursors_hook != NULL)
+	{
+		return default_enable_dynamic_cursors_hook();
+	}
+
+	return EnableDynamicCursors;
 }
 
 

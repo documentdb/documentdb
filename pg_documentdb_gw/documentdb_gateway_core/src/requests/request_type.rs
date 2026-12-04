@@ -76,7 +76,6 @@ pub enum RequestType {
     DbHash,
     DbStats,
     Delete,
-    DeleteIndexes,
     DiagLogging,
     Distinct,
     DriverOIDTest,
@@ -314,7 +313,6 @@ impl RequestType {
             Self::DbHash => "dbHash",
             Self::DbStats => "dbStats",
             Self::Delete => "delete",
-            Self::DeleteIndexes => "deleteIndexes",
             Self::DiagLogging => "diagLogging",
             Self::Distinct => "distinct",
             Self::DriverOIDTest => "driverOIDTest",
@@ -562,7 +560,6 @@ impl FromStr for RequestType {
             "dbhash" | "dbHash" => Ok(Self::DbHash),
             "dbstats" | "dbStats" => Ok(Self::DbStats),
             "delete" => Ok(Self::Delete),
-            "deleteIndexes" => Ok(Self::DeleteIndexes),
             "diagLogging" => Ok(Self::DiagLogging),
             "distinct" => Ok(Self::Distinct),
             "driverOIDTest" => Ok(Self::DriverOIDTest),
@@ -570,7 +567,7 @@ impl FromStr for RequestType {
             "dropAllRolesFromDatabase" => Ok(Self::DropAllRolesFromDatabase),
             "dropAllUsersFromDatabase" => Ok(Self::DropAllUsersFromDatabase),
             "dropDatabase" => Ok(Self::DropDatabase),
-            "dropIndexes" => Ok(Self::DropIndexes),
+            "dropIndexes" | "deleteIndexes" => Ok(Self::DropIndexes),
             "dropRole" => Ok(Self::DropRole),
             "dropUser" => Ok(Self::DropUser),
             "enableSharding" => Ok(Self::EnableSharding),
@@ -709,10 +706,199 @@ impl FromStr for RequestType {
             "validate" => Ok(Self::Validate),
             "whatsmyuri" => Ok(Self::WhatsMyUri),
             "writebacklisten" => Ok(Self::Writebacklisten),
-            _ => Err(DocumentDBError::documentdb_error(
-                ErrorCode::CommandNotFound,
-                format!("Command '{cmd_name}' not found."),
-            )),
+            _ => Self::from_lowercase_name(cmd_name).ok_or_else(|| {
+                DocumentDBError::documentdb_error(
+                    ErrorCode::CommandNotFound,
+                    format!("Command '{cmd_name}' not found."),
+                )
+            }),
+        }
+    }
+}
+
+impl RequestType {
+    /// Accepts the all-lowercase spelling of a mixed-case command name, which some
+    /// legacy clients send. Other case variants remain unknown commands, and
+    /// `createIndex` is accepted only as spelled.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lists the lowercase spelling of every mixed-case command name"
+    )]
+    fn from_lowercase_name(cmd_name: &str) -> Option<Self> {
+        match cmd_name {
+            "aborttransaction" => Some(Self::AbortTransaction),
+            "appendoplognote" => Some(Self::AppendOplogNote),
+            "applyops" => Some(Self::ApplyOps),
+            "authschemaupgrade" => Some(Self::AuthSchemaUpgrade),
+            "availablequeryoptions" => Some(Self::AvailableQueryOptions),
+            "balancerstart" => Some(Self::BalancerStart),
+            "balancerstatus" => Some(Self::BalancerStatus),
+            "balancerstop" => Some(Self::BalancerStop),
+            "checkshardingindex" => Some(Self::CheckShardingIndex),
+            "cleanuporphaned" => Some(Self::CleanupOrphaned),
+            "_clonecatalogdata" => Some(Self::CloneCatalogData),
+            "clonecollection" => Some(Self::CloneCollection),
+            "clonecollectionascapped" => Some(Self::CloneCollectionAsCapped),
+            "_clonecollectionoptionsfromprimaryshard" => {
+                Some(Self::CloneCollectionOptionsFromPrimaryShard)
+            }
+            "collmod" => Some(Self::CollMod),
+            "collstats" => Some(Self::CollStats),
+            "committransaction" => Some(Self::CommitTransaction),
+            "_configsvraddshard" => Some(Self::ConfigsvrAddShard),
+            "_configsvraddshardtozone" => Some(Self::ConfigsvrAddShardToZone),
+            "_configsvrbalancerstart" => Some(Self::ConfigsvrBalancerStart),
+            "_configsvrbalancerstatus" => Some(Self::ConfigsvrBalancerStatus),
+            "_configsvrbalancerstop" => Some(Self::ConfigsvrBalancerStop),
+            "_configsvrcommitchunkmerge" => Some(Self::ConfigsvrCommitChunkMerge),
+            "_configsvrcommitchunkmigration" => Some(Self::ConfigsvrCommitChunkMigration),
+            "_configsvrcommitchunksplit" => Some(Self::ConfigsvrCommitChunkSplit),
+            "_configsvrcommitmoveprimary" => Some(Self::ConfigsvrCommitMovePrimary),
+            "_configsvrcreatecollection" => Some(Self::ConfigsvrCreateCollection),
+            "_configsvrcreatedatabase" => Some(Self::ConfigsvrCreateDatabase),
+            "_configsvrdropcollection" => Some(Self::ConfigsvrDropCollection),
+            "_configsvrdropdatabase" => Some(Self::ConfigsvrDropDatabase),
+            "_configsvrenablesharding" => Some(Self::ConfigsvrEnableSharding),
+            "_configsvrmovechunk" => Some(Self::ConfigsvrMoveChunk),
+            "_configsvrmoveprimary" => Some(Self::ConfigsvrMovePrimary),
+            "_configsvrremoveshard" => Some(Self::ConfigsvrRemoveShard),
+            "_configsvrremoveshardfromzone" => Some(Self::ConfigsvrRemoveShardFromZone),
+            "_configsvrshardcollection" => Some(Self::ConfigsvrShardCollection),
+            "_configsvrupdatezonekeyrange" => Some(Self::ConfigsvrUpdateZoneKeyRange),
+            "connectionstatus" => Some(Self::ConnectionStatus),
+            "connpoolstats" => Some(Self::ConnPoolStats),
+            "connpoolsync" => Some(Self::ConnPoolSync),
+            "converttocapped" => Some(Self::ConvertToCapped),
+            "createindexes" => Some(Self::CreateIndexes),
+            "createrole" => Some(Self::CreateRole),
+            "createsearchindexes" => Some(Self::CreateSearchIndexes),
+            "createuniqueorcompoundindexonnestedpath" => {
+                Some(Self::CreateUniqueOrCompoundIndexOnNestedPath)
+            }
+            "createuser" => Some(Self::CreateUser),
+            "currentop" => Some(Self::CurrentOp),
+            "currentopctx" => Some(Self::CurrentOpCtx),
+            "customaction" => Some(Self::CustomAction),
+            "datasize" => Some(Self::DataSize),
+            "diaglogging" => Some(Self::DiagLogging),
+            "driveroidtest" => Some(Self::DriverOIDTest),
+            "dropallrolesfromdatabase" => Some(Self::DropAllRolesFromDatabase),
+            "dropallusersfromdatabase" => Some(Self::DropAllUsersFromDatabase),
+            "dropdatabase" => Some(Self::DropDatabase),
+            "dropindexes" | "deleteindexes" => Some(Self::DropIndexes),
+            "droprole" => Some(Self::DropRole),
+            "dropuser" => Some(Self::DropUser),
+            "enablesharding" => Some(Self::EnableSharding),
+            "endsessions" => Some(Self::EndSessions),
+            "_flushdatabasecacheupdates" => Some(Self::FlushDatabaseCacheUpdates),
+            "_flushroutingtablecacheupdates" => Some(Self::FlushRoutingTableCacheUpdates),
+            "fsyncunlock" => Some(Self::FsyncUnlock),
+            "geonear" => Some(Self::GeoNear),
+            "geosearch" => Some(Self::GeoSearch),
+            "getcmdlineopts" => Some(Self::GetCmdLineOpts),
+            "getdatabaseversion" => Some(Self::GetDatabaseVersion),
+            "getdefaultrwconcern" => Some(Self::GetDefaultRWConcern),
+            "getdiagnosticdata" => Some(Self::GetDiagnosticData),
+            "getfreemonitoringstatus" => Some(Self::GetFreeMonitoringStatus),
+            "getlasterror" => Some(Self::GetLastError),
+            "getlastrequeststatistics" => Some(Self::GetLastRequestStatistics),
+            "getlog" => Some(Self::GetLog),
+            "getmore" => Some(Self::GetMore),
+            "_getnextsessionmods" => Some(Self::GetNextSessionMods),
+            "getnonce" => Some(Self::GetNonce),
+            "getparameter" => Some(Self::GetParameter),
+            "getpreverror" => Some(Self::GetPrevError),
+            "getshardmap" => Some(Self::GetShardMap),
+            "getshardversion" => Some(Self::GetShardVersion),
+            "_getusercachegeneration" => Some(Self::GetUserCacheGeneration),
+            "grantprivilegestorole" => Some(Self::GrantPrivilegesToRole),
+            "grantrolestorole" => Some(Self::GrantRolesToRole),
+            "grantrolestouser" => Some(Self::GrantRolesToUser),
+            "hostinfo" => Some(Self::HostInfo),
+            "invalidateusercache" => Some(Self::InvalidateUserCache),
+            "_isself" => Some(Self::IsSelf),
+            "killallsessions" => Some(Self::KillAllSessions),
+            "killallsessionsbypattern" => Some(Self::KillAllSessionsByPattern),
+            "killcursors" => Some(Self::KillCursors),
+            "killop" => Some(Self::KillOp),
+            "killsessions" => Some(Self::KillSessions),
+            "listcollections" => Some(Self::ListCollections),
+            "listcommands" => Some(Self::ListCommands),
+            "listdatabases" => Some(Self::ListDatabases),
+            "listindexes" => Some(Self::ListIndexes),
+            "listshards" => Some(Self::ListShards),
+            "lockinfo" => Some(Self::LockInfo),
+            "logrotate" => Some(Self::LogRotate),
+            "mapreduce" => Some(Self::MapReduce),
+            "_mergeauthzcollections" => Some(Self::MergeAuthzCollections),
+            "mergechunks" => Some(Self::MergeChunks),
+            "_migrateclone" => Some(Self::MigrateClone),
+            "movechunk" => Some(Self::MoveChunk),
+            "movecollection" => Some(Self::MoveCollection),
+            "_moveprimary" => Some(Self::MovePrimary),
+            "parallelcollectionscan" => Some(Self::ParallelCollectionScan),
+            "plancacheclear" => Some(Self::PlanCacheClear),
+            "plancacheclearfilters" => Some(Self::PlanCacheClearFilters),
+            "plancachelistfilters" => Some(Self::PlanCacheListFilters),
+            "plancachelistplans" => Some(Self::PlanCacheListPlans),
+            "plancachelistqueryshapes" => Some(Self::PlanCacheListQueryShapes),
+            "plancachesetfilter" => Some(Self::PlanCacheSetFilter),
+            "preparetransaction" => Some(Self::PrepareTransaction),
+            "_recvchunkabort" => Some(Self::RecvChunkAbort),
+            "_recvchunkcommit" => Some(Self::RecvChunkCommit),
+            "_recvchunkstart" => Some(Self::RecvChunkStart),
+            "_recvchunkstatus" => Some(Self::RecvChunkStatus),
+            "refreshsessions" => Some(Self::RefreshSessions),
+            "refreshsessionsinternal" => Some(Self::RefreshSessionsInternal),
+            "renamecollection" => Some(Self::RenameCollection),
+            "repaircursor" => Some(Self::RepairCursor),
+            "repairdatabase" => Some(Self::RepairDatabase),
+            "replsetabortprimarycatchup" => Some(Self::ReplSetAbortPrimaryCatchUp),
+            "replsetdeclareelectionwinner" => Some(Self::ReplSetDeclareElectionWinner),
+            "replsetelect" => Some(Self::ReplSetElect),
+            "replsetfreeze" => Some(Self::ReplSetFreeze),
+            "replsetfresh" => Some(Self::ReplSetFresh),
+            "replsetgetconfig" => Some(Self::ReplSetGetConfig),
+            "replsetgetrbid" => Some(Self::ReplSetGetRBID),
+            "replsetgetstatus" => Some(Self::ReplSetGetStatus),
+            "replsetheartbeat" => Some(Self::ReplSetHeartbeat),
+            "replsetinitiate" => Some(Self::ReplSetInitiate),
+            "replsetmaintenance" => Some(Self::ReplSetMaintenance),
+            "replsetreconfig" => Some(Self::ReplSetReconfig),
+            "replsetrequestvotes" => Some(Self::ReplSetRequestVotes),
+            "replsetresizeoplog" => Some(Self::ReplSetResizeOplog),
+            "replsetstepdown" => Some(Self::ReplSetStepDown),
+            "replsetstepup" => Some(Self::ReplSetStepUp),
+            "replsetsyncfrom" => Some(Self::ReplSetSyncFrom),
+            "replsetupdateposition" => Some(Self::ReplSetUpdatePosition),
+            "reseterror" => Some(Self::ResetError),
+            "reshardcollection" => Some(Self::ReshardCollection),
+            "resync" => Some(Self::ReSync),
+            "revokeprivilegesfromrole" => Some(Self::RevokePrivilegesFromRole),
+            "revokerolesfromrole" => Some(Self::RevokeRolesFromRole),
+            "revokerolesfromuser" => Some(Self::RevokeRolesFromUser),
+            "rolesinfo" => Some(Self::RolesInfo),
+            "saslcontinue" => Some(Self::SaslContinue),
+            "saslstart" => Some(Self::SaslStart),
+            "serverstatus" => Some(Self::ServerStatus),
+            "setfeaturecompatibilityversion" => Some(Self::SetFeatureCompatibilityVersion),
+            "setfreemonitoring" => Some(Self::SetFreeMonitoring),
+            "setparameter" => Some(Self::SetParameter),
+            "setshardversion" => Some(Self::SetShardVersion),
+            "shardcollection" => Some(Self::ShardCollection),
+            "shardconnpoolstats" => Some(Self::ShardConnPoolStats),
+            "shardingstate" => Some(Self::ShardingState),
+            "_shardsvrshardcollection" => Some(Self::ShardsvrShardCollection),
+            "splitchunk" => Some(Self::SplitChunk),
+            "splitvector" => Some(Self::SplitVector),
+            "startsession" => Some(Self::StartSession),
+            "_transfermods" => Some(Self::TransferMods),
+            "unsetsharding" => Some(Self::UnsetSharding),
+            "unshardcollection" => Some(Self::UnshardCollection),
+            "updaterole" => Some(Self::UpdateRole),
+            "updateuser" => Some(Self::UpdateUser),
+            "usersinfo" => Some(Self::UsersInfo),
+            _ => None,
         }
     }
 }
@@ -724,5 +910,170 @@ impl fmt::Display for RequestType {
     )]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{self:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_commands_are_routed_to_authentication() {
+        for request_type in [
+            RequestType::Logout,
+            RequestType::SaslContinue,
+            RequestType::SaslStart,
+        ] {
+            assert!(request_type.handle_with_auth());
+        }
+
+        assert!(!RequestType::Authenticate.handle_with_auth());
+        assert!(!RequestType::Find.handle_with_auth());
+    }
+
+    #[test]
+    fn only_handshake_and_probe_commands_are_allowed_without_authentication() {
+        for request_type in [
+            RequestType::IsMaster,
+            RequestType::Hello,
+            RequestType::Ping,
+            RequestType::BuildInfo,
+        ] {
+            assert!(request_type.allowed_unauthorized());
+        }
+
+        assert!(!RequestType::ConnectionStatus.allowed_unauthorized());
+        assert!(!RequestType::Find.allowed_unauthorized());
+    }
+
+    #[test]
+    fn transaction_blocklist_contains_all_ddl_and_admin_commands() {
+        for request_type in [
+            RequestType::ReIndex,
+            RequestType::CreateIndex,
+            RequestType::CreateIndexes,
+            RequestType::CreateSearchIndexes,
+            RequestType::DropIndexes,
+            RequestType::RenameCollection,
+            RequestType::ListCollections,
+            RequestType::Drop,
+            RequestType::CurrentOp,
+            RequestType::KillOp,
+            RequestType::MoveCollection,
+        ] {
+            assert!(request_type.is_blocked_in_transaction());
+        }
+
+        assert!(!RequestType::Find.is_blocked_in_transaction());
+        assert!(!RequestType::Insert.is_blocked_in_transaction());
+        assert!(!RequestType::CommitTransaction.is_blocked_in_transaction());
+    }
+
+    #[test]
+    fn legacy_command_aliases_parse_to_canonical_request_types() {
+        let aliases = [
+            ("buildinfo", RequestType::BuildInfo),
+            ("dbhash", RequestType::DbHash),
+            ("dbstats", RequestType::DbStats),
+            ("findandmodify", RequestType::FindAndModify),
+            ("ismaster", RequestType::IsMaster),
+            ("reindex", RequestType::ReIndex),
+        ];
+
+        for (alias, expected) in aliases {
+            assert_eq!(alias.parse::<RequestType>().unwrap(), expected);
+            assert_eq!(
+                expected.to_command_str().parse::<RequestType>().unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_command_returns_command_not_found() {
+        let error = "notACommand".parse::<RequestType>().unwrap_err();
+
+        assert_eq!(error.error_code(), ErrorCode::CommandNotFound);
+    }
+
+    #[test]
+    fn delete_indexes_is_an_alias_for_drop_indexes() {
+        for name in ["deleteIndexes", "deleteindexes"] {
+            assert_eq!(
+                name.parse::<RequestType>().unwrap(),
+                RequestType::DropIndexes
+            );
+        }
+    }
+
+    #[test]
+    fn lowercase_command_names_parse_to_canonical_request_types() {
+        for (alias, expected) in [
+            ("getlasterror", RequestType::GetLastError),
+            ("listcollections", RequestType::ListCollections),
+            ("saslstart", RequestType::SaslStart),
+            ("_configsvraddshard", RequestType::ConfigsvrAddShard),
+        ] {
+            assert_eq!(alias.parse::<RequestType>().unwrap(), expected);
+        }
+
+        for name in [
+            "GetLastError",
+            "GETLASTERROR",
+            "getLastERROR",
+            "createindex",
+        ] {
+            let error = name.parse::<RequestType>().unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::CommandNotFound, "{name}");
+        }
+    }
+
+    /// Returns the string literals in the match of the parser function `function`.
+    fn parser_literals(function: &str) -> Vec<&'static str> {
+        let source = include_str!("request_type.rs");
+        let start = source.find(function).expect("parser should exist");
+        let end = start
+            + source[start..]
+                .find("            _ => ")
+                .expect("parser should have a fallback arm");
+        assert!(
+            source[end..].starts_with("            _ => Self::from_lowercase_name")
+                || source[end..].starts_with("            _ => None"),
+            "{function} should end at its fallback arm"
+        );
+        source[start..end].split('"').skip(1).step_by(2).collect()
+    }
+
+    #[test]
+    fn lowercase_aliases_match_mixed_case_command_names() {
+        // `createIndex` has no lowercase alias; it is accepted only as spelled.
+        const CANONICAL_ONLY: [&str; 1] = ["createIndex"];
+
+        let names = parser_literals("fn from_str(cmd_name: &str)");
+        let aliases = parser_literals("fn from_lowercase_name(cmd_name: &str)");
+        assert!(names.len() > 200, "expected all command names: {names:?}");
+
+        for name in &names {
+            let request_type = name.parse::<RequestType>().unwrap();
+            if name.bytes().any(|byte| byte.is_ascii_uppercase()) && !CANONICAL_ONLY.contains(name)
+            {
+                let alias = name.to_ascii_lowercase();
+                assert_eq!(
+                    alias.parse::<RequestType>().unwrap(),
+                    request_type,
+                    "{name}"
+                );
+            }
+        }
+
+        for alias in aliases {
+            assert!(
+                names.iter().any(|name| {
+                    name.to_ascii_lowercase() == alias
+                        && name.parse::<RequestType>().ok() == alias.parse::<RequestType>().ok()
+                }),
+                "{alias} should be the lowercase form of a command name"
+            );
+        }
     }
 }

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * documentdb_gateway_core/src/testing/connection_context.rs
  *
@@ -8,12 +9,18 @@
  *-------------------------------------------------------------------------
  */
 
+#![expect(
+    clippy::expect_used,
+    reason = "Opt-in test fixtures fail fast on setup errors"
+)]
+
 use std::sync::Arc;
 
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use crate::{
+    auth::AuthenticationManager,
     configuration::{
         CertInputType, CertificateOptions, DocumentDBSetupConfiguration, DynamicConfiguration,
         SetupConfiguration,
@@ -21,8 +28,8 @@ use crate::{
     context::{ConnectionContext, ServiceContext},
     postgres::{
         conn_mgmt::{
-            ConnectionPool, PgPoolSettings, PoolManager, AUTHENTICATION_MAX_CONNECTIONS,
-            SYSTEM_REQUESTS_MAX_CONNECTIONS,
+            get_max_auth_connections, get_max_system_connections, ConnectionPool, PgPoolSettings,
+            PoolManager,
         },
         create_query_catalog,
     },
@@ -30,10 +37,33 @@ use crate::{
     telemetry::{TelemetryProvider, TelemetrySettings},
 };
 
+/// Constructs an isolated connection context for tests.
+///
+/// # Panics
+/// Panics if pool or certificate fixture creation fails.
 pub async fn test_connection_context(
     metrics_enabled: bool,
     dynamic_configuration: Arc<dyn DynamicConfiguration>,
     telemetry_provider: Option<Box<dyn TelemetryProvider>>,
+) -> ConnectionContext {
+    test_connection_context_with_authentication_manager(
+        metrics_enabled,
+        dynamic_configuration,
+        telemetry_provider,
+        AuthenticationManager::new(),
+    )
+    .await
+}
+
+/// Constructs a test connection with the supplied authentication handlers.
+///
+/// # Panics
+/// Panics if pool or certificate fixture creation fails.
+pub async fn test_connection_context_with_authentication_manager(
+    metrics_enabled: bool,
+    dynamic_configuration: Arc<dyn DynamicConfiguration>,
+    telemetry_provider: Option<Box<dyn TelemetryProvider>>,
+    authentication_manager: AuthenticationManager,
 ) -> ConnectionContext {
     let setup_configuration = test_setup_configuration(metrics_enabled);
     let query_catalog = create_query_catalog();
@@ -46,7 +76,7 @@ pub async fn test_connection_context(
         &postgres_system_user,
         None,
         &format!("{application_name}-SystemRequests"),
-        PgPoolSettings::system_pool_settings(SYSTEM_REQUESTS_MAX_CONNECTIONS),
+        PgPoolSettings::system_pool_settings(get_max_system_connections()),
     )
     .expect("system requests pool should initialize for tests");
 
@@ -56,7 +86,7 @@ pub async fn test_connection_context(
         &postgres_system_user,
         None,
         &format!("{application_name}-PreAuthRequests"),
-        PgPoolSettings::system_pool_settings(AUTHENTICATION_MAX_CONNECTIONS),
+        PgPoolSettings::system_pool_settings(get_max_auth_connections()),
     )
     .expect("authentication pool should initialize for tests");
 
@@ -71,6 +101,7 @@ pub async fn test_connection_context(
         dynamic_configuration,
         pool_manager,
         test_tls_provider().await,
+        authentication_manager,
     );
 
     ConnectionContext::new(

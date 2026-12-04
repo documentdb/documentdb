@@ -2,8 +2,6 @@ SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documen
 SET citus.next_shard_id TO 58000000;
 SET documentdb.next_collection_id TO 58000;
 SET documentdb.next_collection_index_id TO 58000;
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
 SELECT COUNT(documentdb_api.insert_one('countdb', 'countcoll', bson_build_document('_id'::text, i, 'value'::text, i))) FROM generate_series(1, 200) i;
 
@@ -29,6 +27,8 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('cou
 SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysFalse": 1 } }');
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysFalse": 1 } }');
 
+-- Cache-resize diagnostics are normalized; suppress their query-position details.
+\set VERBOSITY terse
 BEGIN;
 set local client_min_messages to DEBUG1;
 set local documentdb.forceRunDiagnosticCommandInline to on;
@@ -45,6 +45,7 @@ SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "count
 SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [ { "$collStats": { "storageStats": {} }} ] }');
 
 ROLLBACK;
+\set VERBOSITY default
 
 
 SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {"value": {"$gt": 20}, "value": {"$lt": 150} } }');

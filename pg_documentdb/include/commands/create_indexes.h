@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * include/commands/create_indexes.h
  *
@@ -243,6 +244,12 @@ typedef struct
 	SubmittedIndexRequests *request;
 } CreateIndexesResult;
 
+typedef enum CreateIndexesPrivilegeMode
+{
+	CreateIndexesPrivilegeMode_Background = 1,
+	CreateIndexesPrivilegeMode_NonConcurrent = 2,
+} CreateIndexesPrivilegeMode;
+
 
 /* Represents whole "arg" document passed to dbcommand/createIndexes */
 typedef struct
@@ -254,7 +261,7 @@ typedef struct
 	 * Represents value of "indexes" field.
 	 * Contains IndexDef objects for each document in "indexes" array.
 	 */
-	List *indexDefList;
+	bson_value_t indexesValue;
 
 	/* For unknown index options, ignore or throw error */
 	bool ignoreUnknownIndexOptions;
@@ -270,15 +277,20 @@ typedef struct
 
 bool IsCallCreateIndexesStmt(const Node *node);
 bool IsCallReIndexStmt(const Node *node);
-CreateIndexesArg ParseCreateIndexesArg(Datum *dbNameDatum, pgbson *arg,
-									   bool buildAsUniqueForPrepareUnique);
+CreateIndexesArg ParseCreateIndexesArg(Datum *dbNameDatum, pgbson *arg);
+List * GetIndexesDefList(const bson_value_t *indexesValue, bool ignoreUnknownIndexOptions,
+						 bool buildAsUniqueForPrepareUnique, const
+						 bson_value_t *collationSpec);
 CreateIndexesResult create_indexes_non_concurrently(Datum dbNameDatum,
 													CreateIndexesArg createIndexesArg,
 													bool skipCheckCollectionCreate,
-													bool uniqueIndexOnly);
+													bool uniqueIndexOnly,
+													bool buildAsUniqueForPrepareUnique,
+													List *optionalIndexDefList);
 CreateIndexesResult create_indexes_concurrently(Datum dbNameDatum,
 												CreateIndexesArg createIndexesArg,
-												bool uniqueIndexOnly);
+												bool uniqueIndexOnly, bool
+												buildAsUniqueForPrepareUnique);
 void command_create_indexes(const CallStmt *callStmt,
 							ProcessUtilityContext context,
 							const ParamListInfo params,
@@ -288,6 +300,7 @@ void command_reindex(const CallStmt *callStmt,
 					 const ParamListInfo params,
 					 DestReceiver *destReceiver);
 bool IndexBuildIsInProgress(int indexId);
+void NotifyBackgroundIndexBuild(void);
 void InitFCInfoForCallStmt(FunctionCallInfo fcinfo, const CallStmt *callStmt,
 						   ProcessUtilityContext context,
 						   const ParamListInfo params);
@@ -296,15 +309,25 @@ void SendTupleToClient(HeapTuple tup, TupleDesc tupDesc,
 List * CheckForConflictsAndPruneExistingIndexes(uint64 collectionId,
 												List *indexDefList,
 												List **inBuildIndexIds);
+bool CheckIndexSpecConflictWithExistingIndexes(uint64 collectionId,
+											   const IndexSpec *indexSpec,
+											   int *inBuildIndexId,
+											   int excludedIndexId);
+void CreatePostgresIndexWithMetadata(uint64 collectionId, IndexDef *indexDef,
+									 const IndexSpec *indexSpec, bool isUnsharded,
+									 bool updatePlannerStatistics);
 char * CreatePostgresIndexCreationCmd(uint64 collectionId, IndexDef *indexDef, int
 									  indexId,
 									  bool concurrently, bool isTempCollection,
-									  bool isBackgroundBuild);
+									  bool isBackgroundBuild,
+									  bool isUpgradeOptionsCommand);
 void ExecuteCreatePostgresIndexCmd(char *cmd, bool concurrently, const Oid userOid,
 								   bool useSerialExecution);
 void UpdateIndexStatsForPostgresIndex(uint64 collectionId, List *indexIdList);
+IndexDef * MakeCollatedBuiltinIdIndexDef(const bson_value_t *collation,
+										 IndexSpec *indexSpec);
 void AcquireAdvisoryExclusiveLockForCreateIndexes(uint64 collectionId);
-IndexSpec MakeIndexSpecForIndexDef(IndexDef *indexDef);
+IndexSpec MakeIndexSpecFromIndexDef(IndexDef *indexDef);
 pgbson * MakeCreateIndexesMsg(CreateIndexesResult *result);
 bool WildcardProjDocsAreEquivalent(const pgbson *leftWPDocument,
 								   const pgbson *rightWPDocument);
@@ -312,7 +335,13 @@ void ValidateIndexName(const bson_value_t *nameValue);
 
 CreateIndexesResult SubmitCreateIndexesRequest(Datum dbNameDatum,
 											   CreateIndexesArg createIndexesArg,
-											   bool *volatile snapshotSet);
+											   bool *volatile snapshotSet,
+											   List *optionalIndexDefList);
+pgbson * RunCreateIndexesWithPrivilegeChecks(Datum databaseName,
+											 const char *collectionName,
+											 const pgbson *indexSpec,
+											 CreateIndexesPrivilegeMode mode,
+											 bool skipCollectionCreateCheck);
 
 Datum ReindexOrCreateCommandCore(PG_FUNCTION_ARGS, char *internalQuery);
 
@@ -320,6 +349,8 @@ Datum ReindexOrCreateCommandCore(PG_FUNCTION_ARGS, char *internalQuery);
 IndexDef * ParseIndexDefDocumentInternal(const bson_iter_t *indexesDocIter,
 										 const char *indexSpecRepr,
 										 bool ignoreUnknownIndexOptions,
-										 bool buildAsUniqueForPrepareUnique);
+										 bool buildAsUniqueForPrepareUnique,
+										 bool useTTLIndexInvalidOptionsError,
+										 const bson_value_t *defaultCollation);
 
 #endif

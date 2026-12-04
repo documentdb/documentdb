@@ -182,6 +182,15 @@ for validationFile in $(ls $scriptDir/expected/*.out); do
     fi
 
     if [ "$findResult" == "" ]; then
+        for macro in "!CITUS_14_OR_HIGHER!"; do
+            citusVersion=$(echo "$macro" | sed -E "s/!CITUS_([0-9]+)_OR_HIGHER!/\1/g")
+            fileNameMod=$(echo "$fileNameBase" | sed -E "s/_citus${citusVersion}$/${macro}/g")
+            findResult=$(grep -F "$fileNameMod" basic_schedule_core || true)
+            [ -n "$findResult" ] && break
+        done
+    fi
+
+    if [ "$findResult" == "" ]; then
         if [[ "$fileNameBase" =~ "pg15" ]] || [[ "$fileNameBase" =~ "pg16" ]] || [[ "$fileNameBase" =~ "pg17" ]] || [[ "$fileNameBase" =~ "pg18" ]] || [[ "$fileNameBase" =~ "_explain" ]]; then
             echo "Skipping schedule existence check for $fileNameBase"
         else
@@ -218,7 +227,7 @@ for validationFile in $(ls $scriptDir/expected/*.out); do
     if [[ "$sqlFile" =~ "tests_runtime.sql" ]] || [[ "$sqlFile" =~ "explain_index_comp_wild" ]] || [[ "$sqlFile" =~ "explain_index_composite" ]] || [[ "$sqlFile" =~ "explain_index_comp_desc.sql" ]] || [[ "$sqlFile" =~ "tests_index_no_bitmap.sql" ]] || [[ "$sqlFile" =~ "tests_index.sql" ]] ||  [[ "$sqlFile" =~ "tests_index_backcompat.sql" ]] || [[ "$sqlFile" =~ "tests_pg17_explain" ]] || [[ "$sqlFile" =~ "tests_explain_index.sql" ]] || [[ "$sqlFile" =~ "tests_explain_runtime.sql" ]] || [[ "$sqlFile" =~ "tests_dist_runtime.sql" ]] || [[ "$sqlFile" =~ "tests_dist_index.sql" ]] || [[ "$sqlFile" =~ "tests_dist_explain_index.sql" ]] || [[ "$sqlFile" =~ "tests_dist_explain_runtime.sql" ]] || [[ "$sqlFile" =~ "tests_explain_index_no_bitmap.sql" ]]; then
             skippedDuplicateCheckFile="$skippedDuplicateCheckFile $sqlFile"
             skipUniqueCheck="true"
-    elif [[ "$sqlFile" =~ _pg[0-9]+ ]]; then
+    elif [[ "$sqlFile" =~ _pg[0-9]+ ]] || [[ "$sqlFile" =~ _citus[0-9]+ ]]; then
         echo "Skipping duplicate collectionId check for $sqlFile"
         skippedDuplicateCheckFile="$skippedDuplicateCheckFile $sqlFile"
         skipUniqueCheck="true"
@@ -298,13 +307,15 @@ for sqlFile in $(ls $scriptDir/sql/*.sql); do
     fi
 done
 
-# Validate group compound id correctness test output equivalence.
-for validationFileName in $(ls ./expected/bson_group_compound_id_correctness_pushdown.out ./expected/bson_group_compound_id_correctness_inline.out ./expected/bson_group_compound_id_correctness_pushdown_inline.out 2>/dev/null); do
-    baseFileName=./expected/bson_group_compound_id_correctness.out;
-    $diff -s -I '^-- Test: enableGroupByCompoundIdIndexPushdown=' -I 'SET citus.next_shard_id' -I 'SET documentdb.next_collection_id' -I 'SET documentdb.next_collection_index_id' -I 'SET documentdb.enableGroupByCompoundIdIndexPushdown' \
-        $baseFileName $validationFileName;
-    if [ $? -ne 0 ]; then echo "Validation failed on '${baseFileName}' against '${validationFileName}' error code $?"; exit 1; fi;
-done
+# Validate the retained compound group-key correctness outputs.
+if ! $diff -s -I '^-- Compound document group-key correctness' \
+    -I 'SET citus.next_shard_id' -I 'SET documentdb.next_collection_id' \
+    -I 'SET documentdb.next_collection_index_id' \
+    ./expected/bson_group_compound_id_correctness_pushdown.out \
+    ./expected/bson_group_compound_id_correctness_pushdown_inline.out; then
+    echo "Compound group-key correctness outputs differ between execution variants.";
+    exit 1;
+fi
 
 echo "Skipped duplicate checks on $skippedDuplicateCheckFile"
 echo "Validation checks done."

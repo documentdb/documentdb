@@ -32,7 +32,7 @@ CALL documentdb_test_helpers.wait_for_background_worker();
 SELECT application_name FROM pg_stat_activity WHERE application_name = 'documentdb_bg_worker_leader';
 
 
-CREATE OR REPLACE FUNCTION documentdb_test_helpers.run_explain_and_trim(p_query text, p_ignore_heap_fetches boolean DEFAULT false, p_normalize_window boolean DEFAULT false)
+CREATE OR REPLACE FUNCTION documentdb_test_helpers.run_explain_and_trim(p_query text, p_ignore_heap_fetches boolean DEFAULT false, p_normalize_window boolean DEFAULT false, p_ignore_group_key boolean DEFAULT false)
 RETURNS SETOF text
 AS $$
 DECLARE
@@ -42,7 +42,12 @@ BEGIN
   LOOP
     IF v_explain_row ~ '^\s+Disabled: true\s*$' THEN
       CONTINUE;
+    ELSIF v_explain_row ~ '^\s+Replaces: Scan on collection\s*$' THEN
+      -- Omit the generic replacement label, not physical scans or their quals.
+      CONTINUE;
     ELSIF p_normalize_window AND v_explain_row ~ '^\s+Window: ' THEN
+      CONTINUE;
+    ELSIF p_ignore_group_key AND v_explain_row ~ '^\s+Group Key: ' THEN
       CONTINUE;
     ELSIF v_explain_row ~ '^\s+Index Searches: [0-9]+\s*$' THEN
       CONTINUE;
@@ -87,6 +92,27 @@ BEGIN
   FOR v_explain_row IN EXECUTE 'EXPLAIN (COSTS OFF) ' || p_query
   LOOP
     IF v_explain_row ~ ('Index Only Scan using ' || p_index_name || ' ') THEN
+      RETURN true;
+    END IF;
+  END LOOP;
+  RETURN false;
+END
+$$
+LANGUAGE plpgsql;
+
+-- Returns true when any row of the VERBOSE EXPLAIN plan for p_query matches the
+-- given regex. Used to assert that a specific expression (for example an
+-- order-by function and its resolved arguments) is present in the plan in a way
+-- that stays stable across PostgreSQL versions, whose full EXPLAIN text differs.
+CREATE OR REPLACE FUNCTION documentdb_test_helpers.explain_plan_contains(p_query text, p_pattern text)
+RETURNS boolean
+AS $$
+DECLARE
+  v_explain_row text;
+BEGIN
+  FOR v_explain_row IN EXECUTE 'EXPLAIN (VERBOSE, COSTS OFF) ' || p_query
+  LOOP
+    IF v_explain_row ~ p_pattern THEN
       RETURN true;
     END IF;
   END LOOP;
@@ -402,6 +428,49 @@ BEGIN
         UPDATE cron.job SET active = active_status WHERE jobid = job_id;
         RAISE NOTICE 'Processing job_id: %', job_id;
     END LOOP;
+END;
+$$
+LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION documentdb_test_helpers.stop_index_jobs()
+RETURNS void
+LANGUAGE plpgsql
+SET client_min_messages TO error
+AS $$
+DECLARE
+    job_pid integer;
+BEGIN
+    -- Commit the scheduler change first so it cannot launch replacements.
+    -- A job may exit between the lookup and termination; suppress that warning.
+    FOR job_pid IN (
+        SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND state = 'active'
+          AND query LIKE 'CALL documentdb_api_internal.build_index_concurrently(%')
+    LOOP
+        IF NOT pg_terminate_backend(job_pid, 10000) THEN
+            PERFORM pg_stat_clear_snapshot();
+            IF EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = job_pid) THEN
+                RAISE EXCEPTION 'Timed out terminating index cron job %', job_pid;
+            END IF;
+        END IF;
+    END LOOP;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION documentdb_test_helpers.write_cursor_file(
+    file_name text,
+    contents text)
+RETURNS boolean
+AS $$
+BEGIN
+    EXECUTE format(
+        'COPY (SELECT %L) TO %L',
+        contents,
+        format('%s/pg_documentdb_cursor_files/%s',
+               current_setting('data_directory'),
+               file_name));
+    RETURN true;
 END;
 $$
 LANGUAGE plpgsql;

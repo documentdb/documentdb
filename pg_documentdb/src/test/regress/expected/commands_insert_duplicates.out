@@ -1,11 +1,11 @@
 SET search_path TO documentdb_core, documentdb_api, documentdb_api_catalog, documentdb_api_internal;
 SET documentdb.next_collection_id TO 25830000;
 SET documentdb.next_collection_index_id TO 25830000;
+SET documentdb.enable_write_error_code_conversion TO on;
 -- ============================================================
 -- Tests for bulk insert behavior with duplicate _id values.
 -- Validates correctness (n, writeErrors count) across:
 --   - Different duplicate ratios (0%, 10%, 50%, 100%)
---   - GUC enableInsertDuplicateInlineHandling ON vs OFF
 --   - ordered:true vs ordered:false
 --   - Multiple batch sizes (1, 10, 100)
 -- ============================================================
@@ -14,9 +14,8 @@ CREATE OR REPLACE FUNCTION pg_temp.do_insert(db text, cmd documentdb_core.bson)
 RETURNS TABLE(n int, write_errors int, success bool) AS $$
     SELECT
         (regexp_match((p_result -> 'n')::text, '"(\d+)"'))[1]::int,
-        CASE WHEN p_success THEN 0
-             ELSE (length(p_result::text) - length(replace(p_result::text, '"index"', ''))) / length('"index"')
-        END,
+        (length(p_result::text) - length(replace(p_result::text, '"index"', ''))) /
+            length('"index"'),
         p_success
     FROM documentdb_api.insert(db, cmd)
 $$ LANGUAGE SQL;
@@ -25,7 +24,6 @@ $$ LANGUAGE SQL;
 -- ============================================================
 \echo '--- Part 1: GUC ON, ordered:false ---'
 --- Part 1: GUC ON, ordered:false ---
-SET documentdb.enableInsertDuplicateInlineHandling = ON;
 SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
 NOTICE:  creating collection
  create_collection 
@@ -52,7 +50,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ]}');
  n | write_errors | success 
 ---+--------------+---------
- 0 |           10 | f
+ 0 |           10 | t
 (1 row)
 
 -- 1c: Insert 10 docs — 50% duplicates (ids 1-5 collide, 11-15 are new)
@@ -63,7 +61,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ]}');
  n | write_errors | success 
 ---+--------------+---------
- 5 |            5 | f
+ 5 |            5 | t
 (1 row)
 
 -- 1d: Insert 10 docs — 10% duplicate (id 1 collides, ids 16-24 are new)
@@ -75,7 +73,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ]}');
  n | write_errors | success 
 ---+--------------+---------
- 9 |            1 | f
+ 9 |            1 | t
 (1 row)
 
 -- Verify total document count: 10 + 0 + 5 + 9 = 24
@@ -92,82 +90,10 @@ SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
 (1 row)
 
 -- ============================================================
--- Part 2: GUC OFF, ordered:false — same scenarios
--- ============================================================
-\echo '--- Part 2: GUC OFF, ordered:false ---'
---- Part 2: GUC OFF, ordered:false ---
-SET documentdb.enableInsertDuplicateInlineHandling = OFF;
-SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
-NOTICE:  creating collection
- create_collection 
--------------------
- t
-(1 row)
-
--- 2a: Insert 10 unique documents
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": false, "documents": [
-        {"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4}, {"_id": 5},
-        {"_id": 6}, {"_id": 7}, {"_id": 8}, {"_id": 9}, {"_id": 10}
-    ]}');
- n  | write_errors | success 
-----+--------------+---------
- 10 |            0 | t
-(1 row)
-
--- 2b: 100% duplicates
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": false, "documents": [
-        {"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4}, {"_id": 5},
-        {"_id": 6}, {"_id": 7}, {"_id": 8}, {"_id": 9}, {"_id": 10}
-    ]}');
- n | write_errors | success 
----+--------------+---------
- 0 |           10 | f
-(1 row)
-
--- 2c: 50% duplicates
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": false, "documents": [
-        {"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4}, {"_id": 5},
-        {"_id": 11}, {"_id": 12}, {"_id": 13}, {"_id": 14}, {"_id": 15}
-    ]}');
- n | write_errors | success 
----+--------------+---------
- 5 |            5 | f
-(1 row)
-
--- 2d: 10% duplicate
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": false, "documents": [
-        {"_id": 1},
-        {"_id": 16}, {"_id": 17}, {"_id": 18}, {"_id": 19}, {"_id": 20},
-        {"_id": 21}, {"_id": 22}, {"_id": 23}, {"_id": 24}
-    ]}');
- n | write_errors | success 
----+--------------+---------
- 9 |            1 | f
-(1 row)
-
--- Verify same total: 24
-SELECT COUNT(*) AS total_docs FROM documentdb_api.collection('insertdupdb', 'dup_test');
- total_docs 
-------------
-         24
-(1 row)
-
-SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
- drop_collection 
------------------
- t
-(1 row)
-
--- ============================================================
--- Part 3: ordered:true — duplicates stop further inserts
+-- Part 2: ordered:true — duplicates stop further inserts
 -- ============================================================
 \echo '--- Part 3: ordered:true, duplicate stops batch ---'
 --- Part 3: ordered:true, duplicate stops batch ---
-SET documentdb.enableInsertDuplicateInlineHandling = ON;
 SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
 NOTICE:  creating collection
  create_collection 
@@ -194,7 +120,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ]}');
  n | write_errors | success 
 ---+--------------+---------
- 2 |            1 | f
+ 2 |            1 | t
 (1 row)
 
 -- Verify: 5 original + 2 new (6,7) = 7
@@ -204,26 +130,6 @@ SELECT COUNT(*) AS total_docs FROM documentdb_api.collection('insertdupdb', 'dup
           7
 (1 row)
 
--- Same test with GUC OFF
-SET documentdb.enableInsertDuplicateInlineHandling = OFF;
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": true, "documents": [
-        {"_id": 10}, {"_id": 11},
-        {"_id": 1},
-        {"_id": 12}, {"_id": 13}
-    ]}');
- n | write_errors | success 
----+--------------+---------
- 2 |            1 | f
-(1 row)
-
--- Verify: 7 + 2 new (10,11) = 9
-SELECT COUNT(*) AS total_docs FROM documentdb_api.collection('insertdupdb', 'dup_test');
- total_docs 
-------------
-          9
-(1 row)
-
 SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
  drop_collection 
 -----------------
@@ -231,11 +137,10 @@ SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
 (1 row)
 
 -- ============================================================
--- Part 4: Larger batches — 100 docs with various dup ratios
+-- Part 3: Larger batches — 100 docs with various dup ratios
 -- ============================================================
-\echo '--- Part 4: 100-doc batches ---'
---- Part 4: 100-doc batches ---
-SET documentdb.enableInsertDuplicateInlineHandling = ON;
+\echo '--- Part 3: 100-doc batches ---'
+--- Part 3: 100-doc batches ---
 SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
 NOTICE:  creating collection
  create_collection 
@@ -281,7 +186,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ));
  n  | write_errors | success 
 ----+--------------+---------
- 90 |           10 | f
+ 90 |           10 | t
 (1 row)
 
 -- 100 docs, 50% dups (50 collide with ids 1-50, 50 new ids 291-340)
@@ -296,7 +201,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ));
  n  | write_errors | success 
 ----+--------------+---------
- 50 |           50 | f
+ 50 |           50 | t
 (1 row)
 
 -- 100 docs, 100% dups (all collide with ids 1-100)
@@ -309,7 +214,7 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     ));
  n | write_errors | success 
 ---+--------------+---------
- 0 |          100 | f
+ 0 |          100 | t
 (1 row)
 
 -- Verify total: 100 + 100 + 90 + 50 + 0 = 340
@@ -326,106 +231,10 @@ SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
 (1 row)
 
 -- ============================================================
--- Part 5: Same 100-doc batches with GUC OFF
+-- Part 5: Single-doc batch with duplicate
 -- ============================================================
-\echo '--- Part 5: 100-doc batches, GUC OFF ---'
---- Part 5: 100-doc batches, GUC OFF ---
-SET documentdb.enableInsertDuplicateInlineHandling = OFF;
-SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
-NOTICE:  creating collection
- create_collection 
--------------------
- t
-(1 row)
-
--- Populate 100
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    documentdb_core.bson_build_document(
-        'insert', 'dup_test'::text,
-        'ordered', false,
-        'documents', (SELECT array_agg(documentdb_core.bson_build_document('_id', i))
-                      FROM generate_series(1, 100) i)
-    ));
-  n  | write_errors | success 
------+--------------+---------
- 100 |            0 | t
-(1 row)
-
--- 0% dups
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    documentdb_core.bson_build_document(
-        'insert', 'dup_test'::text,
-        'ordered', false,
-        'documents', (SELECT array_agg(documentdb_core.bson_build_document('_id', i))
-                      FROM generate_series(101, 200) i)
-    ));
-  n  | write_errors | success 
------+--------------+---------
- 100 |            0 | t
-(1 row)
-
--- 10% dups
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    documentdb_core.bson_build_document(
-        'insert', 'dup_test'::text,
-        'ordered', false,
-        'documents', (SELECT array_agg(documentdb_core.bson_build_document('_id', i))
-                      FROM (SELECT i FROM generate_series(1, 10) i
-                            UNION ALL
-                            SELECT i FROM generate_series(201, 290) i) sub)
-    ));
- n  | write_errors | success 
-----+--------------+---------
- 90 |           10 | f
-(1 row)
-
--- 50% dups
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    documentdb_core.bson_build_document(
-        'insert', 'dup_test'::text,
-        'ordered', false,
-        'documents', (SELECT array_agg(documentdb_core.bson_build_document('_id', i))
-                      FROM (SELECT i FROM generate_series(1, 50) i
-                            UNION ALL
-                            SELECT i FROM generate_series(291, 340) i) sub)
-    ));
- n  | write_errors | success 
-----+--------------+---------
- 50 |           50 | f
-(1 row)
-
--- 100% dups
-SELECT * FROM pg_temp.do_insert('insertdupdb',
-    documentdb_core.bson_build_document(
-        'insert', 'dup_test'::text,
-        'ordered', false,
-        'documents', (SELECT array_agg(documentdb_core.bson_build_document('_id', i))
-                      FROM generate_series(1, 100) i)
-    ));
- n | write_errors | success 
----+--------------+---------
- 0 |          100 | f
-(1 row)
-
--- Same total: 340
-SELECT COUNT(*) AS total_docs FROM documentdb_api.collection('insertdupdb', 'dup_test');
- total_docs 
-------------
-        340
-(1 row)
-
-SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
- drop_collection 
------------------
- t
-(1 row)
-
--- ============================================================
--- Part 6: Single-doc batch with duplicate
--- ============================================================
-\echo '--- Part 6: Single-doc batches ---'
---- Part 6: Single-doc batches ---
-SET documentdb.enableInsertDuplicateInlineHandling = ON;
+\echo '--- Part 5: Single-doc batches ---'
+--- Part 5: Single-doc batches ---
 SELECT documentdb_api.create_collection('insertdupdb', 'dup_test');
 NOTICE:  creating collection
  create_collection 
@@ -446,31 +255,913 @@ SELECT * FROM pg_temp.do_insert('insertdupdb',
     '{"insert": "dup_test", "ordered": false, "documents": [{"_id": 1}]}');
  n | write_errors | success 
 ---+--------------+---------
- 0 |            1 | f
+ 0 |            1 | t
 (1 row)
 
--- Same with GUC OFF
-SET documentdb.enableInsertDuplicateInlineHandling = OFF;
+-- ============================================================
+-- Part 6: Repeated duplicates on the same secondary index
+-- ============================================================
+\echo '--- Part 6: Secondary-index duplicate errors ---'
+--- Part 6: Secondary-index duplicate errors ---
+SELECT documentdb_api.create_collection('insertdupdb', 'secondary_dup_test');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'insertdupdb',
+    '{"createIndexes": "secondary_dup_test", "indexes": [
+        {"key": {"a": 1}, "name": "a_1", "unique": true},
+        {"key": {"b": 1}, "name": "b_1", "unique": true}
+    ]}',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
 SELECT * FROM pg_temp.do_insert('insertdupdb',
-    '{"insert": "dup_test", "ordered": false, "documents": [{"_id": 1}]}');
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 1, "a": 1, "b": 1}
+    ]}');
  n | write_errors | success 
 ---+--------------+---------
- 0 |            1 | f
+ 1 |            0 | t
 (1 row)
 
--- Still only 1 doc
-SELECT COUNT(*) AS total_docs FROM documentdb_api.collection('insertdupdb', 'dup_test');
- total_docs 
-------------
-          1
+-- a_1 insert to cache get DEBUG log
+-- a_1 reuse cache
+-- b_1 insert to cache get DEBUG log
+-- b_1 reuse cache
+-- a_1 reuse cache
+SET client_min_messages TO DEBUG1;
+SELECT p_result -> 'writeErrors' AS write_errors
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 2, "a": 1, "b": 2},
+        {"_id": 3, "a": 1, "b": 3},
+        {"_id": 4, "a": 4, "b": 1},
+        {"_id": 5, "a": 5, "b": 1},
+        {"_id": 6, "a": 1, "b": 6}
+    ]}');
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = 25830006" via connection to "host=localhost port=58050 user=REGRESSION_USER dbname=regression application_name='documentdb-Internal'"
+DEBUG:  Inserting index name into cache: a_1
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = 25830007" via connection to "host=localhost port=58050 user=REGRESSION_USER dbname=regression application_name='documentdb-Internal'"
+DEBUG:  Inserting index name into cache: b_1
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  Executing unique index runtime recheck.
+                                                                                                                                                                                                                                                                                                                                                                                                 write_errors                                                                                                                                                                                                                                                                                                                                                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "" : [ { "index" : { "$numberInt" : "0" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "2" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'b_1'" }, { "index" : { "$numberInt" : "3" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'b_1'" }, { "index" : { "$numberInt" : "4" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" } ] }
 (1 row)
 
-SELECT documentdb_api.drop_collection('insertdupdb', 'dup_test');
+RESET client_min_messages;
+-- With caching disabled, each duplicate performs the original direct lookup.
+SET documentdb.enable_request_index_name_cache TO OFF;
+SET client_min_messages TO DEBUG1;
+SELECT p_result -> 'writeErrors' AS write_errors
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 5, "a": 1, "b": 5},
+        {"_id": 6, "a": 1, "b": 6},
+        {"_id": 7, "a": 7, "b": 1}
+    ]}');
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = 25830006" via connection to "host=localhost port=58050 user=REGRESSION_USER dbname=regression application_name='documentdb-Internal'"
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = 25830006" via connection to "host=localhost port=58050 user=REGRESSION_USER dbname=regression application_name='documentdb-Internal'"
+DEBUG:  Executing unique index runtime recheck.
+DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = 25830007" via connection to "host=localhost port=58050 user=REGRESSION_USER dbname=regression application_name='documentdb-Internal'"
+                                                                                                                                                                                                                                       write_errors                                                                                                                                                                                                                                        
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "" : [ { "index" : { "$numberInt" : "0" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "2" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'b_1'" } ] }
+(1 row)
+
+RESET client_min_messages;
+RESET documentdb.enable_request_index_name_cache;
+SELECT p_result -> 'writeErrors.0.code' AS error_code, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 8, "a": 1, "b": 8}
+    ]}');
+             error_code              | p_success 
+-------------------------------------+-----------
+ { "" : { "$numberInt" : "11000" } } | t
+(1 row)
+
+SET documentdb.enable_write_error_code_conversion TO off;
+SELECT p_result -> 'writeErrors.0.code' AS error_code, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 8, "a": 1, "b": 8}
+    ]}');
+               error_code                | p_success 
+-----------------------------------------+-----------
+ { "" : { "$numberInt" : "319029277" } } | f
+(1 row)
+
+SET documentdb.enable_write_error_code_conversion TO on;
+-- A mixed response must keep every original code for downstream translation.
+SELECT p_result -> 'writeErrors' AS write_errors, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "secondary_dup_test", "ordered": false, "documents": [
+        {"_id": 9, "a": 1, "b": 9},
+        {"_id": {"$regex": "^invalid"}}
+    ]}');
+                                                                                                                                                      write_errors                                                                                                                                                       | p_success 
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "" : [ { "index" : { "$numberInt" : "0" }, "code" : { "$numberInt" : "319029277" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "16777245" }, "errmsg" : "The '_id' field value must not be a type of regex" } ] } | f
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'secondary_dup_test');
  drop_collection 
 -----------------
  t
 (1 row)
 
+CREATE FUNCTION documentdb_api_internal.test_try_get_wire_error_code(text)
+RETURNS int LANGUAGE C STRICT AS 'pg_documentdb', $$test_try_get_wire_error_code$$;
+SELECT sqlstate,
+       documentdb_api_internal.test_try_get_wire_error_code(sqlstate) AS wire_error_code
+FROM (VALUES
+    ('M001C'),
+    ('M00E8'),
+    ('23505'),
+    ('23P01'),
+    ('M0001')
+) AS error_codes(sqlstate);
+ sqlstate | wire_error_code 
+----------+-----------------
+ M001C    |           11000
+ M00E8    |           10107
+ 23505    |           11000
+ 23P01    |           11000
+ M0001    |                
+(5 rows)
+
+DROP FUNCTION documentdb_api_internal.test_try_get_wire_error_code(text);
+-- ============================================================
+-- Part 7: Sub-batch retry after a preprocessing failure
+-- Each sub-batch, and each document replayed on its own, is written in its
+-- own subtransaction, so grouping stored rows by xmin shows which
+-- documents were inserted together.
+-- ============================================================
+\echo '--- Part 7: Sub-batch retry after a preprocessing failure ---'
+--- Part 7: Sub-batch retry after a preprocessing failure ---
+CREATE FUNCTION pg_temp.rows_written_together(coll text)
+RETURNS text AS $$
+DECLARE
+    v_collection_id bigint;
+    v_result text;
+BEGIN
+    SELECT collection_id INTO v_collection_id
+    FROM documentdb_api_catalog.collections
+    WHERE database_name = 'insertdupdb' AND collection_name = coll;
+
+    EXECUTE format(
+        'SELECT string_agg(ids, '' | '' ORDER BY xid) FROM ('
+        '  SELECT xmin::text::bigint AS xid,'
+        '         string_agg((regexp_match(object_id::text, ''(\d+)''))[1], '','' ORDER BY object_id) AS ids'
+        '  FROM documentdb_data.documents_%s'
+        '  GROUP BY xmin::text::bigint) g',
+        v_collection_id) INTO v_result;
+    RETURN v_result;
+END;
+$$ LANGUAGE plpgsql;
+SET documentdb.batchWriteSubTransactionCount TO 5;
+-- The document at index 7 fails before its sub-batch INSERT runs. The
+-- sub-batch starting at 5 is replayed one document at a time and grouping
+-- resumes at 10.
+SELECT documentdb_api.create_collection('insertdupdb', 'group_retry_test');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+CALL documentdb_api.insert_bulk('insertdupdb', '{"insert": "group_retry_test", "ordered": false, "documents": [
+    {"_id": 0}, {"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4},
+    {"_id": 5}, {"_id": 6}, {"_id": [7]}, {"_id": 8}, {"_id": 9},
+    {"_id": 10}, {"_id": 11}, {"_id": 12}, {"_id": 13}, {"_id": 14}]}');
+                                                                                                                p_result                                                                                                                 | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "14" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "7" }, "code" : { "$numberInt" : "16777245" }, "errmsg" : "The '_id' field value must not be a type of array" } ] } | f
+(1 row)
+
+SELECT pg_temp.rows_written_together('group_retry_test');
+           rows_written_together            
+--------------------------------------------
+ 0,1,2,3,4 | 5 | 6 | 8 | 9 | 10,11,12,13,14
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'group_retry_test');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- With the retry end index fix off, grouping restarts after each replayed document,
+-- so a new sub-batch starts at 8.
+SET documentdb.enable_batch_insert_retry_end_index_fix TO off;
+SELECT documentdb_api.create_collection('insertdupdb', 'group_retry_test');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+CALL documentdb_api.insert_bulk('insertdupdb', '{"insert": "group_retry_test", "ordered": false, "documents": [
+    {"_id": 0}, {"_id": 1}, {"_id": 2}, {"_id": 3}, {"_id": 4},
+    {"_id": 5}, {"_id": 6}, {"_id": [7]}, {"_id": 8}, {"_id": 9},
+    {"_id": 10}, {"_id": 11}, {"_id": 12}, {"_id": 13}, {"_id": 14}]}');
+                                                                                                                p_result                                                                                                                 | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "14" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "7" }, "code" : { "$numberInt" : "16777245" }, "errmsg" : "The '_id' field value must not be a type of array" } ] } | f
+(1 row)
+
+SELECT pg_temp.rows_written_together('group_retry_test');
+          rows_written_together           
+------------------------------------------
+ 0,1,2,3,4 | 5 | 6 | 8,9,10,11,12 | 13,14
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'group_retry_test');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+RESET documentdb.enable_batch_insert_retry_end_index_fix;
+RESET documentdb.batchWriteSubTransactionCount;
+-- ============================================================
+-- Part 8: Isolated ON CONFLICT sub-batch scenarios
+-- ============================================================
+\echo '--- Part 8: isolated ON CONFLICT scenarios ---'
+--- Part 8: isolated ON CONFLICT scenarios ---
+SET documentdb.enable_insert_on_conflict_optimization = ON;
+SET documentdb.batchWriteSubTransactionCount = 3;
+-- 8.1: Only _id conflicts. Both sub-batches conflict at index 0.
+SELECT documentdb_api.create_collection('insertdupdb', 'id_only');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one('insertdupdb', 'id_only', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1, "writeErrors.errmsg": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "id_only", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2},
+        {"_id": 0}, {"_id": 3}, {"_id": 4}
+    ]}');
+                                                                                                                                       bson_dollar_project                                                                                                                                        
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" }, { "index" : { "$numberInt" : "3" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'id_only');
+ total_docs 
+------------
+          5
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'id_only');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.2: Only one secondary unique index conflicts.
+SELECT documentdb_api.create_collection('insertdupdb', 'unique_only');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'insertdupdb',
+    '{"createIndexes": "unique_only", "indexes": [
+        {"key": {"a": 1}, "name": "a_1", "unique": true}
+    ]}',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'unique_only', '{"_id": 0, "a": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1, "writeErrors.errmsg": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "unique_only", "ordered": false, "documents": [
+        {"_id": 1, "a": 0}, {"_id": 2, "a": 2}, {"_id": 3, "a": 3},
+        {"_id": 4, "a": 0}, {"_id": 5, "a": 5}, {"_id": 6, "a": 6}
+    ]}');
+                                                                                                                                      bson_dollar_project                                                                                                                                       
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "3" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'unique_only');
+ total_docs 
+------------
+          5
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'unique_only');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.3: _id and secondary unique conflicts occur in the same command.
+SELECT documentdb_api.create_collection('insertdupdb', 'id_and_unique');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'insertdupdb',
+    '{"createIndexes": "id_and_unique", "indexes": [
+        {"key": {"a": 1}, "name": "a_1", "unique": true}
+    ]}',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'id_and_unique', '{"_id": 0, "a": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1, "writeErrors.errmsg": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "id_and_unique", "ordered": false, "documents": [
+        {"_id": 0, "a": 1}, {"_id": 1, "a": 1}, {"_id": 2, "a": 2},
+        {"_id": 3, "a": 0}, {"_id": 0, "a": 4}, {"_id": 4, "a": 4}
+    ]}');
+                                                                                                                                                                                                  bson_dollar_project                                                                                                                                                                                                  
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "3" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" }, { "index" : { "$numberInt" : "3" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "4" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'id_and_unique');
+ total_docs 
+------------
+          4
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'id_and_unique');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.4: Two different secondary unique indexes conflict.
+SELECT documentdb_api.create_collection('insertdupdb', 'two_unique');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'insertdupdb',
+    '{"createIndexes": "two_unique", "indexes": [
+        {"key": {"a": 1}, "name": "a_1", "unique": true},
+        {"key": {"b": 1}, "name": "b_1", "unique": true}
+    ]}',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'two_unique', '{"_id": 0, "a": 0, "b": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1, "writeErrors.errmsg": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "two_unique", "ordered": false, "documents": [
+        {"_id": 1, "a": 0, "b": 1}, {"_id": 2, "a": 2, "b": 2}, {"_id": 3, "a": 3, "b": 3},
+        {"_id": 4, "a": 4, "b": 0}, {"_id": 5, "a": 0, "b": 5}, {"_id": 6, "a": 6, "b": 6}
+    ]}');
+                                                                                                                                                                                                 bson_dollar_project                                                                                                                                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "3" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" }, { "index" : { "$numberInt" : "3" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'b_1'" }, { "index" : { "$numberInt" : "4" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'two_unique');
+ total_docs 
+------------
+          4
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'two_unique');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.5: A trailing conflict is classified when each sub-batch is exhausted.
+SELECT documentdb_api.create_collection('insertdupdb', 'trailing_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'trailing_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "trailing_conflict", "ordered": false, "documents": [
+        {"_id": 1}, {"_id": 2}, {"_id": 0},
+        {"_id": 3}, {"_id": 4}, {"_id": 0}
+    ]}');
+                                                       bson_dollar_project                                                        
+----------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "writeErrors" : [ { "index" : { "$numberInt" : "2" } }, { "index" : { "$numberInt" : "5" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'trailing_conflict');
+ total_docs 
+------------
+          5
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'trailing_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.6: A leading conflict is classified before the next input.
+SELECT documentdb_api.create_collection('insertdupdb', 'leading_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'leading_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "leading_conflict", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2},
+        {"_id": 0}, {"_id": 3}, {"_id": 4}
+    ]}');
+                                                       bson_dollar_project                                                        
+----------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" } }, { "index" : { "$numberInt" : "3" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'leading_conflict');
+ total_docs 
+------------
+          5
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'leading_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.7: The first sub-batch conflicts and the optimized second one does not.
+SELECT documentdb_api.create_collection('insertdupdb', 'first_conflict_only');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'first_conflict_only', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "first_conflict_only", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2},
+        {"_id": 3}, {"_id": 4}, {"_id": 5}
+    ]}');
+                                    bson_dollar_project                                     
+--------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "5" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'first_conflict_only');
+ total_docs 
+------------
+          6
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'first_conflict_only');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.8: Both sub-batches contain multiple conflicts.
+SELECT documentdb_api.create_collection('insertdupdb', 'both_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'both_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "both_conflict", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 0},
+        {"_id": 0}, {"_id": 2}, {"_id": 0}
+    ]}');
+                                                                                             bson_dollar_project                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "2" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" } }, { "index" : { "$numberInt" : "2" } }, { "index" : { "$numberInt" : "3" } }, { "index" : { "$numberInt" : "5" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'both_conflict');
+ total_docs 
+------------
+          3
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'both_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.9: The optimized second sub-batch has a middle conflict.
+SELECT documentdb_api.create_collection('insertdupdb', 'middle_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'middle_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "middle_conflict", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2},
+        {"_id": 3}, {"_id": 0}, {"_id": 4}
+    ]}');
+                                                       bson_dollar_project                                                        
+----------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" } }, { "index" : { "$numberInt" : "4" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'middle_conflict');
+ total_docs 
+------------
+          5
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'middle_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- 8.10: A successful optimized sub-batch can contain only conflicts.
+SELECT documentdb_api.create_collection('insertdupdb', 'later_all_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'later_all_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_catalog.bson_dollar_project(
+    p_result,
+    '{"n": 1, "writeErrors.index": 1}'::documentdb_core.bson)
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "later_all_conflict", "ordered": false, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2},
+        {"_id": 0}, {"_id": 0}, {"_id": 0}
+    ]}');
+                                                                                             bson_dollar_project                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "n" : { "$numberInt" : "2" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" } }, { "index" : { "$numberInt" : "3" } }, { "index" : { "$numberInt" : "4" } }, { "index" : { "$numberInt" : "5" } } ] }
+(1 row)
+
+SELECT COUNT(*) AS total_docs
+FROM documentdb_api.collection('insertdupdb', 'later_all_conflict');
+ total_docs 
+------------
+          3
+(1 row)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'later_all_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- Ordered retries must stop on a suppressed duplicate, not treat it as success.
+SELECT documentdb_api.create_collection('insertdupdb', 'ordered_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'ordered_conflict', '{"_id": 0}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- A leading duplicate must prevent every later insert.
+SELECT p_result, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "ordered_conflict", "ordered": true, "documents": [
+        {"_id": 0}, {"_id": 1}, {"_id": 2}
+    ]}');
+                                                                                                                      p_result                                                                                                                       | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "0" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "0" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] } | t
+(1 row)
+
+SELECT object_id FROM documentdb_api.collection('insertdupdb', 'ordered_conflict')
+ORDER BY object_id;
+            object_id            
+---------------------------------
+ { "" : { "$numberInt" : "0" } }
+(1 row)
+
+-- Keep the successful prefix, but skip the rest of this and later sub-batches.
+SELECT p_result, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "ordered_conflict", "ordered": true, "documents": [
+        {"_id": 1}, {"_id": 0}, {"_id": 2},
+        {"_id": 3}, {"_id": 0}, {"_id": 4}
+    ]}');
+                                                                                                                      p_result                                                                                                                       | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] } | t
+(1 row)
+
+SELECT object_id FROM documentdb_api.collection('insertdupdb', 'ordered_conflict')
+ORDER BY object_id;
+            object_id            
+---------------------------------
+ { "" : { "$numberInt" : "0" } }
+ { "" : { "$numberInt" : "1" } }
+(2 rows)
+
+-- A duplicate in a later sub-batch must preserve earlier successful work.
+SELECT p_result, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "ordered_conflict", "ordered": true, "documents": [
+        {"_id": 2}, {"_id": 3}, {"_id": 4},
+        {"_id": 5}, {"_id": 0}, {"_id": 6}
+    ]}');
+                                                                                                                      p_result                                                                                                                       | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "4" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "4" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] } | t
+(1 row)
+
+SELECT object_id FROM documentdb_api.collection('insertdupdb', 'ordered_conflict')
+ORDER BY object_id;
+            object_id            
+---------------------------------
+ { "" : { "$numberInt" : "0" } }
+ { "" : { "$numberInt" : "1" } }
+ { "" : { "$numberInt" : "2" } }
+ { "" : { "$numberInt" : "3" } }
+ { "" : { "$numberInt" : "4" } }
+ { "" : { "$numberInt" : "5" } }
+(6 rows)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'ordered_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- Secondary duplicates must stop ordered retries too.
+SELECT documentdb_api.create_collection('insertdupdb', 'ordered_unique_conflict');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'insertdupdb',
+    '{"createIndexes": "ordered_unique_conflict", "indexes": [
+        {"key": {"a": 1}, "name": "a_1", "unique": true}
+    ]}',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'ordered_unique_conflict', '{"_id": 0, "a": "Alpha"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT p_result, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "ordered_unique_conflict", "ordered": true, "documents": [
+        {"_id": 1, "a": "Beta"}, {"_id": 2, "a": "Alpha"}, {"_id": 3, "a": "Gamma"},
+        {"_id": 4, "a": "Delta"}
+    ]}');
+                                                                                                                      p_result                                                                                                                      | p_success 
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index 'a_1'" } ] } | t
+(1 row)
+
+SELECT document
+FROM documentdb_api.collection('insertdupdb', 'ordered_unique_conflict')
+ORDER BY object_id;
+                     document                      
+---------------------------------------------------
+ { "_id" : { "$numberInt" : "0" }, "a" : "Alpha" }
+ { "_id" : { "$numberInt" : "1" }, "a" : "Beta" }
+(2 rows)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'ordered_unique_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- Retried prefix documents still use the collection's validator collation.
+SET documentdb_core.enableCollation = ON;
+SELECT documentdb_api.create_collection_view(
+    'insertdupdb',
+    '{"create": "ordered_validated_conflict", "validator": {"state": "ready"},
+      "validationAction": "error"}');
+NOTICE:  creating collection
+         create_collection_view         
+----------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+UPDATE documentdb_api_catalog.collections
+SET options = '{"collation": {"locale": "en", "strength": 2}}'::documentdb_core.bson
+WHERE database_name = 'insertdupdb' AND collection_name = 'ordered_validated_conflict';
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'insertdupdb', 'ordered_validated_conflict', '{"_id": 0, "state": "ready"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT p_result, p_success
+FROM documentdb_api.insert(
+    'insertdupdb',
+    '{"insert": "ordered_validated_conflict", "ordered": true, "documents": [
+        {"_id": 1, "state": "READY"}, {"_id": 0, "state": "ready"},
+        {"_id": 2, "state": "ready"}, {"_id": 3, "state": "ready"}
+    ]}');
+                                                                                                                      p_result                                                                                                                       | p_success 
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" }, "writeErrors" : [ { "index" : { "$numberInt" : "1" }, "code" : { "$numberInt" : "11000" }, "errmsg" : "Duplicate key violation on the requested collection: Index '_id_'" } ] } | t
+(1 row)
+
+SELECT document
+FROM documentdb_api.collection('insertdupdb', 'ordered_validated_conflict')
+ORDER BY object_id;
+                       document                        
+-------------------------------------------------------
+ { "_id" : { "$numberInt" : "0" }, "state" : "ready" }
+ { "_id" : { "$numberInt" : "1" }, "state" : "READY" }
+(2 rows)
+
+SELECT documentdb_api.drop_collection('insertdupdb', 'ordered_validated_conflict');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+RESET documentdb_core.enableCollation;
+RESET documentdb.batchWriteSubTransactionCount;
+RESET documentdb.enable_insert_on_conflict_optimization;
 -- ============================================================
 -- Cleanup
 -- ============================================================
@@ -480,5 +1171,4 @@ SELECT documentdb_api.drop_database('insertdupdb');
  
 (1 row)
 
--- Reset GUC
-RESET documentdb.enableInsertDuplicateInlineHandling;
+RESET documentdb.enable_write_error_code_conversion;

@@ -11,10 +11,12 @@
 #include <postgres.h>
 #include <catalog/pg_extension.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_proc.h>
 #include <nodes/pg_list.h>
 #include <tcop/utility.h>
 #include <postmaster/interrupt.h>
 #include <libpq-fe.h>
+#include <portability/instr_time.h>
 #include <storage/latch.h>
 #include <miscadmin.h>
 #include <postmaster/bgworker.h>
@@ -28,10 +30,8 @@
 #include <utils/builtins.h>
 #include <access/xact.h>
 #include <utils/snapmgr.h>
-#include <catalog/pg_proc_d.h>
 #include "utils/query_utils.h"
 #include "utils/documentdb_errors.h"
-#include "utils/syscache.h"
 #include "utils/lsyscache.h"
 #include "utils/acl.h"
 #include "parser/parse_func.h"
@@ -40,6 +40,7 @@
 #include "api_hooks.h"
 #include "api_hooks_def.h"
 #include "background_worker/background_worker_job.h"
+#include "background_worker/background_worker_private.h"
 #include "commands/connection_management.h"
 #include "infrastructure/job_management.h"
 #include "metadata/metadata_cache.h"
@@ -68,6 +69,7 @@ extern char *LocalhostConnectionString;
 extern int LatchTimeOutSec;
 extern int BackgroundWorkerJobTimeoutThresholdSec;
 extern bool BgWorkerEnableDiagnosticsLog;
+extern bool EnableLegacyJobsTimeout;
 
 static bool BackgroundWorkerReloadConfig = false;
 
@@ -109,6 +111,35 @@ typedef enum BackgroundWorkerBoolOption
 } BackgroundWorkerBoolOption;
 
 /*
+ * Per-job attempt observation state owned by the leader's execution object.
+ * It persists across scheduling passes until the active attempt is resolved.
+ */
+typedef struct
+{
+	/* Process-local identity of the active attempt for diagnostic correlation. */
+	uint64 attemptId;
+
+	/* Wall-clock start of the active attempt for SQL timestamps. */
+	TimestampTz attemptStartTimestamp;
+
+	/* Monotonic start of the active attempt for elapsed duration. */
+	instr_time attemptStartTime;
+
+	/* Server role captured at the attempt boundary. */
+	bool attemptInRecovery;
+
+	/* Whether promotion was observed before the attempt started. */
+	bool promotionObserved;
+
+	/* Whether an attempt has started but has not reached a terminal outcome. */
+	bool attemptInProgress;
+
+	/* Polling metadata for the wait cycle that observed the terminal outcome. */
+	bool hasAttemptObservationInterval;
+	int64 attemptObservationIntervalMilliseconds;
+} BackgroundWorkerJobExecutionStatsState;
+
+/*
  * Background worker job execution object.
  */
 typedef struct
@@ -127,6 +158,18 @@ typedef struct
 
 	/* Job state. */
 	BackgroundWorkerJobState state;
+
+	/* Recovery role captured by the scheduling pass that dispatched this job. */
+	bool dispatchedInRecovery;
+
+	/* Per-attempt state used to publish execution statistics. */
+	BackgroundWorkerJobExecutionStatsState statsState;
+
+	/* Process-local terminal outcome counters. */
+	uint64 successfulExecutionCount;
+	uint64 failedExecutionCount;
+	uint64 timedOutExecutionCount;
+	uint64 unobservedExecutionCount;
 } BackgroundWorkerJobExecution;
 
 extern void RegisterBackgroundWorkerJobAllowedCommand(BackgroundWorkerJobCommand command);
@@ -150,28 +193,67 @@ static void ValidateJob(BackgroundWorkerJob job);
 static void ValidateRoleExecutionProfile(const char *jobName,
 										 BackgroundWorkerJobRoleExecutionProfile
 										 roleExecutionProfile);
-static void ManageJobsLifeCycle(List *jobExecutions, char *userName, char *databaseName);
+static void ManageJobsLifeCycle(List *jobExecutions, char *userName, char *databaseName,
+								bool inRecovery, bool allowDispatch,
+								bool promotionObserved);
+static void SetActiveAttemptObservationInterval(List *jobExecutions,
+												int64
+												attemptObservationIntervalMilliseconds);
 static void ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName,
-					   char *databaseName, TimestampTz currentTime);
+					   char *databaseName, TimestampTz currentTime,
+					   bool inRecovery, bool promotionObserved);
 static void CheckJobCompletion(BackgroundWorkerJobExecution *jobExec);
+static BackgroundWorkerJobResult ConsumeJobResults(BackgroundWorkerJobExecution *jobExec);
+static BackgroundWorkerJobResult ClassifyJobResults(bool receivedResult, bool succeeded,
+													bool observedAuthoritativeFailure,
+													bool transportLost);
+static inline void BeginJobAttempt(BackgroundWorkerJobExecution *jobExec,
+								   bool inRecovery, bool promotionObserved);
+static void CompleteJobAttempt(BackgroundWorkerJobExecution *jobExec,
+							   BackgroundWorkerJobResult result);
+static void RecordJobAttemptDiagnostics(BackgroundWorkerJobExecution *jobExec,
+										BackgroundWorkerJobResult result,
+										double observedAttemptDurationMilliseconds);
+static uint64 NextJobAttemptId(int jobId);
+static inline bool IsSuccessfulCommandResult(ExecStatusType resultStatus);
 static void FreeJobExecutions(List *jobExecutions);
+static int CountRunningRecoveryJobExecutions(List *jobExecutions);
 static bool CheckIfMetadataCoordinator(void);
 static bool CheckIfJobCommandIsAllowed(BackgroundWorkerJobCommand command);
-static bool CanExecuteJob(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime);
+static bool CanExecuteJob(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime,
+						  bool inRecovery);
 static bool IsJobEnabled(BackgroundWorkerJobExecution *jobExec);
 static bool CheckIfRoleExists(const char *roleName);
 static List * GenerateJobExecutions(void);
 static BackgroundWorkerJobExecution * CreateJobExecutionObj(BackgroundWorkerJob job);
 static char * GenerateCommandQuery(BackgroundWorkerJob job, MemoryContext stableContext);
-static void CancelJobIfTimeIsUp(BackgroundWorkerJobExecution *jobExec, TimestampTz
-								currentTime);
+static void CancelJobIfTimeIsUp(BackgroundWorkerJobExecution *jobExec,
+								TimestampTz currentTime);
 static void WaitForBackgroundWorkerDependencies(void);
-static void WaitForInitJobsCompletion(void);
+static bool WaitForInitJobsCompletion(void);
+static bool BackgroundWorkerJobsEnabledForRole(bool inRecovery);
+static bool JobCanExecuteForRole(BackgroundWorkerJobRoleExecutionProfile
+								 roleExecutionProfile, bool inRecovery);
+static bool CompleteDeferredInitJobs(void);
+static List * RegenerateJobExecutionsAfterPromotion(List *jobExecutions);
+
+/*
+ * WaitForInitJobsCompletion owns the enablement and registration checks. A
+ * false result means that runnable initialization work was deferred by
+ * recovery. Because promotion does not restart this worker, retry that work
+ * on writable scheduling passes before admitting primary jobs.
+ */
+static inline bool
+ShouldRunDeferredInitJobs(bool initJobsPending, bool inRecovery)
+{
+	return initJobsPending && !inRecovery;
+}
+
 
 /*
  * The allowed commands registry should not be exposed outside this c file to avoid unpredictable behavior.
  */
-#define MAX_BACKGROUND_WORKER_ALLOWED_COMMANDS 5
+#define MAX_BACKGROUND_WORKER_ALLOWED_COMMANDS 10
 static BackgroundWorkerJobCommand
 	AllowedCommandRegistry[MAX_BACKGROUND_WORKER_ALLOWED_COMMANDS];
 static int AllowedCommandEntries = 0;
@@ -184,9 +266,9 @@ static int AllowedCommandEntries = 0;
  * access for consumers (e.g. the stats view) is provided via
  * GetBackgroundWorkerJobCount / GetBackgroundWorkerJob.
  */
-#define MAX_BACKGROUND_WORKER_JOBS 5
 static BackgroundWorkerJob JobRegistry[MAX_BACKGROUND_WORKER_JOBS];
 static int JobEntries = 0;
+static uint64 JobAttemptIds[MAX_BACKGROUND_WORKER_JOBS] = { 0 };
 
 #define MAX_INIT_JOBS 5
 static InitJobState InitJobs[MAX_INIT_JOBS];
@@ -204,38 +286,13 @@ GetDefaultScheduleIntervalInSeconds(void)
 
 
 /*
- * ValidateRoleExecutionProfile validates where a periodic job may be
- * dispatched.
- */
-static void
-ValidateRoleExecutionProfile(const char *jobName,
-							 BackgroundWorkerJobRoleExecutionProfile
-							 roleExecutionProfile)
-{
-	if (roleExecutionProfile == BackgroundWorkerJobRoleExecutionProfile_Unspecified)
-	{
-		ereport(ERROR, (errmsg(
-							"Background worker job '%s' must declare a role execution profile",
-							jobName)));
-	}
-
-	if (roleExecutionProfile < BackgroundWorkerJobRoleExecutionProfile_PrimaryOnly ||
-		roleExecutionProfile > BackgroundWorkerJobRoleExecutionProfile_RecoveryEligible)
-	{
-		ereport(ERROR, (errmsg(
-							"Background worker job '%s' has invalid role execution profile value %d",
-							jobName, roleExecutionProfile)));
-	}
-}
-
-
-/*
  * DocumentDB background worker entry point.
  */
 void
 DocumentDBBackgroundWorkerMain(Datum main_arg)
 {
 	char *databaseName = BackgroundWorkerDatabaseName;
+	TimestampTz leaderStartTimestamp = GetCurrentTimestamp();
 
 	/* Establish signal handlers before unblocking signals. */
 #if PG_VERSION_NUM >= 190000
@@ -280,10 +337,20 @@ DocumentDBBackgroundWorkerMain(Datum main_arg)
 	on_shmem_exit(BackgroundWorkerKill, 0);
 
 	/*
-	 * Run registered init jobs before waiting for background worker dependencies.
-	 * Guarded by the enableBackgroundWorkerInitJobs feature flag.
+	 * Run init jobs before waiting for dependencies, but defer them until
+	 * recovery ends.
+	 *
+	 * Promotion does not restart this leader, so initialization deferred at
+	 * startup must remain pending across scheduling passes. The current server
+	 * role is observed separately on each pass to detect when that same process
+	 * needs to reconcile the transition to writable operation.
+	 *
+	 * initJobsPending gates completion of the promotion barrier, so it records
+	 * only deferred work that can actually run: initialization must be enabled
+	 * and at least one initialization job must be registered.
 	 */
-	WaitForInitJobsCompletion();
+	bool previousPassInRecovery = RecoveryInProgress();
+	bool initJobsPending = !WaitForInitJobsCompletion();
 
 	/*
 	 * After init jobs complete, mark all subsequent transactions as read-only.
@@ -313,6 +380,16 @@ DocumentDBBackgroundWorkerMain(Datum main_arg)
 
 	/* Create list of job executions */
 	List *jobExecutions = NIL;
+	bool promotionInProgress =
+		EnableBgWorkerPromotionBarrier &&
+		ShouldRunDeferredInitJobs(initJobsPending, RecoveryInProgress());
+	bool promotionObserved = false;
+	bool primarySchedulingResumePending = false;
+
+	/* Diagnostic state; these values do not affect scheduling decisions. */
+	uint64 promotionTransitionPassCount = 0;
+	bool primarySchedulingResumeBarrierApplied = false;
+	uint64 primarySchedulingResumePassCount = 0;
 
 	/*
 	 * Create a dedicated memory context for the background worker.
@@ -343,20 +420,12 @@ DocumentDBBackgroundWorkerMain(Datum main_arg)
 		MemoryContextSwitchTo(bgWorkerContext);
 
 		/*
-		 * The background worker job framework is controlled by a GUC
-		 * that enables or disables job executions. The control flow
-		 * below exists to adjust the internal state gracefuly when the
-		 * GUC value changes in real time.
+		 * Keep execution state after role or configuration changes so running
+		 * jobs can drain. Role eligibility is checked before each dispatch.
 		 */
-		if (jobExecutions != NIL)
-		{
-			if (!EnableBackgroundWorkerJobs)
-			{
-				FreeJobExecutions(jobExecutions);
-				jobExecutions = NIL;
-			}
-		}
-		else if (EnableBackgroundWorkerJobs)
+		if (jobExecutions == NIL &&
+			(EnableBackgroundWorkerJobs || EnableBackgroundWorkerJobsInRecovery) &&
+			!promotionInProgress)
 		{
 			jobExecutions = GenerateJobExecutions();
 		}
@@ -410,7 +479,132 @@ DocumentDBBackgroundWorkerMain(Datum main_arg)
 		if (waitResult & WL_TIMEOUT)
 		{
 			/* Event received for schedules */
-			ManageJobsLifeCycle(jobExecutions, ApiBgWorkerRole, databaseName);
+			bool inRecovery = RecoveryInProgress();
+			bool promotionDetected = previousPassInRecovery && !inRecovery;
+
+			if (promotionDetected)
+			{
+				promotionObserved = true;
+				bool promotionBarrierApplied = EnableBgWorkerPromotionBarrier;
+				if (BgWorkerEnableDiagnosticsLog)
+				{
+					elog_unredacted(
+						"BGW_ROLE_TRANSITION leader_pid=%d leader_start_pg_us="
+						INT64_FORMAT " promotion_observed=%d"
+									 " previous_in_recovery=1 current_in_recovery=0 "
+									 "promotion_barrier_enabled=%d promotion_barrier_applied=%d",
+						MyProcPid, leaderStartTimestamp, promotionObserved,
+						EnableBgWorkerPromotionBarrier, promotionBarrierApplied);
+				}
+
+				if (promotionBarrierApplied)
+				{
+					promotionInProgress = true;
+					promotionTransitionPassCount = 0;
+					if (BgWorkerEnableDiagnosticsLog)
+					{
+						elog_unredacted(
+							"BGW_PROMOTION_BARRIER_ENTERED leader_pid=%d "
+							"promotion_observed=%d",
+							MyProcPid, promotionObserved);
+					}
+				}
+				else
+				{
+					primarySchedulingResumePending = true;
+					primarySchedulingResumeBarrierApplied = false;
+					primarySchedulingResumePassCount = 0;
+				}
+			}
+			previousPassInRecovery = inRecovery;
+
+			SetActiveAttemptObservationInterval(jobExecutions,
+												latchTimeOut * ONE_SEC_IN_MS);
+			if (promotionInProgress)
+			{
+				/* Drain existing work without admitting jobs in the new role. */
+				promotionTransitionPassCount++;
+				int runningRecoveryJobsBefore = 0;
+				if (BgWorkerEnableDiagnosticsLog)
+				{
+					runningRecoveryJobsBefore =
+						CountRunningRecoveryJobExecutions(jobExecutions);
+				}
+
+				bool allowDispatch = false;
+				ManageJobsLifeCycle(jobExecutions, ApiBgWorkerRole, databaseName,
+									inRecovery, allowDispatch, promotionObserved);
+
+				int runningRecoveryJobsAfter =
+					CountRunningRecoveryJobExecutions(jobExecutions);
+				if (BgWorkerEnableDiagnosticsLog)
+				{
+					elog_unredacted(
+						"BGW_PROMOTION_BARRIER_PASS promotion_observed=%d"
+						" transition_pass_count=" UINT64_FORMAT
+						" running_recovery_jobs_before=%d "
+						"running_recovery_jobs_after=%d",
+						promotionObserved, promotionTransitionPassCount,
+						runningRecoveryJobsBefore,
+						runningRecoveryJobsAfter);
+				}
+
+				if (runningRecoveryJobsAfter == 0)
+				{
+					if (ShouldRunDeferredInitJobs(initJobsPending, inRecovery))
+					{
+						initJobsPending = !CompleteDeferredInitJobs();
+					}
+
+					if (!initJobsPending)
+					{
+						jobExecutions = RegenerateJobExecutionsAfterPromotion(
+							jobExecutions);
+						promotionInProgress = false;
+						primarySchedulingResumePending = true;
+						primarySchedulingResumeBarrierApplied = true;
+						primarySchedulingResumePassCount =
+							promotionTransitionPassCount;
+						if (BgWorkerEnableDiagnosticsLog)
+						{
+							elog_unredacted(
+								"BGW_PROMOTION_BARRIER_COMPLETED leader_pid=%d "
+								"promotion_observed=%d"
+								" transition_pass_count=" UINT64_FORMAT,
+								MyProcPid, promotionObserved,
+								promotionTransitionPassCount);
+						}
+					}
+				}
+			}
+			else
+			{
+				if (ShouldRunDeferredInitJobs(initJobsPending, inRecovery))
+				{
+					initJobsPending = !CompleteDeferredInitJobs();
+				}
+
+				if (primarySchedulingResumePending && !initJobsPending &&
+					BackgroundWorkerJobsEnabledForRole(inRecovery))
+				{
+					if (BgWorkerEnableDiagnosticsLog)
+					{
+						elog_unredacted(
+							"BGW_PRIMARY_SCHEDULING_RESUMED leader_pid=%d "
+							"promotion_observed=%d"
+							" promotion_barrier_applied=%d transition_pass_count="
+							UINT64_FORMAT,
+							MyProcPid, promotionObserved,
+							primarySchedulingResumeBarrierApplied,
+							primarySchedulingResumePassCount);
+					}
+					primarySchedulingResumePending = false;
+				}
+
+				bool allowDispatch = true;
+				ManageJobsLifeCycle(jobExecutions, ApiBgWorkerRole, databaseName,
+									inRecovery, allowDispatch, promotionObserved);
+			}
 		}
 
 		latchTimeOut = LatchTimeOutSec;
@@ -492,6 +686,7 @@ RegisterBackgroundWorkerJob(BackgroundWorkerJob job)
 	/* Fails if job is not valid. */
 	ValidateJob(job);
 
+	RegisterBackgroundWorkerJobStats(job.jobId);
 	JobRegistry[JobEntries++] = job;
 }
 
@@ -516,10 +711,93 @@ GetBackgroundWorkerJob(int index)
 
 
 /*
+ * CompleteDeferredInitJobs runs all background worker jobs that were deferred
+ * until after recovery has ended. It temporarily sets the transaction to
+ * read-write mode, waits for all init jobs to complete, and then restores
+ * the transaction to read-only mode.
+ */
+static bool
+CompleteDeferredInitJobs(void)
+{
+	MemoryContext stableContext = CurrentMemoryContext;
+	bool initJobsCompleted;
+
+	if (BgWorkerEnableDiagnosticsLog)
+	{
+		ereport(LOG, (errmsg(
+						  "Recovery ended; running deferred background worker init jobs")));
+	}
+
+	PopActiveSnapshot();
+	CommitTransactionCommand();
+
+	set_config_option("default_transaction_read_only", "false",
+					  PGC_USERSET, PGC_S_SESSION,
+					  GUC_ACTION_SET, true, 0, false);
+	initJobsCompleted = WaitForInitJobsCompletion();
+	set_config_option("default_transaction_read_only", "true",
+					  PGC_USERSET, PGC_S_SESSION,
+					  GUC_ACTION_SET, true, 0, false);
+
+	if (BgWorkerEnableDiagnosticsLog)
+	{
+		elog_unredacted(
+			"BGW_DEFERRED_INITIALIZATION_RESULT completed=%d",
+			initJobsCompleted);
+	}
+
+	SetCurrentStatementStartTimestamp();
+	StartTransactionCommand();
+	PushActiveSnapshot(GetTransactionSnapshot());
+	MemoryContextSwitchTo(stableContext);
+
+	return initJobsCompleted;
+}
+
+
+/*
+ * RegenerateJobExecutionsAfterPromotion frees the existing job executions and generates fresh ones if background worker jobs are enabled.
+ */
+static List *
+RegenerateJobExecutionsAfterPromotion(List *jobExecutions)
+{
+	int previousExecutionCount = list_length(jobExecutions);
+
+	/*
+	 * Fresh execution objects prevent recovery dispatch
+	 * attribution from carrying into primary admission.
+	 */
+	if (jobExecutions != NIL)
+	{
+		FreeJobExecutions(jobExecutions);
+		jobExecutions = NIL;
+	}
+
+	if (EnableBackgroundWorkerJobs)
+	{
+		jobExecutions = GenerateJobExecutions();
+	}
+
+	if (BgWorkerEnableDiagnosticsLog)
+	{
+		elog_unredacted(
+			"BGW_JOB_EXECUTIONS_REGENERATED previous_execution_count=%d "
+			"regenerated_execution_count=%d",
+			previousExecutionCount, list_length(jobExecutions));
+	}
+
+	return jobExecutions;
+}
+
+
+/*
  * ManageJobsLifeCycle walks through the list of jobs and takes action based on their state.
+ * It always observes completion and enforces timeouts for running executions.
+ * allowDispatch controls only whether idle executions may start new work.
  */
 static void
-ManageJobsLifeCycle(List *jobExecutions, char *userName, char *databaseName)
+ManageJobsLifeCycle(List *jobExecutions, char *userName, char *databaseName,
+					bool inRecovery, bool allowDispatch, bool promotionObserved)
 {
 	TimestampTz currentTime = GetCurrentTimestamp();
 	ListCell *jobExecCell = NULL;
@@ -533,16 +811,37 @@ ManageJobsLifeCycle(List *jobExecutions, char *userName, char *databaseName)
 		BackgroundWorkerJobExecution *jobExec = (BackgroundWorkerJobExecution *) lfirst(
 			jobExecCell);
 
-		/* Cancels job in case the job is running is open and timeout was reached. */
-		CancelJobIfTimeIsUp(jobExec, currentTime);
-
-		/* Check if job completed in case the job is running. */
+		/* Classify an available result before deciding that the job timed out. */
 		CheckJobCompletion(jobExec);
 
+		/* Cancel the job if it is still running after its timeout. */
+		CancelJobIfTimeIsUp(jobExec, currentTime);
+
 		/* Executes job if it hasn't started and the scheduled interval was reached. */
-		if (CanExecuteJob(jobExec, currentTime))
+		if (allowDispatch && CanExecuteJob(jobExec, currentTime, inRecovery))
 		{
-			ExecuteJob(jobExec, userName, databaseName, currentTime);
+			ExecuteJob(jobExec, userName, databaseName, currentTime,
+					   inRecovery, promotionObserved);
+		}
+	}
+}
+
+
+static void
+SetActiveAttemptObservationInterval(List *jobExecutions,
+									int64 attemptObservationIntervalMilliseconds)
+{
+	ListCell *jobExecCell = NULL;
+	foreach(jobExecCell, jobExecutions)
+	{
+		BackgroundWorkerJobExecution *jobExec = (BackgroundWorkerJobExecution *) lfirst(
+			jobExecCell);
+		BackgroundWorkerJobExecutionStatsState *statsState = &jobExec->statsState;
+		if (statsState->attemptInProgress)
+		{
+			statsState->hasAttemptObservationInterval = true;
+			statsState->attemptObservationIntervalMilliseconds =
+				attemptObservationIntervalMilliseconds;
 		}
 	}
 }
@@ -594,8 +893,15 @@ IsJobEnabled(BackgroundWorkerJobExecution *jobExec)
  * Checks if a given job is eligible to start.
  */
 static bool
-CanExecuteJob(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime)
+CanExecuteJob(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime,
+			  bool inRecovery)
 {
+	if (!BackgroundWorkerJobsEnabledForRole(inRecovery) ||
+		!JobCanExecuteForRole(jobExec->job.roleExecutionProfile, inRecovery))
+	{
+		return false;
+	}
+
 	if (jobExec->job.toBeExecutedOnMetadataCoordinatorOnly &&
 		!CheckIfMetadataCoordinator())
 	{
@@ -617,10 +923,42 @@ CanExecuteJob(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime)
 }
 
 
-/*
- * Checks if job execution completed by using the LibPQ API.
- * If positive, closes the job PG connection and resets it.
- */
+static bool
+BackgroundWorkerJobsEnabledForRole(bool inRecovery)
+{
+	return EnableBackgroundWorkerJobs &&
+		   (!inRecovery || EnableBackgroundWorkerJobsInRecovery);
+}
+
+
+static bool
+JobCanExecuteForRole(BackgroundWorkerJobRoleExecutionProfile roleExecutionProfile,
+					 bool inRecovery)
+{
+	switch (roleExecutionProfile)
+	{
+		case BackgroundWorkerJobRoleExecutionProfile_PrimaryOnly:
+		{
+			return !inRecovery;
+		}
+
+		case BackgroundWorkerJobRoleExecutionProfile_RecoveryEligible:
+		{
+			return true;
+		}
+
+		case BackgroundWorkerJobRoleExecutionProfile_RecoveryOnly:
+		{
+			return inRecovery;
+		}
+
+		default:
+			return false;
+	}
+}
+
+
+/* Checks whether the job completed and classifies every result it returned. */
 static void
 CheckJobCompletion(BackgroundWorkerJobExecution *jobExec)
 {
@@ -629,53 +967,361 @@ CheckJobCompletion(BackgroundWorkerJobExecution *jobExec)
 		return;
 	}
 
-	MemoryContext stableContext = CurrentMemoryContext;
+	PGconn *connection = jobExec->connection;
+	if (PQconsumeInput(connection) == 0)
+	{
+		PGConnReportError(connection, NULL, WARNING);
+		PQfinish(connection);
+		jobExec->connection = NULL;
+		CompleteJobAttempt(jobExec, JOB_RESULT_UNOBSERVED);
+		return;
+	}
 
-	/* Checks if command is busy. If not, close connection and reset it. */
+	if (PQisBusy(connection))
+	{
+		return;
+	}
+
+	BackgroundWorkerJobResult jobResult = ConsumeJobResults(jobExec);
+	PQfinish(connection);
+	jobExec->connection = NULL;
+	CompleteJobAttempt(jobExec, jobResult);
+}
+
+
+/* Drains every available command result and classifies the execution. */
+static BackgroundWorkerJobResult
+ConsumeJobResults(BackgroundWorkerJobExecution *jobExec)
+{
+	PGconn *connection = jobExec->connection;
+	bool receivedResult = false;
+	bool succeeded = true;
+	bool observedAuthoritativeFailure = false;
+	PGresult *result = NULL;
+	while ((result = PQgetResult(connection)) != NULL)
+	{
+		receivedResult = true;
+		ExecStatusType resultStatus = PQresultStatus(result);
+		if (!IsSuccessfulCommandResult(resultStatus))
+		{
+			succeeded = false;
+			observedAuthoritativeFailure |=
+				PQresultErrorField(result, PG_DIAG_SQLSTATE) != NULL;
+			if (resultStatus == PGRES_FATAL_ERROR ||
+				resultStatus == PGRES_NONFATAL_ERROR)
+			{
+				PGConnReportError(connection, result, WARNING);
+			}
+			else
+			{
+				ereport(WARNING, (errmsg(
+									  "Background worker job %s with id %d returned unexpected command result status %s",
+									  jobExec->job.jobName, jobExec->job.jobId,
+									  PQresStatus(resultStatus))));
+			}
+		}
+
+		PQclear(result);
+	}
+
+	bool transportLost = PQstatus(connection) != CONNECTION_OK;
+
+	if (!receivedResult)
+	{
+		succeeded = false;
+		ereport(WARNING, (errmsg(
+							  "Background worker job %s with id %d completed without returning a command result",
+							  jobExec->job.jobName, jobExec->job.jobId)));
+	}
+
+	return ClassifyJobResults(receivedResult, succeeded, observedAuthoritativeFailure,
+							  transportLost);
+}
+
+
+static inline BackgroundWorkerJobResult
+ClassifyJobResults(bool receivedResult, bool succeeded,
+				   bool observedAuthoritativeFailure, bool transportLost)
+{
+	if (receivedResult && succeeded)
+	{
+		return JOB_RESULT_SUCCEEDED;
+	}
+
+	if (observedAuthoritativeFailure || !transportLost)
+	{
+		return JOB_RESULT_FAILED;
+	}
+
+	return JOB_RESULT_UNOBSERVED;
+}
+
+
+static inline void
+BeginJobAttempt(BackgroundWorkerJobExecution *jobExec, bool inRecovery,
+				bool promotionObserved)
+{
+	BackgroundWorkerJobExecutionStatsState *statsState = &jobExec->statsState;
+	if (statsState->attemptInProgress)
+	{
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg(
+							"Background worker job %d already has an active attempt",
+							jobExec->job.jobId)));
+	}
+
+	statsState->attemptId = NextJobAttemptId(jobExec->job.jobId);
+	statsState->attemptStartTimestamp = GetCurrentTimestamp();
+	INSTR_TIME_SET_CURRENT(statsState->attemptStartTime);
+	statsState->attemptInRecovery = inRecovery;
+	statsState->promotionObserved = promotionObserved;
+	statsState->attemptInProgress = true;
+	statsState->hasAttemptObservationInterval = false;
+	statsState->attemptObservationIntervalMilliseconds = 0;
+
+	if (BgWorkerEnableDiagnosticsLog)
+	{
+		elog_unredacted(
+			"BGW_JOB_ATTEMPT_STARTED leader_pid=%d job_id=%d attempt_id=" UINT64_FORMAT
+			" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+			" promotion_observed=%d",
+			MyProcPid, jobExec->job.jobId, statsState->attemptId,
+			statsState->attemptInRecovery, statsState->attemptStartTimestamp,
+			statsState->promotionObserved);
+	}
+}
+
+
+/* Records one execution resolution after the connection has been closed. */
+static void
+CompleteJobAttempt(BackgroundWorkerJobExecution *jobExec,
+				   BackgroundWorkerJobResult result)
+{
+	BackgroundWorkerJobExecutionStatsState *statsState = &jobExec->statsState;
+	if (!statsState->attemptInProgress)
+	{
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg(
+							"Background worker job %d has no active attempt to complete",
+							jobExec->job.jobId)));
+	}
+
+	MemoryContext savedContext = CurrentMemoryContext;
+	ResourceOwner savedOwner = CurrentResourceOwner;
+	const bool hasAttemptObservationInterval =
+		statsState->hasAttemptObservationInterval;
+	int64 attemptObservationIntervalMilliseconds =
+		statsState->attemptObservationIntervalMilliseconds;
+	double observedAttemptDurationMilliseconds;
+
+	/*
+	 * Statistics failures must not abort the scheduler transaction or prevent
+	 * the remaining jobs from being processed in this scheduling pass.
+	 */
+	BeginInternalSubTransaction(NULL);
+
 	PG_TRY();
 	{
-		if (PQconsumeInput(jobExec->connection) == 0)
-		{
-			PGConnReportError(jobExec->connection, NULL, ERROR);
-		}
+		PublishBackgroundWorkerJobCompletion(
+			jobExec->job.jobId, result,
+			&observedAttemptDurationMilliseconds,
+			statsState->attemptStartTimestamp,
+			statsState->attemptStartTime, hasAttemptObservationInterval,
+			attemptObservationIntervalMilliseconds);
 
-		if (!PQisBusy(jobExec->connection))
-		{
-			PQfinish(jobExec->connection);
-			jobExec->connection = NULL;
-			jobExec->state = JOB_IDLE;
-		}
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(savedContext);
+		CurrentResourceOwner = savedOwner;
 	}
 	PG_CATCH();
 	{
-		MemoryContextSwitchTo(stableContext);
-
-		/* Clear error context since we don't use it. */
+		MemoryContextSwitchTo(savedContext);
+		ErrorData *errorData = CopyErrorData();
 		FlushErrorState();
 
-		/* Close the connection. */
-		if (jobExec->connection != NULL)
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(savedContext);
+		CurrentResourceOwner = savedOwner;
+
+		if (IsOperatorInterventionError(errorData))
 		{
-			PQfinish(jobExec->connection);
-			jobExec->connection = NULL;
+			ReThrowError(errorData);
 		}
 
-		/* Restart the transaction since the error may have aborted it. */
-		PopAllActiveSnapshots();
-		AbortCurrentTransaction();
-		SetCurrentStatementStartTimestamp();
-		StartTransactionCommand();
-		PushActiveSnapshot(GetTransactionSnapshot());
-		MemoryContextSwitchTo(stableContext);
+		ereport(WARNING, (errcode(errorData->sqlerrcode),
+						  errmsg(
+							  "Failed to publish statistics for background worker job %s with id %d.",
+							  jobExec->job.jobName, jobExec->job.jobId),
+						  errdetail_internal("%s", errorData->message)));
+		FreeErrorData(errorData);
 
-		/* Set state to idle so it can run in the next iteration. */
-		jobExec->state = JOB_IDLE;
-
-		ereport(WARNING, (errmsg(
-							  "Failed to execute background worker job %s with id %d. Could not consume input from the connection.",
-							  jobExec->job.jobName, jobExec->job.jobId)));
+		instr_time observedAttemptDuration;
+		INSTR_TIME_SET_CURRENT(observedAttemptDuration);
+		INSTR_TIME_SUBTRACT(observedAttemptDuration, statsState->attemptStartTime);
+		observedAttemptDurationMilliseconds =
+			INSTR_TIME_GET_MILLISEC(observedAttemptDuration);
 	}
 	PG_END_TRY();
+
+	statsState->attemptInProgress = false;
+	jobExec->state = JOB_IDLE;
+
+	RecordJobAttemptDiagnostics(jobExec, result,
+								observedAttemptDurationMilliseconds);
+}
+
+
+/* Updates process-local outcome counters and emits diagnostic completion logs. */
+static void
+RecordJobAttemptDiagnostics(BackgroundWorkerJobExecution *jobExec,
+							BackgroundWorkerJobResult result,
+							double observedAttemptDurationMilliseconds)
+{
+	BackgroundWorkerJobExecutionStatsState *statsState = &jobExec->statsState;
+
+	switch (result)
+	{
+		case JOB_RESULT_SUCCEEDED:
+		{
+			jobExec->successfulExecutionCount++;
+			if (BgWorkerEnableDiagnosticsLog)
+			{
+				elog_unredacted(
+					"BGW_JOB_ATTEMPT_SUCCEEDED leader_pid=%d job_id=%d attempt_id="
+					UINT64_FORMAT
+					" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+					" observed_duration_ms=%.3f promotion_observed=%d"
+					" successful_executions=" UINT64_FORMAT
+					" failed_executions=" UINT64_FORMAT
+					" timed_out_executions=" UINT64_FORMAT
+					" unobserved_executions=" UINT64_FORMAT,
+					MyProcPid, jobExec->job.jobId, statsState->attemptId,
+					statsState->attemptInRecovery,
+					statsState->attemptStartTimestamp,
+					observedAttemptDurationMilliseconds,
+					statsState->promotionObserved,
+					jobExec->successfulExecutionCount,
+					jobExec->failedExecutionCount,
+					jobExec->timedOutExecutionCount,
+					jobExec->unobservedExecutionCount);
+			}
+			break;
+		}
+
+		case JOB_RESULT_FAILED:
+		{
+			jobExec->failedExecutionCount++;
+			elog_unredacted(
+				"BGW_JOB_ATTEMPT_FAILED leader_pid=%d job_id=%d attempt_id=" UINT64_FORMAT
+				" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+				" observed_duration_ms=%.3f promotion_observed=%d"
+				" successful_executions=" UINT64_FORMAT
+				" failed_executions=" UINT64_FORMAT
+				" timed_out_executions=" UINT64_FORMAT
+				" unobserved_executions=" UINT64_FORMAT,
+				MyProcPid, jobExec->job.jobId, statsState->attemptId,
+				statsState->attemptInRecovery,
+				statsState->attemptStartTimestamp,
+				observedAttemptDurationMilliseconds,
+				statsState->promotionObserved,
+				jobExec->successfulExecutionCount,
+				jobExec->failedExecutionCount,
+				jobExec->timedOutExecutionCount,
+				jobExec->unobservedExecutionCount);
+			break;
+		}
+
+		case JOB_RESULT_TIMED_OUT:
+		{
+			jobExec->timedOutExecutionCount++;
+			elog_unredacted(
+				"BGW_JOB_ATTEMPT_TIMED_OUT leader_pid=%d job_id=%d attempt_id="
+				UINT64_FORMAT
+				" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+				" observed_duration_ms=%.3f promotion_observed=%d"
+				" configured_timeout_sec=%d successful_executions=" UINT64_FORMAT
+				" failed_executions=" UINT64_FORMAT
+				" timed_out_executions=" UINT64_FORMAT
+				" unobserved_executions=" UINT64_FORMAT,
+				MyProcPid, jobExec->job.jobId, statsState->attemptId,
+				statsState->attemptInRecovery,
+				statsState->attemptStartTimestamp,
+				observedAttemptDurationMilliseconds,
+				statsState->promotionObserved,
+				jobExec->job.timeoutInSeconds,
+				jobExec->successfulExecutionCount,
+				jobExec->failedExecutionCount,
+				jobExec->timedOutExecutionCount,
+				jobExec->unobservedExecutionCount);
+			break;
+		}
+
+		case JOB_RESULT_UNOBSERVED:
+		{
+			jobExec->unobservedExecutionCount++;
+			elog_unredacted(
+				"BGW_JOB_ATTEMPT_UNOBSERVED leader_pid=%d job_id=%d attempt_id="
+				UINT64_FORMAT
+				" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+				" observed_duration_ms=%.3f promotion_observed=%d"
+				" successful_executions=" UINT64_FORMAT
+				" failed_executions=" UINT64_FORMAT
+				" timed_out_executions=" UINT64_FORMAT
+				" unobserved_executions=" UINT64_FORMAT,
+				MyProcPid, jobExec->job.jobId, statsState->attemptId,
+				statsState->attemptInRecovery,
+				statsState->attemptStartTimestamp,
+				observedAttemptDurationMilliseconds,
+				statsState->promotionObserved,
+				jobExec->successfulExecutionCount,
+				jobExec->failedExecutionCount,
+				jobExec->timedOutExecutionCount,
+				jobExec->unobservedExecutionCount);
+			break;
+		}
+
+		default:
+		{
+			ereport(WARNING,
+					(errmsg("Unknown background worker job result: %d", result)));
+			break;
+		}
+	}
+}
+
+
+static uint64
+NextJobAttemptId(int jobId)
+{
+	for (int i = 0; i < JobEntries; i++)
+	{
+		if (JobRegistry[i].jobId != jobId)
+		{
+			continue;
+		}
+
+		if (JobAttemptIds[i] == PG_INT64_MAX)
+		{
+			ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							errmsg(
+								"Background worker job %d attempt identity exceeds bigint",
+								jobId)));
+		}
+
+		return ++JobAttemptIds[i];
+	}
+
+	ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+					errmsg("Background worker job id %d is not registered", jobId)));
+	pg_unreachable();
+}
+
+
+/* Returns true for terminal statuses produced by supported job commands. */
+static inline bool
+IsSuccessfulCommandResult(ExecStatusType resultStatus)
+{
+	return resultStatus == PGRES_COMMAND_OK || resultStatus == PGRES_TUPLES_OK;
 }
 
 
@@ -754,18 +1400,23 @@ WaitForBackgroundWorkerDependencies(void)
  * Init jobs are one time initialization tasks (e.g. extension creation)
  * that use C callbacks rather than SQL UDFs.
  */
-static void
+static bool
 WaitForInitJobsCompletion(void)
 {
 	if (!EnableBackgroundWorkerInitJobs)
 	{
-		return;
+		return true;
 	}
 
 	if (NumInitJobs == 0)
 	{
 		ereport(LOG, (errmsg("Init jobs enabled but none registered, skipping")));
-		return;
+		return true;
+	}
+
+	if (RecoveryInProgress())
+	{
+		return false;
 	}
 
 	ereport(LOG, (errmsg("Starting %d registered init job(s)", NumInitJobs)));
@@ -800,6 +1451,8 @@ WaitForInitJobsCompletion(void)
 			RunInitJobs();
 		}
 	}
+
+	return AreAllInitJobsDone();
 }
 
 
@@ -808,7 +1461,7 @@ WaitForInitJobsCompletion(void)
  */
 static void
 ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *databaseName,
-		   TimestampTz currentTime)
+		   TimestampTz currentTime, bool inRecovery, bool promotionObserved)
 {
 	if (!IsJobEnabled(jobExec))
 	{
@@ -842,6 +1495,8 @@ ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *database
 	 * heap-allocated struct, avoiding the need for a volatile local variable
 	 * to survive longjmp.
 	 */
+	BeginJobAttempt(jobExec, inRecovery, promotionObserved);
+
 	PG_TRY();
 	{
 		char *connStr = localhostConnStr.data;
@@ -870,9 +1525,12 @@ ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *database
 		const char *query = jobExec->commandQuery;
 
 		/* We currently limit the number of arguments to be at most 1. */
-		int nParams = jobExec->job.argument.isNull ? 0 : 1;
+		bool hasArgument = jobExec->job.argument.argType != VOIDOID;
+		int nParams = hasArgument ? 1 : 0;
 		Oid paramTypes[1] = { jobExec->job.argument.argType };
-		const char *parameterValues[1] = { jobExec->job.argument.argValue };
+		const char *parameterValues[1] = {
+			jobExec->job.argument.isNull ? NULL : jobExec->job.argument.argValue
+		};
 
 		/* Result in text format. */
 		int resultFormat = 0;
@@ -886,7 +1544,20 @@ ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *database
 
 		/* Query was sent successfully. */
 		jobExec->state = JOB_RUNNING;
+		jobExec->dispatchedInRecovery = inRecovery;
 		jobExec->lastStartTime = currentTime;
+		if (BgWorkerEnableDiagnosticsLog)
+		{
+			elog_unredacted(
+				"BGW_JOB_ATTEMPT_DISPATCHED leader_pid=%d job_id=%d attempt_id="
+				UINT64_FORMAT
+				" execution_in_recovery=%d attempt_start_pg_us=" INT64_FORMAT
+				" promotion_observed=%d",
+				MyProcPid, jobExec->job.jobId, jobExec->statsState.attemptId,
+				jobExec->statsState.attemptInRecovery,
+				jobExec->statsState.attemptStartTimestamp,
+				jobExec->statsState.promotionObserved);
+		}
 	}
 	PG_CATCH();
 	{
@@ -909,12 +1580,13 @@ ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *database
 		PushActiveSnapshot(GetTransactionSnapshot());
 		MemoryContextSwitchTo(stableContext);
 
-		/* Set state to idle so it can run in the next iteration. */
-		jobExec->state = JOB_IDLE;
+		/* Preserve the configured retry cadence after a dispatch failure. */
+		jobExec->lastStartTime = currentTime;
 
 		ereport(WARNING, (errmsg(
 							  "Failed to execute background worker job id %d. Could not establish connection and send query.",
 							  jobExec->job.jobId)));
+		CompleteJobAttempt(jobExec, JOB_RESULT_FAILED);
 	}
 	PG_END_TRY();
 
@@ -929,6 +1601,11 @@ ExecuteJob(BackgroundWorkerJobExecution *jobExec, char *userName, char *database
 static void
 CancelJobIfTimeIsUp(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTime)
 {
+	if (!EnableLegacyJobsTimeout)
+	{
+		return;
+	}
+
 	int timeoutInSeconds = jobExec->job.timeoutInSeconds;
 	if (jobExec->state == JOB_IDLE ||
 		timeoutInSeconds <= 0)
@@ -945,10 +1622,9 @@ CancelJobIfTimeIsUp(BackgroundWorkerJobExecution *jobExec, TimestampTz currentTi
 		{
 			PGConnTryCancel(jobExec->connection);
 		}
-
 		PQfinish(jobExec->connection);
 		jobExec->connection = NULL;
-		jobExec->state = JOB_IDLE;
+		CompleteJobAttempt(jobExec, JOB_RESULT_TIMED_OUT);
 
 		ereport(LOG, (errmsg(
 						  "Canceled background worker job %s with id %d because of connection timeout of %d seconds.",
@@ -978,8 +1654,18 @@ ValidateJob(BackgroundWorkerJob job)
 		ereport(ERROR, (errmsg("Background worker job command schema can not be NULL")));
 	}
 
-	if (job.argument.isNull == false && (job.argument.argType == 0 ||
-										 job.argument.argValue == NULL))
+	if (!OidIsValid(job.argument.argType))
+	{
+		ereport(ERROR, (errmsg("Background worker job argument type is invalid.")));
+	}
+
+	if (job.argument.argType == VOIDOID && !job.argument.isNull)
+	{
+		ereport(ERROR, (errmsg(
+							"Background worker jobs without arguments must have isNull set to true.")));
+	}
+
+	if (!job.argument.isNull && job.argument.argValue == NULL)
 	{
 		ereport(ERROR, (errmsg(
 							"Background worker job argument can not be NULL when isnull is set to false.")));
@@ -1028,6 +1714,38 @@ ValidateJob(BackgroundWorkerJob job)
 	if (!CheckIfJobCommandIsAllowed(job.command))
 	{
 		ereport(ERROR, (errmsg("Background worker job command is not allowed")));
+	}
+}
+
+
+/*
+ * ValidateRoleExecutionProfile validates where a periodic job may be
+ * dispatched.
+ */
+static void
+ValidateRoleExecutionProfile(const char *jobName,
+							 BackgroundWorkerJobRoleExecutionProfile
+							 roleExecutionProfile)
+{
+	if (roleExecutionProfile == BackgroundWorkerJobRoleExecutionProfile_Unspecified)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Background worker job must declare a role execution profile"),
+						errdetail_log(
+							"Background worker job '%s' has unspecified role execution profile value %d",
+							jobName, roleExecutionProfile)));
+	}
+
+	if (roleExecutionProfile < BackgroundWorkerJobRoleExecutionProfile_PrimaryOnly ||
+		roleExecutionProfile > BackgroundWorkerJobRoleExecutionProfile_RecoveryOnly)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Background worker job has an invalid role execution profile"),
+						errdetail_log(
+							"Background worker job '%s' has invalid role execution profile value %d",
+							jobName, roleExecutionProfile)));
 	}
 }
 
@@ -1108,8 +1826,45 @@ CreateJobExecutionObj(BackgroundWorkerJob job)
 	jobExec->connection = NULL;
 	jobExec->commandQuery = commandQuery;
 	jobExec->state = JOB_IDLE;
+	jobExec->dispatchedInRecovery = false;
+	jobExec->statsState.attemptId = 0;
+	jobExec->statsState.attemptStartTimestamp = 0;
+	INSTR_TIME_SET_ZERO(jobExec->statsState.attemptStartTime);
+	jobExec->statsState.attemptInRecovery = false;
+	jobExec->statsState.promotionObserved = false;
+	jobExec->statsState.attemptInProgress = false;
+	jobExec->statsState.hasAttemptObservationInterval = false;
+	jobExec->statsState.attemptObservationIntervalMilliseconds = 0;
+	jobExec->successfulExecutionCount = 0;
+	jobExec->failedExecutionCount = 0;
+	jobExec->timedOutExecutionCount = 0;
+	jobExec->unobservedExecutionCount = 0;
 
 	return jobExec;
+}
+
+
+/*
+ * Use this narrower check only to gate the promotion transition. The barrier
+ * must drain work admitted by recovery-classified scheduling passes before
+ * deferred initialization may write or primary jobs may be admitted.
+ */
+static int
+CountRunningRecoveryJobExecutions(List *jobExecutions)
+{
+	int runningRecoveryJobCount = 0;
+	ListCell *jobExecCell = NULL;
+	foreach(jobExecCell, jobExecutions)
+	{
+		BackgroundWorkerJobExecution *jobExec =
+			(BackgroundWorkerJobExecution *) lfirst(jobExecCell);
+		if (jobExec->state == JOB_RUNNING && jobExec->dispatchedInRecovery)
+		{
+			runningRecoveryJobCount++;
+		}
+	}
+
+	return runningRecoveryJobCount;
 }
 
 
@@ -1185,7 +1940,8 @@ GenerateCommandQuery(BackgroundWorkerJob job, MemoryContext stableContext)
 										   makeString(pstrdup(job.command.name)));
 		funcWithArgs->args_unspecified = false;
 
-		if (job.argument.isNull)
+		bool hasArgument = job.argument.argType != VOIDOID;
+		if (!hasArgument)
 		{
 			funcWithArgs->objargs = NIL;
 		}
@@ -1213,7 +1969,7 @@ GenerateCommandQuery(BackgroundWorkerJob job, MemoryContext stableContext)
 
 		/* The command prefix changes depending on the procType (Function or Procedure). */
 		char *commandPrefix = procType == 'p' ? "CALL" : "SELECT";
-		char *parameter = job.argument.isNull ? "" : "$1";
+		char *parameter = hasArgument ? "$1" : "";
 		char *tempQuery = psprintf("%s %s.%s(%s);", commandPrefix, job.command.schema,
 								   job.command.name, parameter);
 

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/aggregation/bson_aggregation_pipeline.c
  *
@@ -34,6 +35,7 @@
 #include <catalog/pg_aggregate.h>
 #include <catalog/pg_operator.h>
 #include <catalog/pg_class.h>
+#include <optimizer/cost.h>
 #include <parser/parsetree.h>
 #include <utils/array.h>
 #include <utils/builtins.h>
@@ -49,10 +51,12 @@
 #include "io/bson_core.h"
 #include "types/decimal128.h"
 #include "metadata/metadata_cache.h"
+#include "opclass/bson_index_support.h"
 #include "query/query_operator.h"
 #include "planner/documentdb_planner.h"
 #include "planner/mongo_query_operator.h"
 #include "aggregation/bson_aggregation_pipeline.h"
+#include "aggregation/extensible_metadata_view.h"
 #include "aggregation/bson_aggregation_window_operators.h"
 #include "commands/parse_error.h"
 #include "commands/commands_common.h"
@@ -61,6 +65,7 @@
 #include "utils/version_utils.h"
 #include "aggregation/bson_query.h"
 #include "aggregation/bson_query_common.h"
+#include "customscan/bson_custom_scan.h"
 #include "customscan/bson_custom_query_scan.h"
 #include "metadata/index.h"
 
@@ -81,101 +86,25 @@
 
 extern bool EnableCursorsOnAggregationQueryRewrite;
 extern bool EnableCollation;
-extern bool EnableDynamicCursors;
+extern bool EnableDynamicCursorWithSkipLimit;
 extern bool SkipFailOnCollation;
 extern bool DefaultInlineWriteOperations;
 extern int MaxAggregationStagesAllowed;
 
-extern bool FailOnNonEmptyGroupCountArg;
-extern bool FailOnGroupIdDuplicate;
 extern bool ForceGroupSubqueryElimination;
-extern bool EnableTailableCursorMaxAwaitTime;
 extern bool RemoveMatchNamespaceFilters;
 extern bool EnableOrderByIndexTerm;
-extern bool EnableGroupByCompoundIdIndexPushdown;
 extern bool EnableScalarAggregateIndexPushdown;
 extern bool EnableScalarAggregateAccumulatorPathCollection;
 extern bool EnableProjectPushUpBeforeUnwindWithGroup;
-extern bool EnableSortPushToAccumulatorWithPrefix;
-extern bool EnableSampleScanFixOnSharded;
-extern bool EnableDistinctIndexPushdown;
+extern bool EnableSampleScanPushdownForDynamicCursor;
 extern bool EnableDistinctExistsFilterPushdown;
-extern bool EnableSubqueryPushdownForMatch;
-extern bool EnableDollarSampleReservoirScan;
+extern bool EnableSubqueryPushdownForMatchOnPersistedCursors;
+extern bool EnableSubqueryPushdownForGroup;
 extern bool EnableSupportFunctionIdPushdown;
 
 /* GUC to config tdigest compression */
 extern int TdigestCompressionAccuracy;
-
-/*
- * The mutation function that modifies a given query with a pipeline stage's value.
- */
-typedef Query *(*MutateQueryForStageFunc)(const bson_value_t *existingValue,
-										  Query *query,
-										  AggregationPipelineBuildContext *context);
-
-/*
- * This function checks the compatibility of stages in the pipeline.
- */
-typedef void (*PipelineStagesPreCheckFunc)(const bson_value_t *existingValue,
-										   const AggregationPipelineBuildContext *context);
-
-/*
- * Whether or not the stage requires persistence on the cursor.
- */
-typedef bool (*RequiresPersistentCursorFunc)(const bson_value_t *existingValue,
-											 bool *isSingleRowResult);
-
-/*
- * Whether or not the stage can be inlined for a lookup stage
- */
-typedef bool (*CanInlineLookupStage)(const bson_value_t *stageValue, const
-									 StringView *lookupPath, bool hasLet);
-
-
-/*
- * Declaration of a given aggregation pipeline stage.
- */
-typedef struct AggregationStageDefinition
-{
-	/* The stage name (e.g. $addFields, $project) */
-	const char *stage;
-
-	/* The function that will modify the pipeline for that stage - NULL if unsupported */
-	MutateQueryForStageFunc mutateFunc;
-
-	/* Whether or not the stage requires persistence on cursors */
-	RequiresPersistentCursorFunc requiresPersistentCursor;
-
-	/* Optional function for whether lookup stages can be inlined in the substage */
-	CanInlineLookupStage canInlineLookupStageFunc;
-
-	/* Does the stage maintain a stable sort order or modify the input stream */
-	bool preservesStableSortOrder;
-
-	/* Whether or not the stage supports collection agnostic queries
-	 */
-	bool canHandleAgnosticQueries;
-
-	/* Whether or not the stage is a linear transform of the prior stage.
-	 * i.e. whether or not the stage is purely a projection transform of its input.
-	 */
-	bool isProjectTransform;
-
-	/* Check whether given pipeline stages are compatible. */
-	PipelineStagesPreCheckFunc pipelineCheckFunc;
-
-	/* Whether or not the stage is an output stage. $merge and $out are output stages */
-	bool isOutputStage;
-
-	/* whether or not the stage is a multi-collection stage */
-	bool isMultiJoinUnionStage;
-
-	/* Allow Base shard table pushdown */
-	bool allowBaseShardTablePushdown;
-
-	Stage stageEnum;
-} AggregationStageDefinition;
 
 /*
  * Result of analyzing $sort + $group accumulators to decide
@@ -299,7 +228,9 @@ static void SetBatchSize(const char *fieldName, const bson_value_t *value,
 						 QueryData *queryData);
 
 static int CompareStageByStageName(const void *a, const void *b);
-static bool IsDefaultJoinTree(Node *node);
+static const AggregationStageDefinition * GetAggregationStageDefinition(const
+																		char *stageName);
+static bool IsSampleScanEligibleJoinTree(Node *node);
 static List * AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 									  AggregationPipelineBuildContext *context,
 									  TargetEntry *entry, List *existingQuals);
@@ -318,11 +249,15 @@ static Query * HandleFill(const bson_value_t *existingValue, Query *query,
 						  AggregationPipelineBuildContext *context);
 static Query * HandleLimit(const bson_value_t *existingValue, Query *query,
 						   AggregationPipelineBuildContext *context);
+static Query * HandleFindLimit(const bson_value_t *existingValue, Query *query,
+							   AggregationPipelineBuildContext *context);
 static Query * HandleProject(const bson_value_t *existingValue, Query *query,
 							 AggregationPipelineBuildContext *context);
 static Query * HandleProjectFind(const bson_value_t *existingValue,
 								 const bson_value_t *queryValue, Query *query,
 								 AggregationPipelineBuildContext *context);
+static Query * HandleProjectFindStage(const bson_value_t *stageValue, Query *query,
+									  AggregationPipelineBuildContext *context);
 static Query * HandleRedact(const bson_value_t *existingValue, Query *query,
 							AggregationPipelineBuildContext *context);
 static Query * HandleReplaceRoot(const bson_value_t *existingValue, Query *query,
@@ -334,6 +269,8 @@ static Query * HandleSample(const bson_value_t *existingValue, Query *query,
 static int64_t ParseSampleSize(const bson_value_t *sizeValue);
 static Query * HandleSkip(const bson_value_t *existingValue, Query *query,
 						  AggregationPipelineBuildContext *context);
+static Query * HandleFindSkip(const bson_value_t *existingValue, Query *query,
+							  AggregationPipelineBuildContext *context);
 static Query * HandleSort(const bson_value_t *existingValue, Query *query,
 						  AggregationPipelineBuildContext *context);
 static Query * HandleSortByCount(const bson_value_t *existingValue, Query *query,
@@ -346,6 +283,8 @@ static Query * HandleDistinct(const StringView *existingValue, Query *query,
 							  AggregationPipelineBuildContext *context);
 static Query * HandleGeoNear(const bson_value_t *existingValue, Query *query,
 							 AggregationPipelineBuildContext *context);
+static Query * HandleMatchForFind(const bson_value_t *existingValue, Query *query,
+								  AggregationPipelineBuildContext *context);
 static Query * HandleMatchAggregationStage(const bson_value_t *existingValue,
 										   Query *query,
 										   AggregationPipelineBuildContext *context);
@@ -372,6 +311,8 @@ static bool CanInlineLookupStageSetAddFields(const bson_value_t *stageValue, con
 											 StringView *lookupPath, bool hasLet);
 static bool CanInlineLookupStageProject(const bson_value_t *stageValue, const
 										StringView *lookupPath, bool hasLet);
+static bool CanInlineLookupStageProjectFind(const bson_value_t *stageValue, const
+											StringView *lookupPath, bool hasLet);
 static bool CanInlineLookupStageUnset(const bson_value_t *stageValue, const
 									  StringView *lookupPath, bool hasLet);
 static bool CanInlineLookupStageUnwind(const bson_value_t *stageValue, const
@@ -394,8 +335,6 @@ static void RewriteFillToSetWindowFieldsSpec(const bson_value_t *fillSpec,
 											 bson_value_t *addFieldsForValueFill,
 											 bson_value_t *setWindowFieldsSpec,
 											 bson_value_t *partitionByFields);
-static List * TryOptimizeAggregationPipelines(List *aggregationStages,
-											  AggregationPipelineBuildContext *context);
 static bool IsPipelineStageFollowedByOtherStage(Stage firstStage, Stage secondStage,
 												int curIndx, List *stagesList);
 static List * TryInjectProjectBeforeUnwindForGroup(List *aggregationStages,
@@ -436,14 +375,40 @@ static FindSpec ParseFindQuery(pgbson *findSpec,
 static Query * ApplyFindSpec(const FindSpec *spec, MongoCollection *collection,
 							 QueryData *queryData, CursorParamKind cursorParamKind,
 							 AggregationPipelineBuildContext *context);
-static Query * ApplyFindSpecCore(const FindSpec *spec, Query *query, Query *baseQuery,
+static Query * ApplyFindSpecCore(const FindSpec *spec, Query *query,
 								 QueryData *queryData, CursorParamKind cursorParamKind,
 								 AggregationPipelineBuildContext *context);
+static void ResolveDefaultCollation(MongoCollection *collection,
+									AggregationPipelineBuildContext *context);
+static void ResolveAndCaptureCollation(MongoCollection *collection, QueryData *queryData,
+									   AggregationPipelineBuildContext *context);
+static void SetStreamingSkipLimitForFind(const FindSpec *spec,
+										 MongoCollection *collection,
+										 QueryData *queryData,
+										 CursorParamKind cursorParamKind);
+static void RewriteQueryForSkipLimit(Query *query, QueryData *queryData);
+static int64 ParseSkipValue(const bson_value_t *value);
+static int64 ParseLimitValue(const bson_value_t *value);
 static Const * AddCollationToSortSpec(const pgbsonelement *sortElement,
 									  const char *collationString);
 static Expr * MakeBsonFullScanQual(Expr *documentExpr,
 								   const pgbsonelement *sortSpecElement,
 								   const char *collationString);
+static pgbson * BuildDynamicCursorTrackerState(const QueryData *queryData);
+
+static Query * ApplyAggregationStagesToBaseQuery(Query *baseQuery, CursorParamKind
+												 cursorParamKind,
+												 QueryData *queryData,
+												 AggregationPipelineBuildContext *context,
+												 List *aggregationStages, bool
+												 isCollectionAgnosticQuery);
+
+static bool IsPersistedDynamicCursorStageFalse(const bson_value_t *existingValue,
+											   Query *query);
+static bool IsPersistedDynamicCursorStageTrue(const bson_value_t *existingValue,
+											  Query *query);
+static bool IsPersistedDynamicCursorStageSortGroup(const bson_value_t *existingValue,
+												   Query *query);
 
 #define COMPATIBLE_CHANGE_STREAM_STAGES_COUNT 8
 const char *CompatibleChangeStreamPipelineStages[COMPATIBLE_CHANGE_STREAM_STAGES_COUNT] =
@@ -474,6 +439,7 @@ static const AggregationStageDefinition LookupUnwindStageDefinition = {
 
 	/* $lookup may touch multiple collections */
 	.isMultiJoinUnionStage = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 	.stageEnum = Stage_LookupUnwind,
 };
 
@@ -491,7 +457,92 @@ static const AggregationStageDefinition SortGroupStageDefinition = {
 	.isMultiJoinUnionStage = false,
 	.pipelineCheckFunc = NULL,
 	.allowBaseShardTablePushdown = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageSortGroup,
 	.stageEnum = Stage_SortGroup,
+};
+
+static const AggregationStageDefinition FindMatchStageDefinition = {
+	.stage = "$findMatch",
+	.mutateFunc = &HandleMatchForFind,
+	.requiresPersistentCursor = &RequiresPersistentCursorFalse,
+	.canInlineLookupStageFunc = &CanInlineLookupStageMatch,
+	.preservesStableSortOrder = true,
+	.canHandleAgnosticQueries = false,
+	.isProjectTransform = true,
+	.isOutputStage = false,
+	.isMultiJoinUnionStage = false,
+	.pipelineCheckFunc = NULL,
+	.allowBaseShardTablePushdown = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
+	.stageEnum = Stage_Match,
+};
+
+static const AggregationStageDefinition FindSortStageDefinition = {
+	.stage = "$findSort",
+	.mutateFunc = &HandleSort,
+	.requiresPersistentCursor = &RequiresPersistentCursorTrue,
+	.canInlineLookupStageFunc = &CanInlineLookupStageTrue,
+	.preservesStableSortOrder = true,
+	.canHandleAgnosticQueries = false,
+	.isProjectTransform = false,
+	.isOutputStage = false,
+	.isMultiJoinUnionStage = false,
+	.pipelineCheckFunc = NULL,
+	.allowBaseShardTablePushdown = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
+	.stageEnum = Stage_Sort,
+};
+
+static const AggregationStageDefinition FindSkipStageDefinition = {
+	.stage = "$findSkip",
+	.mutateFunc = &HandleFindSkip,
+	.requiresPersistentCursor = &RequiresPersistentCursorSkip,
+	.canInlineLookupStageFunc = NULL,
+	.preservesStableSortOrder = true,
+	.canHandleAgnosticQueries = false,
+	.isProjectTransform = false,
+	.isOutputStage = false,
+	.isMultiJoinUnionStage = false,
+	.pipelineCheckFunc = NULL,
+	.allowBaseShardTablePushdown = true,
+
+	/* Handled via dynamic cursor find skip/limit separately */
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
+	.stageEnum = Stage_Skip,
+};
+
+static const AggregationStageDefinition FindLimitStageDefinition = {
+	.stage = "$findLimit",
+	.mutateFunc = &HandleFindLimit,
+	.requiresPersistentCursor = &RequiresPersistentCursorLimit,
+	.canInlineLookupStageFunc = NULL,
+	.preservesStableSortOrder = true,
+	.canHandleAgnosticQueries = false,
+	.isProjectTransform = false,
+	.isOutputStage = false,
+	.isMultiJoinUnionStage = false,
+	.pipelineCheckFunc = NULL,
+	.allowBaseShardTablePushdown = true,
+
+	/* Handled via dynamic cursor find skip/limit separately */
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
+	.stageEnum = Stage_Limit,
+};
+
+static const AggregationStageDefinition ProjectFindStageDefinition = {
+	.stage = "$projectFind",
+	.mutateFunc = &HandleProjectFindStage,
+	.requiresPersistentCursor = &RequiresPersistentCursorFalse,
+	.canInlineLookupStageFunc = &CanInlineLookupStageProjectFind,
+	.preservesStableSortOrder = true,
+	.canHandleAgnosticQueries = false,
+	.isProjectTransform = true,
+	.isOutputStage = false,
+	.isMultiJoinUnionStage = false,
+	.pipelineCheckFunc = NULL,
+	.allowBaseShardTablePushdown = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
+	.stageEnum = Stage_Project,
 };
 
 /*
@@ -513,6 +564,7 @@ static const AggregationStageDefinition ProjectStageDefinition = {
 	.isMultiJoinUnionStage = false,
 	.pipelineCheckFunc = NULL,
 	.allowBaseShardTablePushdown = true,
+	.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 	.stageEnum = Stage_Project,
 };
 
@@ -535,6 +587,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = true,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.stageEnum = Stage_Internal_InhibitOptimization,
 	},
 	{
@@ -549,6 +602,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = true,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.stageEnum = Stage_AddFields,
 	},
 	{
@@ -562,6 +616,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Bucket,
 	},
@@ -576,6 +631,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_BucketAuto,
 	},
@@ -592,6 +648,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $changeStream may touch multiple collections or cluster level */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = PreCheckChangeStreamPipelineStages,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_ChangeStream,
 	},
@@ -607,6 +664,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = false,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.stageEnum = Stage_CollStats,
 	},
 	{
@@ -625,6 +683,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = true,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.stageEnum = Stage_Count,
 	},
 	{
@@ -645,6 +704,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $currentOp may touch multiple collections via joins etc */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_CurrentOp,
 	},
@@ -659,6 +719,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Densify,
 	},
@@ -677,6 +738,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		 */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_Documents,
 	},
@@ -697,6 +759,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $facet may handle sub-pipelines with joins */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_Facet,
 	},
@@ -711,6 +774,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Fill,
 	},
@@ -729,6 +793,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		 */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_GeoNear,
 	},
@@ -745,6 +810,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Recursive CTE has joins with self */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_GraphLookup,
 	},
@@ -764,6 +830,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageSortGroup,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Group,
 	},
@@ -779,6 +846,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = false,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.stageEnum = Stage_IndexStats,
 	},
 	{
@@ -798,6 +866,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $inverseMatch joins with another collection */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_InverseMatch,
 	},
@@ -816,6 +885,9 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+
+		/* TODO - do we not want to do fast start up here? */
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Limit,
 	},
@@ -832,6 +904,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Defensive - assume that this joins */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_ListLocalSessions,
 	},
@@ -845,6 +918,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isProjectTransform = false,
 		.isOutputStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_ListSearchIndexes,
 	},
@@ -861,6 +935,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Defensive - assume that this joins */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_ListSessions,
 	},
@@ -879,6 +954,9 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Lookup is a left join */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+
+		/* TODO: This should be a planner decision */
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_Lookup,
 	},
@@ -897,6 +975,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Match,
 	},
@@ -913,6 +992,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $merge outputs into same or different collection */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_Merge,
 	},
@@ -929,6 +1009,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* $out outputs to a new collection */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_Out,
 	},
@@ -945,6 +1026,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Project,
 	},
@@ -959,6 +1041,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Redact,
 	},
@@ -975,6 +1058,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_ReplaceRoot,
 	},
@@ -991,6 +1075,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_ReplaceWith,
 	},
@@ -1009,6 +1094,11 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+
+		/* TODO: This can be streaming especially if it's doing the reservoir sampling
+		 * on an index.
+		 */
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Sample,
 	},
@@ -1027,6 +1117,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Defensive: Presume it *may* join */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Search,
 	},
@@ -1043,6 +1134,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		/* Defensive: Presume it *may* join */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_SearchMeta,
 	},
@@ -1057,6 +1149,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Set,
 	},
@@ -1071,6 +1164,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_SetWindowFields,
 	},
@@ -1089,6 +1183,11 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+
+		/* TODO: This should ideally come from the Skip/Limit handling for dynamic cursors
+		 * once this is extended beyond find.
+		 */
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Skip,
 	},
@@ -1107,6 +1206,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageSortGroup,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Sort,
 	},
@@ -1122,6 +1222,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = true,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.stageEnum = Stage_SortByCount,
 	},
 	{
@@ -1140,6 +1241,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		 */
 		.isMultiJoinUnionStage = true,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = false,
 		.stageEnum = Stage_UnionWith,
 	},
@@ -1155,6 +1257,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
 		.allowBaseShardTablePushdown = true,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageFalse,
 		.stageEnum = Stage_Unset,
 	},
 	{
@@ -1168,6 +1271,9 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+
+		/* TODO: Are there cases where this could be false for an unwind stage? */
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 		.allowBaseShardTablePushdown = true,
 		.stageEnum = Stage_Unwind,
 	},
@@ -1184,6 +1290,7 @@ static const AggregationStageDefinition StageDefinitions[] =
 		.isOutputStage = false,
 		.isMultiJoinUnionStage = false,
 		.pipelineCheckFunc = NULL,
+		.isDynamicCursorFetchAllFunc = &IsPersistedDynamicCursorStageTrue,
 
 		/* $vectorSearch is needed to be executed withing custom scan boundaries see EvaluateMetaSearchScore in vector/vector_utilities.c */
 		.allowBaseShardTablePushdown = false,
@@ -1194,13 +1301,75 @@ static const AggregationStageDefinition StageDefinitions[] =
 static const int AggregationStageCount = sizeof(StageDefinitions) /
 										 sizeof(AggregationStageDefinition);
 
+#define MAX_EXTENSIBLE_AGGREGATION_STAGES 10
+static AggregationStageDefinition ExtensibleStageDefinitions[
+	MAX_EXTENSIBLE_AGGREGATION_STAGES];
+static int ExtensibleStageCount = 0;
+
 static const int MaxEvenFunctionArguments = ((int) (FUNC_MAX_ARGS / 2)) * 2;
 
 PG_FUNCTION_INFO_V1(command_bson_aggregation_pipeline);
 PG_FUNCTION_INFO_V1(command_bson_aggregation_getmore);
+PG_FUNCTION_INFO_V1(command_bson_aggregation_update);
+PG_FUNCTION_INFO_V1(command_bson_aggregation_delete);
+PG_FUNCTION_INFO_V1(command_bson_aggregation_find_and_modify);
 PG_FUNCTION_INFO_V1(command_api_collection);
 PG_FUNCTION_INFO_V1(command_aggregation_support);
 PG_FUNCTION_INFO_V1(documentdb_core_bson_to_bson);
+
+/*
+ * Registration is limited to startup so backends inherit an immutable registry.
+ */
+void
+RegisterAggregationStageExtension(const AggregationStageDefinition *definition)
+{
+	if (!process_shared_preload_libraries_in_progress)
+	{
+		ereport(ERROR, (errmsg(
+							"Aggregation stage extensions can only be added during shared_preload_libraries")));
+	}
+
+	if (definition == NULL || definition->stage == NULL ||
+		definition->stage[0] != '$' || definition->stage[1] == '\0' ||
+		definition->mutateFunc == NULL ||
+		definition->requiresPersistentCursor == NULL ||
+		definition->isDynamicCursorFetchAllFunc == NULL)
+	{
+		ereport(ERROR, (errmsg("Invalid aggregation stage extension definition"),
+						errdetail(
+							"A stage name starting with '$' and mutation, persistent cursor, and dynamic cursor callbacks are required.")));
+	}
+
+	if (GetAggregationStageDefinition(definition->stage) != NULL)
+	{
+		ereport(ERROR, (errmsg("Aggregation stage \"%s\" is already registered",
+							   definition->stage)));
+	}
+
+	if (ExtensibleStageCount == MAX_EXTENSIBLE_AGGREGATION_STAGES)
+	{
+		ereport(ERROR, (errmsg(
+							"Cannot register more than %d aggregation stage extensions",
+							MAX_EXTENSIBLE_AGGREGATION_STAGES)));
+	}
+
+	AggregationStageDefinition registeredDefinition = *definition;
+	registeredDefinition.stage = MemoryContextStrdup(TopMemoryContext, definition->stage);
+	registeredDefinition.stageEnum = Stage_Extensible;
+
+	int insertIndex = 0;
+	while (insertIndex < ExtensibleStageCount &&
+		   strcmp(ExtensibleStageDefinitions[insertIndex].stage, definition->stage) < 0)
+	{
+		insertIndex++;
+	}
+
+	memmove(&ExtensibleStageDefinitions[insertIndex + 1],
+			&ExtensibleStageDefinitions[insertIndex],
+			(ExtensibleStageCount - insertIndex) * sizeof(AggregationStageDefinition));
+	ExtensibleStageDefinitions[insertIndex] = registeredDefinition;
+	ExtensibleStageCount++;
+}
 
 
 inline static void
@@ -1305,6 +1474,33 @@ command_bson_aggregation_getmore(PG_FUNCTION_ARGS)
 {
 	ereport(ERROR, (errmsg(
 						"bson_aggregation function should have been processed by the planner. This is an internal error")));
+	PG_RETURN_BOOL(false);
+}
+
+
+Datum
+command_bson_aggregation_update(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR, (errmsg(
+						"bson_aggregation_update must be replaced by the planner. This is an internal error")));
+	PG_RETURN_BOOL(false);
+}
+
+
+Datum
+command_bson_aggregation_delete(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR, (errmsg(
+						"bson_aggregation_delete must be replaced by the planner. This is an internal error")));
+	PG_RETURN_BOOL(false);
+}
+
+
+Datum
+command_bson_aggregation_find_and_modify(PG_FUNCTION_ARGS)
+{
+	ereport(ERROR, (errmsg(
+						"bson_aggregation_find_and_modify must be replaced by the planner. This is an internal error")));
 	PG_RETURN_BOOL(false);
 }
 
@@ -1459,9 +1655,6 @@ MutateQueryWithPipeline(Query *query, List *aggregationStages,
 								stageName)));
 		}
 
-		/* If the prior stage needed to be pushed to a sub-query before the next
-		 * stage is processed, then add a subquery stage
-		 */
 		if (context->requiresSubQuery)
 		{
 			query = MigrateQueryToSubQuery(query, context);
@@ -1497,6 +1690,9 @@ MutateQueryWithPipeline(Query *query, List *aggregationStages,
 			context->requiresPersistentCursor ||
 			definition->requiresPersistentCursor(&stage->stageValue,
 												 &context->isSingleRowResult);
+		context->requiresDynamicFetchAllCursor =
+			context->requiresDynamicFetchAllCursor ||
+			definition->isDynamicCursorFetchAllFunc(&stage->stageValue, query);
 
 		if (!definition->preservesStableSortOrder)
 		{
@@ -1524,6 +1720,7 @@ inline static void
 SetCursorTopology(QueryData *queryData,
 				  const AggregationPipelineBuildContext *context)
 {
+	queryData->requiresDynamicFetchAllCursor = context->requiresDynamicFetchAllCursor;
 	if (context->mongoCollection == NULL)
 	{
 		return;
@@ -1538,10 +1735,10 @@ SetCursorTopology(QueryData *queryData,
 		 * called from inside a PL/pgSQL function (IsTransactionBlock()=true) —
 		 * and we must not dispatch those queries to a remote worker.
 		 *
-		 * Topology is set unconditionally here; the EnableDynamicCursors GUC is
+		 * Topology is set unconditionally here; ShouldEnableDynamicCursors() is
 		 * enforced at the usage sites (HandleFirstPageRequest and
 		 * TryAddDynamicCursorQuery) so that cursor_tracker injection and worker
-		 * dispatch are both suppressed when the GUC is off.
+		 * dispatch are both suppressed when dynamic cursors are disabled.
 		 */
 		queryData->cursorTopology =
 			context->mongoCollection->isShardRemote ?
@@ -1573,6 +1770,38 @@ SetCursorTopology(QueryData *queryData,
 			}
 		}
 	}
+}
+
+
+static pgbson *
+BuildDynamicCursorTrackerState(const QueryData *queryData)
+{
+	pgbson_writer writer;
+	PgbsonWriterInit(&writer);
+
+	if (queryData->cursorStateConst != NULL &&
+		!IsPgbsonEmptyDocument(queryData->cursorStateConst))
+	{
+		bson_iter_t cursorIter;
+		PgbsonInitIterator(queryData->cursorStateConst, &cursorIter);
+		while (bson_iter_next(&cursorIter))
+		{
+			const char *key = bson_iter_key(&cursorIter);
+			if (strcmp(key, "allowOffsetLimitNode") == 0)
+			{
+				continue;
+			}
+
+			PgbsonWriterAppendIter(&writer, &cursorIter);
+		}
+	}
+
+	PgbsonWriterAppendBool(&writer, "allowOffsetLimitNode",
+						   sizeof("allowOffsetLimitNode") - 1,
+						   queryData->streamingLimit > 0 ||
+						   queryData->streamingSkip > 0);
+
+	return PgbsonWriterGetPgbson(&writer);
 }
 
 
@@ -1618,9 +1847,7 @@ TryAddDynamicCursorQuery(CursorParamKind cursorParamKind, QueryData *queryData,
 				 */
 				List *quals = make_ands_implicit((Expr *) query->jointree->quals);
 
-				pgbson *cursorValue = queryData->cursorStateConst != NULL ?
-									  queryData->cursorStateConst : PgbsonInitEmpty();
-
+				pgbson *cursorValue = BuildDynamicCursorTrackerState(queryData);
 				Const *cursorConst = MakeBsonConst(cursorValue);
 				FuncExpr *cursorStateExpr = makeFuncExpr(
 					ApiCursorTrackerFunctionId(), BOOLOID, list_make2(
@@ -1664,9 +1891,11 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 	AggregationQueryPlan *plan = palloc0(sizeof(AggregationQueryPlan));
 	AggregationPipelineBuildContext *context = &plan->context;
 	context->databaseNameDatum = database;
-	context->optimizePipelineStages = true;
 	context->joinStatus = JoinStageStatus_Unknown;
+	context->shouldResolveDefaultCollation = true;
 	queryData->cursorKind = QueryCursorType_Unspecified;
+	queryData->streamingLimit = 0;
+	queryData->streamingSkip = 0;
 
 	bson_iter_t aggregationIterator;
 	PgbsonInitIterator(aggregationSpec, &aggregationIterator);
@@ -1759,15 +1988,19 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 			ReportFeatureUsage(FEATURE_COLLATION);
 			if (EnableCollation)
 			{
-				EnsureTopLevelFieldType("collation", &aggregationIterator,
-										BSON_TYPE_DOCUMENT);
-				ParseAndGetCollationString(value, context->collationString);
+				if (EnsureTopLevelFieldIsDocumentNullOrEmptyOk(
+						"collation", &aggregationIterator))
+				{
+					context->shouldResolveDefaultCollation = false;
+					ParseAndGetCollationString(value, context->collationString);
+				}
 			}
 			else if (!SkipFailOnCollation)
 			{
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								errmsg(
-									"collation is not supported in the aggregate command yet.")));
+									"Collation support is disabled. "
+									"Enable it to use 'aggregate.collation'.")));
 			}
 		}
 		else if (setStatementTimeout &&
@@ -1814,12 +2047,14 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 
 	context->variableSpec = (Expr *) MakeBsonConst(parsedVariables);
 
+	context->allowShardBaseTable = true;
 	List *aggregationStages = ExtractAggregationStages(&pipelineValue,
 													   context);
 
 	if (context->requiresTailableCursor)
 	{
 		queryData->cursorKind = QueryCursorType_Tailable;
+		context->shouldResolveDefaultCollation = false;
 	}
 
 	/*
@@ -1836,6 +2071,8 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 			PointerGetDatum(context->databaseNameDatum), collectionNameDatum,
 			AccessShareLock);
 
+		ResolveAndCaptureCollation(collection, queryData, context);
+
 		/*
 		 * Set the namespace name now so the remote-dispatch path (which skips the
 		 * apply phase) still has it for the cursor response preamble. For the
@@ -1843,6 +2080,10 @@ ParseAggregationQueryAndLookupCollection(text *database, pgbson *aggregationSpec
 		 */
 		queryData->namespaceName = CreateNamespaceName(context->databaseNameDatum,
 													   &collectionName);
+	}
+	else
+	{
+		context->shouldResolveDefaultCollation = false;
 	}
 
 	/*
@@ -1900,14 +2141,37 @@ ApplyParsedAggregationQuery(AggregationQueryPlan *plan)
 	else
 	{
 		context->mongoCollection = plan->collection;
-		query = GenerateBaseTableQuery(context->databaseNameDatum,
-									   &plan->collectionName,
-									   plan->collectionUuid, &plan->indexHint,
-									   context);
+		List *prependedStages = NIL;
+		query = GenerateBaseTableQueryAndGetStages(context->databaseNameDatum,
+												   &plan->collectionName,
+												   plan->collectionUuid, &plan->indexHint,
+												   context,
+												   &prependedStages);
+		if (prependedStages != NIL)
+		{
+			aggregationStages = list_concat(prependedStages, aggregationStages);
+		}
 	}
 
+	query = ApplyAggregationStagesToBaseQuery(query, cursorParamKind, queryData, context,
+											  aggregationStages,
+											  plan->isCollectionAgnosticQuery);
+
+	return query;
+}
+
+
+static Query *
+ApplyAggregationStagesToBaseQuery(Query *baseQuery, CursorParamKind cursorParamKind,
+								  QueryData *queryData,
+								  AggregationPipelineBuildContext *context,
+								  List *aggregationStages, bool isCollectionAgnosticQuery)
+{
 	/* Remember the base query - this will be needed since we need to update the cursor function on the base RTE */
-	Query *baseQuery = query;
+	Query *query = baseQuery;
+
+	/* First optimize aggregation pipeline stages */
+	aggregationStages = TryOptimizeAggregationPipelines(aggregationStages, context);
 
 	if (cursorParamKind == CursorParamKind_Dynamic &&
 		!TryAddDynamicCursorQuery(cursorParamKind, queryData, query, context))
@@ -1916,6 +2180,18 @@ ApplyParsedAggregationQuery(AggregationQueryPlan *plan)
 		cursorParamKind = CursorParamKind_Streaming;
 
 		/* If we couldn't add dynamic cursors then fall back to not allowing this */
+		context->joinStatus = JoinStageStatus_Unknown;
+	}
+	else if (cursorParamKind == CursorParamKind_Streaming &&
+			 context->joinStatus == JoinStageStatus_NoJoinsOrUnions &&
+			 ShouldEnableDynamicCursors())
+	{
+		/*
+		 * A streaming getMore must build the same query shape as its first page,
+		 * which only streams after falling back from a dynamic cursor above.
+		 * Streaming cursors cannot resume across the subqueries that
+		 * NoJoinsOrUnions allows.
+		 */
 		context->joinStatus = JoinStageStatus_Unknown;
 	}
 
@@ -1939,7 +2215,7 @@ ApplyParsedAggregationQuery(AggregationQueryPlan *plan)
 	else if (queryData->cursorKind == QueryCursorType_Unspecified)
 	{
 		queryData->cursorKind =
-			context->requiresPersistentCursor || plan->isCollectionAgnosticQuery ?
+			context->requiresPersistentCursor || isCollectionAgnosticQuery ?
 			QueryCursorType_Persistent : QueryCursorType_Streamable;
 	}
 
@@ -2113,13 +2389,19 @@ ParseFindQuery(pgbson *findSpec, QueryData *queryData,
 					{
 						EnsureTopLevelFieldType("collation", &findIterator,
 												BSON_TYPE_DOCUMENT);
-						ParseAndGetCollationString(value, context->collationString);
+						if (!IsBsonValueEmptyDocument(value))
+						{
+							context->shouldResolveDefaultCollation = false;
+							ParseAndGetCollationString(value,
+													   context->collationString);
+						}
 					}
 					else if (!SkipFailOnCollation)
 					{
 						ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 										errmsg(
-											"collation is not supported in the find command yet.")));
+											"Collation support is disabled. "
+											"Enable it to use 'find.collation'.")));
 					}
 					continue;
 				}
@@ -2405,6 +2687,61 @@ default_find_case:
 }
 
 
+static List *
+BuildAggregationStagesForFind(List *aggregationStages, const FindSpec *spec)
+{
+	if (spec->filter.value_type != BSON_TYPE_EOD)
+	{
+		AggregationStage *stage = palloc0(sizeof(AggregationStage));
+		stage->stageDefinition = &FindMatchStageDefinition;
+		stage->stageValue = spec->filter;
+		aggregationStages = lappend(aggregationStages, stage);
+	}
+
+	if (spec->sort.value_type != BSON_TYPE_EOD)
+	{
+		AggregationStage *stage = palloc0(sizeof(AggregationStage));
+		stage->stageDefinition = &FindSortStageDefinition;
+		stage->stageValue = spec->sort;
+		aggregationStages = lappend(aggregationStages, stage);
+	}
+
+	if (spec->skip.value_type != BSON_TYPE_EOD)
+	{
+		AggregationStage *stage = palloc0(sizeof(AggregationStage));
+		stage->stageDefinition = &FindSkipStageDefinition;
+		stage->stageValue = spec->skip;
+		aggregationStages = lappend(aggregationStages, stage);
+	}
+
+	if (spec->limit.value_type != BSON_TYPE_EOD)
+	{
+		AggregationStage *stage = palloc0(sizeof(AggregationStage));
+		stage->stageDefinition = &FindLimitStageDefinition;
+		stage->stageValue = spec->limit;
+		aggregationStages = lappend(aggregationStages, stage);
+	}
+
+	if (spec->projection.value_type != BSON_TYPE_EOD)
+	{
+		AggregationStage *stage = palloc0(sizeof(AggregationStage));
+		pgbson_writer writer;
+		PgbsonWriterInit(&writer);
+		PgbsonWriterAppendValue(&writer, "projection", 10, &spec->projection);
+		if (spec->filter.value_type != BSON_TYPE_EOD)
+		{
+			PgbsonWriterAppendValue(&writer, "filter", 6, &spec->filter);
+		}
+
+		stage->stageDefinition = &ProjectFindStageDefinition;
+		stage->stageValue = ConvertPgbsonToBsonValue(PgbsonWriterGetPgbson(&writer));
+		aggregationStages = lappend(aggregationStages, stage);
+	}
+
+	return aggregationStages;
+}
+
+
 /*
  * Looks up the collection, sets context fields, and calls ApplyFindSpecCore.
  */
@@ -2414,6 +2751,7 @@ ApplyFindSpec(const FindSpec *spec, MongoCollection *collection,
 			  AggregationPipelineBuildContext *context)
 {
 	context->variableSpec = (Expr *) MakeBsonConst(spec->parsedVariables);
+	SetStreamingSkipLimitForFind(spec, collection, queryData, cursorParamKind);
 
 	context->isSingleRowResult = false;
 	if (spec->sort.value_type != BSON_TYPE_EOD)
@@ -2430,14 +2768,111 @@ ApplyFindSpec(const FindSpec *spec, MongoCollection *collection,
 	{
 		context->requiresPersistentCursor = true;
 	}
-
 	context->mongoCollection = collection;
-	Query *query = GenerateBaseTableQuery(spec->databaseDatum, &spec->collectionName,
-										  spec->collectionUuid, &spec->indexHint,
-										  context);
-	Query *baseQuery = query;
 
-	return ApplyFindSpecCore(spec, query, baseQuery, queryData, cursorParamKind, context);
+	List *aggregationStages = NIL;
+	Query *query = GenerateBaseTableQueryAndGetStages(spec->databaseDatum,
+													  &spec->collectionName,
+													  spec->collectionUuid,
+													  &spec->indexHint,
+													  context,
+													  &aggregationStages);
+
+	if (aggregationStages == NIL)
+	{
+		return ApplyFindSpecCore(spec, query, queryData, cursorParamKind, context);
+	}
+
+	aggregationStages = BuildAggregationStagesForFind(aggregationStages, spec);
+	return ApplyAggregationStagesToBaseQuery(query, cursorParamKind, queryData,
+											 context, aggregationStages, false);
+}
+
+
+/*
+ * Selects the find-owned counts that can be streamed before cursor_tracker is
+ * added. Views are excluded before GenerateBaseTableQuery replaces them with
+ * their underlying collection.
+ */
+static void
+SetStreamingSkipLimitForFind(const FindSpec *spec, MongoCollection *collection,
+							 QueryData *queryData,
+							 CursorParamKind cursorParamKind)
+{
+	bool isCursorResume = queryData->cursorStateConst != NULL &&
+						  !queryData->isAggregationQueryCursorRewrite;
+
+	if (!EnableDynamicCursorWithSkipLimit && !isCursorResume)
+	{
+		return;
+	}
+
+	int64 remainingLimit = queryData->streamingLimit;
+
+	queryData->streamingLimit = 0;
+	queryData->streamingSkip = 0;
+
+	int64 skipValue = spec->skip.value_type == BSON_TYPE_EOD ?
+					  0 : ParseSkipValue(&spec->skip);
+	int64 limitValue = spec->limit.value_type == BSON_TYPE_EOD ?
+					   0 : ParseLimitValue(&spec->limit);
+
+	bool canStreamSkipLimit = cursorParamKind == CursorParamKind_Dynamic &&
+							  collection != NULL &&
+							  collection->shardKey == NULL &&
+							  collection->viewDefinition == NULL;
+
+	if (isCursorResume &&
+		(((remainingLimit > 0) != (limitValue > 1)) ||
+		 (!canStreamSkipLimit && (remainingLimit > 0 || skipValue > 0))))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Cannot resume dynamic cursor with invalid remaining skip/limit state.")));
+	}
+
+	if (canStreamSkipLimit)
+	{
+		queryData->streamingSkip = skipValue;
+		queryData->streamingLimit = isCursorResume ?
+									remainingLimit : (limitValue > 1 ? limitValue : 0);
+	}
+}
+
+
+/*
+ * Applies resume-time count mutations after the find stages have built the
+ * count-owning query.
+ */
+static void
+RewriteQueryForSkipLimit(Query *query, QueryData *queryData)
+{
+	bool isCursorResume = queryData->cursorStateConst != NULL &&
+						  !queryData->isAggregationQueryCursorRewrite;
+	bool clearOffset = isCursorResume && queryData->hasFetchedRows;
+
+	if (isCursorResume && queryData->streamingLimit > 0)
+	{
+		Const *limitConst = query->limitCount != NULL &&
+							IsA(query->limitCount, Const) ?
+							(Const *) query->limitCount : NULL;
+		if (limitConst == NULL || limitConst->constisnull ||
+			limitConst->consttype != INT8OID ||
+			DatumGetInt64(limitConst->constvalue) <= 1 ||
+			queryData->streamingLimit > DatumGetInt64(limitConst->constvalue))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Cannot resume dynamic cursor because the remaining limit does not match the original query.")));
+		}
+		limitConst->constvalue = Int64GetDatum(queryData->streamingLimit);
+	}
+
+	if (clearOffset)
+	{
+		query->limitOffset = NULL;
+		queryData->streamingSkip = 0;
+	}
 }
 
 
@@ -2446,24 +2881,25 @@ ApplyFindSpec(const FindSpec *spec, MongoCollection *collection,
  * project) and attaches cursor functions.
  */
 static Query *
-ApplyFindSpecCore(const FindSpec *spec, Query *query, Query *baseQuery,
+ApplyFindSpecCore(const FindSpec *spec, Query *query,
 				  QueryData *queryData, CursorParamKind cursorParamKind,
 				  AggregationPipelineBuildContext *context)
 {
+	Query *baseQuery = query;
+
 	if (cursorParamKind == CursorParamKind_Dynamic &&
 		!TryAddDynamicCursorQuery(cursorParamKind, queryData, query, context))
 	{
-		/* Fall back to streaming cursor if dynamic cursor cannot be added */
 		cursorParamKind = CursorParamKind_Streaming;
-
-		/* If we couldn't add dynamic cursors then fall back to not allowing this */
 		context->joinStatus = JoinStageStatus_Unknown;
+		queryData->streamingLimit = 0;
+		queryData->streamingSkip = 0;
 	}
 
 	/* First apply match */
 	if (spec->filter.value_type != BSON_TYPE_EOD)
 	{
-		query = HandleMatch(&spec->filter, query, context);
+		query = HandleMatchForFind(&spec->filter, query, context);
 		context->stageNum++;
 	}
 
@@ -2477,38 +2913,26 @@ ApplyFindSpecCore(const FindSpec *spec, Query *query, Query *baseQuery,
 	/* Then do skip and then limit */
 	if (spec->skip.value_type != BSON_TYPE_EOD)
 	{
-		query = HandleSkip(&spec->skip, query, context);
+		query = HandleFindSkip(&spec->skip, query, context);
 		context->stageNum++;
 	}
 
 	if (spec->limit.value_type != BSON_TYPE_EOD)
 	{
-		query = HandleLimit(&spec->limit, query, context);
+		query = HandleFindLimit(&spec->limit, query, context);
 		context->stageNum++;
 	}
 
-	/* $near and $nearSphere add sort clause to query, for them we need persistent cursor. */
-	if (query->sortClause)
-	{
-		context->requiresPersistentCursor = true;
-	}
+	/* Projection migration wraps this query but leaves it as the count owner. */
+	Query *skipLimitQuery = query;
 
 	/* finally update projection */
 	if (spec->projection.value_type != BSON_TYPE_EOD)
 	{
-		/* Before applying projection - check if we need to
-		 * push to a subquery. We do this only if we have
-		 * skip to avoid projecting on documents we won't need.
-		 */
-		if (context->requiresSubQuery &&
-			context->requiresPersistentCursor &&
-			query->limitOffset != NULL)
-		{
-			query = MigrateQueryToSubQuery(query, context);
-		}
-
 		query = HandleProjectFind(&spec->projection, &spec->filter, query, context);
 	}
+
+	RewriteQueryForSkipLimit(skipLimitQuery, queryData);
 
 	if (rt_fetch(1, query->rtable)->rtekind != RTE_RELATION)
 	{
@@ -2588,6 +3012,7 @@ ParseFindQueryAndLookupCollection(text *database, pgbson *findSpec,
 	/* For finds, we can generally query the shard directly if available. */
 	plan->context.allowShardBaseTable = true;
 	plan->context.databaseNameDatum = database;
+	plan->context.shouldResolveDefaultCollation = true;
 
 	/* Find queries have no joins */
 	plan->context.joinStatus = JoinStageStatus_NoJoinsOrUnions;
@@ -2599,6 +3024,8 @@ ParseFindQueryAndLookupCollection(text *database, pgbson *findSpec,
 		PointerGetDatum(cstring_to_text_with_len(plan->spec.collectionName.string,
 												 plan->spec.collectionName.length)),
 		AccessShareLock);
+
+	ResolveAndCaptureCollation(plan->collection, queryData, &plan->context);
 
 	/*
 	 * Set the namespace name now so the remote-dispatch path (which skips
@@ -2730,6 +3157,7 @@ GenerateCountQuery(text *databaseDatum, pgbson *countSpec, bool setStatementTime
 	AggregationPipelineBuildContext context = { 0 };
 	context.databaseNameDatum = databaseDatum;
 	context.joinStatus = JoinStageStatus_Unknown;
+	context.shouldResolveDefaultCollation = true;
 
 	bson_iter_t countIterator;
 	PgbsonInitIterator(countSpec, &countIterator);
@@ -2796,15 +3224,19 @@ GenerateCountQuery(text *databaseDatum, pgbson *countSpec, bool setStatementTime
 			ReportFeatureUsage(FEATURE_COLLATION);
 			if (EnableCollation)
 			{
-				EnsureTopLevelFieldType("collation", &countIterator,
-										BSON_TYPE_DOCUMENT);
-				ParseAndGetCollationString(value, context.collationString);
+				if (EnsureTopLevelFieldIsDocumentNullOrEmptyOk(
+						"collation", &countIterator))
+				{
+					context.shouldResolveDefaultCollation = false;
+					ParseAndGetCollationString(value, context.collationString);
+				}
 			}
 			else if (!SkipFailOnCollation)
 			{
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								errmsg(
-									"collation is not supported in the count command yet.")));
+									"Collation support is disabled. "
+									"Enable it to use 'count.collation'.")));
 			}
 		}
 		else if (StringViewEqualsCString(&keyView, "$db"))
@@ -2839,12 +3271,21 @@ GenerateCountQuery(text *databaseDatum, pgbson *countSpec, bool setStatementTime
 
 	Query *query = GenerateBaseTableQuery(databaseDatum, &collectionName, collectionUuid,
 										  &indexHint, &context);
+	if (context.requiresSubQuery)
+	{
+		query = MigrateQueryToSubQuery(query, &context);
+	}
+
+	bool isView = context.mongoCollection != NULL &&
+				  strcmp(collectionName.string,
+						 context.mongoCollection->name.collectionName) != 0;
 
 	/*
 	 * the count() query which has no filter/skip/limit/etc can be done via an estimatedDocumentCount
 	 * In this case, we rewrite the query as a collStats aggregation query with a project to make it the appropriate output.
 	 */
-	if (!hasQueryModifier && context.mongoCollection != NULL)
+	if (!hasQueryModifier && context.mongoCollection != NULL &&
+		!isView)
 	{
 		/* Collection exists, get a collStats: { "count": {} } */
 		pgbson_writer collStatsWriter;
@@ -2972,6 +3413,9 @@ GenerateDistinctQuery(text *databaseDatum, pgbson *distinctSpec, bool setStateme
 	context.databaseNameDatum = databaseDatum;
 	context.joinStatus = JoinStageStatus_Unknown;
 
+	/* Distinct supports collation starting with version 1.1. */
+	context.shouldResolveDefaultCollation = IsClusterVersionAtleast(DocDB_V1, 1, 0);
+
 	bson_iter_t distinctIter;
 	PgbsonInitIterator(distinctSpec, &distinctIter);
 
@@ -3021,11 +3465,29 @@ GenerateDistinctQuery(text *databaseDatum, pgbson *distinctSpec, bool setStateme
 		else if (StringViewEqualsCString(&keyView, "collation"))
 		{
 			ReportFeatureUsage(FEATURE_COLLATION);
-			if (!SkipFailOnCollation)
+			bool isCollationSchemaSupported = IsClusterVersionAtleast(DocDB_V1, 1, 0);
+			if (EnableCollation && isCollationSchemaSupported)
 			{
+				if (EnsureTopLevelFieldIsDocumentNullOrEmptyOk(
+						"collation", &distinctIter))
+				{
+					context.shouldResolveDefaultCollation = false;
+					ParseAndGetCollationString(value, context.collationString);
+				}
+			}
+			else if (!SkipFailOnCollation)
+			{
+				if (!isCollationSchemaSupported)
+				{
+					ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									errmsg(
+										"collation is not supported in the distinct command yet.")));
+				}
+
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								errmsg(
-									"collation is not supported in the distinct command yet.")));
+									"Collation support is disabled. "
+									"Enable it to use 'distinct.collation'.")));
 			}
 		}
 		else if (StringViewEqualsCString(&keyView, "$db"))
@@ -3079,6 +3541,10 @@ GenerateDistinctQuery(text *databaseDatum, pgbson *distinctSpec, bool setStateme
 	context.allowShardBaseTable = true;
 	Query *query = GenerateBaseTableQuery(databaseDatum, &collectionName, collectionUuid,
 										  &indexHint, &context);
+	if (context.requiresSubQuery)
+	{
+		query = MigrateQueryToSubQuery(query, &context);
+	}
 
 	/* First apply match */
 	if (filter.value_type != BSON_TYPE_EOD)
@@ -3135,7 +3601,7 @@ ParseGetMore(text **databaseName, pgbson *getMoreSpec, QueryData *queryData, boo
 			EnsureTopLevelFieldIsNumberLike("getMore.maxTimeMS", value);
 			int32_t maxTimeMS = BsonValueAsInt32(value);
 
-			if (EnableTailableCursorMaxAwaitTime && isTailableCursor)
+			if (isTailableCursor)
 			{
 				/*
 				 * For tailable cursors such as change streams, drivers stash the
@@ -3153,10 +3619,6 @@ ParseGetMore(text **databaseName, pgbson *getMoreSpec, QueryData *queryData, boo
 			{
 				/*
 				 * For regular cursors, maxTimeMS is a statement timeout.
-				 * Also the fallback path when the maxAwaitTimeMS feature is
-				 * disabled via the EnableTailableCursorMaxAwaitTime kill switch:
-				 * we revert to the pre-feature behavior of treating maxTimeMS
-				 * as a statement timeout for tailable cursors as well.
 				 */
 				SetExplicitStatementTimeout(maxTimeMS);
 			}
@@ -3250,11 +3712,8 @@ CanInlineLookupPipeline(const bson_value_t *pipeline,
 		}
 
 		/* Now handle each stage */
-		const AggregationStageDefinition *definition = bsearch(
-			stageElement.path, StageDefinitions,
-			AggregationStageCount,
-			sizeof(AggregationStageDefinition),
-			CompareStageByStageName);
+		const AggregationStageDefinition *definition =
+			GetAggregationStageDefinition(stageElement.path);
 		if (definition == NULL)
 		{
 			canInline = false;
@@ -4296,6 +4755,16 @@ HandleProjectFind(const bson_value_t *existingValue, const bson_value_t *queryVa
 		return query;
 	}
 
+	/* Before applying projection - check if we need to
+	 * push to a subquery. We do this only if we have
+	 * skip to avoid projecting on documents we won't need.
+	 */
+	if (context->requiresPersistentCursor &&
+		query->limitOffset != NULL)
+	{
+		query = MigrateQueryToSubQuery(query, context);
+	}
+
 	/* The first projector is the document */
 	TargetEntry *firstEntry = linitial(query->targetList);
 
@@ -4352,6 +4821,34 @@ HandleProjectFind(const bson_value_t *existingValue, const bson_value_t *queryVa
 }
 
 
+static Query *
+HandleProjectFindStage(const bson_value_t *stageValue, Query *query,
+					   AggregationPipelineBuildContext *context)
+{
+	EnsureTopLevelFieldValueType("$projectFind", stageValue, BSON_TYPE_DOCUMENT);
+
+	bson_value_t projection = { .value_type = BSON_TYPE_EOD };
+	bson_value_t filter = { .value_type = BSON_TYPE_EOD };
+	bson_iter_t stageIter;
+	BsonValueInitIterator(stageValue, &stageIter);
+	while (bson_iter_next(&stageIter))
+	{
+		const char *key = bson_iter_key(&stageIter);
+		if (strcmp(key, "projection") == 0)
+		{
+			projection = *bson_iter_value(&stageIter);
+		}
+		else if (strcmp(key, "filter") == 0)
+		{
+			filter = *bson_iter_value(&stageIter);
+		}
+	}
+
+	Assert(projection.value_type != BSON_TYPE_EOD);
+	return HandleProjectFind(&projection, &filter, query, context);
+}
+
+
 /*
  * Mutates the query for the $replaceRoot stage
  */
@@ -4376,12 +4873,10 @@ HandleReplaceRoot(const bson_value_t *existingValue, Query *query,
  * If there is a limit, then injects a new subquery and sets the skip
  * since Skip is processed before limit in PG.
  */
-static Query *
-HandleSkip(const bson_value_t *existingValue, Query *query,
-		   AggregationPipelineBuildContext *context)
+static int64
+ParseSkipValue(const bson_value_t *value)
 {
-	ReportFeatureUsage(FEATURE_STAGE_SKIP);
-	if (!BsonValueIsNumber(existingValue))
+	if (!BsonValueIsNumber(value))
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107200),
 						errmsg(
@@ -4389,16 +4884,16 @@ HandleSkip(const bson_value_t *existingValue, Query *query,
 	}
 
 	bool checkFixedInteger = true;
-	if (!IsBsonValueUnquantized64BitInteger(existingValue, checkFixedInteger))
+	if (!IsBsonValueUnquantized64BitInteger(value, checkFixedInteger))
 	{
-		double doubleValue = BsonValueAsDouble(existingValue);
+		double doubleValue = BsonValueAsDouble(value);
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107200),
 						errmsg(
 							"Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: %f",
 							doubleValue)));
 	}
 
-	int64_t skipValue = BsonValueAsInt64(existingValue);
+	int64 skipValue = BsonValueAsInt64(value);
 	if (skipValue < 0)
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107200),
@@ -4406,6 +4901,17 @@ HandleSkip(const bson_value_t *existingValue, Query *query,
 							"Invalid argument provided to $skip stage: A non-negative numerical value was expected in $skip, but received %ld.",
 							skipValue)));
 	}
+
+	return skipValue;
+}
+
+
+static Query *
+HandleSkip(const bson_value_t *existingValue, Query *query,
+		   AggregationPipelineBuildContext *context)
+{
+	ReportFeatureUsage(FEATURE_STAGE_SKIP);
+	int64 skipValue = ParseSkipValue(existingValue);
 
 	if (skipValue == 0)
 	{
@@ -4443,32 +4949,40 @@ HandleSkip(const bson_value_t *existingValue, Query *query,
 }
 
 
+static Query *
+HandleFindSkip(const bson_value_t *existingValue, Query *query,
+			   AggregationPipelineBuildContext *context)
+{
+	query = HandleSkip(existingValue, query, context);
+	context->requiresSubQuery = false;
+	return query;
+}
+
+
 /*
  * Mutates the query for the $limit stage
  * Simply updates the limit in the current query.
  */
-static Query *
-HandleLimit(const bson_value_t *existingValue, Query *query,
-			AggregationPipelineBuildContext *context)
+static int64
+ParseLimitValue(const bson_value_t *value)
 {
-	ReportFeatureUsage(FEATURE_STAGE_LIMIT);
-	if (!BsonValueIsNumber(existingValue))
+	if (!BsonValueIsNumber(value))
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107201),
 						errmsg("the limit must be specified as a number")));
 	}
 
 	bool checkFixedInteger = true;
-	if (!IsBsonValue64BitInteger(existingValue, checkFixedInteger))
+	if (!IsBsonValue64BitInteger(value, checkFixedInteger))
 	{
-		double doubleValue = BsonValueAsDouble(existingValue);
+		double doubleValue = BsonValueAsDouble(value);
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107201),
 						errmsg(
 							"Invalid $limit stage argument: value cannot be represented as a 64-bit integer: $limit: %f",
 							doubleValue)));
 	}
 
-	int64_t limitValue = BsonValueAsInt64(existingValue);
+	int64 limitValue = BsonValueAsInt64(value);
 	if (limitValue < 0)
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION5107201),
@@ -4482,6 +4996,17 @@ HandleLimit(const bson_value_t *existingValue, Query *query,
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION15958),
 						errmsg("The specified limit value must always be positive")));
 	}
+
+	return limitValue;
+}
+
+
+static Query *
+HandleLimit(const bson_value_t *existingValue, Query *query,
+			AggregationPipelineBuildContext *context)
+{
+	ReportFeatureUsage(FEATURE_STAGE_LIMIT);
+	int64 limitValue = ParseLimitValue(existingValue);
 
 	if (query->limitCount != NULL)
 	{
@@ -4504,6 +5029,16 @@ HandleLimit(const bson_value_t *existingValue, Query *query,
 	 */
 	context->requiresSubQuery = true;
 
+	return query;
+}
+
+
+static Query *
+HandleFindLimit(const bson_value_t *existingValue, Query *query,
+				AggregationPipelineBuildContext *context)
+{
+	query = HandleLimit(existingValue, query, context);
+	context->requiresSubQuery = false;
 	return query;
 }
 
@@ -4536,8 +5071,9 @@ HandleMatchWithIndexFilter(const bson_value_t *existingValue, Query *query,
 	TargetEntry *entry = linitial(query->targetList);
 
 	if (context->joinStatus == JoinStageStatus_NoJoinsOrUnions &&
-		EnableSubqueryPushdownForMatch &&
-		EnableDynamicCursors &&
+		(ShouldEnableDynamicCursors() ||
+		 (EnableSubqueryPushdownForMatchOnPersistedCursors &&
+		  context->requiresPersistentCursor)) &&
 		IsA(entry->expr, FuncExpr))
 	{
 		/* If we're not doing a filter on a Var field and it's being
@@ -4548,6 +5084,15 @@ HandleMatchWithIndexFilter(const bson_value_t *existingValue, Query *query,
 		 * To achieve this and ensure that subquery pullup works, we add an
 		 * offset 0 (since offset 0) is skipped by the planner but not by
 		 * the subquery optimizer, and push it to a subquery.
+		 * This benefits dynamic cursors as well as persisted cursors:
+		 * persisted cursors track continuation via query-level draining
+		 * (portal/file position), not by reaching into scan nodes, so the
+		 * added SubqueryScan is transparent and needs no extra handling.
+		 * For persisted cursors we only do this when the pipeline already
+		 * resolves to a persistent cursor: the added SubqueryScan cannot be
+		 * streamed over, so applying it to a streaming-eligible pipeline would
+		 * force it onto a persistent cursor, which is a regression. Dynamic
+		 * cursors see through the SubqueryScan, so they are unaffected.
 		 * TODO: Be more aggressive in the subquery pushdown (not just if
 		 * there exists a $lookup somewhere in the pipeline).
 		 */
@@ -4596,6 +5141,23 @@ HandleMatch(const bson_value_t *existingValue, Query *query,
 			AggregationPipelineBuildContext *context)
 {
 	return HandleMatchWithIndexFilter(existingValue, query, context, NULL);
+}
+
+
+static Query *
+HandleMatchForFind(const bson_value_t *existingValue, Query *query,
+				   AggregationPipelineBuildContext *context)
+{
+	int sortClauseCount = list_length(query->sortClause);
+	query = HandleMatch(existingValue, query, context);
+
+	/* $near and $nearSphere add an ordering that requires a persistent cursor. */
+	if (list_length(query->sortClause) > sortClauseCount)
+	{
+		context->requiresPersistentCursor = true;
+	}
+
+	return query;
 }
 
 
@@ -4868,6 +5430,12 @@ GenerateMultiExpressionRepathExpression(List *repathArgs, bool overrideArrayInPr
 }
 
 
+/*
+ * Derive shard_key_value/object_id quals only for a level-zero document Var
+ * referencing the collection's RTE_RELATION, not a transformed pipeline target.
+ * Call AddShardKeyQual after accepting shard targeting so find and aggregate
+ * share the version check and (bson, bson, int8) marker arguments.
+ */
 static List *
 AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 						AggregationPipelineBuildContext *context,
@@ -4914,6 +5482,9 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 			{
 				hasShardKeyFilters = true;
 				existingQuals = lappend(existingQuals, shardKeyFilters);
+				existingQuals = AddShardKeyQual(existingQuals, entry->expr,
+												context->mongoCollection->shardKey,
+												var->varno);
 
 				/* Track whether shard key targeting is equality or $in */
 				bool isInFilter = IsA(shardKeyFilters, BoolExpr) &&
@@ -5420,11 +5991,25 @@ HandleDistinct(const StringView *distinctKey, Query *query,
 	Expr *currentProjection = firstEntry->expr;
 	Const *unwindValue = MakeTextConst(distinctKey->string,
 									   distinctKey->length);
-	List *args = list_make2(currentProjection, unwindValue);
+	bool hasCollation = IsCollationApplicable(context->collationString);
+	List *args;
+	Oid distinctUnwindFunctionOid;
+	if (hasCollation)
+	{
+		args = list_make3(currentProjection, unwindValue,
+						  MakeTextConst(context->collationString,
+										strlen(context->collationString)));
+		distinctUnwindFunctionOid = BsonDistinctUnwindWithCollationFunctionOid();
+	}
+	else
+	{
+		args = list_make2(currentProjection, unwindValue);
+		distinctUnwindFunctionOid = BsonDistinctUnwindFunctionOid();
+	}
 
 	/* Create a distinct unwind - to expand arrays and such */
 	resultExpr = makeFuncExpr(
-		BsonDistinctUnwindFunctionOid(), BsonTypeId(), args, InvalidOid,
+		distinctUnwindFunctionOid, BsonTypeId(), args, InvalidOid,
 		InvalidOid, COERCE_EXPLICIT_CALL);
 	resultExpr->funcretset = true;
 	firstEntry->expr = (Expr *) resultExpr;
@@ -5432,8 +6017,13 @@ HandleDistinct(const StringView *distinctKey, Query *query,
 
 	/* Add the distinct */
 	SortGroupClause *distinctSortGroup = makeNode(SortGroupClause);
-	distinctSortGroup->eqop = BsonEqualOperatorId();
-	distinctSortGroup->sortop = BsonLessThanOperatorId();
+	distinctSortGroup->eqop = hasCollation ?
+							  BsonOrderyByEqOperatorId() :
+							  BsonEqualOperatorId();
+	distinctSortGroup->sortop = hasCollation ?
+								BsonOrderyByLtOperatorId() :
+								BsonLessThanOperatorId();
+	distinctSortGroup->hashable = false;
 	distinctSortGroup->tleSortGroupRef = assignSortGroupRef(firstEntry,
 															query->targetList);
 	query->distinctClause = list_make1(distinctSortGroup);
@@ -5444,7 +6034,7 @@ HandleDistinct(const StringView *distinctKey, Query *query,
 	parseState->p_next_resno = firstEntry->resno + 1;
 
 	/* Add the full scan expr to be able to push the sort to an index */
-	if (CanPushSortFilterToIndex(query, context) && EnableDistinctIndexPushdown)
+	if (CanPushSortFilterToIndex(query, context))
 	{
 		pgbsonelement sortSpecElement = { 0 };
 		sortSpecElement.path = distinctKey->string;
@@ -5488,6 +6078,7 @@ HandleDistinct(const StringView *distinctKey, Query *query,
 
 	query = MigrateQueryToSubQuery(query, context);
 	firstEntry = linitial(query->targetList);
+
 	Aggref *aggref = CreateSingleArgAggregate(BsonDistinctAggregateFunctionOid(),
 											  firstEntry->expr, parseState);
 
@@ -5897,6 +6488,7 @@ HandleSort(const bson_value_t *existingValue, Query *query,
 			Expr *sortInput = entry->expr;
 			pgbsonelement subOrderingElement;
 			bool isSortByMeta = false;
+			bool isSortByMetaTextScore = false;
 			if (element.bsonValue.value_type == BSON_TYPE_DOCUMENT &&
 				TryGetBsonValueToPgbsonElement(&element.bsonValue, &subOrderingElement) &&
 				subOrderingElement.pathLength == 5 &&
@@ -5904,6 +6496,10 @@ HandleSort(const bson_value_t *existingValue, Query *query,
 			{
 				RangeTblEntry *rte = linitial(query->rtable);
 				isSortByMeta = true;
+				isSortByMetaTextScore =
+					subOrderingElement.bsonValue.value_type == BSON_TYPE_UTF8 &&
+					strcmp(subOrderingElement.bsonValue.value.v_utf8.str,
+						   "textScore") == 0;
 				if (rte->rtekind == RTE_RELATION ||
 					rte->rtekind == RTE_FUNCTION)
 				{
@@ -5965,10 +6561,30 @@ HandleSort(const bson_value_t *existingValue, Query *query,
 				sortOrderConst = MakeBsonConst(updatedSortDoc);
 			}
 
+			/*
+			 * When enabled on a new-enough cluster, a $meta:"textScore" sort
+			 * uses an order by that receives the text index options and TSQuery
+			 * as explicit arguments instead of reading process-global query
+			 * state. The index options and TSQuery are only resolved during
+			 * planning, so they are emitted here as null placeholders and filled
+			 * in by the planner once the text index is matched.
+			 */
+			bool useOrderByMeta = isSortByMetaTextScore &&
+								  EnableSkipUseQueryTextData &&
+								  IsClusterVersionAtleast(DocDB_V1, 0, 0);
+
 			List *args = NIL;
 
+			if (useOrderByMeta)
+			{
+				funcOid = BsonOrderByMetaFunctionOid();
+				funcReturnType = BsonTypeId();
+				Const *indexOptionsConst = makeNullConst(BYTEAOID, -1, InvalidOid);
+				Const *queryConst = makeNullConst(TSQUERYOID, -1, InvalidOid);
+				args = list_make3(sortInput, indexOptionsConst, queryConst);
+			}
 			/* apply collation to the sort comparison */
-			if (IsCollationApplicable(context->collationString))
+			else if (IsCollationApplicable(context->collationString))
 			{
 				funcOid = funcOidWithCollation;
 				Const *collationConst = MakeTextConst(context->collationString,
@@ -6822,7 +7438,7 @@ HandleSortGroup(const bson_value_t *existingValue, Query *query,
 
 	/* Drop the explicit Sort node when :
 	 * 1) Group keys form a non-dotted prefix of the sort keys; any remaining suffix keys are pushed into the
-	 * accumulator's ORDER BY.  Gated by EnableSortPushToAccumulatorWithPrefix.
+	 * accumulator's ORDER BY.
 	 * 2) No order-sensitive accumulators are present.
 	 * */
 	bool hasSuffixSort = analysisResult.suffixSortSpec.value_type != BSON_TYPE_EOD;
@@ -6830,8 +7446,7 @@ HandleSortGroup(const bson_value_t *existingValue, Query *query,
 	{
 		ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_SORT_PREFIX_CANDIDATE);
 	}
-	bool prefixOptimization = analysisResult.groupKeysFormSortPrefix &&
-							  EnableSortPushToAccumulatorWithPrefix;
+	bool prefixOptimization = analysisResult.groupKeysFormSortPrefix;
 	bool canPushSort = prefixOptimization && hasSuffixSort;
 	bool canSkipSortNode = prefixOptimization || analysisResult.canDropSort;
 
@@ -6895,15 +7510,19 @@ AddGroupExpression(Expr *expression, ParseState *parseState, char *identifiers,
 
 
 /*
- * Given an accumulator expression, checks whether it can be statically
- * evaluated to a const. If it can, then returns a const "Expr".
- * If not, returns the original docExpr.
+ * Checks whether a group expression is constant under the supplied collation.
+ * Constant expressions do not need the input document.
  */
 static Expr *
 GetDocumentExprForGroupAccumulatorValue(const bson_value_t *accumulatorValue,
-										Expr *docExpr)
+										Expr *docExpr, const char *collationString)
 {
 	ParseAggregationExpressionContext parseContext = { 0 };
+	if (IsCollationApplicable(collationString))
+	{
+		parseContext.collationString = collationString;
+	}
+
 	AggregationExpressionData expressionData;
 	memset(&expressionData, 0, sizeof(AggregationExpressionData));
 
@@ -7032,7 +7651,8 @@ AddSimpleGroupAccumulator(Query *query, const bson_value_t *accumulatorValue,
 												  accumulatorValue));
 
 	documentExpr = GetDocumentExprForGroupAccumulatorValue(accumulatorValue,
-														   documentExpr);
+														   documentExpr,
+														   collationString);
 
 	FuncExpr *accumFunc = MakeGroupAccumulatorExpressionGet(documentExpr, constValue,
 															variableSpec,
@@ -7062,7 +7682,8 @@ AddSimpleGroupAccumulatorWithExpr(Query *query, const bson_value_t *accumulatorV
 	Expr *exprConst = (Expr *) MakeBsonConst(BsonValueToDocumentPgbson(accumulatorValue));
 
 	documentExpr = GetDocumentExprForGroupAccumulatorValue(accumulatorValue,
-														   documentExpr);
+														   documentExpr,
+														   context->collationString);
 
 	if (IsDistributedShardContext(context) &&
 		BsonTypeId() != DocumentDBCoreBsonTypeId())
@@ -7119,29 +7740,13 @@ AddSumGroupAccumulator(Query *query, const bson_value_t *accumulatorValue,
 
 	if (!useNewCountAggregate)
 	{
-		if (CanUseWithExprAggregates())
-		{
-			return AddSimpleGroupAccumulatorWithExpr(query, accumulatorValue,
-													 repathArgs, accumulatorText,
-													 parseState, identifiers,
-													 documentExpr,
-													 BsonSumWithExprAggregateFunctionOid(),
-													 context,
-													 NULL);
-		}
-		else
-		{
-			RejectCollationForGroupAccumulator(context, "$sum");
-
-			const char *collationStringIgnore = NULL;
-			return AddSimpleGroupAccumulator(query, accumulatorValue, repathArgs,
-											 accumulatorText, parseState,
-											 identifiers, documentExpr,
-											 BsonSumAggregateFunctionOid(),
-											 context->variableSpec,
-											 collationStringIgnore,
-											 NULL);
-		}
+		return AddSimpleGroupAccumulatorWithExpr(query, accumulatorValue,
+												 repathArgs, accumulatorText,
+												 parseState, identifiers,
+												 documentExpr,
+												 BsonSumWithExprAggregateFunctionOid(),
+												 context,
+												 NULL);
 	}
 
 	Expr *constValue = (Expr *) makeConst(INT4OID, -1, InvalidOid, 4, Int32GetDatum(1),
@@ -7628,17 +8233,6 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 				AggregationPipelineBuildContext *context,
 				const bson_value_t *accumulatorSortSpec)
 {
-	/*
-	 * Collation in $group needs the WithExpr aggregates. Accumulators that
-	 * still cannot honor it are rejected individually below.
-	 */
-	if (IsCollationApplicable(context->collationString) &&
-		!(CanUseWithExprMinMaxAggregates() || CanUseWithExprAggregates()))
-	{
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("collation is not supported in $group stage yet.")));
-	}
-
 	ReportFeatureUsage(FEATURE_STAGE_GROUP);
 
 	/* Part 1, let's do the group */
@@ -7659,6 +8253,24 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 	/* Take the current output (That's to be grouped)*/
 	TargetEntry *origEntry = linitial(query->targetList);
 
+	if (EnableSubqueryPushdownForGroup &&
+		context->joinStatus == JoinStageStatus_NoJoinsOrUnions &&
+		IsA(origEntry->expr, FuncExpr))
+	{
+		/* Prevent pull-up from duplicating computed input across group consumers. */
+		if (query->limitOffset == NULL)
+		{
+			bool isNull = false;
+			bool byValue = true;
+			query->limitOffset = (Node *) makeConst(INT8OID, -1, InvalidOid,
+													sizeof(int64_t), Int64GetDatum(0),
+													isNull, byValue);
+		}
+
+		query = MigrateQueryToSubQuery(query, context);
+		origEntry = linitial(query->targetList);
+	}
+
 	/* Clear the group's output */
 	query->targetList = NIL;
 
@@ -7675,15 +8287,8 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		{
 			if (idAlreadyFound)
 			{
-				ReportFeatureUsage(FEATURE_STAGE_GROUP_DUPLICATE_ID);
-
-				if (FailOnGroupIdDuplicate)
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION15948),
-									errmsg("a group's _id may only be specified once")));
-				}
-
-				break;
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION15948),
+								errmsg("a group's _id may only be specified once")));
 			}
 
 			idValue = *bson_iter_value(&groupIter);
@@ -7722,8 +8327,9 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 	List *groupArgs;
 	Oid bsonExpressionGetFunction;
 
-	Expr *transformedGroupExpr = GetDocumentExprForGroupAccumulatorValue(&idValue,
-																		 origEntry->expr);
+	Expr *transformedGroupExpr =
+		GetDocumentExprForGroupAccumulatorValue(&idValue, origEntry->expr,
+												context->collationString);
 	bool isGroupConstant = IsA(transformedGroupExpr, Const);
 
 	/* Now do the projector / accumulators
@@ -7740,17 +8346,14 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 	 * For multi-field document _id with index pushdown, decompose into
 	 * individual per-field GROUP BY expressions.
 	 */
-	bool canUseDecomposedGroupBy = isValidForIndexPushdownWithGroupKey &&
-								   idValue.value_type == BSON_TYPE_DOCUMENT &&
-								   numGroupByFields > 1 &&
-								   !isGroupConstant;
-	if (canUseDecomposedGroupBy)
+	bool useDecomposedGroupBy = isValidForIndexPushdownWithGroupKey &&
+								idValue.value_type == BSON_TYPE_DOCUMENT &&
+								numGroupByFields > 1 &&
+								!isGroupConstant;
+	if (useDecomposedGroupBy)
 	{
 		ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_DECOMPOSED_GROUP_BY);
 	}
-
-	bool useDecomposedGroupBy = canUseDecomposedGroupBy &&
-								EnableGroupByCompoundIdIndexPushdown;
 
 	Const *idFieldText = MakeTextConst("_id", 3);
 
@@ -7776,7 +8379,7 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 			const bson_value_t *fieldVal = bson_iter_value(&fieldIter);
 			pgbson *fieldGroupValue = BsonValueToDocumentPgbson(fieldVal);
 			Expr *fieldDocExpr = GetDocumentExprForGroupAccumulatorValue(
-				fieldVal, origEntry->expr);
+				fieldVal, origEntry->expr, context->collationString);
 
 			FuncExpr *fieldGroupFunc;
 			if (IsCollationApplicable(context->collationString))
@@ -7996,32 +8599,14 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_AVG);
 
-			if (CanUseWithExprAggregates())
-			{
-				repathArgs = AddSimpleGroupAccumulatorWithExpr(
-					query, &accumulatorElement.bsonValue,
-					repathArgs,
-					accumulatorText, parseState,
-					identifiers, origEntry->expr,
-					BsonAvgWithExprAggregateFunctionOid(),
-					context,
-					NULL);
-			}
-			else
-			{
-				RejectCollationForGroupAccumulator(context, accumulatorElement.path);
-
-				repathArgs = AddSimpleGroupAccumulator(query,
-													   &accumulatorElement.bsonValue,
-													   repathArgs,
-													   accumulatorText, parseState,
-													   identifiers,
-													   origEntry->expr,
-													   BsonAvgAggregateFunctionOid(),
-													   context->variableSpec,
-													   collationStringIgnore,
-													   NULL);
-			}
+			repathArgs = AddSimpleGroupAccumulatorWithExpr(
+				query, &accumulatorElement.bsonValue,
+				repathArgs,
+				accumulatorText, parseState,
+				identifiers, origEntry->expr,
+				BsonAvgWithExprAggregateFunctionOid(),
+				context,
+				NULL);
 		}
 		else if (StringViewEqualsCString(&accumulatorName, "$sum"))
 		{
@@ -8038,69 +8623,33 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_MAX);
 
-			if (CanUseWithExprMinMaxAggregates())
-			{
-				repathArgs = AddSimpleGroupAccumulatorWithExpr(
-					query, &accumulatorElement.bsonValue,
-					repathArgs,
-					accumulatorText, parseState,
-					identifiers, origEntry->expr,
-					CanUseParallelSafeWithExprAccumulators(
-						context->allowShardBaseTable) ?
-					BsonMaxWithExprInternalAggregateFunctionOid() :
-					BsonMaxWithExprAggregateFunctionOid(),
-					context,
-					NULL);
-			}
-			else
-			{
-				RejectCollationForGroupAccumulator(context, accumulatorElement.path);
-
-				repathArgs = AddSimpleGroupAccumulator(query,
-													   &accumulatorElement.bsonValue,
-													   repathArgs,
-													   accumulatorText, parseState,
-													   identifiers,
-													   origEntry->expr,
-													   BsonMaxAggregateFunctionOid(),
-													   context->variableSpec,
-													   collationStringIgnore,
-													   NULL);
-			}
+			repathArgs = AddSimpleGroupAccumulatorWithExpr(
+				query, &accumulatorElement.bsonValue,
+				repathArgs,
+				accumulatorText, parseState,
+				identifiers, origEntry->expr,
+				CanUseParallelSafeWithExprAccumulators(
+					context->allowShardBaseTable) ?
+				BsonMaxWithExprInternalAggregateFunctionOid() :
+				BsonMaxWithExprAggregateFunctionOid(),
+				context,
+				NULL);
 		}
 		else if (StringViewEqualsCString(&accumulatorName, "$min"))
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_MIN);
 
-			if (CanUseWithExprMinMaxAggregates())
-			{
-				repathArgs = AddSimpleGroupAccumulatorWithExpr(
-					query, &accumulatorElement.bsonValue,
-					repathArgs,
-					accumulatorText, parseState,
-					identifiers, origEntry->expr,
-					CanUseParallelSafeWithExprAccumulators(
-						context->allowShardBaseTable) ?
-					BsonMinWithExprInternalAggregateFunctionOid() :
-					BsonMinWithExprAggregateFunctionOid(),
-					context,
-					NULL);
-			}
-			else
-			{
-				RejectCollationForGroupAccumulator(context, accumulatorElement.path);
-
-				repathArgs = AddSimpleGroupAccumulator(query,
-													   &accumulatorElement.bsonValue,
-													   repathArgs,
-													   accumulatorText, parseState,
-													   identifiers,
-													   origEntry->expr,
-													   BsonMinAggregateFunctionOid(),
-													   context->variableSpec,
-													   collationStringIgnore,
-													   NULL);
-			}
+			repathArgs = AddSimpleGroupAccumulatorWithExpr(
+				query, &accumulatorElement.bsonValue,
+				repathArgs,
+				accumulatorText, parseState,
+				identifiers, origEntry->expr,
+				CanUseParallelSafeWithExprAccumulators(
+					context->allowShardBaseTable) ?
+				BsonMinWithExprInternalAggregateFunctionOid() :
+				BsonMinWithExprAggregateFunctionOid(),
+				context,
+				NULL);
 		}
 		else if (StringViewEqualsCString(&accumulatorName, "$count"))
 		{
@@ -8108,14 +8657,9 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 
 			if (!IsBsonValueEmptyDocument(&accumulatorElement.bsonValue))
 			{
-				ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_COUNT_WITH_ARG);
-
-				if (FailOnNonEmptyGroupCountArg)
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
-									errmsg(
-										"$count:{} accumulator requires 0 arguments")));
-				}
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+								errmsg(
+									"$count:{} accumulator requires 0 arguments")));
 			}
 
 			/* Use the new BSONCOUNT aggregate. */
@@ -8144,36 +8688,17 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 				accumulatorSortSpec != NULL)
 			{
 				TargetEntry *accumulatorTle = NULL;
-				if (CanUseWithExprAggregates())
-				{
-					repathArgs = AddSimpleGroupAccumulatorWithExpr(
-						query, &accumulatorElement.bsonValue,
-						repathArgs,
-						accumulatorText, parseState,
-						identifiers, origEntry->expr,
-						CanUseParallelSafeWithExprAccumulators(
-							context->allowShardBaseTable) ?
-						BsonFirstWithExprInternalAggregateFunctionOid() :
-						BsonFirstWithExprAggregateFunctionOid(),
-						context,
-						&accumulatorTle);
-				}
-				else
-				{
-					RejectCollationForGroupAccumulator(context,
-													   accumulatorElement.path);
-
-					repathArgs = AddSimpleGroupAccumulator(query,
-														   &accumulatorElement.bsonValue,
-														   repathArgs,
-														   accumulatorText, parseState,
-														   identifiers,
-														   origEntry->expr,
-														   BsonFirstOnSortedAggregateFunctionOid(),
-														   context->variableSpec,
-														   collationStringIgnore,
-														   &accumulatorTle);
-				}
+				repathArgs = AddSimpleGroupAccumulatorWithExpr(
+					query, &accumulatorElement.bsonValue,
+					repathArgs,
+					accumulatorText, parseState,
+					identifiers, origEntry->expr,
+					CanUseParallelSafeWithExprAccumulators(
+						context->allowShardBaseTable) ?
+					BsonFirstWithExprInternalAggregateFunctionOid() :
+					BsonFirstWithExprAggregateFunctionOid(),
+					context,
+					&accumulatorTle);
 
 				if (accumulatorSortSpec != NULL)
 				{
@@ -8202,36 +8727,17 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_LAST);
 			if (context->sortSpec.value_type == BSON_TYPE_EOD)
 			{
-				if (CanUseWithExprAggregates())
-				{
-					repathArgs = AddSimpleGroupAccumulatorWithExpr(
-						query, &accumulatorElement.bsonValue,
-						repathArgs,
-						accumulatorText, parseState,
-						identifiers, origEntry->expr,
-						CanUseParallelSafeWithExprAccumulators(
-							context->allowShardBaseTable) ?
-						BsonLastWithExprInternalAggregateFunctionOid() :
-						BsonLastWithExprAggregateFunctionOid(),
-						context,
-						NULL);
-				}
-				else
-				{
-					RejectCollationForGroupAccumulator(context,
-													   accumulatorElement.path);
-
-					repathArgs = AddSimpleGroupAccumulator(query,
-														   &accumulatorElement.bsonValue,
-														   repathArgs,
-														   accumulatorText, parseState,
-														   identifiers,
-														   origEntry->expr,
-														   BsonLastOnSortedAggregateFunctionOid(),
-														   context->variableSpec,
-														   collationStringIgnore,
-														   NULL);
-				}
+				repathArgs = AddSimpleGroupAccumulatorWithExpr(
+					query, &accumulatorElement.bsonValue,
+					repathArgs,
+					accumulatorText, parseState,
+					identifiers, origEntry->expr,
+					CanUseParallelSafeWithExprAccumulators(
+						context->allowShardBaseTable) ?
+					BsonLastWithExprInternalAggregateFunctionOid() :
+					BsonLastWithExprAggregateFunctionOid(),
+					context,
+					NULL);
 			}
 			else
 			{
@@ -8351,7 +8857,6 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		else if (StringViewEqualsCString(&accumulatorName, "$addToSet"))
 		{
 			ReportFeatureUsage(FEATURE_AGGREGATE_GROUP_ADD_TO_SET);
-			RejectCollationForGroupAccumulator(context, accumulatorElement.path);
 			repathArgs = AddSimpleGroupAccumulator(query,
 												   &accumulatorElement.bsonValue,
 												   repathArgs,
@@ -8360,7 +8865,7 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 												   origEntry->expr,
 												   BsonAddToSetAggregateFunctionOid(),
 												   context->variableSpec,
-												   collationStringIgnore,
+												   context->collationString,
 												   NULL);
 		}
 		else if (StringViewEqualsCString(&accumulatorName, "$mergeObjects"))
@@ -9010,7 +9515,19 @@ RequiresPersistentCursorLimit(const bson_value_t *pipelineValue, bool *isSingleR
 	if (pipelineValue->value_type != BSON_TYPE_EOD &&
 		BsonValueIsNumber(pipelineValue))
 	{
-		int32_t limit = BsonValueAsInt32(pipelineValue);
+		bool checkFixedInteger = true;
+		if (!IsBsonValue64BitInteger(pipelineValue, checkFixedInteger))
+		{
+			/* A numeric value that cannot be expressed as a 64-bit integer
+			 * (e.g. NaN or out of range). BsonValueAsInt64 would raise a
+			 * generic conversion error here; defer to ParseLimitValue in the
+			 * stage handler to raise the specific validation error, and treat
+			 * the stage conservatively as persistence-requiring.
+			 */
+			return true;
+		}
+
+		int64_t limit = BsonValueAsInt64(pipelineValue);
 		if (limit == 1)
 		{
 			/* For special case limit 1 - this can be a singleBatch cursor
@@ -9021,7 +9538,7 @@ RequiresPersistentCursorLimit(const bson_value_t *pipelineValue, bool *isSingleR
 		}
 
 		/* Defer to prior */
-		return limit != 1 && limit != 0;
+		return limit != 0;
 	}
 
 	return pipelineValue->value_type != BSON_TYPE_EOD;
@@ -9038,7 +9555,19 @@ RequiresPersistentCursorSkip(const bson_value_t *pipelineValue, bool *isSingleRo
 	if (pipelineValue->value_type != BSON_TYPE_EOD &&
 		BsonValueIsNumber(pipelineValue))
 	{
-		int32_t skip = BsonValueAsInt32(pipelineValue);
+		bool checkFixedInteger = true;
+		if (!IsBsonValueUnquantized64BitInteger(pipelineValue, checkFixedInteger))
+		{
+			/* A numeric value that cannot be expressed as a 64-bit integer
+			 * (e.g. NaN or out of range). BsonValueAsInt64 would raise a
+			 * generic conversion error here; defer to ParseSkipValue in the
+			 * stage handler to raise the specific validation error, and treat
+			 * the stage conservatively as persistence-requiring.
+			 */
+			return true;
+		}
+
+		int64_t skip = BsonValueAsInt64(pipelineValue);
 		return skip != 0;
 	}
 
@@ -9115,7 +9644,6 @@ ExtractViewDefinitionAndPipeline(Datum databaseDatum, pgbson *viewDefinition,
 /*
  * Given the pipeline definition extract the stages as a list of `AggregationStage`.
  * Performs basic validation in the structure of the pipeline.
- * If `context->optimizePipelines` is set to true, the function will optimize the pipelines.
  */
 List *
 ExtractAggregationStages(const bson_value_t *pipelineValue,
@@ -9166,11 +9694,8 @@ ExtractAggregationStages(const bson_value_t *pipelineValue,
 		}
 
 		/* Get the definition of the stage */
-		const AggregationStageDefinition *definition = bsearch(
-			stageElement.path, StageDefinitions,
-			AggregationStageCount,
-			sizeof(AggregationStageDefinition),
-			CompareStageByStageName);
+		const AggregationStageDefinition *definition =
+			GetAggregationStageDefinition(stageElement.path);
 		if (definition == NULL)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_UNRECOGNIZEDCOMMAND),
@@ -9205,6 +9730,11 @@ ExtractAggregationStages(const bson_value_t *pipelineValue,
 			context->joinStatus = JoinStageStatus_HasJoinsOrUnions;
 		}
 
+		if (!definition->allowBaseShardTablePushdown)
+		{
+			context->allowShardBaseTable = false;
+		}
+
 		if (definition->stageEnum == Stage_ChangeStream)
 		{
 			context->requiresTailableCursor = true;
@@ -9215,6 +9745,48 @@ ExtractAggregationStages(const bson_value_t *pipelineValue,
 		stage->stageValue = stageElement.bsonValue;
 
 		aggregationStages = lappend(aggregationStages, stage);
+
+		/*
+		 * Determine up front whether the fully resolved query will resolve to a
+		 * persistent cursor. requiresPersistentCursor is otherwise only known
+		 * incrementally during mutation (a stage sees the stages before it, but
+		 * not after it), so a stage that wants to avoid forcing a
+		 * streaming-eligible pipeline onto a persistent cursor has no way to see
+		 * a later persistence-forcing stage (e.g. a trailing $sort). Raise
+		 * requiresPersistentCursor here, while resolving the stage list, so the
+		 * decision is available to every stage when the pipeline is later
+		 * mutated. Pipeline optimization runs after extraction and only
+		 * simplifies or removes stages (never introduces a new
+		 * persistence-forcing stage), so this pre-optimization raise can only
+		 * ever be conservative: it raises requiresPersistentCursor in a superset
+		 * of the cases the per-stage accumulation during mutation would, which
+		 * is safe because the value is monotonic and mutation still accumulates
+		 * on the optimized stages.
+		 *
+		 * requiresPersistentCursor is monotonic (only ever raised from false to
+		 * true). ExtractAggregationStages also runs for sub-pipeline extracts
+		 * (e.g. resolved views) on the same context, and each such extract ORs
+		 * in its own stages' forces; because the value only ever climbs, those
+		 * extracts can only raise it, so by the time the outer pipeline is
+		 * mutated it reflects whether any stage anywhere in the query forces
+		 * persistence.
+		 *
+		 * The early raise is only needed by the persisted-cursor $match pushdown
+		 * gate in HandleMatchWithIndexFilter, which short-circuits on
+		 * EnableSubqueryPushdownForMatchOnPersistedCursors. Gate the check on the
+		 * same GUC so that when the feature is off there is zero added work and
+		 * the prior code path is preserved.
+		 */
+		if (EnableSubqueryPushdownForMatchOnPersistedCursors &&
+			!context->requiresPersistentCursor)
+		{
+			bool ignoreSingleRowResult = false;
+			if (definition->requiresPersistentCursor(&stage->stageValue,
+													 &ignoreSingleRowResult))
+			{
+				context->requiresPersistentCursor = true;
+			}
+		}
 	}
 
 	/*
@@ -9226,11 +9798,6 @@ ExtractAggregationStages(const bson_value_t *pipelineValue,
 	 */
 	CheckMaxAllowedAggregationStages(list_length(aggregationStages));
 
-	if (context->optimizePipelineStages)
-	{
-		aggregationStages = TryOptimizeAggregationPipelines(aggregationStages, context);
-	}
-
 	if (context->joinStatus == JoinStageStatus_Unknown)
 	{
 		context->joinStatus = JoinStageStatus_NoJoinsOrUnions;
@@ -9240,19 +9807,141 @@ ExtractAggregationStages(const bson_value_t *pipelineValue,
 }
 
 
-/*
- * Updates the base table
- */
+inline static List *
+GetBaseTableColumnNames(void)
+{
+	return list_make3(makeString("shard_key_value"), makeString("object_id"),
+					  makeString("document"));
+}
+
+
+void
+FillRteForMongoCollection(Query *query, RangeTblEntry *rte,
+						  const char *collectionAlias,
+						  bool *allowShardBaseTable,
+						  MongoCollection *collection)
+{
+	rte->rtekind = RTE_RELATION;
+	rte->relid = collection->relationId;
+
+	List *colNames = GetBaseTableColumnNames();
+	if (collection->mongoDataCreationTimeVarAttrNumber != -1)
+	{
+		colNames = lappend(colNames, makeString("creation_time"));
+	}
+
+	if (*allowShardBaseTable)
+	{
+		Oid shardOid = TryGetCollectionShardTable(collection, AccessShareLock);
+		if (shardOid != InvalidOid)
+		{
+			/* Mark on our copy of the collection that we're using the shard */
+			collection->relationId = shardOid;
+			rte->relid = shardOid;
+		}
+		else if (DefaultInlineWriteOperations)
+		{
+			*allowShardBaseTable = true;
+		}
+		else
+		{
+			/* Signal that shard table pushdown didn't succeed */
+			*allowShardBaseTable = false;
+		}
+	}
+
+	rte->alias = makeAlias(collectionAlias, NIL);
+	rte->eref = makeAlias(collectionAlias, colNames);
+	rte->lateral = false;
+	rte->inFromCl = true;
+	rte->relkind = RELKIND_RELATION;
+	rte->functions = NIL;
+	rte->inh = true;
+#if PG_VERSION_NUM >= 160000
+	RTEPermissionInfo *permInfo = addRTEPermissionInfo(&query->rteperminfos, rte);
+	permInfo->requiredPerms = ACL_SELECT;
+#else
+	rte->requiredPerms = ACL_SELECT;
+#endif
+	rte->rellockmode = AccessShareLock;
+}
+
+
+static void
+ResolveAndCaptureCollation(MongoCollection *collection, QueryData *queryData,
+						   AggregationPipelineBuildContext *context)
+{
+	if (!EnableCollation)
+	{
+		context->shouldResolveDefaultCollation = false;
+		return;
+	}
+
+	/*
+	 * shouldResolveDefaultCollation is transient parse state: it is true when
+	 * the command did not provide an explicit collation. hasCapturedCollation
+	 * is durable cursor state and remains true after the effective value has
+	 * been captured, including when the value is empty for binary semantics.
+	 */
+	if (context->shouldResolveDefaultCollation)
+	{
+		if (queryData->hasCapturedCollation)
+		{
+			/* Reuse the retained value instead of reading collection metadata again. */
+			strlcpy((char *) context->collationString,
+					queryData->collationString,
+					sizeof(context->collationString));
+		}
+		else
+		{
+			/* A new query resolves the inherited collection default once. */
+			ResolveDefaultCollation(collection, context);
+		}
+
+		context->shouldResolveDefaultCollation = false;
+	}
+
+	/* An empty value is resolved binary semantics, not missing state. */
+	queryData->hasCapturedCollation = true;
+	strlcpy(queryData->collationString, context->collationString,
+			sizeof(queryData->collationString));
+}
+
+
+static void
+ResolveDefaultCollation(MongoCollection *collection,
+						AggregationPipelineBuildContext *context)
+{
+	if (!EnableCollation)
+	{
+		return;
+	}
+
+	if (collection == NULL ||
+		!IsCollationApplicable(collection->options.collationString))
+	{
+		return;
+	}
+
+	strlcpy((char *) context->collationString, collection->options.collationString,
+			sizeof(context->collationString));
+}
+
+
 Query *
-GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView,
-					   pg_uuid_t *collectionUuid, const bson_value_t *indexHint,
-					   AggregationPipelineBuildContext *context)
+GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
+								   StringView *collectionNameView,
+								   pg_uuid_t *collectionUuid, const
+								   bson_value_t *indexHint,
+								   AggregationPipelineBuildContext *context,
+								   List **pipelineStagesToApply)
 {
 	Query *query = makeNode(Query);
 	query->commandType = CMD_SELECT;
 	query->querySource = QSRC_ORIGINAL;
 	query->canSetTag = true;
 	context->collectionNameView = *collectionNameView;
+	context->hasIndependentSource = false;
 	context->namespaceName = CreateNamespaceName(databaseDatum,
 												 collectionNameView);
 	Datum collectionNameDatum = PointerGetDatum(
@@ -9290,6 +9979,12 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 		}
 	}
 
+	if (context->shouldResolveDefaultCollation)
+	{
+		ResolveDefaultCollation(collection, context);
+		context->shouldResolveDefaultCollation = false;
+	}
+
 	List *pipelineStages = NIL;
 	if (collection != NULL && collection->viewDefinition != NULL)
 	{
@@ -9306,10 +10001,6 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 	 * (Note that sample can modify this later in the sample stage).
 	 */
 	RangeTblEntry *rte = makeNode(RangeTblEntry);
-
-	/* Match spec for ApiSchema.collection() function */
-	List *colNames = list_make3(makeString("shard_key_value"), makeString("object_id"),
-								makeString("document"));
 
 	const char *collectionAlias = "collection";
 	if (context->numNestedLevels > 0 || context->nestedPipelineLevel > 0)
@@ -9334,7 +10025,16 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 				return returnedQuery;
 			}
 		}
+		else if (StringViewEqualsCString(&databaseView, "admin"))
+		{
+			Query *returnedQuery = GenerateAdminDatabaseQuery(context);
+			if (returnedQuery != NULL)
+			{
+				return returnedQuery;
+			}
+		}
 
+		List *colNames = GetBaseTableColumnNames();
 		rte->rtekind = RTE_FUNCTION;
 		rte->relid = InvalidOid;
 		rte->lateral = false;
@@ -9367,48 +10067,8 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 	}
 	else
 	{
-		rte->rtekind = RTE_RELATION;
-		rte->relid = collection->relationId;
-
-		if (collection->mongoDataCreationTimeVarAttrNumber != -1)
-		{
-			colNames = lappend(colNames, makeString("creation_time"));
-		}
-
-		if (context->allowShardBaseTable)
-		{
-			Oid shardOid = TryGetCollectionShardTable(collection, AccessShareLock);
-			if (shardOid != InvalidOid)
-			{
-				/* Mark on our copy of the collection that we're using the shard */
-				collection->relationId = shardOid;
-				rte->relid = shardOid;
-			}
-			else if (DefaultInlineWriteOperations)
-			{
-				context->allowShardBaseTable = true;
-			}
-			else
-			{
-				/* Signal that shard table pushdown didn't succeed */
-				context->allowShardBaseTable = false;
-			}
-		}
-
-		rte->alias = makeAlias(collectionAlias, NIL);
-		rte->eref = makeAlias(collectionAlias, colNames);
-		rte->lateral = false;
-		rte->inFromCl = true;
-		rte->relkind = RELKIND_RELATION;
-		rte->functions = NIL;
-		rte->inh = true;
-#if PG_VERSION_NUM >= 160000
-		RTEPermissionInfo *permInfo = addRTEPermissionInfo(&query->rteperminfos, rte);
-		permInfo->requiredPerms = ACL_SELECT;
-#else
-		rte->requiredPerms = ACL_SELECT;
-#endif
-		rte->rellockmode = AccessShareLock;
+		FillRteForMongoCollection(query, rte, collectionAlias,
+								  &context->allowShardBaseTable, collection);
 	}
 
 	query->rtable = list_make1(rte);
@@ -9435,6 +10095,19 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 
 		/* add the filter to WHERE */
 		query->jointree->quals = (Node *) zeroShardKeyFilter;
+	}
+
+	if (collection != NULL &&
+		enable_indexonlyscan &&
+		IsNativePlannerIndexOnlyScanEnabled())
+	{
+		Oid indexOptScanFunctionOid = BsonIndexOptScanFunctionOid();
+		FuncExpr *indexOptScanExpr = makeFuncExpr(
+			indexOptScanFunctionOid, BOOLOID, list_make1(documentEntry),
+			InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+		List *quals = make_ands_implicit((Expr *) query->jointree->quals);
+		quals = lappend(quals, indexOptScanExpr);
+		query->jointree->quals = (Node *) make_ands_explicit(quals);
 	}
 
 	/* Before applying the view stages, apply the hint on the base table */
@@ -9526,12 +10199,41 @@ GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView
 		}
 	}
 
-	/* Now if there's pipeline stages, apply the stages in reverse (innermost first) */
-	for (int i = list_length(pipelineStages) - 1; i >= 0; i--)
+	if (list_length(pipelineStages) > 0)
 	{
-		List *stages = list_nth(pipelineStages, i);
-		query = MutateQueryWithPipeline(query, stages, context);
+		/* Now if there's pipeline stages, apply the stages in reverse (innermost first) */
+		for (int i = list_length(pipelineStages) - 1; i >= 0; i--)
+		{
+			List *stages = list_nth(pipelineStages, i);
+			*pipelineStagesToApply = list_concat(*pipelineStagesToApply, stages);
+			list_free(stages);
+		}
+
+		list_free(pipelineStages);
 	}
+
+	return query;
+}
+
+
+/*
+ * Updates the base table
+ */
+Query *
+GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView,
+					   pg_uuid_t *collectionUuid, const bson_value_t *indexHint,
+					   AggregationPipelineBuildContext *context)
+{
+	List *pipelineStages = NIL;
+	Query *query = GenerateBaseTableQueryAndGetStages(databaseDatum, collectionNameView,
+													  collectionUuid, indexHint, context,
+													  &pipelineStages);
+
+	if (pipelineStages != NIL)
+	{
+		query = MutateQueryWithPipeline(query, pipelineStages, context);
+	}
+	list_free(pipelineStages);
 
 	return query;
 }
@@ -9786,10 +10488,9 @@ HandleSample(const bson_value_t *existingValue, Query *query,
 	/* If the sample is against the base RTE - convert to a sample CTE */
 	RangeTblEntry *rte = linitial(query->rtable);
 
-	/* If there is a filter that's not the default filter then we can't push down sample */
 	/* TODO: Pushdown sample to base RTE for $lookup. */
 	if (rte->rtekind == RTE_RELATION &&
-		IsDefaultJoinTree(query->jointree->quals))
+		IsSampleScanEligibleJoinTree(query->jointree->quals))
 	{
 		/* Then just convert this to a Sample RTE */
 		if (rte->tablesample != NULL)
@@ -9820,13 +10521,13 @@ HandleSample(const bson_value_t *existingValue, Query *query,
 			rte->tablesample = tablesample_sys_rows;
 		}
 	}
-	else if (EnableDollarSampleReservoirScan && rte->rtekind == RTE_RELATION &&
+	else if (rte->rtekind == RTE_RELATION &&
 			 context->mongoCollection != NULL &&
 			 context->mongoCollection->shardKey == NULL &&
 			 sampleSize <= GetMaxReservoirSampleSize())
 	{
 		/*
-		 * When reservoir sampling is enabled, the target is a base relation,
+		 * When the target is a base relation,
 		 * and the collection is NOT sharded, emit a bson_dollar_range qual
 		 * with a "sample" parameter. The set_rel_pathlist_hook detects this
 		 * and wraps the scan paths with a ReservoirSample CustomPath that
@@ -9919,10 +10620,26 @@ HandleSample(const bson_value_t *existingValue, Query *query,
 
 
 /*
- * Helper method used by MutateStageWithPipeline to extract the appropriate
- * Stage information. Compares the aggregation stage by the ordinal comparison
- * of its name.
+ * Built-in stages retain precedence and avoid searching an empty extension registry.
  */
+static const AggregationStageDefinition *
+GetAggregationStageDefinition(const char *stageName)
+{
+	const AggregationStageDefinition *definition = bsearch(
+		stageName, StageDefinitions, AggregationStageCount,
+		sizeof(AggregationStageDefinition), CompareStageByStageName);
+
+	if (definition == NULL && ExtensibleStageCount > 0)
+	{
+		definition = bsearch(stageName, ExtensibleStageDefinitions, ExtensibleStageCount,
+							 sizeof(AggregationStageDefinition), CompareStageByStageName);
+	}
+
+	return definition;
+}
+
+
+/* String-key comparator shared by both sorted stage tables. */
 static int
 CompareStageByStageName(const void *a, const void *b)
 {
@@ -9947,15 +10664,18 @@ IsBooleanTrueConst(Node *node)
 
 
 /*
- * Checks whether the given node represents the default state
- * (i.e. no user-specified filter). This is true when:
+ * Checks whether the given node is compatible with a Sample Scan. The default
+ * state (i.e. no user-specified filter) is eligible when:
  *  - node is NULL (no filter applied)
  *  - node is BoolConst(TRUE) (empty match on sharded collections)
  *  - node is a single OpExpr of shard_key_value = <bigint>
  *    (the default shard key equality filter)
+ *
+ * Additional planner-only qualifications can be accepted when they are
+ * compatible with a Sample Scan.
  */
 static bool
-IsDefaultJoinTree(Node *node)
+IsSampleScanEligibleJoinTree(Node *node)
 {
 	if (node == NULL)
 	{
@@ -9968,29 +10688,64 @@ IsDefaultJoinTree(Node *node)
 	 * different hash-based shard key value). When HandleMatch({})
 	 * processes an empty match, it calls make_ands_explicit(NIL) which
 	 * returns a BoolConst(TRUE) node (the PG representation of an
-	 * always-true condition). Without this check, IsDefaultJoinTree
+	 * always-true condition). Without this check, this function
 	 * would not recognize BoolConst(TRUE) as equivalent to "no filter",
 	 * so HandleSample would conclude there was a user filter and skip
 	 * the TABLESAMPLE optimization.
 	 */
-	if (EnableSampleScanFixOnSharded && IsBooleanTrueConst(node))
+	if (IsBooleanTrueConst(node))
 	{
 		return true;
 	}
 
-	if (!IsA(node, OpExpr))
+	List *quals = make_ands_implicit((Expr *) node);
+
+	/* If no qualifications remain and the checks above did not pass, reject the node. */
+	if (quals == NIL)
 	{
 		return false;
 	}
 
-	/* Check that it's a bigint equality on the shard_key_value column
-	 * specifically, not just any bigint equality (e.g. collection_id). */
-	OpExpr *opExpr = (OpExpr *) node;
-	Expr *firstArg = linitial(opExpr->args);
-	return opExpr->opno == BigintEqualOperatorId() &&
-		   IsA(firstArg, Var) &&
-		   ((Var *) firstArg)->varattno ==
-		   DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER;
+	ListCell *cell;
+	foreach(cell, quals)
+	{
+		Node *qual = (Node *) lfirst(cell);
+
+		if (IsA(qual, OpExpr))
+		{
+			/* Check that it's a bigint equality on the shard_key_value column
+			 * specifically, not just any bigint equality (e.g. collection_id). */
+			OpExpr *opExpr = (OpExpr *) qual;
+			Expr *firstArg = linitial(opExpr->args);
+			if (opExpr->opno == BigintEqualOperatorId() &&
+				IsA(firstArg, Var) &&
+				((Var *) firstArg)->varattno ==
+				DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER)
+			{
+				continue;
+			}
+		}
+
+		/* The cursor tracker is a marker added by dynamic cursors and can be ignored. */
+		if (EnableSampleScanPushdownForDynamicCursor &&
+			IsA(qual, FuncExpr) &&
+			((FuncExpr *) qual)->funcid == ApiCursorTrackerFunctionId())
+		{
+			continue;
+		}
+
+		if (IsA(qual, FuncExpr) &&
+			((FuncExpr *) qual)->funcid == BsonIndexOptScanFunctionOid())
+		{
+			continue;
+		}
+
+		/* Reject qualifications that are not compatible with a Sample Scan. */
+		return false;
+	}
+
+	/* All qualifications are compatible with a Sample Scan. */
+	return true;
 }
 
 
@@ -10239,6 +10994,26 @@ CanInlineLookupStageProject(const bson_value_t *stageValue, const
 }
 
 
+static bool
+CanInlineLookupStageProjectFind(const bson_value_t *stageValue, const
+								StringView *lookupPath, bool hasLet)
+{
+	if (stageValue->value_type != BSON_TYPE_DOCUMENT)
+	{
+		return false;
+	}
+
+	bson_iter_t stageIter;
+	BsonValueInitIterator(stageValue, &stageIter);
+	if (!bson_iter_find(&stageIter, "projection"))
+	{
+		return false;
+	}
+
+	return CanInlineLookupStageProject(bson_iter_value(&stageIter), lookupPath, hasLet);
+}
+
+
 /*
  * Helper for an unset stage on whether it can be inlined for a $lookup.
  */
@@ -10462,7 +11237,7 @@ HandleMatchAggregationStage(const bson_value_t *existingValue, Query *query,
  * 2- Improve match stage if preceded by a projection stage and the filter is on a renamed field which could
  *    potentially use index.
  */
-static List *
+List *
 TryOptimizeAggregationPipelines(List *aggregationStages,
 								AggregationPipelineBuildContext *context)
 {
@@ -10472,11 +11247,6 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 		return stagesList;
 	}
 
-	/* Whether or not we can safely push the aggregation pipeline query to the shard table directly depends on
-	 * if all the stages refer to a single collection and it is not sharded, only in this case it is feasible to push
-	 * these queries directly to shard table.
-	 */
-	bool allowShardBaseTable = true;
 	int nextIndex = 0;
 	int currentIndex = 0;
 
@@ -10509,13 +11279,6 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 
 		nextIndex = currentIndex + 1;
 		AggregationStage *stage = (AggregationStage *) lfirst(cell);
-		const AggregationStageDefinition *definition = stage->stageDefinition;
-		if (!definition->allowBaseShardTablePushdown)
-		{
-			/* If any stage doesn't support it the final value is not supported */
-			allowShardBaseTable = false;
-		}
-
 		Stage stageEnum = stage->stageDefinition->stageEnum;
 
 		/* Project-pushup disqualifier: any non-Unwind/Match/Group
@@ -10654,8 +11417,6 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 			}
 		}
 	}
-
-	context->allowShardBaseTable = allowShardBaseTable;
 
 	/* The rewrite can fire iff no disqualifying event was seen and the
 	 * per-stage walk found the complete $unwind ... $match* ... $group
@@ -11474,4 +12235,70 @@ BuildSyntheticInclusionProjectStage(HTAB *consumedFields, bool includeId)
 	projStage->stageValue = ConvertPgbsonToBsonValue(
 		PgbsonWriterGetPgbson(&projWriter));
 	return projStage;
+}
+
+
+static bool
+IsPersistedDynamicCursorStageFalse(const bson_value_t *existingValue, Query *query)
+{
+	return false;
+}
+
+
+static bool
+IsPersistedDynamicCursorStageTrue(const bson_value_t *existingValue, Query *query)
+{
+	return true;
+}
+
+
+static bool
+IsPersistedDynamicCursorStageSortGroup(const bson_value_t *existingValue, Query *query)
+{
+	/* For a sort or group stage, it's considered streaming IF the base query is pointing to
+	 * a base table RTE. Otherwise, it counts as persistent (a group or sort on a subquery)
+	 * cannot push down to indexes anyway.
+	 * TODO: Pull up subqueries *could* eliminate this - should we consider revisiting.
+	 */
+
+	if (list_length(query->rtable) != 1)
+	{
+		return true;
+	}
+
+	RangeTblEntry *rte = linitial(query->rtable);
+	if (rte->rtekind == RTE_SUBQUERY)
+	{
+		/* For a subquery, we can consider this potentially streamable
+		 * if the projections from the query are Vars and the subquery supports
+		 * streaming group/sort - this is a proxy to the SS Pull up subqueries that
+		 * may happen later. Essentially, if the projector is a FuncExpr - we currently
+		 * will not consider it streamable.
+		 * TODO: This may change with match/group pushup optimizations.
+		 */
+		List *tle = query->targetList;
+		ListCell *cell;
+		foreach(cell, tle)
+		{
+			TargetEntry *targetEntry = (TargetEntry *) lfirst(cell);
+			if (targetEntry->resjunk)
+			{
+				continue;
+			}
+
+			if (!IsA(targetEntry->expr, Var))
+			{
+				/* If any projection is not a Var, consider it not streamable */
+				return true;
+			}
+		}
+
+		/* Not the best catch-all but consider it a pretty good proxy for now. Let the planner
+		 * decide what's best here.
+		 */
+		return false;
+	}
+
+	/* RTE's that are not baserels - just default to persistent */
+	return rte->rtekind != RTE_RELATION;
 }

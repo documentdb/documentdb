@@ -1,6 +1,7 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/requests/info.rs
  *
  *-------------------------------------------------------------------------
@@ -13,7 +14,7 @@ use tokio_postgres::IsolationLevel;
 use crate::{
     context::{LogicalSessionId, RequestTransactionInfo, TransactionNumber},
     error::{DocumentDBError, ErrorCode, Result},
-    requests::read_concern::ReadConcern,
+    requests::{read_concern::ReadConcern, read_preference::ReadPreference},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -24,6 +25,7 @@ pub struct RequestInfo<'a> {
     collection: Option<Cow<'a, str>>,
     pub lsid: Option<LogicalSessionId>,
     read_concern: ReadConcern,
+    read_preference: Option<ReadPreference>,
     comment: Option<Cow<'a, str>>,
     explain: bool,
 }
@@ -64,6 +66,7 @@ pub struct StrictRequestInfo<'a> {
     collection: Option<Cow<'a, str>>,
     lsid: Option<LogicalSessionId>,
     read_concern: ReadConcern,
+    read_preference: Option<ReadPreference>,
     comment: Option<Cow<'a, str>>,
     explain: bool,
 }
@@ -85,6 +88,7 @@ impl<'a> StrictRequestInfo<'a> {
             collection: info.collection,
             lsid: info.lsid,
             read_concern: info.read_concern,
+            read_preference: info.read_preference,
             comment: info.comment,
             explain: info.explain,
         })
@@ -101,6 +105,7 @@ impl<'a> StrictRequestInfo<'a> {
                 .map(|collection| Cow::Owned(collection.into_owned())),
             lsid: self.lsid,
             read_concern: self.read_concern,
+            read_preference: self.read_preference,
             comment: self.comment.map(|comment| Cow::Owned(comment.into_owned())),
             explain: self.explain,
         }
@@ -142,6 +147,11 @@ impl<'a> StrictRequestInfo<'a> {
         &self.read_concern
     }
 
+    #[must_use]
+    pub(crate) const fn read_preference(&self) -> Option<ReadPreference> {
+        self.read_preference
+    }
+
     /// Returns the request `comment` field when it is a string.
     #[must_use]
     pub(crate) fn comment(&self) -> Option<&str> {
@@ -162,6 +172,7 @@ pub(super) struct RequestInfoBuilder<'a> {
     collection: Option<Cow<'a, str>>,
     lsid: Option<LogicalSessionId>,
     read_concern: ReadConcern,
+    read_preference: Option<ReadPreference>,
     comment: Option<Cow<'a, str>>,
     explain: bool,
 }
@@ -176,6 +187,7 @@ impl<'a> RequestInfoBuilder<'a> {
             collection: None,
             lsid: None,
             read_concern: ReadConcern::default(),
+            read_preference: None,
             comment: None,
             explain: false,
         }
@@ -220,8 +232,18 @@ impl<'a> RequestInfoBuilder<'a> {
         self
     }
 
+    /// Keeps derived transaction isolation in sync when duplicate fields replace the read concern.
     pub(super) const fn read_concern(&mut self, read_concern: ReadConcern) -> &mut Self {
+        self.transaction.isolation_level(match read_concern {
+            ReadConcern::Snapshot => Some(IsolationLevel::RepeatableRead),
+            _ => None,
+        });
         self.read_concern = read_concern;
+        self
+    }
+
+    pub(super) const fn read_preference(&mut self, read_preference: ReadPreference) -> &mut Self {
+        self.read_preference = Some(read_preference);
         self
     }
 
@@ -230,30 +252,27 @@ impl<'a> RequestInfoBuilder<'a> {
         self
     }
 
-    pub(super) const fn isolation_level(&mut self, isolation_level: IsolationLevel) -> &mut Self {
-        self.transaction.isolation_level(isolation_level);
-        self
-    }
-
     pub(super) const fn explain(&mut self, explain: bool) -> &mut Self {
         self.explain = explain;
         self
     }
 
-    #[must_use]
-    pub(super) fn build(self) -> RequestInfo<'a> {
-        let transaction_info = self.transaction.build(self.lsid.is_some());
+    /// # Errors
+    /// Returns an error when a transaction number is present without a session ID.
+    pub(super) fn build(self) -> Result<RequestInfo<'a>> {
+        let transaction_info = self.transaction.build(self.lsid.is_some())?;
 
-        RequestInfo {
+        Ok(RequestInfo {
             max_time_ms: self.max_time_ms,
             transaction_info,
             db: self.db,
             collection: self.collection,
             lsid: self.lsid,
             read_concern: self.read_concern,
+            read_preference: self.read_preference,
             comment: self.comment,
             explain: self.explain,
-        }
+        })
     }
 }
 
@@ -291,22 +310,27 @@ impl RequestTransactionInfoBuilder {
         self
     }
 
-    const fn isolation_level(&mut self, isolation_level: IsolationLevel) -> &mut Self {
-        self.isolation_level = Some(isolation_level);
+    const fn isolation_level(&mut self, isolation_level: Option<IsolationLevel>) -> &mut Self {
+        self.isolation_level = isolation_level;
         self
     }
 
-    #[must_use]
-    fn build(self, has_session_id: bool) -> Option<RequestTransactionInfo> {
-        has_session_id
-            .then_some(self.transaction_number)
-            .flatten()
+    fn build(self, has_session_id: bool) -> Result<Option<RequestTransactionInfo>> {
+        if self.transaction_number.is_some() && !has_session_id {
+            return Err(DocumentDBError::documentdb_error(
+                ErrorCode::InvalidOptions,
+                "Transaction number requires a session ID to also be specified.".to_owned(),
+            ));
+        }
+
+        Ok(self
+            .transaction_number
             .map(|transaction_number| RequestTransactionInfo {
                 transaction_number,
                 auto_commit: self.auto_commit,
                 start_transaction: self.start_transaction,
                 is_request_within_transaction: !self.auto_commit,
                 isolation_level: self.isolation_level,
-            })
+            }))
     }
 }

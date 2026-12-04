@@ -1,12 +1,149 @@
-### documentdb v0.118-0 (Unreleased) ###
+### documentdb v1.4-0 (Unreleased) ###
+* Avoid redundant shard-key scans and filters using the planner-only `shard_key_qual` marker, while preserving primary-key ordering, index-only scans, and cursor continuation. Controlled by the default-on `documentdb.enable_sharded_qual_planner_optimization` setting. *[Refactor]*
+* Retire `emitEnableOrderedIndexFalseInResponse`, `track_index_only_scan_find_candidate`, `enable_existential_null_array_match`, `enableGroupByCompoundIdIndexPushdown`, `enableDistinctCustomScan`, and `enableWriteDocumentsInRepath`, retaining explicit unordered-index metadata, covered-projection candidate diagnostics, existential null matching across arrays, compound-key grouping pushdown, distinct skip scans, and repathed documents; defer `enableNewNamespaceValidation` retirement by one release to preserve existing explicit opt-outs; and defer planned enablement of the RUM projection wrapper, early cursor index-lock release, array planner statistics, scalar-aggregate index pushdown, dead index-item support, persisted-cursor match subquery pushdown, and distinct multikey sort pushdown. *[Refactor]*
+* Preserve remaining results when a dynamic cursor scans a secondary index backward and its saved, unemitted boundary key is deleted between pages. *[Bugfix]*
+* Support ordered secondary-index streaming cursors on non-multikey indexes, including equality and `$in` pagination, controlled by the default-off `documentdb.enable_index_scan_on_streaming_cursors` setting. When planner statistics or the composite-index planner are enabled, cost cursor markers as non-filtering with negligible per-tuple overhead. *[Feature]*
+* Add the default-off `documentdb.enable_delete_many_worker_pushdown` setting to execute sharded `deleteMany` requests on workers and aggregate their deleted counts. *[Perf]*
+* Execute `$merge` for collectionless aggregation pipelines such as `$documents`, and for missing named sources with input supplied by `$unionWith`, instead of returning the input documents without writing them to the target collection. Preserve these writes for database-colocated targets with no collection input and support storage-backed inputs. Permit read-write-any-database roles to use both blob source stages. Add the default-on `enable_dollar_merge_on_agnostic_sources` feature flag to control independent-source writes. *[Bugfix]*
+* Run cursor cleanup through its dedicated background-worker entry point, with independently gated recovery cleanup and default-off primary ownership through `documentdb.enable_cursor_cleanup_background` when the promotion barrier is enabled. Retain the scheduled cleanup entry point for fallback. *[Refactor]*
+* Report collection autovacuum and autoanalyze workers in `currentOp` as `autocompact`, including maintenance progress even when application-name filtering is enabled. *[Feature]*
+* Use Generic WAL for built-in-rmgr RUM entry inserts when GIN WAL consistency checking is enabled, preventing false GIN consistency failures caused by unlogged hints. Normal optimized inserts continue to use GIN WAL. *[Bugfix]*
+* Skip page-reuse WAL for unlogged and temporary RUM indexes, avoiding unnecessary recovery-conflict cancellations of unrelated standby readers. *[Bugfix]*
+* Build schema-validated general-match multi-document updates with native query trees when `documentdb.enable_update_query_ast` is enabled, preserving strict, moderate, and bypass behavior. *[Refactor]*
+* Let the native planner generate and cost eligible composite index-only scans, including parallel scans, through a planner support marker, while preserving sample-scan eligibility, covered ordered-merge scans, and unfiltered primary-key index-only scans. Controlled by the default-on `documentdb.enable_native_planner_index_only_scan` setting. *[Perf]*
+* Add the default-off `documentdb_rum.enable_single_pass_deferred_leaf_delete` setting, which makes single-pass RUM vacuum delete an emptied posting-tree leaf only after vacuuming its right sibling. The delete rewrites that sibling's left link, so deleting first can log a full-page image of the sibling while its dead items are still on it. This reduces WAL volume for range deletes without changing which pages are reclaimed. *[Perf]*
+* Support `$collStats.queryExecStats` with grouped collection and index scan counters and independent `$collStats.compactStats` with `lastCompact` and `lastCompactStats` timestamps per shard for the latest manual or automatic maintenance, skipping workers without compact statistics. Add sampled raw sizes for `avgObjSize` and `size` plus `avgObjSizeStored`, controlled by the default-on `documentdb.enable_avg_size_from_sample` setting. *[Feature]*
+* Include extended-statistics counts for analyze and dead-tuple and index-vacuum counts for vacuum in current operation maintenance progress. *[Feature]*
+* Retire `enableDistinctScanForGroupFirst` and `enableGroupByDistinctScan`, retaining distinct-scan optimization for eligible `$group` pipelines with only `$first` accumulators or no accumulators. *[Refactor]*
+* Add `bson_to_bson_external(bson)` for measuring dictionary-free Zstandard compression with `pg_column_size`, returning a `bson_external` value with BSON round-trip conversion and text/binary I/O. Readers also accept flag-0 uncompressed BSON payloads. Binary I/O preserves flag-prefixed encoded bytes without the PostgreSQL varlena header and validates them on receive; text I/O uses uncompressed BSON representations. The conversion UDF and text input always compress at the default Zstandard level; small documents can grow. Existing collection storage is unchanged. *[Feature]*
+* Reclaim dead postings during index insertion to avoid posting-list promotion and entry-page splits, controlled by the default-off `documentdb_rum.enable_insert_time_posting_list_reclaim` and `documentdb_rum.enable_insert_time_deletion` settings. *[Perf]*
+* Report a node that cannot accept a connection during `collStats`, `count` without a query, `dbStats`, `$indexStats`, and `currentOp` as a connection failure (SQLSTATE `08006`) instead of an internal error. *[Bugfix]*
+* Fix `getMore` failing with an internal error when an aggregation pipeline has `$match` after `$project` and dynamic cursors are enabled, but the query falls back to a streaming cursor (for example, on a sharded collection). *[Bugfix]*
+* Fix the gateway rejecting legacy `OP_QUERY` commands wrapped in `$query` with `CommandNotFound`. The gateway now runs the wrapped command, validates and preserves an outer `$readPreference`, and rejects ambiguous wrapper fields. *[Bugfix]*
+* Recognize the all-lowercase spelling of mixed-case command names, such as `getlasterror`, as legacy clients send them. Unsupported commands report `CommandNotSupported` instead of `CommandNotFound` for those spellings, and `listindexes`, `dropindexes`, `shardcollection`, `reshardcollection`, and `unshardcollection` name their collection. `collstats` reports that the `collStats` field is missing. *[Bugfix]*
+* Support the legacy `deleteIndexes` command as an alias for `dropIndexes` in the gateway. *[Feature]*
+
+### documentdb v1.3-0 (Unreleased) ###
+* Accept nonzero `readConcern.afterClusterTime` timestamp values for request-shape compatibility without enforcing causal visibility, while retaining read-concern validation enabled by default, and treat a null `readConcern` as omitted with validation on or off. *[Bugfix]*
+* Enable single-pass posting-tree vacuum by default. Set `documentdb_rum.enable_single_pass_posting_tree_vacuum = off` to retain the two-pass pruning path. *[Perf]*
+* Report physical heap-block and tuple progress during unique-index validation through `currentOp`, including `collMod` and background unique-index builds. Keep background validation visible with application-name filtering and identify its collection and index. *[Feature]*
+* End a dynamic cursor's `getMore` with a query-plan-killed error when its collection was dropped and created again, or another collection was renamed onto its name, after the previous page. Such a `getMore` previously resumed in the new collection's table at the old position, returning its documents or crashing the server process. *[Bugfix]*
+* Preserve PostgreSQL 18 disabled-node counts through custom scan wrappers so planner scan preferences remain effective. *[Bugfix]*
+* Cache index names within extended PostgreSQL explain callbacks and report estimated document counts and all-visible heap-page fractions independently of namespace reporting, preserving these statistics through plan copying and serialization. Expose the statistics as `collectionPlannerStatistics` on gateway query-planner stages. Statistics reporting is controlled by `documentdb.enable_explain_scan_relation_stats`. *[Perf/Bugfix]*
+* Turn on `documentdb.enableCompactVacuumFull` by default, so `compact` with `mode: "full"` runs VACUUM FULL. `compact` with no mode still runs a regular, non-blocking VACUUM. *[Feature]*
+* Avoid repeated evaluation of computed input across group keys and accumulators when `documentdb.enable_subquery_pushdown_for_group` is enabled. *[Bugfix]*
+* Retry a failed batch-insert group one document at a time only once when a document fails validation before the group insert runs (for example schema validation, an invalid `_id`, or an invalid shard key value), instead of retrying the group again after every document up to the failing one. Controlled by the default-on `documentdb.enable_batch_insert_retry_end_index_fix` setting. *[Bugfix]*
+* Convert supported insert and update errors to wire-protocol codes, including batched inserts, controlled by the default-on `documentdb.enable_write_error_code_conversion` setting. *[Feature]*
+* Release transient insert and update processing memory after each subtransaction instead of retaining it for the full request. *[Bugfix]*
+* Enable dynamic cursors by default. Set `documentdb.enableDynamicCursors = off` to retain the non-dynamic cursor path. *[Feature]*
+* Enable optional shard-key terms for supported unique indexes and global per-path index metadata tracking by default for newly created indexes. Metadata-tracked indexes reject parallel arrays by default. Existing index definitions are unchanged. *[Perf]*
+* Preserve full-value rechecks for truncated metadata-tracked index terms, and require metadata-write support before enabling tracking on new indexes. *[Bugfix]*
+* Preserve correlated multi-key predicate and sort semantics when selecting index-only scans and sort pushdown, safely merge scalar `$elemMatch` bounds on non-leading index paths, and avoid dereferencing exhausted ordered-scan state during distinct re-seeks. *[Bugfix]*
+* Track cursor-deletion usage with the `command_kill_cursors` feature counter, counting once per non-null cursor ID. *[Feature]*
+* Preserve inclusive and exclusive boundaries when pushing constant-first or variable-first `$expr` comparisons to ordered indexes. *[Bugfix]*
+* Hide reserved login-role names from `usersInfo` and `admin.system.users` while preserving customer users and their public role names, including prefixed customer users when prefix enforcement is disabled. *[Bugfix]*
+* **Breaking change:** The gateway's shipped `SetupConfiguration.json` no longer sets `TelemetryOptions.Metrics` or `TelemetryOptions.Tracing`, so `OTEL_*` environment variables such as `OTEL_METRICS_ENABLED`, `OTEL_TRACES_ENABLED`, and `OTEL_EXPORTER_OTLP_ENDPOINT` now configure telemetry for gateways that use that file. Defaults are unchanged when those variables are unset. To keep telemetry off regardless of the environment, set `TelemetryOptions.Metrics.Enabled` and `TelemetryOptions.Tracing.Enabled` to `false`. *[Feature]*
+* Publish gateway backend connection pool metrics and backend connection creation outcomes over OpenTelemetry, record `docdb.gateway.operation.duration` with explicit bucket boundaries, and let documentdb-local `--enable-telemetry true` enable gateway OTLP metrics. *[Feature]*
+* Add the default-off `documentdb.enable_insert_worker_pushdown` setting to push remote single-document and batch inserts to `insert_worker` when document compression is disabled. Inserts are still pushed down whenever document compression is enabled. *[Feature]*
+* Wake the waiting background index builder when queued requests commit, avoiding a wait for the next scheduled run. Only task 1 waits for notifications; other tasks drain available work and exit when idle. Release collection locks before idle checks and limit each invocation's wait to the remaining scheduling interval. Refresh catalog lookups after physical builds so reindex retries find the rebuilt index. Controlled by the default-on `documentdb.enable_background_index_build_notify` setting. *[Bugfix]* ([#798](https://github.com/documentdb/documentdb/issues/798))
+* Derive tight index bounds for regex prefixes anchored with `\A`, including in multiline mode, retain mandatory prefixes before `?` and `*` quantifiers even when separated by inline comments or ignored quoting markers, and preserve matches when counted repetitions or alternation, including after control escapes, prevent safe prefix bounds. *[Bugfix]* ([#806](https://github.com/documentdb/documentdb/issues/806))
+* Gate full-scan cost and selectivity overrides on collection planner statistics or the composite-index planner, preserving legacy estimates otherwise. *[Bugfix]*
+* Skip posting-tree root cleanup locks for empty boundary leaves during targeted and cleanup vacuum pruning, while preserving empty-tree accounting. *[Perf]*
+* Push sort and group ordering down to a non-leading dotted path of a composite index that shares a common sub-path when the index is not multi-key. Controlled by the default-on `documentdb.enable_reduced_correlated_non_multikey_order_by` setting. *[Perf]*
+* Retire `enable_min_max_skip_null_values` and `enableSortPushToAccumulatorWithPrefix`, retaining null-skipping for `$min`/`$max` accumulators and prefix-based sort pushdown into group accumulators. *[Refactor]*
+* Prevent a backend crash from out-of-bounds reads when a composite index scan with more scan keys than index paths, such as a large `$all` on an array field, falls back to an ordered scan. *[Bugfix]*
+* Reuse constant sort specifications and collation options across rows when producing index sort keys. *[Perf]*
+* Prevent high-key optimization from ending compound-index scans early when a range predicate precedes a suffix filter. *[Bugfix]*
+* Prevent high-key optimization from skipping page-level filter checks when an `$exists` predicate is combined with other predicates (such as `$mod`, `$ne`, or `$nin`) on the same indexed path. *[Bugfix]*
+* Prevent lock-upgrade deadlocks during concurrent collection creation with pre-image or update-description options, and preserve pre-image replica identity when sharding, resharding, redistributing, or unsharding collections. *[Bugfix]*
+* Build text indexes specified with the `{ _fts: "text", _ftsx: 1 }` key format as text indexes when ordered indexes are enabled by default, so `$text` queries work on them. *[Bugfix]*
+* Preserve ordered `_id` scan candidates and range bounds when filters are present, and enable cost-time ordering when collection or native btree statistics are enabled. Controlled by the default-on `documentdb.enable_btree_order_by_with_filters` and `documentdb.enable_order_by_id_on_cost_function_with_stats` settings. *[Bugfix]*
+* Preserve released schema definitions when introducing the change-stream heartbeat task. *[Bugfix]* (work item 5713030)
+* Retire `skip_legacy_id_index_stats_check` and always read planner-statistics enablement from collection options instead of legacy index metadata. *[Refactor]*
+* Support create collection with collation on unsharded collections when `documentdb.enable_collation_with_create_collection` is enabled. *[Feature]*
+* Preserve MinKey lower-bound predicates during native range selectivity estimation so sparse existence predicates retain their custom selectivity. *[Bugfix]*
+* Apply native range selectivity to ordered-index traversal boundaries as well as returned-row estimates, without treating trailing filters as traversal bounds. *[Bugfix]*
+* Reject `dropUser` and `updateUser` user names of 64 bytes or more before PostgreSQL truncates them, so an overlong name can no longer drop or modify an existing user whose name is its 63-byte prefix (#734). *[Bugfix]*
+* Enable index-only scans for find queries with projections by default (`documentdb.enableIndexOnlyScanForFindProject`), and add a hook so hosting extensions can decide the default per cluster. *[Perf]*
+* Mark composite indexes as multi-key when an indexed path holds an empty array, even without per-path multi-key tracking, so index-only count, group, and find queries no longer drop documents with empty arrays on array range filters. Existing indexes are marked when an empty array is next inserted or updated; rebuild existing indexes that already contain empty arrays to apply the fix. Controlled for non-wildcard indexes by the default-on `documentdb.enable_empty_array_multi_key_marking` setting, tracked by the `index_empty_array_marked_multi_key` feature counter, and the index-level flag of a composite non-wildcard index can be cleared with the `documentdb_extended_rum_repair_unset_multi_key_status` C entry point in `pg_documentdb_extended_rum` (no SQL function is installed). The repair rejects wildcard, per-path tracked, invalid, and not-ready indexes, and calls that are not in their own transaction; clear the flag only after all array values (empty or not) on the indexed paths are removed and committed, otherwise queries can return wrong results; reindex is the fallback. *[Bugfix]*
+* Support collation when deduplicating `$group` `$addToSet` values, preserving their original representation and applying parsed collation metadata consistently during hashing and comparison. *[Feature]*
+
+### documentdb v1.2-0 (November 12, 2026) ###
+* Use PostgreSQL `date_bin` for `$dateTrunc` with `unit: "day"`, preserving exact calendar days, reference-aligned bins, and timezone boundaries. Reject strides and results outside PostgreSQL's supported range. Controlled by the default-on `documentdb.enable_date_trunc_day_with_pg_bin` setting; turn it off to restore legacy interval-based behavior. *[Bugfix]*
+* Restrict access to the change-stream heartbeat task and skip heartbeat WAL emission during read-only transactions or disk-full read-only mode. *[Bugfix]* (work item 5713030)
+* Bound timestamp-based change-stream startup scans by the configured archive-segment download limit. *[Bugfix]* (work item 5713030)
+* Skip parallel scan plans for dynamic cursor queries without collection planner statistics by default, controlled by `documentdb.enable_skip_parallel_plans_without_stats`. *[Bugfix]*
+* Reject dynamic streaming paths early for `$unionWith` and SQL set operations so persistent cursors retain selective scan alternatives. *[Bugfix]*
+* Compress eligible remote single-document and batch inserts on the shard before storing them, preserving every document in partial batches and accurate insert counts. *[Bugfix]*
+* Apply the configured inline document compression threshold to multi-document updates. *[Bugfix]*
+* Enforce null/missing conflicts in descending unique indexes by starting conflict probes at the correct bound, including compound keys and collated indexes. Controlled by the default-on `documentdb.enable_unique_null_missing_semantics` setting. *[Bugfix]*
+* Filter the full internal RBAC role-name prefix from client-facing role metadata. *[Bugfix]* (PR 2319746)
+* Estimate direct equality, range, and regular-expression children and pushed index bounds for `$elemMatch` from per-path statistics instead of using a fixed fallback. Controlled by the default-on `documentdb.enable_elem_match_selectivity_from_stats` setting, with compound-index selection regression coverage. *[Bugfix/Perf]* ([#405](https://github.com/documentdb/documentdb/issues/405))
+* Reject collation-aware values that require truncation on both writes and indexed reads by default through the `documentdb.fail_on_collated_index_term_truncation` feature flag. *[Bugfix]* (work item 5643482)
+* Reject passwords that fail SASLprep in `createUser` and `updateUser` before creating or changing native users. *[Bugfix]* ([#765](https://github.com/documentdb/documentdb/issues/765))
+* Estimate the inner side of a `$lookup` join from collected statistics instead of a fixed fallback selectivity, so an index on the `foreignField` is costed correctly. Controlled by the default-on `documentdb.enable_lookup_join_selectivity_from_stats` setting. *[Perf]*
+* Support `timestamptz` values in `bson_build_document`, writing them as BSON dates with millisecond precision. *[Feature]*
+* Allow scalar leading-key distinct pushdown on multikey reduced-correlated indexes when `documentdb.enable_distinct_multi_key_sort_pushdown` is enabled. *[Perf]*
+* Support explicit command collation for `findAndModify`. *[Feature]*
+* Allow `_id` support-function predicates to prove eligible partial RUM index filters when `documentdb.enable_support_function_id_pushdown` is enabled, with the default-on `documentdb.enable_support_object_id_function_pfe_pushdown` setting independently controlling partial-index implication. *[Bugfix/Perf]*
+* Apply find, count, and distinct command stages after a view's terminal aggregation stage, preventing grouped views from producing invalid aggregate plans. *[Bugfix]*
+
+### documentdb v1.1-0 (November 12, 2026) [Release skipped] ###
+* The v1.1-0 release was skipped; these changes were included in v1.2-0.
+* Remove gateway SQLCommenter injection and its build feature while preserving gateway spans and incoming trace context. *[Refactor]*
+* Preserve backward-compatible `connectionStatus` role reporting through PostgreSQL membership catalogs, filter helper roles, and emit each client-facing role once. *[Bugfix]* (PR 2319746)
+* Return supported built-in role definitions from `rolesInfo`, restricting each definition to callers that inherit the role or can view all roles, and preserve built-in memberships alongside custom roles in `usersInfo` and `connectionStatus`. *[Bugfix]*
+* Add a default-on `documentdb.enable_full_scan_cost_and_selectivity` setting to control full-scan planner estimates and synthetic execution cost. *[Perf]*
+* Allow `collMod` to rename an index when its key pattern and current name both match the catalog entry. *[Feature]*
+* Preserve `admin.system.users` system-catalog permission checks while filtering memberships to catalog-backed custom roles. *[Bugfix]*
+* Return custom-role metadata from `admin.system.roles` in `rolesInfo` and from `admin.system.users` in `usersInfo` and `connectionStatus`. Admin- and root-role users can list or inspect every catalog role, while other users can list or inspect roles they inherit directly or transitively; built-in roles remain excluded. *[Bugfix]*
+* Extend subquery pushdown of `$match` on computed fields to queries using persisted cursors (previously only applied when dynamic cursors were enabled). Guarded by `enable_subquery_pushdown_for_match_on_persisted_cursors` feature flag, disabled by default while pending stabilization. *[Perf]*
+* Derive `$merge` target permissions from its configured actions instead of unconditionally requiring read, insert, and update, and avoid requiring update permission for `$out`'s insert-only query. *[Bugfix]*
+* Preserve UTF-8 string boundaries in trim expressions and string-to-binData conversions. *[Bugfix]*
+* Limit result string size for `$concat`. *[Bugfix]*
+* Reject non-string values resolved by `$meta` before accessing string data. *[Bugfix]*
+* Prevent backend crashes and incorrect results when a correlated `$lookup` rescans a `$densify` stage using full bounds, including scans stopped early by a downstream `$limit`. Release copied partition keys, projection trees, and date intervals between scans to reduce peak query memory. *[Bugfix]*
+* Allow unfiltered `$sample` queries to be pushed down to a `Sample Scan` when a dynamic cursor marker is present. Guarded by the `enable_sample_scan_pushdown_for_dynamic_cursor` feature flag. *[Bugfix/Perf]*
+* Treat an explicit `simple` collation as no collation, emitting no collation tag so it uses binary comparison on every query and index path. *[Bugfix]*
+* Preserve sorting and grouping results when a null equality lies between compound-index sort keys. *[Bugfix]*
+* Prevent low-fill-factor rightmost RUM leaf splits from overflowing the right page when large index terms leave too little space under the requested split target. *[Bugfix]*
+* Retire the `enableSkipDottedFieldIndexTerms` feature flag and always skip index terms for non-array fields with dotted names. *[Refactor]*
+* Reclassify `isNativeAuthEnabled` as a long-term system configuration without changing its behavior or runtime name. *[Refactor]*
+* Retire the `enable_ordered_operator_scans` feature flag and retain ordered operator scans unconditionally. *[Refactor]*
+* Enable order-by pushdown for `$group` over multi-key composite ordered indexes by default when per-path metadata proves the grouped and ordered columns are scalar. *[Perf]*
+* Generate single bound for $nin and use an HTAB for index recheck for ordered indexes. *[Perf]*
+* Enable the field-pruning `$project` injection before `$unwind` (the `enableProjectPushUpBeforeUnwindWithGroup` feature flag) by default now that it has stabilized. *[Perf]*
+* Fall back to a logical posting-tree sweep when inline RUM vacuum observes a concurrent root split, ensuring dead TIDs are removed from leaves allocated behind the disk-order cursor. *[Bugfix]*
+* Support collation with `distinct` command *[Feature]*
+* Apply per-update collation when selecting documents and evaluating comparison-sensitive update effects, including single-document, multi-document, and upsert paths. *[Feature]*
+* Prevent a backend crash by rejecting `$documents` directly inside a `$facet` sub-pipeline. *[Bugfix]*
+* Enforce `$facet` restrictions on `$collStats`, `$facet`, `$geoNear`, `$indexStats`, and `$planCacheStats` in nested `$lookup` and `$unionWith` pipelines while preserving parent-stage validation and valid collectionless pipelines. *[Bugfix]*
+* Reclaim orphaned empty RUM posting-tree leaves during vacuum cleanup when bulk deletion is skipped because the heap has no new dead tuples, and keep planner statistics consistent with entry-page and posting-page pruning. Guarded by the default-off `documentdb_rum.enable_vacuum_cleanup_posting_tree_pruning` setting. *[Bugfix/Perf]*
+* Reduce lock-manager pressure for dynamic cursor queries on heavily indexed collections by releasing planner-acquired `AccessShareLock`s for indexes not referenced by the final streamable plan immediately after planning. Guarded by the default-off `documentdb.enable_dynamic_cursor_early_index_lock_release` setting. *[Perf]*
+
+### documentdb v1.0-0 (October 19, 2026) ###
+* Release executable memory allocated for PCRE2 JIT-compiled regular expressions when their memory context resets. *[Bugfix]* (work item 5530914)
+* Prevent RUM vacuum from processing internal entry-tree and posting-tree roots as leaf pages after concurrent root splits. *[Bugfix]*
+* Restore vacuum cost delays and interrupt handling between RUM posting-tree leaf pages. *[Bugfix]*
+* Keep background index callers waiting after retryable failures, and report an error only after the request becomes terminal. *[Bugfix]*
+* Promote overflowing 64-bit integer intermediate products to double in covariance and standard-deviation accumulators instead of reporting an internal calculation error. *[Bugfix]*
+* Fix a backend crash when `$getField`, `$setField` or `$unsetField` were given an `input` document that constant-folds to a system variable, such as `{ "$redact": { "$getField": { "field": "f", "input": { "f": "$$PRUNE" } } } }`. The parse-time null-check evaluated the input without a lifetime tracker, so materializing a non-inline result dereferenced a null pointer and terminated the backend. *[Bugfix]*
+* Fix a lock-upgrade deadlock between two overlapping non-concurrent `dropIndexes` on the same collection by acquiring the final `AccessExclusiveLock` on the collection table up front instead of upgrading from `AccessShareLock`. *[Bugfix]*
+* Fix `$near`, `$nearSphere` and `$geoNear` failing with an internal wrong-order error on a `2dsphere` index. The index bound is derived from bounding boxes while the ordering is rechecked with an exact spherical distance, and the two disagree by a sub-micrometre amount for locations that are nearly coincident or that use longitude -180, which violated the ordering guarantee the scan relies on. The index bound now carries a small allowance so it stays a true lower bound. *[Bugfix]*
+* Allow `collMod` to convert an eligible existing single-field index into a TTL index when selected by name or key pattern. *[Bugfix]*
 * Allow nested `$lookup` stages to run after the parent equality join so enrichment applies only to matched foreign documents. Guarded by the default-off `documentdb.force_nested_lookup_pipeline_after_join` setting; unsupported query shapes may fail when it is enabled. *[Perf]*
 * Support collation with the `$stdDevPop`, `$stdDevSamp`, `$median` and `$percentile` `$group` accumulators. They only do arithmetic, so the collation is applied when their input expression is evaluated. *[Feature]*
 * Prevent index-only scans on collated indexes for all field-consuming projection and aggregation targets, while preserving them for constant-only targets such as `$count`. *[Bugfix]*
+* Enable targeted posting-tree pruning by default so vacuum takes brief posting-tree root cleanup locks for individual deletion attempts instead of holding one root lock across an entire pruning traversal. *[Perf]*
+* Enable RUM empty entry-leaf page pruning (`documentdb_rum.prune_rum_empty_pages`) by default. *[Perf]*
 * Apply collation to the symbol BSON type, so symbols compare and hash like the equivalent string under the active collation. *[Feature]*
 * Fix collation-aware hashing and index term generation for code with scope. *[Bugfix]*
 * Support collation with `count` command *[Feature]*
+* Persist and manage custom roles through the data plane: `createRole`/`dropRole`/`rolesInfo` are backed by the roles catalog (keyed by role name). Guarded by `documentdb.enableRoleCrud` feature flag, disabled by default. *[Feature]*
+* Report `compact`'s `bytesFreed` as the measured reduction in on-disk size across the VACUUM instead of a statistics-based bloat estimate, and stop running the expensive bloat estimate query when no `freeSpaceTargetMB` was requested. *[Bugfix/Perf]*
 
-### documentdb v0.117-0 (Unreleased) ###
+### documentdb v0.117-0 (September 10, 2026) ###
+* Keep let-only single-document update selection stable when a cached candidate plan switches to generic execution. *[Bugfix]*
 * Reject embedded null characters in command namespaces when `documentdb.enable_null_collection_validation` is enabled. *[Bugfix]*
 * Reject NaN `$bucketAuto` group values when `granularity` is specified instead of reporting an internal preferred-number-series error. *[Bugfix]*
 * Estimate `_id` btree range and prefix filters as a merged range instead of multiplying the lower/upper bounds as independent clauses, fixing large mid-range selectivity overestimates. Engages when per-collection planner statistics exist for the relation, or when `enableBsonSelectivityFromBtreeStats` is set, and the required operators are available in the installed schema. *[Bugfix/Perf]*
@@ -27,7 +164,7 @@
 * Prevent index-only scans from reading field values from collated indexes, whose shared entries cannot reconstruct each row's stored values. *[Bugfix]*
 * Refactor Gateway telemetry and metrics to be provider neutral *[Refactor]*
 
-### documentdb v0.116-0 (Unreleased) ###
+### documentdb v0.116-0 (August 20, 2026) ###
 * Rename the `$sample` EXPLAIN metric `Sample Heap Skips` to `Sample Heap Fetches`. *[Refactor]*
 * Enable pushing suffix sort keys into the accumulator in `$sortGroup` when group-by keys form a non-dotted prefix of the sort keys by default (`enableSortPushToAccumulatorWithPrefix`). *[Perf]*
 * Fix `$sample` size coercion and validation to be wire protocol compatible. *[Bugfix]*
@@ -38,8 +175,10 @@
 * Fix per-path multikey metadata so an array ancestor marks every indexed descendant, including fields absent from the document. *[Bugfix]*
 * Support the `enum` keyword in `$jsonSchema` validators, requiring a value to equal one of the listed allowed values, both at the top level and for individual properties. *[Feature]*
 * Support the `oneOf` keyword in `$jsonSchema` validators, matching the documented semantics where a value must validate against exactly one of the listed subschemas, both at the top level and for individual properties. *[Feature]*
+* Fix the gateway tearing down warm PostgreSQL connection pools: idle-pool cleanup evicted pools that were still serving requests (the last-used timestamp was written in seconds but compared as nanoseconds), and every authentication rebuilt the user's pool from scratch. A user's pool is now reused across re-authentication while the credential is unchanged, and replaced when it rotates. *[Bugfix/Perf]*
 
-### documentdb v0.115-0 (Unreleased) ###
+### documentdb v0.115-0 (August 20, 2026) [Release skipped] ###
+* The v0.115-0 release was skipped; these changes were included in v0.116-0.
 * Fix `$min` and `$max` accumulators to skip null and missing values when non-null values are present, only returning null when all values are null or missing. Guarded by `enable_min_max_skip_null_values`, enabled by default. *[Bugfix]*
 * Optimize `$sample` over an Index Scan by avoiding heap reads for rows the reservoir discards (visible rows are counted via the visibility map). Applies to Index Scans without runtime filters over btree or regular RUM indexes. *[Perf]*
 * Fix `$exists` argument coercion so falsy non-boolean values (`null`, `undefined`, `0`) are treated as `$exists: false` and truthy non-boolean values as `$exists: true`, matching the documented truthiness semantics. Previously `$exists: null` behaved like `$exists: true`. *[Bugfix]*

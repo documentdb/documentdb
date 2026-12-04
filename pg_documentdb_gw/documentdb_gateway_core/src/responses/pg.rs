@@ -7,12 +7,11 @@
  */
 
 use bson::{Bson, Document, RawDocument, RawDocumentBuf};
-use documentdb_macros::documentdb_int_error_mapping;
 use tokio_postgres::{error::SqlState, Row};
 
 use crate::{
     context::{ConnectionContext, Cursor, CursorId},
-    error::{DocumentDBError, ErrorCode, Result},
+    error::{backend_io_error_kind, DocumentDBError, ErrorCode, ErrorKind, Result},
     postgres::{document::ColumnByteLen, PgDocument},
     responses::{
         constant::{
@@ -60,14 +59,32 @@ pub fn postgres_sqlstate_to_i32(sql_state: &SqlState) -> i32 {
     res
 }
 
-documentdb_int_error_mapping!();
+/// Maps a known `PostgreSQL` error state to its wire-protocol error code.
+#[must_use]
+pub fn from_known_external_error_code(state: &SqlState) -> Option<i32> {
+    include!(concat!(env!("OUT_DIR"), "/int_error_mapping.rs"))
+}
+
+const fn map_postgres_transport_error(
+    io_error_kind: Option<std::io::ErrorKind>,
+) -> (ErrorCode, &'static str) {
+    if matches!(io_error_kind, Some(std::io::ErrorKind::TimedOut)) {
+        (
+            ErrorCode::ExceededTimeLimit,
+            "The command being executed was terminated due to a command timeout. Consider increasing the maxTimeMS on the command.",
+        )
+    } else {
+        (ErrorCode::InternalError, generic_internal_error_message())
+    }
+}
 
 /// Converts a raw [`tokio_postgres::Error`] into a [`DocumentDBError`].
 ///
 /// If the error carries a [`SqlState`] code, the code and message are extracted
 /// and forwarded to [`map_pg_db_error`] for semantic mapping, with the original
 /// error preserved as the error source. Errors without a SQL state (e.g. I/O or
-/// connection errors) are returned as [`ErrorCode::InternalError`].
+/// connection errors) are classified from their underlying I/O cause when it
+/// is safe to do so.
 #[must_use]
 pub fn map_pg_error(
     pg_error: tokio_postgres::Error,
@@ -76,7 +93,17 @@ pub fn map_pg_error(
     activity_id: &str,
 ) -> DocumentDBError {
     let Some(sql_state) = pg_error.code().cloned() else {
-        return DocumentDBError::internal_error(format!("Non db postgres error: {pg_error}"));
+        let internal_message = format!("Non db postgres error: {pg_error}");
+        let (error_code, error_message_user) =
+            map_postgres_transport_error(backend_io_error_kind(&pg_error));
+
+        return DocumentDBError::new_documentdb_error(
+            error_code,
+            error_message_user.to_owned(),
+            Some(internal_message),
+            Some(Box::new(pg_error)),
+            ErrorKind::Gateway,
+        );
     };
 
     let db_error_message = pg_error
@@ -100,11 +127,11 @@ pub fn map_pg_error(
 }
 
 /// First applies any registered custom error mapping logic,
-/// then falls back to the generic error mapping logic in `map_pg_error_generic`
+/// then falls back to the generic error mapping logic in `map_pg_db_error_fallback`
 /// if the custom mapper returns `None`.
 ///
 /// Errors which are related to open sourced documentdb extension functionality
-/// should be mapped in `map_pg_error_generic`.
+/// should be mapped in `map_pg_db_error_fallback`.
 #[must_use]
 pub fn map_pg_db_error<'a>(
     is_in_transaction: bool,
@@ -120,7 +147,7 @@ pub fn map_pg_db_error<'a>(
         }
     }
 
-    map_pg_error_generic(
+    map_pg_db_error_fallback(
         is_in_transaction,
         is_replica_cluster,
         sql_state,
@@ -129,9 +156,37 @@ pub fn map_pg_db_error<'a>(
     )
 }
 
+/// Resource-exhaustion and privilege `SqlState`s whose mapping does not depend on
+/// transaction or activity context. Shared by query-time (`map_pg_db_error_fallback`) and
+/// pool-acquisition-time (`error::map_pool_db_error_code`) mapping so the two tables can't
+/// drift apart. `DISK_FULL` and `INVALID_PASSWORD` are deliberately not included here: those
+/// states are already intercepted earlier by `from_known_external_error_code`, so their match
+/// arms below are unreachable for real postgres errors and surface the raw `msg` rather than a
+/// fixed message; error.rs keeps its own mapping for those two.
+pub const fn map_connection_level_sqlstate(
+    sql_state: &SqlState,
+) -> Option<(ErrorCode, &'static str)> {
+    match *sql_state {
+        SqlState::OUT_OF_MEMORY => Some((
+            ErrorCode::ExceededMemoryLimit,
+            "Exceeded available memory on the server.",
+        )),
+        // Closest proxy — all cases seen so far have been OOM for this error code.
+        SqlState::INSUFFICIENT_RESOURCES => Some((
+            ErrorCode::ExceededMemoryLimit,
+            "Exceeded available resources on the server.",
+        )),
+        SqlState::INSUFFICIENT_PRIVILEGE => Some((
+            ErrorCode::Unauthorized,
+            "User is not authorized to perform this action",
+        )),
+        _ => None,
+    }
+}
+
 /// Errors which are related to open sourced documentdb extension functionality should be mapped in this function.
 #[expect(clippy::too_many_lines, reason = "complex error mapping logic")]
-fn map_pg_error_generic<'a>(
+fn map_pg_db_error_fallback<'a>(
     is_in_transaction: bool,
     is_replica_cluster: bool,
     sql_state: &'a SqlState,
@@ -139,12 +194,14 @@ fn map_pg_error_generic<'a>(
     activity_id: &str,
 ) -> PostgresErrorMappedResult<'a> {
     if let Some(known) = from_known_external_error_code(sql_state) {
-        let message = "This may be due to the database disk being full";
         if known == ErrorCode::NotWritablePrimary as i32 {
             return PostgresErrorMappedResult {
                 error_code: ErrorCode::NotWritablePrimary,
-                error_message: message,
-                internal_note: Some(message),
+                // Hedged because this sqlstate alone cannot confirm the cause,
+                // but a forced read-only cluster is most often disk exhaustion.
+                error_message:
+                    "The server is not currently writable. This may be due to the database disk being full.",
+                internal_note: Some(msg),
             };
         }
 
@@ -165,6 +222,21 @@ fn map_pg_error_generic<'a>(
             error_code: known_error_code,
             error_message: msg,
             internal_note: None,
+        };
+    }
+
+    if let Some((error_code, error_message)) = map_connection_level_sqlstate(sql_state) {
+        if matches!(
+            *sql_state,
+            SqlState::OUT_OF_MEMORY | SqlState::INSUFFICIENT_RESOURCES
+        ) {
+            tracing::error!(activity_id = activity_id, "{error_message}");
+        }
+
+        return PostgresErrorMappedResult {
+            error_code,
+            error_message,
+            internal_note: Some(msg),
         };
     }
 
@@ -381,6 +453,8 @@ fn map_pg_error_generic<'a>(
             internal_note: Some("invalid argument for nth value error."),
         },
         SqlState::READ_ONLY_SQL_TRANSACTION if is_replica_cluster => {
+            // Terminal: a replica cluster has no writable primary to fail over to,
+            // so a retryable code would loop the driver against the same server.
             let error_message = "Cannot execute the operation on this replica cluster";
             tracing::error!(activity_id = activity_id, "{error_message}");
             PostgresErrorMappedResult {
@@ -392,11 +466,6 @@ fn map_pg_error_generic<'a>(
         SqlState::READ_ONLY_SQL_TRANSACTION => PostgresErrorMappedResult {
             error_code: ErrorCode::ExceededTimeLimit,
             error_message: "Exceeded time limit while waiting for a new primary to be elected",
-            internal_note: Some(msg),
-        },
-        SqlState::INSUFFICIENT_PRIVILEGE => PostgresErrorMappedResult {
-            error_code: ErrorCode::Unauthorized,
-            error_message: "User is not authorized to perform this action",
             internal_note: Some(msg),
         },
         SqlState::T_R_DEADLOCK_DETECTED => PostgresErrorMappedResult {
@@ -458,25 +527,6 @@ fn map_pg_error_generic<'a>(
                 internal_note: Some(msg),
             }
         }
-        SqlState::OUT_OF_MEMORY => {
-            let error_message = "Exceeded available memory on the server.";
-            tracing::error!(activity_id = activity_id, "{error_message}");
-            PostgresErrorMappedResult {
-                error_code: ErrorCode::ExceededMemoryLimit,
-                error_message,
-                internal_note: Some(msg),
-            }
-        }
-        SqlState::INSUFFICIENT_RESOURCES => {
-            // Closest proxy — all cases seen so far have been OOM for this error code.
-            let error_message = "Exceeded available resources on the server.";
-            tracing::error!(activity_id = activity_id, "{error_message}");
-            PostgresErrorMappedResult {
-                error_code: ErrorCode::ExceededMemoryLimit,
-                error_message,
-                internal_note: Some(msg),
-            }
-        }
         SqlState::CANNOT_CONNECT_NOW => {
             let error_message = "Request terminated due to shutdown on the server.";
             tracing::error!(activity_id = activity_id, "{error_message}");
@@ -510,6 +560,49 @@ fn map_pg_error_generic<'a>(
                 Some(error_message),
             )
         }
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT | SqlState::IDLE_SESSION_TIMEOUT => {
+            PostgresErrorMappedResult::new(
+                ErrorCode::ExceededTimeLimit,
+                "The session was terminated after exceeding the idle timeout.",
+                Some(msg),
+            )
+        }
+        SqlState::INVALID_JSON_TEXT => PostgresErrorMappedResult::new(
+            ErrorCode::FailedToParse,
+            "Failed to parse the supplied JSON value.",
+            Some(msg),
+        ),
+        // Values the client supplied and the backend could not interpret. DIVISION_BY_ZERO
+        // and INVALID_BINARY_REPRESENTATION are not here on purpose: those can only come
+        // from server-side SQL or a parameter the gateway itself encoded, so they must stay
+        // internal errors rather than being blamed on the request.
+        SqlState::INVALID_REGULAR_EXPRESSION => PostgresErrorMappedResult::new(
+            ErrorCode::BadValue,
+            "The supplied regular expression is invalid.",
+            Some(msg),
+        ),
+        SqlState::INVALID_DATETIME_FORMAT | SqlState::DATETIME_FIELD_OVERFLOW => {
+            PostgresErrorMappedResult::new(
+                ErrorCode::BadValue,
+                "The supplied date or time value is invalid.",
+                Some(msg),
+            )
+        }
+        SqlState::INVALID_CURSOR_NAME => PostgresErrorMappedResult::new(
+            ErrorCode::CursorNotFound,
+            "The cursor is no longer available on the server.",
+            Some(msg),
+        ),
+        SqlState::INVALID_CURSOR_STATE => PostgresErrorMappedResult::new(
+            ErrorCode::CursorInUse,
+            "The cursor is not in a valid state for this operation.",
+            Some(msg),
+        ),
+        SqlState::OBJECT_IN_USE => PostgresErrorMappedResult::new(
+            ErrorCode::ConflictingOperationInProgress,
+            "The operation conflicts with another operation in progress.",
+            Some(msg),
+        ),
         _ => PostgresErrorMappedResult {
             error_code: ErrorCode::InternalError,
             error_message: generic_internal_error_message(),
@@ -543,11 +636,24 @@ fn transform_error(
         activity_id,
     );
 
-    if mapped_response.error_code() == ErrorCode::WriteConflict
-        || mapped_response.error_code() == ErrorCode::InternalError
-        || mapped_response.error_code() == ErrorCode::LockTimeout
-        || mapped_response.error_code() == ErrorCode::Unauthorized
-    {
+    // A per-document write error that actually reports an infrastructure failure has to
+    // fail the whole command: emitting it as a writeErrors[] entry on an ok:1 response
+    // would let a client that only checks command status treat a lost backend or a
+    // shutting-down server as a successful batch.
+    if matches!(
+        mapped_response.error_code(),
+        ErrorCode::WriteConflict
+            | ErrorCode::InternalError
+            | ErrorCode::LockTimeout
+            | ErrorCode::Unauthorized
+    ) || matches!(
+        pg_code,
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
+            | SqlState::IDLE_SESSION_TIMEOUT
+            | SqlState::INVALID_CURSOR_NAME
+            | SqlState::INVALID_CURSOR_STATE
+            | SqlState::OBJECT_IN_USE
+    ) {
         return Err(DocumentDBError::error_with_loggable_message(
             mapped_response.error_code(),
             mapped_response.error_message(),
@@ -581,12 +687,22 @@ fn transform_error(
 #[derive(Debug)]
 pub struct PgResponse {
     rows: Vec<Row>,
+    has_write_errors: bool,
 }
 
 impl PgResponse {
     #[must_use]
     pub const fn new(rows: Vec<Row>) -> Self {
-        Self { rows }
+        Self {
+            rows,
+            has_write_errors: false,
+        }
+    }
+
+    /// Returns whether a write response contains already-translated errors.
+    #[must_use]
+    pub const fn has_write_errors(&self) -> bool {
+        self.has_write_errors
     }
 
     /// Gets the first row
@@ -678,35 +794,75 @@ impl PgResponse {
 
     /// If the `PostgreSQL` UDF signals failure via `p_success` (column 1) and
     /// `writeErrors` is present, transforms each error by mapping to known
-    /// error codes.  When `p_success` is `true` the response is returned
-    /// without inspecting `writeErrors`.
+    /// error codes. When `p_success` is `true`, records diagnostic codes and
+    /// error presence without rebuilding or remapping the BSON response.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn transform_write_errors(
-        self,
+        mut self,
         connection_context: &ConnectionContext,
         activity_id: &str,
     ) -> Result<Response> {
         let success = self.write_success()?;
 
-        if !success {
-            if let Ok(Some(_)) = self.as_raw_document()?.get("writeErrors") {
-                let mut response = Document::try_from(self.as_raw_document()?)?;
-                let write_errors = response.get_array_mut("writeErrors").map_err(|e| {
-                    DocumentDBError::internal_error(pg_returned_invalid_response_message(e))
-                })?;
+        if success {
+            self.has_write_errors = self.trace_translated_write_errors(activity_id)?;
+        } else if let Ok(Some(_)) = self.as_raw_document()?.get("writeErrors") {
+            let mut response = Document::try_from(self.as_raw_document()?)?;
+            let write_errors = response.get_array_mut("writeErrors").map_err(|e| {
+                DocumentDBError::internal_error(pg_returned_invalid_response_message(e))
+            })?;
 
-                for value in write_errors {
-                    transform_error(connection_context, value, activity_id)?;
-                }
-                let raw = RawDocumentBuf::from_document(&response)?;
-                return Ok(Response::Raw(RawResponse::new(raw).with_write_errors()));
+            for value in write_errors {
+                transform_error(connection_context, value, activity_id)?;
             }
+            let raw = RawDocumentBuf::from_document(&response)?;
+            return Ok(Response::Raw(RawResponse::new(raw).with_write_errors()));
         }
 
         Ok(Response::Pg(self))
+    }
+
+    fn trace_translated_write_errors(&self, activity_id: &str) -> Result<bool> {
+        const MAX_SAMPLED_WRITE_ERRORS: usize = 10;
+
+        let Some(errors) = self.as_raw_document()?.get("writeErrors")? else {
+            return Ok(false);
+        };
+        let errors = errors.as_array().ok_or_else(|| {
+            DocumentDBError::internal_error("Expected an array in writeErrors.".to_owned())
+        })?;
+        let mut write_error_codes = None;
+        let mut write_error_count = 0;
+        for error in errors {
+            let error = error?;
+            let error = error.as_document().ok_or_else(|| {
+                DocumentDBError::internal_error("Expected a document in writeErrors.".to_owned())
+            })?;
+            let code = error
+                .get_i32("code")
+                .map_err(DocumentDBError::pg_response_invalid)?;
+            write_error_count += 1;
+            let codes = write_error_codes
+                .get_or_insert_with(|| Vec::with_capacity(MAX_SAMPLED_WRITE_ERRORS));
+            if codes.len() < MAX_SAMPLED_WRITE_ERRORS || code == ErrorCode::InternalError as i32 {
+                codes.push(code);
+            }
+        }
+
+        if let Some(codes) = write_error_codes {
+            tracing::warn!(
+                activity_id,
+                write_error_count,
+                write_error_codes = ?codes,
+                "Translated write errors."
+            );
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -749,12 +905,131 @@ impl<'a> PostgresErrorMappedResult<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Once;
+    use std::sync::{Arc, Once};
+
+    use tokio_postgres::types::{Kind, Type};
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::responses::{register_custom_error_mapper, CustomPostgresErrorMapper};
+    use crate::{
+        responses::{register_custom_error_mapper, CustomPostgresErrorMapper},
+        testing::{
+            logs::LogCapture, test_connection_context, test_postgres_row, TestDynamicConfiguration,
+        },
+    };
 
     static REGISTER_TEST_MAPPER: Once = Once::new();
+
+    async fn test_write_response(document: &RawDocument) -> PgResponse {
+        let bson_type = Type::new("bson".to_owned(), 90001, Kind::Simple, "public".to_owned());
+        PgResponse::new(vec![
+            test_postgres_row(bson_type, document.as_bytes().to_vec()).await,
+        ])
+    }
+
+    #[tokio::test]
+    async fn translated_write_errors_preserve_payload_and_diagnostics() {
+        let context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        for all_internal in [false, true] {
+            let errors: Vec<_> = (0..32)
+                .map(|index| {
+                    bson::doc! {
+                        "index": index,
+                        "code": if all_internal || [5, 15, 31].contains(&index) { 1 } else { 11000 },
+                        "errmsg": "not copied",
+                    }
+                })
+                .collect();
+            let document = RawDocumentBuf::from_document(&bson::doc! {
+                "ok": 1.0, "n": 0, "nModified": 0, "upserted": [], "writeErrors": errors,
+            })
+            .expect("valid response BSON");
+            let response = test_write_response(&document).await;
+            let original_bytes = response
+                .as_raw_document()
+                .expect("response BSON")
+                .as_bytes()
+                .as_ptr();
+            let capture = LogCapture::new("documentdb_gateway_core::responses::pg");
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let response = tracing::subscriber::with_default(subscriber, || {
+                response.transform_write_errors(&context, "translated-write-test")
+            })
+            .expect("translated write response");
+
+            assert!(matches!(&response, Response::Pg(_)));
+            assert!(response.has_write_errors());
+            let actual_bytes = response
+                .as_raw_document()
+                .expect("response BSON")
+                .as_bytes();
+            assert_eq!(actual_bytes.as_ptr(), original_bytes);
+            assert_eq!(actual_bytes, document.as_bytes());
+            let events = capture.events();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].fields["write_error_count"], "32");
+            let expected_codes = if all_internal {
+                vec![1; 32]
+            } else {
+                vec![
+                    11000, 11000, 11000, 11000, 11000, 1, 11000, 11000, 11000, 11000, 1, 1,
+                ]
+            };
+            assert_eq!(
+                events[0].fields["write_error_codes"],
+                format!("{expected_codes:?}")
+            );
+            assert!(!events[0]
+                .fields
+                .values()
+                .any(|value| value.contains("not copied")));
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_write_without_errors_keeps_success_and_does_not_log() {
+        let context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        for document in [
+            bson::rawdoc! { "ok": 1.0, "n": 1 },
+            bson::rawdoc! { "ok": 1.0, "n": 1, "writeErrors": [] },
+        ] {
+            let response = test_write_response(&document).await;
+            let capture = LogCapture::new("documentdb_gateway_core::responses::pg");
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let response = tracing::subscriber::with_default(subscriber, || {
+                response.transform_write_errors(&context, "translated-write-test")
+            })
+            .expect("successful write response");
+
+            assert!(!response.has_write_errors());
+            assert_eq!(
+                response.as_raw_document().expect("response BSON"),
+                &*document
+            );
+            assert!(capture.events().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn translated_write_rejects_malformed_error_metadata() {
+        let context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        for document in [
+            bson::rawdoc! { "ok": 1.0, "writeErrors": "invalid" },
+            bson::rawdoc! { "ok": 1.0, "writeErrors": [false] },
+            bson::rawdoc! { "ok": 1.0, "writeErrors": [{ "code": "invalid" }] },
+        ] {
+            test_write_response(&document)
+                .await
+                .transform_write_errors(&context, "translated-write-test")
+                .expect_err("malformed write-error metadata must fail");
+        }
+    }
 
     fn register_test_mapper() {
         REGISTER_TEST_MAPPER.call_once(|| {
@@ -823,6 +1098,178 @@ mod tests {
         );
         assert_eq!(result.error_code(), ErrorCode::OutOfDiskSpace);
         assert_eq!(result.error_message(), "disk full");
+    }
+
+    #[test]
+    fn postgres_transport_timeout_maps_to_exceeded_time_limit() {
+        let (error_code, error_message) =
+            map_postgres_transport_error(Some(std::io::ErrorKind::TimedOut));
+
+        assert_eq!(error_code, ErrorCode::ExceededTimeLimit);
+        assert!(error_message.contains("maxTimeMS"));
+    }
+
+    #[test]
+    fn ambiguous_postgres_transport_error_stays_internal() {
+        let (error_code, error_message) =
+            map_postgres_transport_error(Some(std::io::ErrorKind::ConnectionReset));
+
+        assert_eq!(error_code, ErrorCode::InternalError);
+        assert_eq!(error_message, generic_internal_error_message());
+    }
+
+    #[tokio::test]
+    async fn client_input_sqlstate_remains_a_per_document_write_error() {
+        let context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        let mut write_error = Bson::Document(bson::doc! {
+            "code": postgres_sqlstate_to_i32(&SqlState::INVALID_JSON_TEXT),
+            "errmsg": "backend detail",
+        });
+
+        transform_error(&context, &mut write_error, "test-activity")
+            .expect("invalid client input should remain a writeErrors entry");
+
+        let document = write_error
+            .as_document()
+            .expect("transformed write error should remain a document");
+        assert_eq!(
+            document.get_i32("code"),
+            Ok(ErrorCode::FailedToParse as i32)
+        );
+        assert_eq!(
+            document.get_str("errmsg"),
+            Ok("Failed to parse the supplied JSON value.")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_sqlstate_escalates_to_command_error() {
+        let context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        let mut write_error = Bson::Document(bson::doc! {
+            "code": postgres_sqlstate_to_i32(&SqlState::IDLE_SESSION_TIMEOUT),
+            "errmsg": "backend detail",
+        });
+
+        let error = transform_error(&context, &mut write_error, "test-activity")
+            .expect_err("session termination must fail the whole write command");
+
+        assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+        assert_eq!(
+            error.error_message_user(),
+            "The session was terminated after exceeding the idle timeout."
+        );
+    }
+
+    /// States that used to fall through to the `InternalError` default arm now
+    /// carry a code the client can act on. The expected message is asserted
+    /// alongside the code because whether an arm echoes the raw backend `msg`
+    /// or a fixed string is what decides whether internal schema, role, and
+    /// query detail reaches the client.
+    #[test]
+    fn previously_unmapped_states_map_to_known_error_codes() {
+        for (state, expected_code, expected_message) in [
+            (
+                &SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+                ErrorCode::ExceededTimeLimit,
+                "The session was terminated after exceeding the idle timeout.",
+            ),
+            (
+                &SqlState::IDLE_SESSION_TIMEOUT,
+                ErrorCode::ExceededTimeLimit,
+                "The session was terminated after exceeding the idle timeout.",
+            ),
+            (
+                &SqlState::INVALID_JSON_TEXT,
+                ErrorCode::FailedToParse,
+                "Failed to parse the supplied JSON value.",
+            ),
+            (
+                &SqlState::INVALID_REGULAR_EXPRESSION,
+                ErrorCode::BadValue,
+                "The supplied regular expression is invalid.",
+            ),
+            (
+                &SqlState::INVALID_DATETIME_FORMAT,
+                ErrorCode::BadValue,
+                "The supplied date or time value is invalid.",
+            ),
+            (
+                &SqlState::DATETIME_FIELD_OVERFLOW,
+                ErrorCode::BadValue,
+                "The supplied date or time value is invalid.",
+            ),
+            (
+                &SqlState::INVALID_CURSOR_NAME,
+                ErrorCode::CursorNotFound,
+                "The cursor is no longer available on the server.",
+            ),
+            (
+                &SqlState::INVALID_CURSOR_STATE,
+                ErrorCode::CursorInUse,
+                "The cursor is not in a valid state for this operation.",
+            ),
+            (
+                &SqlState::OBJECT_IN_USE,
+                ErrorCode::ConflictingOperationInProgress,
+                "The operation conflicts with another operation in progress.",
+            ),
+        ] {
+            let result = map_pg_db_error(false, false, state, "backend detail", "test-activity");
+
+            assert_eq!(
+                result.error_code(),
+                expected_code,
+                "unexpected code for {}",
+                state.code()
+            );
+            assert_eq!(
+                result.error_message(),
+                expected_message,
+                "unexpected message for {}",
+                state.code()
+            );
+        }
+    }
+
+    /// States whose outcome the backend cannot vouch for must keep reporting
+    /// `InternalError`. Handing them a code drivers auto-retry on would let a
+    /// non-idempotent write apply twice, and giving a server-side fault a
+    /// client-facing code hides a gateway bug from availability signals.
+    #[test]
+    fn undecidable_and_server_side_states_still_map_to_internal_error() {
+        for state in [
+            &SqlState::SYNTAX_ERROR,
+            // An established connection dropped: the command may already have run.
+            &SqlState::CONNECTION_EXCEPTION,
+            &SqlState::CONNECTION_DOES_NOT_EXIST,
+            &SqlState::CONNECTION_FAILURE,
+            &SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+            &SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION,
+            &SqlState::ADMIN_SHUTDOWN,
+            &SqlState::CRASH_SHUTDOWN,
+            &SqlState::DATABASE_DROPPED,
+            &SqlState::CONFIGURATION_LIMIT_EXCEEDED,
+            &SqlState::T_R_INTEGRITY_CONSTRAINT_VIOLATION,
+            // The backend explicitly cannot say whether the statement took effect.
+            &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN,
+            // Raised by server-side SQL or by a parameter the gateway itself encoded.
+            &SqlState::DIVISION_BY_ZERO,
+            &SqlState::INVALID_BINARY_REPRESENTATION,
+        ] {
+            let result = map_pg_db_error(false, false, state, "backend detail", "test-activity");
+
+            assert_eq!(
+                result.error_code(),
+                ErrorCode::InternalError,
+                "{} should stay an internal error",
+                state.code()
+            );
+            assert_eq!(result.error_message(), generic_internal_error_message());
+        }
     }
 
     #[test]
@@ -901,6 +1348,42 @@ mod tests {
             result.error_message(),
             "Cannot execute the operation on this replica cluster"
         );
+    }
+
+    #[test]
+    fn test_known_not_writable_primary_keeps_backend_message_as_internal_note() {
+        let sql_state = SqlState::from_code("M00E8");
+        let result = map_pg_db_error(
+            false,
+            false,
+            &sql_state,
+            "cannot execute write operations when default_transaction_read_only is set to true",
+            "test-activity",
+        );
+
+        assert_eq!(result.error_code(), ErrorCode::NotWritablePrimary);
+        assert_eq!(
+            result.error_message(),
+            "The server is not currently writable. This may be due to the database disk being full."
+        );
+        assert_eq!(
+            result.internal_note(),
+            Some(
+                "cannot execute write operations when default_transaction_read_only is set to true"
+            )
+        );
+    }
+
+    // Only the NotWritablePrimary arm substitutes a fixed message; every other
+    // known external code still forwards the backend message to the client.
+    #[test]
+    fn test_known_external_code_other_than_not_writable_primary_forwards_message() {
+        let sql_state = SqlState::from_code("M0001");
+        let result = map_pg_db_error(false, false, &sql_state, "backend detail", "test-activity");
+
+        assert_eq!(result.error_code(), ErrorCode::BadValue);
+        assert_eq!(result.error_message(), "backend detail");
+        assert_eq!(result.internal_note(), None);
     }
 
     #[test]

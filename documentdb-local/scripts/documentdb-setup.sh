@@ -25,8 +25,65 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "${SCRIPT_SOURCE}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-readonly POSTGRES_CONF_BLOCK_START="# >>> documentdb-setup managed configuration >>>"
-readonly POSTGRES_CONF_BLOCK_END="# <<< documentdb-setup managed configuration <<<"
+log_info() {
+    echo "[documentdb-setup] $*"
+}
+
+log_warn() {
+    echo "[documentdb-setup] WARNING: $*" >&2
+}
+
+log_verbose() {
+    if [[ "${VERBOSE}" == "true" ]]; then
+        echo "[documentdb-setup] $*" >&2
+    fi
+}
+
+log_success() {
+    echo "[documentdb-setup] SUCCESS: $*"
+}
+
+die() {
+    echo "[documentdb-setup] ERROR: $*" >&2
+    exit 1
+}
+
+# ── Managed-block helpers (shared) ──────────────────────────────────
+#
+# The managed-block / config-mutation primitives and shared_preload_libraries
+# helpers are single-sourced from
+# documentdb-tools-lib.sh so documentdb-setup cannot drift from documentdb-tune
+# and documentdb-register-gateway. Sourcing the library also makes every
+# managed-block rewrite atomic — temp files are created in the target file's
+# directory via create_temp_in_dir, so the final mv is a same-filesystem rename
+# rather than a copy-then-unlink that could truncate a live config on a crash or
+# leak config contents into /tmp — and fail-closed on a torn/unbalanced block.
+# The library lives beside this script in a dev checkout and at
+# /usr/share/documentdb/scripts/ when installed (documentdb-N hard-depends on
+# the documentdb-postgresql-tools package that ships it). die (above) and
+# log_verbose / create_temp_in_dir / HAS_EXTENDED_RUM (defined further down, and
+# only ever called after that point) satisfy the library's host contract;
+# has_line_outside_managed_block below is documentdb-setup-specific and calls
+# the shared strip_managed_block. prepend_with_managed_block is single-sourced
+# from the library so the tools cannot drift on this security-sensitive helper.
+#
+# Sourced here, ahead of the defaults below, because the library also owns the
+# shared gateway port and per-major PG port base those defaults read.
+_DDB_TOOLS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for _ddb_cand in "${_DDB_TOOLS_LIB_DIR}/documentdb-tools-lib.sh" \
+                 "/usr/share/documentdb/scripts/documentdb-tools-lib.sh"; do
+    if [[ -f "${_ddb_cand}" ]]; then
+        # shellcheck source=documentdb-tools-lib.sh
+        source "${_ddb_cand}"
+        _DDB_TOOLS_LIB_LOADED=1
+        break
+    fi
+done
+[[ "${_DDB_TOOLS_LIB_LOADED:-}" == "1" ]] \
+    || die "cannot locate documentdb-tools-lib.sh (looked beside ${BASH_SOURCE[0]} and in /usr/share/documentdb/scripts)."
+
+readonly POSTGRES_CONF_BLOCK_START="${DOCUMENTDB_MANAGED_BLOCK_START}"
+readonly POSTGRES_CONF_BLOCK_END="${DOCUMENTDB_MANAGED_BLOCK_END}"
 readonly POSTGRES_LISTEN_BLOCK_START="# >>> documentdb-setup managed listen >>>"
 readonly POSTGRES_LISTEN_BLOCK_END="# <<< documentdb-setup managed listen <<<"
 readonly PG_HBA_BLOCK_START="# >>> documentdb-setup managed hba >>>"
@@ -44,7 +101,7 @@ readonly POSTGRES_SERVICE_ENV_FILE="/etc/documentdb/documentdb-postgresql.env"
 # `[[ PG_PORT == DEFAULT_PG_PORT ]]` continue to work as the "still at
 # sentinel default" discriminator without further refactoring.
 readonly DEFAULT_PG_PORT="0"
-readonly DEFAULT_GATEWAY_PORT="10260"
+readonly DEFAULT_GATEWAY_PORT="${DOCUMENTDB_DEFAULT_GATEWAY_PORT}"
 readonly DEFAULT_DATA_DIR="/var/lib/documentdb-local/data"
 readonly DEFAULT_PG_SOCKET_DIR="/run/documentdb-local/postgresql"
 # Must match the meta packages' default major (build-meta-deb.sh
@@ -76,6 +133,10 @@ PG_PORT=""
 PG_PORT_EXPLICIT=false
 GATEWAY_PORT="${DEFAULT_GATEWAY_PORT}"
 GATEWAY_PORT_EXPLICIT=false
+# Gateway port the previous run recorded for this major, before this run changes it.
+PERSISTED_GATEWAY_PORT=""
+# Host part of the gateway bind address ("" = all interfaces), kept across re-runs.
+GATEWAY_LISTEN_HOST=""
 DATA_DIR=""
 DATA_DIR_EXPLICIT=false
 NO_ENABLE=false
@@ -111,6 +172,8 @@ LIVE_PRELOAD_LIBRARIES=""
 PG_CONFIG_CHANGED=false
 PG_RELOAD_CHANGED=false
 GATEWAY_WAS_ACTIVE=false
+# A re-run of an existing install without --admin-user leaves its admins alone.
+KEEP_ADMIN_USERS=false
 
 error() {
     local line_number="$1"
@@ -123,7 +186,9 @@ trap 'error ${LINENO} $?' ERR
 trap cleanup_temp_files EXIT
 
 usage() {
-    cat <<'EOF'
+    # Unquoted heredoc so the port defaults interpolate from their single
+    # source; literal $ and trailing backslashes below are escaped.
+    cat <<EOF
 Usage: documentdb-setup [OPTIONS]
 
 Appliance setup wizard for DocumentDB Local.
@@ -132,15 +197,22 @@ Required:
   --admin-user <USER>    Admin username to create (also: --username).
                          When omitted on an interactive terminal the
                          wizard prompts (default: "admin").
+                         Optional when re-running an existing install
+                         named by --pg-version or --target-postgres-instance
+                         (e.g. after a package upgrade): its admin users and
+                         their passwords are kept.
 
 Authentication (one of the following; interactive prompt is the default):
   --admin-password-file <FILE>  Read the admin password from a file
                          (also: --password-file; for non-interactive/CI use).
-                         File should be mode 0600.
-  --admin-password-stdin Read the admin password from stdin (single line).
+                         File should be mode 0600. It must hold one line of
+                         UTF-8 text without control characters; one trailing
+                         newline (LF or CRLF) is removed.
+  --admin-password-stdin Read the admin password from stdin (same rules as
+                         --admin-password-file).
                          Best practice for piping a secret without
                          touching disk:
-                           printf '%s' "$PW" | sudo documentdb-setup ... \
+                           printf '%s' "\$PW" | sudo documentdb-setup ... \\
                              --admin-password-stdin
   DOCUMENTDB_PASSWORD    Environment variable alternative (DEPRECATED —
                          leaks via /proc/<pid>/environ; prefer
@@ -161,7 +233,7 @@ TOAST compression (environment variable):
                          workloads must keep the server's own setting.
                          sudo strips environment variables by
                          default, so pass it THROUGH sudo:
-                           sudo DOCUMENTDB_TOAST_COMPRESSION=default \
+                           sudo DOCUMENTDB_TOAST_COMPRESSION=default \\
                              documentdb-setup ...
                          Apply runs validate it up front: an invalid value,
                          or an lz4 request the build cannot be verified for,
@@ -182,8 +254,8 @@ gateway env file; design §4.3 is the source of truth on precedence):
 
 Options:
   --pg-version <VER>      PostgreSQL version (auto-detected if not specified)
-  --pg-port <PORT>        PostgreSQL port (default: 9700 + PG_VERSION)
-  --listen-port <PORT>    Gateway listen port (default: 10260; also: --gateway-port)
+  --pg-port <PORT>        PostgreSQL port (default: ${DOCUMENTDB_PG_PORT_BASE_PER_MAJOR} + PG_VERSION)
+  --listen-port <PORT>    Gateway listen port (default: ${DEFAULT_GATEWAY_PORT}; also: --gateway-port)
   --data-dir <DIR>        PostgreSQL data directory
                           (default: /var/lib/documentdb-local/<VER>/data)
   --use-new-postgres-instance
@@ -208,7 +280,8 @@ Options:
                           side effects.
   --status                Report the current per-major installation state
                           (PG service active, gateway service active, ports
-                          listening, admin user exists), and exit.
+                          listening, gateway bind address, extension
+                          versions, admin user exists), and exit.
   --no-enable             Do not start the gateway after setup
   --load-sample-data      Load built-in sample data after setup (requires mongosh)
   --skip-init-data        Skip the post-setup sample-data ingest step (the default
@@ -217,29 +290,6 @@ Options:
   --verbose               Show detailed output
   -h, --help              Show this help message
 EOF
-}
-
-log_info() {
-    echo "[documentdb-setup] $*"
-}
-
-log_warn() {
-    echo "[documentdb-setup] WARNING: $*" >&2
-}
-
-log_verbose() {
-    if [[ "${VERBOSE}" == "true" ]]; then
-        echo "[documentdb-setup] $*" >&2
-    fi
-}
-
-log_success() {
-    echo "[documentdb-setup] SUCCESS: $*"
-}
-
-die() {
-    echo "[documentdb-setup] ERROR: $*" >&2
-    exit 1
 }
 
 cleanup_temp_files() {
@@ -302,37 +352,6 @@ preserve_file_metadata() {
     fi
 }
 
-# ── Managed-block helpers (shared) ──────────────────────────────────
-#
-# The managed-block / config-mutation primitives and shared_preload_libraries
-# helpers are single-sourced from
-# documentdb-tools-lib.sh so documentdb-setup cannot drift from documentdb-tune
-# and documentdb-register-gateway. Sourcing the library also makes every
-# managed-block rewrite atomic — temp files are created in the target file's
-# directory via create_temp_in_dir, so the final mv is a same-filesystem rename
-# rather than a copy-then-unlink that could truncate a live config on a crash or
-# leak config contents into /tmp — and fail-closed on a torn/unbalanced block.
-# The library lives beside this script in a dev checkout and at
-# /usr/share/documentdb/scripts/ when installed (documentdb-N hard-depends on
-# the documentdb-postgresql-tools package that ships it). Die / log_verbose /
-# create_temp_in_dir (defined above) and HAS_EXTENDED_RUM (set by
-# detect_extended_rum) satisfy the library's host contract;
-# has_line_outside_managed_block below is documentdb-setup-specific and calls
-# the shared strip_managed_block. prepend_with_managed_block is single-sourced
-# from the library so the tools cannot drift on this security-sensitive helper.
-_DDB_TOOLS_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-for _ddb_cand in "${_DDB_TOOLS_LIB_DIR}/documentdb-tools-lib.sh" \
-                 "/usr/share/documentdb/scripts/documentdb-tools-lib.sh"; do
-    if [[ -f "${_ddb_cand}" ]]; then
-        # shellcheck source=documentdb-tools-lib.sh
-        source "${_ddb_cand}"
-        _DDB_TOOLS_LIB_LOADED=1
-        break
-    fi
-done
-[[ "${_DDB_TOOLS_LIB_LOADED:-}" == "1" ]] \
-    || die "cannot locate documentdb-tools-lib.sh (looked beside ${BASH_SOURCE[0]} and in /usr/share/documentdb/scripts)."
-
 has_line_outside_managed_block() {
     local target_file="$1"
     local block_start="$2"
@@ -383,7 +402,8 @@ resolve_password() {
         if [[ -n "${file_perms}" && "${file_perms}" != "600" && "${file_perms}" != "400" ]]; then
             log_warn "Password file ${PASSWORD_FILE} has permissions ${file_perms} (recommended: 0600). Other users on this system may be able to read it."
         fi
-        PASSWORD="$(< "${PASSWORD_FILE}")"
+        documentdb_read_password PASSWORD "Password file ${PASSWORD_FILE}" < "${PASSWORD_FILE}" \
+            || die "Cannot use --admin-password-file ${PASSWORD_FILE} (see above)."
     elif [[ "${PASSWORD_FROM_STDIN}" == "true" ]]; then
         # Read a single line (strip trailing newline) from stdin. Best
         # practice for "pipe a secret without touching disk" — see
@@ -395,10 +415,9 @@ resolve_password() {
         if [[ -t 0 ]]; then
             die "--admin-password-stdin requires the password on stdin (e.g. 'printf %s \"\$PW\" | sudo documentdb-setup ... --admin-password-stdin'). Stdin is a TTY; omit the flag to use the interactive prompt."
         fi
-        # `IFS= read -r` reads one line preserving leading/trailing
-        # whitespace except the trailing newline. Allow non-zero exit
-        # from `read` when there's no trailing newline on the pipe.
-        IFS= read -r PASSWORD || true
+        # Same one-line contract as a password file.
+        documentdb_read_password PASSWORD "The password on stdin" \
+            || die "Cannot use the password from --admin-password-stdin (see above)."
     elif [[ -n "${DOCUMENTDB_PASSWORD:-}" ]]; then
         # Deprecation warning for the env-var path is printed earlier
         # in main so it surfaces even in --dry-run / --print-config /
@@ -416,20 +435,26 @@ resolve_password() {
         local pw_confirm=""
         local pw_attempts=0
         while true; do
-            read -r -s -p "[documentdb-setup] Enter admin password: " PASSWORD
+            IFS= read -r -s -p "[documentdb-setup] Enter admin password: " PASSWORD
             echo ""
-            read -r -s -p "[documentdb-setup] Confirm admin password: " pw_confirm
+            IFS= read -r -s -p "[documentdb-setup] Confirm admin password: " pw_confirm
             echo ""
-            [[ "${PASSWORD}" == "${pw_confirm}" ]] && break
+            if [[ "${PASSWORD}" != "${pw_confirm}" ]]; then
+                echo "[documentdb-setup] Passwords do not match; please try again." >&2
+            elif documentdb_check_password "${PASSWORD}" "The admin password"; then
+                break
+            fi
             pw_attempts=$((pw_attempts + 1))
             if (( pw_attempts >= 3 )); then
-                die "Passwords did not match after ${pw_attempts} attempts."
+                die "No usable password after ${pw_attempts} attempts."
             fi
-            echo "[documentdb-setup] Passwords do not match; please try again." >&2
         done
     fi
 
     [[ -n "${PASSWORD}" ]] || die "A password is required. Use --admin-password-file, --admin-password-stdin, set DOCUMENTDB_PASSWORD (deprecated), or run interactively to be prompted."
+    # File, stdin and the prompt were checked already; this covers the environment.
+    documentdb_check_password "${PASSWORD}" "The admin password" \
+        || die "Cannot use this admin password (see above)."
 }
 
 create_documentdb_user() {
@@ -1058,6 +1083,21 @@ validate_live_cluster_paths() {
 # STATE_MANAGED_KEYS_RE in documentdb-register-gateway.sh.
 readonly GREENFIELD_MANAGED_KEYS_RE='^(DOCUMENTDB_MANAGED_POSTGRES|DOCUMENTDB_MODE|PG_VERSION|PG_PORT|PG_OWNER|DATA_DIR|CONFIG_FILE|HBA_FILE|IDENT_FILE|GATEWAY_PORT)='
 
+# retire_previous_port_gateway — stop the previous port's nohup gateway. Called
+# right before the state file with the new port is moved into place, so a
+# refused or failed run leaves the old gateway serving; after the move nothing
+# records where it runs. --no-enable leaves gateways alone.
+retire_previous_port_gateway() {
+    [[ -n "${PERSISTED_GATEWAY_PORT}" && "${PERSISTED_GATEWAY_PORT}" != "${GATEWAY_PORT}" ]] || return 0
+    if [[ "${NO_ENABLE}" == "true" ]]; then
+        log_warn "--no-enable: a gateway on the previous port ${PERSISTED_GATEWAY_PORT} keeps running; stop it yourself."
+        return 0
+    fi
+    log_info "Gateway port changed from ${PERSISTED_GATEWAY_PORT} to ${GATEWAY_PORT}."
+    stop_recorded_nohup_gateway "${PERSISTED_GATEWAY_PORT}" \
+        || die "The gateway on the previous port ${PERSISTED_GATEWAY_PORT} did not stop; stop it, then re-run."
+}
+
 persist_self_managed_postgres_state() {
     local temp_file=""
 
@@ -1158,6 +1198,7 @@ persist_self_managed_postgres_state() {
             printf 'IDENT_FILE=%s\n' "${LIVE_IDENT_FILE}"
             printf 'GATEWAY_PORT=%s\n' "${GATEWAY_PORT}"
         } > "${per_major_temp}"
+        retire_previous_port_gateway
         mv "${per_major_temp}" "${per_major_conf}"
         chmod 644 "${per_major_conf}"
         log_verbose "Per-major state written to ${per_major_conf}"
@@ -1254,7 +1295,7 @@ persist_brownfield_state() {
         printf 'DOCUMENTDB_MODE=brownfield\n'
         printf 'PG_VERSION=%s\n' "${PG_VERSION}"
         printf 'PG_PORT=%s\n' "${PG_PORT}"
-        printf 'PG_OWNER=%s\n' "${PG_OWNER:-postgres}"
+        printf 'PG_OWNER=%s\n' "${PG_OWNER:-${DOCUMENTDB_DISTRO_PG_OWNER}}"
         printf 'DATA_DIR=%s\n' "${LIVE_DATA_DIR}"
         printf 'CONFIG_FILE=%s\n' "${LIVE_CONFIG_FILE}"
         printf 'HBA_FILE=%s\n' "${LIVE_HBA_FILE}"
@@ -1263,6 +1304,7 @@ persist_brownfield_state() {
         printf 'ADOPTED_PG_SERVICE_UNIT=%s\n' "${adopted_pg_unit}"
         printf 'GATEWAY_PORT=%s\n' "${GATEWAY_PORT}"
     } > "${tmp}"
+    retire_previous_port_gateway
     mv "${tmp}" "${brownfield_conf}"
     chmod 600 "${brownfield_conf}"
     log_verbose "Per-major brownfield state written to ${brownfield_conf}"
@@ -1566,35 +1608,30 @@ build_postgres_conf_block() {
     local ssl_setting="${2:-}"
     local postgres_conf_block=""
 
+    # The cluster-shape settings are this tool's own: they describe the private
+    # instance documentdb-setup provisions, and no other consumer emits them.
     postgres_conf_block=$(
         cat <<EOF
 listen_addresses = 'localhost'
 port = ${PG_PORT}
 unix_socket_directories = '${PG_SOCKET_DIR}'
-shared_preload_libraries = '${merged_preload}'
-cron.database_name = 'postgres'
-cron.use_background_workers = on
-documentdb.localhost_connection_string = 'host=${PG_SOCKET_DIR} port=${PG_PORT}'
 EOF
     )
 
+    # `|| die` is load-bearing: this function runs inside $(...), where bash
+    # drops errexit, so a failed render would otherwise yield a block with no
+    # shared_preload_libraries line.
+    local documentdb_settings=""
+    documentdb_settings="$(render_documentdb_pg_conf \
+        --preload "${merged_preload}" \
+        --localhost-conn "host=${PG_SOCKET_DIR} port=${PG_PORT}" \
+        --toast "${TOAST_COMPRESSION:-}" \
+        --extended-rum "${HAS_EXTENDED_RUM}")" \
+        || die "Failed to render the DocumentDB settings for ${config_file:-postgresql.conf}."
+    postgres_conf_block+=$'\n'"${documentdb_settings}"
+
     if [[ -n "${ssl_setting}" ]]; then
         postgres_conf_block+=$'\n'"ssl = ${ssl_setting}"
-    fi
-
-    postgres_conf_block+=$'\n'"documentdb.enableBackgroundWorker = true"
-    postgres_conf_block+=$'\n'"documentdb.enableBackgroundWorkerJobs = true"
-    postgres_conf_block+=$'\n'"documentdb.indexBuildsScheduledOnBgWorker = false"
-
-    # Kept in step with documentdb-tune's block: empty means the operator asked
-    # to leave the setting alone, or the build has no lz4 support.
-    if [[ -n "${TOAST_COMPRESSION:-}" ]]; then
-        postgres_conf_block+=$'\n'"default_toast_compression = '${TOAST_COMPRESSION}'"
-    fi
-
-    if [[ "${HAS_EXTENDED_RUM}" == "true" ]]; then
-        postgres_conf_block+=$'\n'"documentdb.rum_library_load_option = 'require_documentdb_extended_rum'"
-        postgres_conf_block+=$'\n'"documentdb.alternate_index_handler_name = 'extended_rum'"
     fi
 
     printf '%s' "${postgres_conf_block}"
@@ -1905,19 +1942,34 @@ require_root() {
     fi
 }
 
-validate_required_arguments() {
-    [[ -n "${USERNAME}" ]] || die "--username is required."
+# refuse_home_tls_path <file> <hint> — the gateway units run with
+# ProtectHome=yes, so a file there stays invisible however it is owned.
+refuse_home_tls_path() {
+    local resolved
+    # Without systemd the gateway runs under nohup, outside that sandbox.
+    has_working_systemd || return 0
+    # The gateway opens the path as given, so both it and its target must be outside.
+    for resolved in "$(realpath -ms -- "$1" 2>/dev/null || printf '%s' "$1")" \
+        "$(realpath -m -- "$1" 2>/dev/null || printf '%s' "$1")"; do
+        case "${resolved}" in
+            /root|/root/*|/home|/home/*|/run/user|/run/user/*)
+                die "TLS file $1 is under /root, /home or /run/user, which the gateway service cannot read (ProtectHome=yes). $2"
+                ;;
+        esac
+    done
+}
 
-    # Reject an admin name the GATEWAY will refuse at authentication. Without
-    # this the wizard ran to completion on e.g. --admin-user pgadmin, printed
-    # "SUCCESS: DocumentDB is ready" plus a connect command, and left an
-    # install whose only admin failed every login with "Username is invalid"
-    # (the gateway blocks the documentdb / citus / pg / internal_role
-    # prefixes). Validate here, in argument validation, so nothing is mutated
-    # before the operator is told.
-    if declare -F documentdb_validate_gateway_username >/dev/null 2>&1; then
-        documentdb_validate_gateway_username "${USERNAME}" \
-            || die "Admin username '${USERNAME}' is rejected by the gateway's reserved-prefix policy (see above). Re-run with a different --admin-user."
+validate_required_arguments() {
+    if [[ "${KEEP_ADMIN_USERS:-}" == "true" ]]; then
+        [[ "${LOAD_SAMPLE_DATA}" != "true" ]] \
+            || die "--load-sample-data signs in as an admin user; pass --admin-user and its password source."
+        # A password given without a user would be ignored, and one on stdin read as a [y/N] answer.
+        [[ -z "${PASSWORD_FILE:-}" && "${PASSWORD_FROM_STDIN:-}" != "true" && -z "${DOCUMENTDB_PASSWORD:-}" ]] \
+            || die "A password source needs --admin-user: pass --admin-user NAME to set that user's password, or drop the password source to keep the existing admin users."
+    else
+        [[ -n "${USERNAME}" ]] || die "--username is required."
+        # Before the TLS ownership repair below, so a refused password changes nothing.
+        resolve_password
     fi
 
     # TLS triple: --tls-cert / --tls-key must come together; combining
@@ -1932,6 +1984,8 @@ validate_required_arguments() {
         [[ -n "${TLS_KEY_FILE}"  ]] || die "--tls-cert requires --tls-key to also be set."
         [[ -r "${TLS_CERT_FILE}" ]] || die "--tls-cert ${TLS_CERT_FILE} is not readable."
         [[ -r "${TLS_KEY_FILE}"  ]] || die "--tls-key  ${TLS_KEY_FILE} is not readable."
+        refuse_home_tls_path "${TLS_CERT_FILE}" "Copy it to a directory such as /etc/documentdb/tls and pass that path."
+        refuse_home_tls_path "${TLS_KEY_FILE}" "Copy it to a directory such as /etc/documentdb/tls and pass that path."
         if [[ "${TLS_AUTO_GENERATE}" == "true" ]]; then
             die "--tls-auto-generate=true cannot be combined with --tls-cert / --tls-key; pick one TLS source."
         fi
@@ -1939,34 +1993,6 @@ validate_required_arguments() {
         # must record auto-generate=false so the gateway honors the
         # provided files rather than re-generating on next start.
         TLS_AUTO_GENERATE="false"
-        # The gateway daemon runs as
-        # the documentdb-gateway OS user. If the operator-supplied TLS
-        # files are not readable by that user (e.g. root:root 0600), the
-        # gateway aborts with "Failed to create TLS provider: Permission
-        # denied" — even though the wizard accepted them because root
-        # can read them. Auto-fix ownership when we have privilege; bail
-        # with a clear actionable error otherwise.
-        local gw_user="documentdb-gateway"
-        if id -u "${gw_user}" >/dev/null 2>&1; then
-            local f
-            for f in "${TLS_CERT_FILE}" "${TLS_KEY_FILE}"; do
-                if ! sudo -n -u "${gw_user}" test -r "${f}" 2>/dev/null \
-                        && ! run_as_user "${gw_user}" test -r "${f}" 2>/dev/null; then
-                    if [[ "$(id -u)" -eq 0 ]]; then
-                        log_info "Adjusting ownership of ${f} to root:${gw_user} mode 0640 so the gateway can read it."
-                        chown "root:${gw_user}" "${f}"
-                        # Cert can stay world-readable; key tightens to 0640.
-                        if [[ "${f}" == "${TLS_KEY_FILE}" ]]; then
-                            chmod 0640 "${f}"
-                        else
-                            chmod 0644 "${f}"
-                        fi
-                    else
-                        die "TLS file ${f} is not readable by the documentdb-gateway OS user. Run as root, or manually: sudo chown root:${gw_user} ${f} && sudo chmod 0640 ${f}"
-                    fi
-                fi
-            done
-        fi
         # Tighten the
         # private-key permission warning. 0600/0640 are both fine; warn
         # only when group/world has read.
@@ -1982,8 +2008,6 @@ validate_required_arguments() {
             fi
         fi
     fi
-
-    resolve_password
 
     if [[ "${NO_ENABLE}" == "true" && "${LOAD_SAMPLE_DATA}" == "true" ]]; then
         die "--load-sample-data requires a running gateway and cannot be combined with --no-enable."
@@ -2037,6 +2061,57 @@ validate_documentdb_extension_installation() {
     [[ -f "${EXTENSION_CONTROL_FILE}" ]] || die "The DocumentDB extension package is not installed for PostgreSQL ${PG_VERSION} (${EXTENSION_CONTROL_FILE} is missing)."
 }
 
+# Run after every refusal in preflight, since it changes the operator's files.
+grant_gateway_tls_access() {
+    [[ -n "${TLS_CERT_FILE}" ]] || return 0
+    # The gateway daemon runs as
+    # the documentdb-gateway OS user. If the operator-supplied TLS
+    # files are not readable by that user (e.g. root:root 0600), the
+    # gateway aborts with "Failed to create TLS provider: Permission
+    # denied", even though the wizard accepted them because root
+    # can read them. Auto-fix ownership when we have privilege; bail
+    # with a clear actionable error otherwise.
+    local gw_user="documentdb-gateway"
+    if id -u "${gw_user}" >/dev/null 2>&1; then
+        local f
+        for f in "${TLS_CERT_FILE}" "${TLS_KEY_FILE}"; do
+            if ! sudo -n -u "${gw_user}" test -r "${f}" 2>/dev/null \
+                    && ! run_as_user "${gw_user}" test -r "${f}" 2>/dev/null; then
+                if [[ "$(id -u)" -eq 0 ]]; then
+                    log_info "Adjusting ownership of ${f} to root:${gw_user} mode 0640 so the gateway can read it."
+                    chown "root:${gw_user}" "${f}"
+                    # Cert can stay world-readable; key tightens to 0640.
+                    if [[ "${f}" == "${TLS_KEY_FILE}" ]]; then
+                        chmod 0640 "${f}"
+                    else
+                        chmod 0644 "${f}"
+                    fi
+                else
+                    die "TLS file ${f} is not readable by the documentdb-gateway OS user. Run as root, or manually: sudo chown root:${gw_user} ${f} && sudo chmod 0640 ${f}"
+                fi
+            fi
+        done
+    fi
+}
+
+# documentdb-common (which ships this script) stays installed only through a
+# documentdb-N Depends, so a major without its own documentdb-N can lose the
+# gateway and these tools to a package autoremove while it still runs.
+require_major_package() {
+    local pkg="documentdb-${PG_VERSION}" install_cmd
+    if command_exists dpkg-query \
+            && [[ "$(dpkg-query -W -f='${db:Status-Status}' documentdb-common 2>/dev/null)" == installed ]]; then
+        [[ "$(dpkg-query -W -f='${db:Status-Status}' "${pkg}" 2>/dev/null)" == installed ]] && return 0
+        install_cmd="sudo apt install ${pkg}"
+    elif command_exists rpm && rpm -q documentdb-common >/dev/null 2>&1; then
+        rpm -q "${pkg}" >/dev/null 2>&1 && return 0
+        install_cmd="sudo dnf install ${pkg}"
+    else
+        return 0
+    fi
+    die "The ${pkg} package is not installed. Install it first (${install_cmd}): without it, removing another major's package can autoremove documentdb-common, the gateway and these tools while this PostgreSQL ${PG_VERSION} install still runs."
+}
+
 preflight_validation() {
     require_root
     validate_required_arguments
@@ -2065,6 +2140,7 @@ preflight_validation() {
     # ensure_documentdb_runtime_user (the first host mutation), so every apply
     # path is rejected on the authoritative major before any mutation.
     enforce_gateway_pg_major_supported "${PG_VERSION}"
+    require_major_package
     resolve_runtime_paths
 
     # An invalid value, or an explicit lz4 request the build cannot be verified
@@ -2089,6 +2165,8 @@ preflight_validation() {
             die "A brownfield install (adopted PostgreSQL) already exists for major ${PG_VERSION} (${preflight_brownfield}). Refusing to also create a package-owned private instance for the same major: that would start a second PostgreSQL cluster alongside the adopted one. Detach the existing install first with 'documentdb-setup --restore', then re-run."
         fi
     fi
+
+    refuse_missing_install_data
 
     refresh_extension_state
     validate_documentdb_extension_installation
@@ -2125,7 +2203,13 @@ preflight_validation() {
                     && "${listener_uid}" != "${documentdb_local_uid}" ]]; then
                 local existing_owner=""
                 existing_owner="$(ps -o user= -p "${_pf_uid_target}" 2>/dev/null | awk '{print $1}' || true)"
-                die "Port ${PG_PORT} is already in use by a process owned by ${existing_owner:-uid ${listener_uid}} (pid ${_pf_uid_target}) — NOT the documentdb-local OS user. The greenfield setup wizard needs an unused per-major PG port. Choose another with --pg-port, or stop the existing service on ${PG_PORT}. (Per-major default is 9700 + PG_VERSION; 9718 for PG 18.)"
+                # The worked example only when the major is known: preflight can
+                # run before detection has pinned PG_VERSION.
+                local _pf_example=""
+                if [[ "${PG_VERSION}" =~ ^[0-9]+$ ]]; then
+                    _pf_example="; $(documentdb_default_pg_port "${PG_VERSION}") for PG ${PG_VERSION}"
+                fi
+                die "Port ${PG_PORT} is already in use by a process owned by ${existing_owner:-uid ${listener_uid}} (pid ${_pf_uid_target}) — NOT the documentdb-local OS user. The greenfield setup wizard needs an unused per-major PG port. Choose another with --pg-port, or stop the existing service on ${PG_PORT}. (Per-major default is ${DOCUMENTDB_PG_PORT_BASE_PER_MAJOR} + PG_VERSION${_pf_example}.)"
             fi
             # Else: listener IS owned by documentdb-local → our own PG.
             # Fall through; the wizard will adopt it via the live-cluster path.
@@ -2205,9 +2289,13 @@ preflight_validation() {
                 fi
                 die "Gateway port ${GATEWAY_PORT} is already in use by a non-gateway process (pid ${gw_listener_pid}). Use --gateway-port to specify a different port, or --no-enable to skip gateway startup."
             fi
+            # Fail before initdb, not at the systemd takeover.
+            refuse_foreign_unit_gateway "${gw_listener_pid}"
         fi
     fi
 
+    [[ -n "${TARGET_CLUSTER}" ]] || confirm_kept_data_reuse
+    grant_gateway_tls_access
     ensure_documentdb_runtime_user
 }
 
@@ -2232,24 +2320,99 @@ ensure_socket_dir_writable() {
 # flags explicitly, default them from what the previous run persisted
 # (GATEWAY_PORT in the per-major state file; TLS keys in the per-major
 # gateway.env managed fragment).
+# persisted_listen_addr <major> — the DOCUMENTDB_LISTEN_ADDR the gateway gets
+# from the major's gateway.env. Parsed as documentdb-gateway-wrapper.sh does
+# (optional export, one layer of quotes); the last assignment wins.
+persisted_listen_addr() {
+    local _env="/etc/documentdb/local/$1/gateway.env" _line _val=""
+    [[ -r "${_env}" ]] || return 0
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        [[ "${_line}" =~ ^[[:space:]]*(export[[:space:]]+)?DOCUMENTDB_LISTEN_ADDR[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] || continue
+        _val="${BASH_REMATCH[2]}"
+        if [[ "${_val}" =~ ^\"(.*)\"$ || "${_val}" =~ ^\'(.*)\'$ ]]; then
+            _val="${BASH_REMATCH[1]}"
+        fi
+        # The gateway trims the value it is given, quoted or not.
+        [[ "${_val}" =~ ^[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] && _val="${BASH_REMATCH[1]}"
+    done < "${_env}"
+    printf '%s' "${_val}"
+}
+
+# existing_install_named: --pg-version N or --target-postgres-instance N/C
+# names an install that a previous run already set up.
+existing_install_named() {
+    local major="" state="setup.conf"
+    if [[ -n "${TARGET_CLUSTER}" ]]; then
+        major="${TARGET_CLUSTER%%/*}"
+        state="brownfield.conf"
+    elif [[ "${PG_VERSION_EXPLICIT}" == "true" ]]; then
+        major="${PG_VERSION}"
+    fi
+    state="/etc/documentdb/local/${major}/${state}"
+    [[ "${major}" =~ ^[0-9]+$ && -f "${state}" ]] || return 1
+    # brownfield.conf is per major and may record another cluster of it. Root
+    # can always read it; a non-root --dry-run cannot and only previews.
+    if [[ -n "${TARGET_CLUSTER}" && -r "${state}" ]]; then
+        local recorded="" wanted="${TARGET_CLUSTER}"
+        recorded="$(grep -E '^TARGET_CLUSTER=' "${state}" | head -1 | cut -d= -f2- || true)"
+        # "N/" means N/main.
+        [[ "${wanted}" != */ ]] || wanted+="main"
+        [[ "${recorded}" != */ ]] || recorded+="main"
+        [[ "${recorded}" == "${wanted}" ]] || return 1
+    fi
+}
+
+# refuse_missing_install_data: setup.conf records an install, but DATA_DIR is
+# not where its data is. A new instance there would have no admin user.
+refuse_missing_install_data() {
+    [[ "${KEEP_ADMIN_USERS:-}" == "true" && -z "${TARGET_CLUSTER}" && ! -f "${DATA_DIR}/PG_VERSION" ]] || return 0
+    die "${DATA_DIR} holds no PostgreSQL data, but /etc/documentdb/local/${PG_VERSION}/setup.conf records an install. Pass the --data-dir it was set up with, or --admin-user NAME and a password source to create a new instance."
+}
+
+# persisted_gateway_port <major> — the GATEWAY_PORT a previous run recorded in
+# the major's setup.conf or brownfield.conf, or nothing.
+persisted_gateway_port() {
+    local _state _port=""
+    for _state in "/etc/documentdb/local/$1/setup.conf" "/etc/documentdb/local/$1/brownfield.conf"; do
+        [[ -r "${_state}" ]] || continue
+        _port="$(grep -E '^GATEWAY_PORT=' "${_state}" 2>/dev/null | head -1 | cut -d= -f2- || true)"
+        [[ -n "${_port}" ]] && break
+    done
+    [[ "${_port}" =~ ^[0-9]+$ ]] && printf '%s' "${_port}"
+    return 0
+}
+
 default_gateway_settings_from_persisted_state() {
     [[ -n "${PG_VERSION}" && "${PG_VERSION}" =~ ^[0-9]+$ ]] || return 0
     local per_major_dir="/etc/documentdb/local/${PG_VERSION}"
 
+    # First call only: later calls may run after this run rewrote setup.conf.
+    [[ -n "${PERSISTED_GATEWAY_PORT}" ]] || PERSISTED_GATEWAY_PORT="$(persisted_gateway_port "${PG_VERSION}")"
+
     if [[ "${GATEWAY_PORT_EXPLICIT}" != "true" ]]; then
-        local _state _persisted_port=""
-        for _state in "${per_major_dir}/setup.conf" "${per_major_dir}/brownfield.conf"; do
-            [[ -r "${_state}" ]] || continue
-            _persisted_port="$(grep -E '^GATEWAY_PORT=' "${_state}" 2>/dev/null | head -1 | cut -d= -f2- || true)"
-            [[ -n "${_persisted_port}" ]] && break
-        done
-        if [[ -n "${_persisted_port}" && "${_persisted_port}" =~ ^[0-9]+$ \
-                && "${_persisted_port}" != "${GATEWAY_PORT}" ]]; then
+        local _persisted_port="${PERSISTED_GATEWAY_PORT}"
+        if [[ -n "${_persisted_port}" && "${_persisted_port}" != "${GATEWAY_PORT}" ]]; then
             local _keep_prefix=""
             [[ "${DRY_RUN}" == "true" ]] && _keep_prefix="[dry-run] "
             log_info "${_keep_prefix}Keeping gateway listen port ${_persisted_port} from the previous run (pass --listen-port to change it)."
             GATEWAY_PORT="${_persisted_port}"
         fi
+    fi
+
+    # A loopback bind is kept even when the port changes: setup has no flag for
+    # the host, so dropping it would silently widen the gateway to all
+    # interfaces. Other hosts are ones the gateway refuses, so they are dropped.
+    local _addr="" _host=""
+    _addr="$(persisted_listen_addr "${PG_VERSION}")"
+    if [[ "${_addr}" =~ ^(\[[^]]*\])(:[0-9]+)?$ || "${_addr}" =~ ^(.*):[0-9]+$ ]]; then
+        _host="${BASH_REMATCH[1]}"
+    fi
+    case "${_host}" in 127.0.0.1|localhost|::1|"[::1]") ;; *) _host="" ;; esac
+    if [[ -n "${_host}" && "${_host}" != "${GATEWAY_LISTEN_HOST}" ]]; then
+        local _keep_addr_prefix=""
+        [[ "${DRY_RUN}" == "true" ]] && _keep_addr_prefix="[dry-run] "
+        log_info "${_keep_addr_prefix}Keeping gateway bind address ${_host} from the previous run (set DOCUMENTDB_LISTEN_ADDR=:<port> in /etc/documentdb/local/${PG_VERSION}/gateway.env to listen on all interfaces)."
+        GATEWAY_LISTEN_HOST="${_host}"
     fi
 
     # TLS: only when the operator passed nothing at all this run.
@@ -2261,6 +2424,9 @@ default_gateway_settings_from_persisted_state() {
             _p_cert="$(grep -E '^DOCUMENTDB_TLS_CERT_FILE=' "${_env_file}" 2>/dev/null | head -1 | cut -d= -f2- || true)"
             _p_key="$(grep -E '^DOCUMENTDB_TLS_KEY_FILE=' "${_env_file}" 2>/dev/null | head -1 | cut -d= -f2- || true)"
             if [[ -n "${_p_cert}" && -n "${_p_key}" ]]; then
+                local _reuse_hint="A previous run recorded it; re-run with --tls-cert/--tls-key naming copies outside those directories, or with --tls-auto-generate true."
+                refuse_home_tls_path "${_p_cert}" "${_reuse_hint}"
+                refuse_home_tls_path "${_p_key}" "${_reuse_hint}"
                 local _keep_tls_prefix=""
                 [[ "${DRY_RUN}" == "true" ]] && _keep_tls_prefix="[dry-run] "
                 log_info "${_keep_tls_prefix}Keeping the operator TLS certificate from the previous run: ${_p_cert} (pass --tls-cert/--tls-key or --tls-auto-generate true to change it)."
@@ -2355,7 +2521,7 @@ ensure_pg_ident_map() {
     # load SetupConfiguration.json. So the operator's --listen-port has to
     # land in the per-major env file. Thread it through register-gateway.
     if [[ -n "${GATEWAY_PORT}" ]]; then
-        rg_args+=(--listen-addr ":${GATEWAY_PORT}")
+        rg_args+=(--listen-addr "${GATEWAY_LISTEN_HOST}:${GATEWAY_PORT}")
     fi
     # Standalone defaults to TLS auto-gen per design §4.3 — UNLESS the
     # operator explicitly passed --tls-cert/--tls-key (in which case
@@ -2656,13 +2822,8 @@ prepare_brownfield_instance() {
     # standard distro socket directory; the gateway will use its own socket
     # via DOCUMENTDB_PG_URL_FILE later.
     local distro_socket
-    if [[ -d /var/run/postgresql ]]; then
-        distro_socket="/var/run/postgresql"
-    elif [[ -d /run/postgresql ]]; then
-        distro_socket="/run/postgresql"
-    else
-        die "Cannot find the system PostgreSQL socket directory (/var/run/postgresql or /run/postgresql)."
-    fi
+    distro_socket="$(documentdb_distro_pg_socket_dir)" \
+        || die "Cannot find the system PostgreSQL socket directory (/var/run/postgresql or /run/postgresql)."
 
     # Discover the live instance's port (defaults: 5432 unless the operator
     # overrode it via --pg-port). For multi-cluster Debian setups, the port
@@ -2694,7 +2855,7 @@ prepare_brownfield_instance() {
             PG_PORT="${discovered_port}"
             log_verbose "Brownfield: discovered PostgreSQL port ${PG_PORT} from ${candidate_conf}."
         else
-            PG_PORT="5432"
+            PG_PORT="${DOCUMENTDB_DISTRO_PG_PORT}"
             log_verbose "Brownfield: no port found in the adopted instance's postgresql.conf; assuming the PostgreSQL default ${PG_PORT} (override with --pg-port)."
         fi
     fi
@@ -2782,9 +2943,9 @@ prepare_brownfield_instance() {
         fi
     fi
 
-    # Brownfield's PG runs under the distro's "postgres" OS user; that's
+    # Brownfield's PG runs under the distro's PostgreSQL OS user; that's
     # who we connect as for CREATE EXTENSION + admin bootstrap.
-    PG_OWNER="postgres"
+    PG_OWNER="${DOCUMENTDB_DISTRO_PG_OWNER}"
 
     log_info "Brownfield instance discovered:"
     log_info "  data_directory: ${LIVE_DATA_DIR}"
@@ -2793,6 +2954,26 @@ prepare_brownfield_instance() {
     log_info "  ident_file:     ${LIVE_IDENT_FILE}"
     log_info "  port:           ${PG_PORT}"
     log_info "  socket dir:     ${distro_socket}"
+}
+
+# Asked in preflight, before setup changes anything on the host.
+confirm_kept_data_reuse() {
+    [[ -f "${DATA_DIR}/PG_VERSION" ]] || return 0
+    [[ "$(head -n 1 "${DATA_DIR}/PG_VERSION" | cut -d'.' -f1)" == "${PG_VERSION}" ]] || return 0
+    # Left by --restore or a package purge: reusing it must not be silent.
+    if [[ ! -f "/etc/documentdb/local/${PG_VERSION}/setup.conf" ]]; then
+        local wipe_hint="run 'documentdb-local-reset --pg-version ${PG_VERSION} --confirm-destroy'"
+        # Without setup.conf, reset only knows the default data dir.
+        [[ "${DATA_DIR}" == "/var/lib/documentdb-local/${PG_VERSION}/data" ]] || wipe_hint="delete ${DATA_DIR}"
+        log_warn "${DATA_DIR} holds PostgreSQL ${PG_VERSION} data from an earlier install (left by 'documentdb-setup --restore' or a package purge). To start empty instead, stop here and ${wipe_hint}."
+        # Yes/no only: confirm_or_apply's dry-run skip would still reuse it.
+        if [[ "${YES}" != "true" ]]; then
+            local reply=""
+            printf '%s' "Reuse the existing data in ${DATA_DIR}: its databases are kept and the password of '${USERNAME}' is set to the one given now. Continue? [y/N] " >&2
+            IFS= read -r reply || reply=""
+            [[ "${reply}" =~ ^(y|Y|yes|YES)$ ]] || die "Aborted: ${DATA_DIR} was not reused."
+        fi
+    fi
 }
 
 prepare_self_managed_cluster() {
@@ -2831,8 +3012,8 @@ prepare_self_managed_cluster() {
         # legitimately adopts 5432, and an already-initialized data dir above
         # must stay re-runnable regardless of its recorded port — refusing
         # here would brick day-2 re-runs of an existing install.
-        if [[ "${PG_PORT}" == "5432" ]]; then
-            die "--pg-port 5432 is not allowed for a new package-private PostgreSQL instance: the design reserves the default PostgreSQL port for system instances so they can never collide with this one (packaging-design.md §4.4). Choose another port (default: $(documentdb_default_pg_port "${PG_VERSION}")), or adopt an existing 5432 instance with --target-postgres-instance."
+        if [[ "${PG_PORT}" == "${DOCUMENTDB_DISTRO_PG_PORT}" ]]; then
+            die "--pg-port ${DOCUMENTDB_DISTRO_PG_PORT} is not allowed for a new package-private PostgreSQL instance: the design reserves the default PostgreSQL port for system instances so they can never collide with this one (packaging-design.md §4.4). Choose another port (default: $(documentdb_default_pg_port "${PG_VERSION}")), or adopt an existing ${DOCUMENTDB_DISTRO_PG_PORT} instance with --target-postgres-instance."
         fi
 
         live_listener_pid="$(find_listener_pid "${PG_PORT}")"
@@ -2932,7 +3113,7 @@ build_rerun_env_prefix() {
 
 build_rerun_suffix() {
     local suffix=""
-    [[ -n "${USERNAME}" ]] && suffix+=" --admin-user ${USERNAME}"
+    [[ -n "${USERNAME}" ]] && suffix+=" --admin-user $(printf '%q' "${USERNAME}")"
     if [[ -n "${PASSWORD_FILE}" ]]; then
         suffix+=" --admin-password-file ${PASSWORD_FILE}"
     elif [[ "${PASSWORD_FROM_STDIN}" == "true" ]]; then
@@ -2948,7 +3129,27 @@ build_rerun_suffix() {
     printf '%s' "${suffix}"
 }
 
+# A package upgrade replaces the DocumentDB libraries on disk, but the running
+# postmaster keeps the ones it preloaded, and ALTER EXTENSION documentdb UPDATE
+# then fails on functions only the new library has. The replaced files show up
+# as "(deleted)" mappings of the postmaster.
+postmaster_runs_replaced_documentdb_library() {
+    local pid=""
+    pid="$(head -n 1 "${DATA_DIR}/postmaster.pid" 2>/dev/null | tr -dc '0-9')" || true
+    [[ -n "${pid}" ]] || return 1
+    local pattern='/pg_documentdb[^/ ]*\.so \(deleted\)$'
+    # Root needs CAP_SYS_PTRACE to read another user's maps, which containers drop.
+    grep -qE "${pattern}" "/proc/${pid}/maps" 2>/dev/null \
+        || run_as_user "${PG_OWNER}" grep -qE "${pattern}" "/proc/${pid}/maps" 2>/dev/null
+}
+
 start_or_restart_postgres() {
+    local library_replaced=false
+    if postmaster_runs_replaced_documentdb_library; then
+        library_replaced=true
+        log_info "PostgreSQL still runs the DocumentDB libraries it loaded before a package upgrade; it must restart before the extensions can be updated."
+    fi
+
     # Brownfield: never touch the system PostgreSQL service. We print the
     # required reload/restart command and rely on the operator to execute
     # it once they've inspected the config block we wrote.
@@ -2958,7 +3159,7 @@ start_or_restart_postgres() {
         # broken postgresql@18-.service; Debian vs RHEL layout is handled there.
         local reload_hint=""
         reload_hint="sudo systemctl reload $(resolve_brownfield_pg_service_unit)"
-        if [[ "${PG_CONFIG_CHANGED}" == "true" ]]; then
+        if [[ "${PG_CONFIG_CHANGED}" == "true" || "${library_replaced}" == "true" ]]; then
             # pg_documentdb is a
             # shared_preload_libraries extension — it won't load until the
             # postmaster restarts. We wrote shared_preload_libraries via
@@ -2969,14 +3170,24 @@ start_or_restart_postgres() {
             # (managed blocks in hba/ident/conf, gateway role, drop-in)
             # but no extension, no admin user, and no working gateway.
             # Stop here and tell the operator to restart PG + re-run.
-            log_warn "Brownfield mode: PostgreSQL must be restarted to pick up shared_preload_libraries changes."
+            if [[ "${PG_CONFIG_CHANGED}" == "true" ]]; then
+                log_warn "Brownfield mode: PostgreSQL must be restarted to pick up shared_preload_libraries changes."
+            else
+                log_warn "Brownfield mode: PostgreSQL must be restarted to load the upgraded DocumentDB libraries."
+            fi
             log_warn "    Run: ${reload_hint/reload/restart}"
             log_warn ""
-            log_warn "documentdb-setup is exiting BEFORE running CREATE EXTENSION because"
-            log_warn "pg_documentdb is a preload library and will not load until the"
-            log_warn "postmaster has restarted. Re-run this command after PostgreSQL has"
-            log_warn "been restarted; the second run will detect that the managed blocks"
-            log_warn "are already in place and proceed to CREATE EXTENSION + admin bootstrap."
+            if [[ "${PG_CONFIG_CHANGED}" == "true" ]]; then
+                log_warn "documentdb-setup is exiting BEFORE running CREATE EXTENSION because"
+                log_warn "pg_documentdb is a preload library and will not load until the"
+                log_warn "postmaster has restarted. Re-run this command after PostgreSQL has"
+                log_warn "been restarted; the second run will detect that the managed blocks"
+                log_warn "are already in place and proceed to CREATE EXTENSION + admin bootstrap."
+            else
+                log_warn "documentdb-setup is exiting BEFORE updating the extensions, which fails"
+                log_warn "until PostgreSQL runs the upgraded libraries. The extensions are still"
+                log_warn "at their old version: re-run this command after PostgreSQL has been restarted."
+            fi
             log_warn ""
             log_warn "Steps:"
             log_warn "  1. ${reload_hint/reload/restart}"
@@ -3059,6 +3270,9 @@ start_or_restart_postgres() {
             if [[ "${PG_CONFIG_CHANGED}" == "true" ]]; then
                 confirm_or_apply "Restart ${pg_unit} to apply shared_preload_libraries changes" \
                     systemctl restart "${pg_unit}"
+            elif [[ "${library_replaced}" == "true" ]]; then
+                confirm_or_apply "Restart ${pg_unit} to load the upgraded DocumentDB libraries" \
+                    systemctl restart "${pg_unit}"
             elif [[ "${PG_RELOAD_CHANGED}" == "true" ]]; then
                 confirm_or_apply "Reload ${pg_unit} to apply hba/ident changes" \
                     systemctl reload-or-restart "${pg_unit}"
@@ -3074,7 +3288,12 @@ start_or_restart_postgres() {
         if run_as_user documentdb-local "${PG_CTL}" -D "${DATA_DIR}" status >/dev/null 2>&1; then
             if [[ "${PG_CONFIG_CHANGED}" == "true" ]]; then
                 log_info "Configuration changed; restarting PostgreSQL to apply new settings."
-                run_as_user documentdb-local "${PG_CTL}" -D "${DATA_DIR}" -w restart
+                # -l as on start: without it the new postmaster inherits our
+                # stdout and a piped caller (| tee, $(...)) never sees EOF.
+                run_as_user documentdb-local "${PG_CTL}" -D "${DATA_DIR}" -l "${DATA_DIR}/pglog.log" -w restart
+            elif [[ "${library_replaced}" == "true" ]]; then
+                confirm_or_apply "Restart PostgreSQL to load the upgraded DocumentDB libraries" \
+                    run_as_user documentdb-local "${PG_CTL}" -D "${DATA_DIR}" -l "${DATA_DIR}/pglog.log" -w restart
             elif [[ "${PG_RELOAD_CHANGED}" == "true" ]]; then
                 log_info "Authentication mapping changed; reloading PostgreSQL configuration."
                 run_as_user documentdb-local "${PG_CTL}" -D "${DATA_DIR}" reload
@@ -3102,8 +3321,37 @@ reload_self_managed_postgres_auth_mapping() {
     PG_RELOAD_CHANGED=false
 }
 
+# admin_users_sql: the login roles that hold documentdb_admin_role, one per
+# row, without the names the gateway refuses. Members through other roles count
+# (root and custom roles reach the admin role that way); a role's creator holds
+# it with ADMIN OPTION only and is not a member in effect.
+admin_users_sql() {
+    cat <<'SQL'
+WITH RECURSIVE members(oid) AS (
+    SELECT oid FROM pg_roles WHERE rolname = 'documentdb_admin_role'
+    UNION
+    SELECT m.member FROM pg_auth_members m JOIN members ON m.roleid = members.oid
+    WHERE m.inherit_option OR m.set_option
+)
+SELECT r.rolname FROM pg_roles r JOIN members ON members.oid = r.oid
+WHERE r.rolcanlogin AND r.rolname !~* '^(documentdb|citus|pg|internal_role)'
+ORDER BY 1;
+SQL
+}
+
 create_required_extensions_and_users() {
     log_info "Creating required extensions and roles."
+
+    # The state file is written before a first run ends, so it can name an install that never got this far.
+    if [[ "${KEEP_ADMIN_USERS:-}" == "true" ]]; then
+        local installed=""
+        installed="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" -d postgres -X -tA -v ON_ERROR_STOP=1 <<'SQL'
+SELECT 1 FROM pg_extension WHERE extname = 'documentdb';
+SQL
+        )" || die "Could not check for the documentdb extension."
+        [[ -n "${installed}" ]] \
+            || die "DocumentDB is not set up on this PostgreSQL instance yet, so there are no admin users to keep. Re-run with --admin-user NAME and a password source."
+    fi
 
     confirm_or_apply "Run CREATE EXTENSION documentdb CASCADE in the postgres database" \
         _create_documentdb_extension_inline
@@ -3111,6 +3359,23 @@ create_required_extensions_and_users() {
     if [[ "${HAS_EXTENDED_RUM}" == "true" ]]; then
         confirm_or_apply "Run CREATE EXTENSION documentdb_extended_rum CASCADE in the postgres database" \
             _create_extended_rum_extension_inline
+    fi
+
+    confirm_or_apply "Install temporary getParameter rejection stub if the backend function is missing" \
+        _install_getparameter_stub
+
+    if [[ "${KEEP_ADMIN_USERS:-}" == "true" ]]; then
+        local admins=""
+        admins="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" -d postgres -X -tA -v ON_ERROR_STOP=1 \
+            <<<"$(admin_users_sql)")" || die "Could not list the DocumentDB admin users."
+        admins="${admins//$'\n'/ }"
+        # A warning, not a refusal: PostgreSQL and the extensions were already changed above.
+        if [[ -z "${admins}" ]]; then
+            log_warn "Found no DocumentDB admin user. Create one with: sudo documentdb-gateway-admin create-user --username <name> --password-file <file>"
+        else
+            log_info "Keeping the existing admin users: ${admins}. Pass --admin-user to add one or to reset its password."
+        fi
+        return 0
     fi
 
     if run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" -d postgres -X -tA -v ON_ERROR_STOP=1 -v role_name="${USERNAME}" <<'SQL' | grep -q '^1$'; then
@@ -3126,10 +3391,18 @@ SQL
         # path (it dies otherwise), so no "leave credentials unchanged"
         # branch exists: a re-run always offers the password reset (gated
         # by confirm_or_apply / --yes like every other invasive step).
-        log_info "User ${USERNAME} already exists; resetting password via documentdb_api.update_user()."
+        log_warn "Admin user '${USERNAME}' already exists: its password is replaced with the one given to this run, and the old password stops working."
         confirm_or_apply "Reset password for existing admin user '${USERNAME}'" \
             reset_documentdb_user_password "${PG_OWNER}" "${PG_PORT}" "${USERNAME}" "${PASSWORD}"
         return 0
+    fi
+
+    # A different --admin-user on a rerun adds an admin; it never replaces one.
+    local other_admins=""
+    other_admins="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" -d postgres -X -tA 2>/dev/null \
+        <<<"$(admin_users_sql)" | grep -vxF -- "${USERNAME}" | paste -sd ' ' - || true)"
+    if [[ -n "${other_admins}" ]]; then
+        log_warn "Adding admin user '${USERNAME}' alongside the existing DocumentDB admin(s): ${other_admins}. They keep full access; remove one with: sudo documentdb-gateway-admin drop-user --username <name>"
     fi
 
     confirm_or_apply "Bootstrap first admin user '${USERNAME}' via documentdb_api.create_user()" \
@@ -3221,6 +3494,8 @@ SQL
 # verbatim as "$@" args, so they live in tiny wrappers.
 _create_documentdb_extension_inline() {
     run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" -d postgres -X -v ON_ERROR_STOP=1 <<'SQL'
+-- One transaction so a failed documentdb upgrade does not leave core upgraded alone.
+BEGIN;
 CREATE EXTENSION IF NOT EXISTS documentdb CASCADE;
 -- Idempotently upgrade the in-database extension to the installed default
 -- version. On a first install this is a no-op; on a re-run after a package
@@ -3231,8 +3506,23 @@ CREATE EXTENSION IF NOT EXISTS documentdb CASCADE;
 -- ever advances the extension's default_version without shipping the
 -- contiguous documentdb--X--Y.sql upgrade path ("extension has no update
 -- path"). Every release must ship the matching upgrade script.
+-- ALTER EXTENSION does not update dependencies, so upgrade core first.
+ALTER EXTENSION documentdb_core UPDATE;
 ALTER EXTENSION documentdb UPDATE;
+COMMIT;
 SQL
+}
+
+_install_getparameter_stub() {
+    local stub_script="/usr/share/documentdb/scripts/documentdb_install_getparameter_stub.sh"
+    if [[ ! -f "${stub_script}" ]]; then
+        stub_script="${SCRIPT_DIR}/documentdb_install_getparameter_stub.sh"
+    fi
+    [[ -f "${stub_script}" ]] || die "Cannot find the getParameter rejection helper; reinstall documentdb-common."
+
+    run_as_user "${PG_OWNER}" env "PGHOST=${PG_SOCKET_DIR}" "PGUSER=${PG_OWNER}" \
+        bash "${stub_script}" "${PG_PORT}" "${PSQL}" \
+        || die "Failed to install the getParameter rejection stub."
 }
 
 _create_extended_rum_extension_inline() {
@@ -3263,6 +3553,8 @@ update_gateway_configuration() {
         if command_exists jq && [[ -f "${CONFIG_FILE}" ]]; then
             local cleaned_tmp=""
             create_temp_in_dir cleaned_tmp "$(dirname "${CONFIG_FILE}")"
+            # Same field list as packaging/gateway/strip-setup-config.sh; a
+            # test holds the two equal.
             if jq 'del(.PostgresPort, .GatewayListenPort, .PostgresHostName, .PostgresSystemUser, .PostgresDataUser, .PostgresDataUserPassword)' \
                     "${CONFIG_FILE}" > "${cleaned_tmp}" 2>/dev/null; then
                 preserve_file_metadata "${CONFIG_FILE}" "${cleaned_tmp}"
@@ -3325,6 +3617,19 @@ stop_gateway_process() {
     fi
 }
 
+# stop_recorded_nohup_gateway <port> — stop the gateway the nohup fallback
+# recorded for <port>, if that record still names a live gateway on the port,
+# and drop the record. Returns 1 only when a recorded gateway would not stop.
+stop_recorded_nohup_gateway() {
+    local port="$1" pid=""
+    pid="$(nohup_gateway_pid_for_port "${port}" || true)"
+    if [[ -n "${pid}" ]]; then
+        log_info "Stopping the non-systemd gateway on port ${port} (pid ${pid})."
+        stop_gateway_process "${pid}" "${port}" || return 1
+    fi
+    rm -f "$(nohup_gateway_pidfile "${port}")" 2>/dev/null || true
+}
+
 verify_gateway_unit_active() {
     # After a systemd start/restart, confirm the unit actually activated.
     # A unit whose ConditionPathExists gate is unmet (e.g. the per-major
@@ -3346,9 +3651,8 @@ verify_gateway_unit_active() {
     die "The gateway unit ${gw_unit} is not active after 'systemctl start' (or the start step was skipped / answered 'dry-run').${env_hint} Check: journalctl -u ${gw_unit} --no-pager -n 20."
 }
 
-start_gateway() {
-    local existing_gateway_pid=""
-
+# setup_gateway_unit: the unit this setup runs the gateway under.
+setup_gateway_unit() {
     # Per design §4.4, the per-major templated gateway unit is the public
     # day-2 surface. We prefer it whenever a PG_VERSION is known and the
     # unit file is shipped.
@@ -3361,6 +3665,37 @@ start_gateway() {
     if [[ -z "${gw_unit}" ]] || ! has_systemd_unit_file "${gw_unit}"; then
         gw_unit="documentdb-gateway.service"
     fi
+    printf '%s' "${gw_unit}"
+}
+
+# refuse_foreign_unit_gateway <pid>: die if a systemd service other than
+# this setup's gateway unit runs <pid> (e.g. another major's, or a Workflow B
+# documentdb-gateway.service): stopping it would break that install's clients.
+refuse_foreign_unit_gateway() {
+    local pid="$1" own_unit line unit="" user_scope=""
+    # 1 is find_listener_pid's owner-unknown placeholder; /proc/1 is init, not the listener.
+    [[ "${pid}" != 1 ]] || return 0
+    # The gateway this setup started under nohup carries its caller's cgroup.
+    [[ "$(nohup_gateway_pid_for_port "${GATEWAY_PORT}" 2>/dev/null || true)" != "${pid}" ]] || return 0
+    own_unit="$(setup_gateway_unit)"
+    while IFS= read -r line; do
+        # Last .service component, so a delegated subgroup (foo.service/worker) still counts;
+        # a user manager (user@N.service) is a login session, not a unit we could stop.
+        # A unit inside a user manager is never ours, whatever its name.
+        if [[ "${line}" =~ .*/([^/]+\.service)(/|$) && "${BASH_REMATCH[1]}" != user@*.service ]]; then
+            unit="${BASH_REMATCH[1]}"
+            user_scope=""
+            [[ "${line}" == */user@*.service/* ]] && user_scope=" in a user manager"
+        fi
+    done < <(cat "/proc/${pid}/cgroup" 2>/dev/null || true)
+    [[ -z "${unit}" ]] || [[ "${unit}" == "${own_unit}" && -z "${user_scope}" ]] && return 0
+    die "Gateway port ${GATEWAY_PORT} is served by ${unit}${user_scope} (pid ${pid}), which this setup does not manage; refusing to stop it. Use --listen-port for a different port, or stop and disable ${unit} first."
+}
+
+start_gateway() {
+    local existing_gateway_pid=""
+    local gw_unit
+    gw_unit="$(setup_gateway_unit)"
 
     if [[ "${NO_ENABLE}" == "true" ]]; then
         # The operator asked us not to (re)enable the gateway. But if a
@@ -3398,6 +3733,7 @@ start_gateway() {
                 if ! listener_looks_like_gateway "${existing_gateway_pid}" "${GATEWAY_PORT}"; then
                     die "Gateway port ${GATEWAY_PORT} is in use by a non-gateway process (pid ${existing_gateway_pid}); refusing to stop it for the systemd takeover. Use --gateway-port for a different port, or stop that process yourself."
                 fi
+                refuse_foreign_unit_gateway "${existing_gateway_pid}"
                 # Listener exists, is our gateway, but systemd doesn't own it —
                 # stop the manual process so the unit can take over.
                 log_info "Stopping manually started gateway (pid ${existing_gateway_pid}) before systemd takeover."
@@ -3466,6 +3802,7 @@ start_gateway() {
             if ! listener_looks_like_gateway "${existing_gateway_pid}" "${GATEWAY_PORT}"; then
                 die "Port ${GATEWAY_PORT} is already in use by a non-gateway process."
             fi
+            refuse_foreign_unit_gateway "${existing_gateway_pid}"
 
             log_info "Restarting the manually managed gateway process on port ${GATEWAY_PORT}."
             if ! stop_gateway_process "${existing_gateway_pid}" "${GATEWAY_PORT}"; then
@@ -3595,8 +3932,15 @@ start_gateway() {
     # always-readable boot_id would land in the STARTTIME slot and the record
     # would be the malformed "PID BOOT_ID". Result is exactly one of "PID",
     # "PID STARTTIME", or "PID STARTTIME BOOT_ID"; the reader honours all three.
+    # setsid puts the daemon in its own session so a Ctrl-C or CI timeout
+    # aimed at the wizard's process group does not take the gateway down too.
+    # With job control off (an inherited SHELLOPTS can turn it on) the
+    # backgrounded child is never a group leader, so setsid execs in place and
+    # $! stays the daemon's PID.
+    local setsid_clause=""
+    command_exists setsid && setsid_clause="set +m; setsid "
     run_as_user_shell documentdb-gateway \
-        "cd /var/lib/documentdb-gateway && ${env_source_clause}{ nohup ${escaped_binary} ${escaped_config} > /var/lib/documentdb-gateway/gateway.log 2>&1 & { _gwp=\$!; _gws=\$(awk '{n=split(\$0,a,\")\"); split(a[n],f); print f[20]}' /proc/\$_gwp/stat 2>/dev/null | tr -dc '0-9'); _gwb=\$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null); printf '%s' \"\$_gwp\${_gws:+ \$_gws\${_gwb:+ \$_gwb}}\" > ${escaped_pidfile}; } 2>/dev/null || true; }"
+        "cd /var/lib/documentdb-gateway && ${env_source_clause}{ ${setsid_clause}nohup ${escaped_binary} ${escaped_config} > /var/lib/documentdb-gateway/gateway.log 2>&1 & { _gwp=\$!; _gws=\$(awk '{n=split(\$0,a,\")\"); split(a[n],f); print f[20]}' /proc/\$_gwp/stat 2>/dev/null | tr -dc '0-9'); _gwb=\$(tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null); printf '%s' \"\$_gwp\${_gws:+ \$_gws\${_gwb:+ \$_gwb}}\" > ${escaped_pidfile}; } 2>/dev/null || true; }"
     GW_STARTED_VIA="nohup"
     # nohup path has no systemd unit; empty argument switches the hint
     # to the log file path instead of journalctl.
@@ -3718,12 +4062,22 @@ print_completion_message() {
     # newbie running `db.coll.insertOne(...)` operated on the default `test`
     # DB silently. Make the example explicit by including /test in the path
     # and pointing out how to switch DBs.
+    # URI-encode, and encode ' too (jq 1.6's @uri keeps it) so nothing can
+    # close the single quotes.
+    local encoded_user="<admin-user>"
+    if [[ -n "${USERNAME}" ]]; then
+        encoded_user="$(jq -rn --arg u "${USERNAME}" '$u | @uri' | sed "s/'/%27/g")"
+    fi
     connect_uri="mongosh 'mongodb://"
-    connect_uri+="${USERNAME}:<your-password>@${connect_host}/mydb?${connect_opts}'"
+    connect_uri+="${encoded_user}:<your-password>@${connect_host}/mydb?${connect_opts}'"
     log_success "DocumentDB is ready."
     echo "Connect with:"
     echo "  ${connect_uri}"
-    echo "  Replace <your-password> with the password you provided."
+    if [[ -n "${USERNAME}" ]]; then
+        echo "  Replace <your-password> with the password you provided."
+    else
+        echo "  Replace <admin-user> and <your-password> with an existing admin user's credentials."
+    fi
     echo "  Replace mydb with any DB name; a fresh DB is created on the first insert."
     if ! command_exists mongosh; then
         echo "  Note: mongosh is not installed on this host; install it to run the command above."
@@ -3804,6 +4158,15 @@ print_completion_message() {
         fi
     fi
 
+    if [[ -z "${TARGET_CLUSTER}" && -f "${DATA_DIR}/current_logfiles" ]]; then
+        local log_destination log_file collector_logs=""
+        while IFS=' ' read -r log_destination log_file; do
+            [[ "${log_file}" == /* ]] || log_file="${DATA_DIR}/${log_file}"
+            collector_logs+="${collector_logs:+, }${log_file}"
+        done < "${DATA_DIR}/current_logfiles"
+        [[ -z "${collector_logs}" ]] || pg_log_hint="${collector_logs}"
+    fi
+
     local gw_log_hint="journalctl -u ${gw_unit}"
     [[ "${gw_systemd_managed}" == "true" ]] || gw_log_hint="/var/lib/documentdb-gateway/gateway.log"
 
@@ -3856,11 +4219,13 @@ print_completion_message() {
             # creates or resets that account, so following a plain "re-run
             # documentdb-setup" hint can silently mint a second
             # full-privilege admin.
-            echo "  Restart:    re-run sudo documentdb-setup with the SAME --admin-user"
-            echo "              and --admin-password-file you used for this install"
-            echo "              (restarts any non-systemd component; a bare re-run"
-            echo "               would prompt for an admin name and could create"
-            echo "               another account)"
+            local _rerun="--pg-version ${PG_VERSION}"
+            [[ -z "${TARGET_CLUSTER}" ]] || _rerun="--target-postgres-instance ${TARGET_CLUSTER}"
+            echo "  Restart:    re-run sudo documentdb-setup ${_rerun}, plus any"
+            echo "              --data-dir / --pg-port used for this install"
+            echo "              (restarts any non-systemd component and keeps the admin"
+            echo "               users; a bare re-run would prompt for an admin name and"
+            echo "               could create another account)"
         fi
     fi
     echo "  Health:     sudo documentdb-setup --status"
@@ -3874,6 +4239,9 @@ parse_arguments() {
         case "$1" in
             --username|--admin-user)
                 [[ $# -ge 2 ]] || die "--admin-user requires a value."
+                # `--admin-user --yes` would otherwise take --yes as the name
+                # and silently drop the flag.
+                [[ "$2" != -* ]] || die "--admin-user requires a value, but got the option '$2'."
                 USERNAME="$2"
                 shift 2
                 ;;
@@ -3910,6 +4278,7 @@ parse_arguments() {
                 ;;
             --pg-version)
                 [[ $# -ge 2 ]] || die "--pg-version requires a value."
+                [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--pg-version requires a single numeric PostgreSQL major such as 17 (got '$2')."
                 PG_VERSION="$2"
                 PG_VERSION_EXPLICIT=true
                 shift 2
@@ -3927,8 +4296,10 @@ parse_arguments() {
                 shift 2
                 ;;
             --data-dir)
-                [[ $# -ge 2 ]] || die "--data-dir requires a value."
-                DATA_DIR="$2"
+                [[ $# -ge 2 && -n "$2" ]] || die "--data-dir requires a value."
+                # Absolute and normalized as pg_ctl does, so the persisted path
+                # names this cluster from any cwd and matches the postmaster's -D.
+                DATA_DIR="$(realpath -m -s -- "$2")"
                 DATA_DIR_EXPLICIT=true
                 shift 2
                 ;;
@@ -4146,6 +4517,35 @@ REPORT
 # does not modify anything, does not call register-gateway, does not
 # initdb. Exit 0 if a healthy install is found, non-zero otherwise so
 # scripts can gate on it.
+# status_extension_versions <major> <pg-url file> — "name version" for each
+# DocumentDB extension in the database the gateway serves, flagging any that
+# lag the installed package. Queried as the gateway's own role.
+status_extension_versions() {
+    local major="$1" url_file="$2" psql_bin="" bindir url="" rows=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+        printf '<run as root to query>'
+        return 0
+    fi
+    while IFS= read -r bindir; do
+        [[ -x "${bindir}/psql" ]] && { psql_bin="${bindir}/psql"; break; }
+    done < <(documentdb_pg_bindir_candidates "${major}")
+    [[ -n "${psql_bin}" && -r "${url_file}" ]] && url="$(head -n 1 "${url_file}")"
+    if [[ -n "${url}" ]]; then
+        # -w and env: never prompt for a password, and keep the timeouts across a sudo fallback.
+        rows="$(run_as_user documentdb-gateway env PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5000' \
+            "${psql_bin}" -X -w -A -t -q -F ' ' -d "${url}" -c \
+            "SELECT name, coalesce(installed_version, '-'), default_version FROM pg_available_extensions WHERE name IN ('documentdb_core', 'documentdb', 'documentdb_extended_rum') ORDER BY name = 'documentdb_extended_rum', name <> 'documentdb_core', name" \
+            2>/dev/null || true)"
+    fi
+    if [[ -z "${rows}" ]]; then
+        printf '<unavailable: could not query PostgreSQL>'
+        return 0
+    fi
+    awk '$2 == "-" { next }
+         { out = out sep $1 " " $2 (($2 != $3) ? " (package has " $3 "; re-run documentdb-setup)" : ""); sep = ", " }
+         END { print (out == "" ? "<none created>" : out) }' <<< "${rows}"
+}
+
 status_only() {
     local v="${PG_VERSION:-}"
     if [[ -z "${v}" ]]; then
@@ -4230,11 +4630,17 @@ EOF
         listening_port="<unable to probe listeners (install iproute2)>"
     fi
 
-    # If listener is up but systemctl said inactive, the wizard most
-    # likely fell back to nohup mode (no systemd). Reflect that
-    # accurately instead of a false "inactive".
+    # Listener up but no active unit: the wizard may have fallen back to nohup.
+    # Only the recorded, live gateway PID proves the listener is ours; any
+    # other process on the port must not read as a healthy install.
     if [[ "${listening_port}" == "${effective_gateway_port}" && "${gw_active}" == "inactive" ]]; then
-        gw_active="active (nohup; no systemd)"
+        if nohup_gateway_pid_for_port "${effective_gateway_port}" >/dev/null 2>&1; then
+            gw_active="active (nohup; no systemd)"
+        elif [[ "$(id -u)" -ne 0 ]]; then
+            gw_active="unknown (port ${effective_gateway_port} is in use; run as root to check it is this install's gateway)"
+        else
+            gw_active="inactive (port ${effective_gateway_port} is held by a process that is not this install's recorded gateway)"
+        fi
     fi
     if [[ "${listening_port}" == "${effective_gateway_port}" && "${pg_active}" == "inactive" && "${has_systemd}" == "0" ]]; then
         # Probe PG socket as a proxy when systemd is absent.
@@ -4251,6 +4657,20 @@ EOF
         fi
     fi
 
+    local bind_addr="" ext_versions=""
+    if [[ -r "/etc/documentdb/local/${v}/gateway.env" ]]; then
+        bind_addr="$(persisted_listen_addr "${v}")"
+        bind_addr="${bind_addr:-:${effective_gateway_port}}"
+        [[ "${bind_addr}" =~ ^:[0-9]+$ ]] && bind_addr+=" (all interfaces)"
+    elif [[ -e "/etc/documentdb/local/${v}/gateway.env" ]]; then
+        bind_addr="<run as root to read /etc/documentdb/local/${v}/gateway.env>"
+    else
+        bind_addr="<not configured>"
+    fi
+    if [[ "${mode}" != "<not configured>" ]]; then
+        ext_versions="$(status_extension_versions "${v}" "${connection_file}")"
+    fi
+
     cat <<EOF
 documentdb-setup status (PG ${v}):
 
@@ -4261,7 +4681,9 @@ connection URL file:           ${connection_file}
 ${pg_unit}: ${pg_active}
 ${gw_unit}: ${gw_active}
 gateway listener:              ${listening_port}
+gateway bind address:          ${bind_addr}
 EOF
+    [[ -z "${ext_versions}" ]] || printf 'extensions:                    %s\n' "${ext_versions}"
 
     # The design doc (§5 line 284)
     # promises "--status … exit 0 if a healthy install is found", and
@@ -4279,6 +4701,12 @@ EOF
     if [[ "${mode}" == "<not configured>" ]]; then
         return 1
     fi
+    # Active units are not proof: PostgreSQL must answer the gateway's own
+    # connection, and an admin the gateway can authenticate must still exist.
+    local db_check
+    db_check="$(status_database_check "${v}" "${connection_file}")"
+    printf 'database:                      %s\n' "${db_check}"
+    [[ "${db_check}" == ok* || "${db_check}" == unknown* ]] || return 1
     if [[ "${gw_active}" != "active" && "${gw_active}" != active* ]]; then
         return 1
     fi
@@ -4289,6 +4717,39 @@ EOF
         return 1
     fi
     return 0
+}
+
+# status_database_check <major> <pg-url file> — "ok (...)" when PostgreSQL
+# answers as the gateway's role and a DocumentDB admin login role exists,
+# "unknown (...)" when not run as root, otherwise what is wrong.
+status_database_check() {
+    local major="$1" url_file="$2" psql_bin="" bindir url="" admins=""
+    if [[ "$(id -u)" -ne 0 ]]; then
+        printf 'unknown (run as root to query PostgreSQL)'
+        return 0
+    fi
+    while IFS= read -r bindir; do
+        [[ -x "${bindir}/psql" ]] && { psql_bin="${bindir}/psql"; break; }
+    done < <(documentdb_pg_bindir_candidates "${major}")
+    [[ -r "${url_file}" ]] && url="$(head -n 1 "${url_file}")"
+    if [[ -z "${psql_bin}" || -z "${url}" ]]; then
+        printf 'cannot connect (no psql for PostgreSQL %s or no %s)' "${major}" "${url_file}"
+        return 0
+    fi
+    # -w and the timeouts: a status probe must never prompt or hang.
+    if ! admins="$(run_as_user documentdb-gateway env PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5000' \
+            "${psql_bin}" -X -w -A -t -q -d "${url}" -c \
+            "$(admin_users_sql)" \
+            2>/dev/null)"; then
+        printf 'not answering (PostgreSQL refused or did not answer the gateway connection in %s)' "${url_file}"
+        return 0
+    fi
+    admins="${admins//$'\n'/ }"
+    if [[ -z "${admins}" ]]; then
+        printf 'no DocumentDB admin user (create one with: sudo documentdb-gateway-admin create-user --username <name> --password-file <file>)'
+        return 0
+    fi
+    printf 'ok (admin users: %s)' "${admins}"
 }
 
 # Probe whether the documentdb extension is available for PostgreSQL major $1
@@ -4416,7 +4877,10 @@ main() {
     # run `sudo documentdb-setup` and answer two prompts (user, password)
     # rather than reading the help to discover the flag is required.
     # Non-TTY callers (CI, unattended) still hit the usage+exit branch.
-    if [[ -z "${USERNAME}" && "${RESTORE}" != "true" ]]; then
+    if [[ -z "${USERNAME}" && "${RESTORE}" != "true" ]] && existing_install_named; then
+        KEEP_ADMIN_USERS=true
+    fi
+    if [[ -z "${USERNAME}" && "${RESTORE}" != "true" && "${KEEP_ADMIN_USERS}" != "true" ]]; then
         # --dry-run needs no real username — it only appears in the preview
         # text — so default it instead of prompting or erroring. This used
         # to fall into the non-interactive error branch below, which told an
@@ -4437,17 +4901,18 @@ main() {
             if ! [[ "${USERNAME}" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
                 die "Admin username '${USERNAME}' is invalid. Use letters, digits, '_' or '-' (must start with a letter or '_')."
             fi
-            # Same gateway reserved-prefix policy as the flag path above:
-            # catch it at the prompt rather than after a full install.
-            if declare -F documentdb_validate_gateway_username >/dev/null 2>&1; then
-                documentdb_validate_gateway_username "${USERNAME}" \
-                    || die "Admin username '${USERNAME}' is rejected by the gateway's reserved-prefix policy (see above). Re-run and choose another name."
-            fi
         else
             echo "error: --admin-user is required for non-interactive setup (running without a usable TTY, or with --yes/--print-config/--status, so the wizard cannot prompt for it). Pass --admin-user NAME." >&2
             usage
             exit 1
         fi
+    fi
+
+    # Before the dry-run preview and any mutation: a name PostgreSQL or the
+    # gateway refuses used to install fully and leave an admin that can't log in.
+    if [[ "${RESTORE}" != "true" && "${KEEP_ADMIN_USERS}" != "true" ]]; then
+        documentdb_validate_username "${USERNAME}" \
+            || die "Admin username '${USERNAME}' is not allowed (see above). Choose a different --admin-user."
     fi
 
     # Handle --restore early: strip all managed blocks, remove state, exit.
@@ -4488,7 +4953,9 @@ main() {
         # `documentdb-setup --restore` as the way to detach the install
         # just created — on a multi-major host the unscoped sweep would
         # also strip, stop, and de-state every OTHER major's install.
-        local restore_scope=""
+        local restore_scope="" scoped_gateway_port=""
+        # setup.conf is the only record of a custom --data-dir; keep it for the kept-data notice.
+        local -a restore_custom_data_dirs=()  # "major:path"
         if [[ "${PG_VERSION_EXPLICIT}" == "true" ]]; then
             # The scope is expanded into globs and unit names below; a
             # non-numeric value ('*', '17 18') would silently widen the
@@ -4497,6 +4964,9 @@ main() {
                 || die "--restore --pg-version requires a single numeric PostgreSQL major (got '${PG_VERSION}')."
             restore_scope="${PG_VERSION}"
             log_info "Restoring: removing documentdb-setup managed configuration for PostgreSQL major ${restore_scope}."
+            # Read before the state files go: it is the only key to this
+            # major's nohup gateway record.
+            scoped_gateway_port="$(persisted_gateway_port "${restore_scope}")"
         else
             log_info "Restoring: removing all documentdb-setup managed configuration."
             # Enumerate affected majors and confirm before an unscoped
@@ -4522,6 +4992,20 @@ main() {
                     die "Refusing an unscoped multi-major restore without confirmation (no TTY). Re-run with --pg-version N to scope to one major, or --yes to proceed against all majors."
                 fi
             fi
+        fi
+
+        # The unscoped sweep below needs pgrep; refuse before changing anything.
+        if [[ -z "${restore_scope}" ]] && ! command_exists pgrep; then
+            die "pgrep is required to stop gateways started without systemd. Install procps (procps-ng on RHEL), then re-run --restore."
+        fi
+
+        # Stop this major's own nohup gateway before any state goes, so a
+        # failure leaves the install intact for a retry.
+        if [[ -n "${scoped_gateway_port}" && "${DRY_RUN}" == "true" ]]; then
+            log_info "[dry-run] Would stop the non-systemd gateway recorded for port ${scoped_gateway_port}"
+        elif [[ -n "${scoped_gateway_port}" ]]; then
+            stop_recorded_nohup_gateway "${scoped_gateway_port}" \
+                || die "The gateway on port ${scoped_gateway_port} did not stop. Nothing was removed; stop it, then re-run."
         fi
 
         # The legacy env file predates per-major state; it records the
@@ -4600,6 +5084,8 @@ main() {
             pm_dir="$(dirname "${per_major_conf}")"
             pm_major="$(basename "${pm_dir}")"
             pm_env_file="${pm_dir}/gateway.env"
+            [[ -n "${pm_data_dir}" && "${pm_data_dir}" != "/var/lib/documentdb-local/${pm_major}/data" ]] \
+                && restore_custom_data_dirs+=("${pm_major}:${pm_data_dir}")
             if [[ -f "${pm_env_file}" ]]; then
                 if [[ "${DRY_RUN}" == "true" ]]; then
                     log_info "[dry-run] Would strip managed env block from ${pm_env_file} (and remove the file if nothing else remains)"
@@ -4813,8 +5299,11 @@ main() {
         # the same as a stand-alone gateway, so cwd cannot distinguish them)
         # while never killing a running systemd-managed gateway.
         _kill_nohup_gateway_orphans() {
-            local _signal="$1" _pid _cg _hit=1
-            for _pid in $(pgrep -f /usr/lib/documentdb-gateway/documentdb-gateway-daemon 2>/dev/null); do
+            local _signal="$1" _pid _cg _hit=1 _pids="" _rc=0
+            # pgrep exits 1 for "no match"; anything else means the sweep saw nothing.
+            _pids="$(pgrep -f /usr/lib/documentdb-gateway/documentdb-gateway-daemon)" || _rc=$?
+            (( _rc <= 1 )) || die "Could not search for non-systemd gateway processes (pgrep exit ${_rc}). Install procps (procps-ng on RHEL), then re-run --restore."
+            for _pid in ${_pids}; do
                 _cg="$(cat "/proc/${_pid}/cgroup" 2>/dev/null || true)"
                 case "${_cg}" in
                     *documentdb-gateway.service*|*documentdb-gateway-local@*) continue ;;
@@ -4878,6 +5367,19 @@ main() {
         if [[ "${DRY_RUN}" == "true" ]]; then
             log_success "Restore dry-run complete. No changes were made. Re-run without --dry-run to apply."
         else
+            # Restore is non-destructive; say what it left and how to drop it.
+            local _kept_data
+            for _kept_data in /var/lib/documentdb-local/${restore_scope:-*}/data; do
+                [[ -f "${_kept_data}/PG_VERSION" ]] || continue
+                _kept_data="${_kept_data%/data}"
+                log_info "Kept the PostgreSQL data in ${_kept_data}/data. A later 'documentdb-setup --pg-version ${_kept_data##*/}' reuses it; to delete it, run 'documentdb-local-reset --pg-version ${_kept_data##*/} --confirm-destroy'."
+            done
+            for _kept_data in "${restore_custom_data_dirs[@]}"; do
+                local _kept_major="${_kept_data%%:*}"
+                _kept_data="${_kept_data#*:}"
+                [[ -f "${_kept_data}/PG_VERSION" ]] || continue
+                log_info "Kept the PostgreSQL data in ${_kept_data}. To reuse it, run documentdb-setup --pg-version ${_kept_major} --data-dir '$(printf '%s' "${_kept_data}" | sed "s/'/'\"'\"'/g")'; to delete it, remove that directory (documentdb-local-reset no longer knows it)."
+            done
             log_success "Restore complete. Restart PostgreSQL to apply."
         fi
         exit 0
@@ -4973,9 +5475,9 @@ main() {
         # Same mirroring for the greenfield never-5432 rule enforced on the
         # create-new-cluster branch of prepare_self_managed_cluster: only for
         # a NEW instance (an already-initialized data dir stays re-runnable).
-        if [[ -z "${TARGET_CLUSTER}" && "${PG_PORT}" == "5432" \
+        if [[ -z "${TARGET_CLUSTER}" && "${PG_PORT}" == "${DOCUMENTDB_DISTRO_PG_PORT}" \
                 && ! -f "${DATA_DIR}/PG_VERSION" ]]; then
-            die "--pg-port 5432 is not allowed for a new package-private PostgreSQL instance: the design reserves the default PostgreSQL port for system instances so they can never collide with this one (packaging-design.md §4.4). Choose another port, or adopt an existing 5432 instance with --target-postgres-instance."
+            die "--pg-port ${DOCUMENTDB_DISTRO_PG_PORT} is not allowed for a new package-private PostgreSQL instance: the design reserves the default PostgreSQL port for system instances so they can never collide with this one (packaging-design.md §4.4). Choose another port, or adopt an existing ${DOCUMENTDB_DISTRO_PG_PORT} instance with --target-postgres-instance."
         fi
         log_info "[dry-run] documentdb-setup invoked with --dry-run:"
         # Probe existing state so the
@@ -5014,7 +5516,11 @@ main() {
             log_info "[dry-run]   data dir: ${DATA_DIR}"
             log_info "[dry-run]   PG port: ${PG_PORT}, gateway port: ${GATEWAY_PORT}"
         fi
-        log_info "[dry-run]   admin user: ${USERNAME}"
+        if [[ "${KEEP_ADMIN_USERS}" == "true" ]]; then
+            log_info "[dry-run]   admin user: none given; the install's existing admin users are kept"
+        else
+            log_info "[dry-run]   admin user: ${USERNAME}"
+        fi
         log_info "[dry-run]   side-effect steps that would run (each gated by [y/N/dry-run] when --yes is not set):"
         if [[ -z "${TARGET_CLUSTER}" ]]; then
             log_info "[dry-run]     - Create ${DATA_DIR} owned by documentdb-local:documentdb-local${_datadir_note}"
@@ -5028,8 +5534,12 @@ main() {
             log_info "[dry-run]     - documentdb-register-gateway --yes --pg-owner postgres  (writes pg_hba.conf, pg_ident.conf, gateway role, ${_gw_url_file})"
             log_info "[dry-run]     - Print 'systemctl reload postgresql@${preview_pg_version}-${preview_cluster_name}' for the operator to run"
         fi
-        log_info "[dry-run]     - psql: CREATE EXTENSION documentdb CASCADE${_ext_note}"
-        log_info "[dry-run]     - psql: bootstrap admin user '${USERNAME}' via documentdb_api.create_user()${_admin_note}"
+        log_info "[dry-run]     - restart PostgreSQL if it still runs DocumentDB libraries a package upgrade replaced (an adopted instance: print the restart and exit)"
+        log_info "[dry-run]     - psql: CREATE EXTENSION documentdb CASCADE${_ext_note}, then ALTER EXTENSION ... UPDATE to the installed version"
+        log_info "[dry-run]     - psql: install temporary getParameter rejection stub if the backend function is missing"
+        if [[ "${KEEP_ADMIN_USERS}" != "true" ]]; then
+            log_info "[dry-run]     - psql: bootstrap admin user '${USERNAME}' via documentdb_api.create_user()${_admin_note}"
+        fi
         log_info "[dry-run]     - systemctl enable documentdb-gateway-local@${preview_pg_version}.service"
         log_info "[dry-run]     - systemctl start  documentdb-gateway-local@${preview_pg_version}.service"
         # Enable per-major
@@ -5138,13 +5648,15 @@ main() {
             -c "SHOW shared_preload_libraries;" 2>/dev/null | tr -d '[:space:]' || true)"
 
         local need_restart=false
-        # Mirror merge_shared_preload_libraries' required set, including
-        # pg_documentdb_extended_rum when HAS_EXTENDED_RUM=true (its _PG_init
-        # errors unless loaded via shared_preload_libraries).
-        local -a required_live_libs=(pg_cron pg_documentdb_core pg_documentdb)
-        if [[ "${HAS_EXTENDED_RUM}" == "true" ]]; then
-            required_live_libs+=(pg_documentdb_extended_rum)
-        fi
+        # The same required set merge_shared_preload_libraries writes, from the
+        # one shared authority -- including pg_documentdb_extended_rum when
+        # HAS_EXTENDED_RUM=true (its _PG_init errors unless loaded via
+        # shared_preload_libraries).
+        local -a required_live_libs=()
+        local _raw
+        _raw="$(documentdb_required_preload_libraries "${HAS_EXTENDED_RUM}")" \
+            || die "cannot determine the required shared_preload_libraries set."
+        mapfile -t required_live_libs <<< "${_raw}"
         if [[ -z "${live_preload}" ]]; then
             # The adopted postmaster reports no shared_preload_libraries (a
             # vanilla first-time adoption) or its state could not be read; in
@@ -5191,32 +5703,38 @@ main() {
         # The owning library is loaded (checked above), so SHOW returns a value;
         # an empty result means the value could not be read, which we leave to the
         # library check rather than risk a restart loop (matching the loop-safe
-        # treatment of an unreadable live_preload). Booleans render as on/off, but
-        # synonyms are tolerated so a representation quirk cannot wedge a loop.
+        # treatment of an unreadable live_preload). Both sides of a boolean are
+        # normalized to on/off, so a representation quirk cannot wedge a loop.
         if [[ "${need_restart}" != "true" ]]; then
-            local guc_spec guc_name guc_rest guc_expected guc_is_bool live_guc
+            # Expected values are read from the renderer that writes them, so
+            # this check cannot drift from the managed block. Only the names,
+            # and which of them are booleans, are the wizard's own.
+            local rendered_settings=""
+            rendered_settings="$(render_documentdb_pg_conf \
+                --preload "${merged_preload}" \
+                --extended-rum "${HAS_EXTENDED_RUM}")" \
+                || die "Failed to render the DocumentDB settings for the live-value check."
+            local guc_spec guc_name guc_expected guc_is_bool live_guc
             local -a managed_restart_gucs=(
-                "cron.use_background_workers|on|1"
-                "cron.database_name|postgres|0"
-                "documentdb.enableBackgroundWorker|on|1"
+                "cron.use_background_workers|1"
+                "cron.database_name|0"
+                "documentdb.enableBackgroundWorker|1"
             )
             if [[ "${HAS_EXTENDED_RUM}" == "true" ]]; then
-                managed_restart_gucs+=("documentdb.rum_library_load_option|require_documentdb_extended_rum|0")
+                managed_restart_gucs+=("documentdb.rum_library_load_option|0")
             fi
             for guc_spec in "${managed_restart_gucs[@]}"; do
                 guc_name="${guc_spec%%|*}"
-                guc_rest="${guc_spec#*|}"
-                guc_expected="${guc_rest%%|*}"
-                guc_is_bool="${guc_rest#*|}"
+                guc_is_bool="${guc_spec#*|}"
+                guc_expected="$(documentdb_rendered_value "${guc_name}" <<< "${rendered_settings}")" \
+                    || die "render_documentdb_pg_conf no longer writes ${guc_name}; remove it from managed_restart_gucs or restore it in the renderer."
                 live_guc="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${PG_SOCKET_DIR}" -p "${PG_PORT}" \
                     -d postgres -X -tA -v ON_ERROR_STOP=1 \
                     -c "SHOW ${guc_name};" 2>/dev/null | tr -d '[:space:]' || true)"
                 [[ -z "${live_guc}" ]] && continue
                 if [[ "${guc_is_bool}" == "1" ]]; then
-                    case "${live_guc,,}" in
-                        on|true|yes|1) live_guc="on" ;;
-                        off|false|no|0) live_guc="off" ;;
-                    esac
+                    live_guc="$(documentdb_normalize_pg_bool "${live_guc}")"
+                    guc_expected="$(documentdb_normalize_pg_bool "${guc_expected}")"
                 fi
                 if [[ "${live_guc}" != "${guc_expected}" ]]; then
                     need_restart=true

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_api_catalog, documentdb_core, documentdb_api, public;
 SET citus.next_shard_id TO 6750000;
 SET documentdb.next_collection_id TO 67500;
@@ -20,11 +23,181 @@ select count(*)*0 as count from documentdb_api_internal.command_feature_counter_
      0
 (1 row)
 
+-- Cursor deletion counts each non-null cursor ID.
+SELECT documentdb_api_internal.delete_cursors(ARRAY[67501, 67502, NULL]::bigint[]);
+ delete_cursors 
+---------------------------------------------------------------------
+ { }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+            get_feature_counter_pretty            
+---------------------------------------------------------------------
+ {"Feature_usage":[{"command_kill_cursors" : 2}]}
+(1 row)
+
+-- Empty role creation increments only the general createRole counter.
+SET documentdb.enableRoleCrud TO ON;
+SELECT documentdb_api.create_role('{"createRole":"featureCounterEmptyRole", "roles":[], "privileges":[], "$db":"admin"}');
+            create_role            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+       get_feature_counter_pretty        
+---------------------------------------------------------------------
+ {"Feature_usage":[{"role_create" : 1}]}
+(1 row)
+
+-- Parent-role inheritance increments its dedicated counter.
+SELECT documentdb_api.create_role('{"createRole":"featureCounterParentRole", "roles":["readAnyDatabase"], "privileges":[], "$db":"admin"}');
+            create_role            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                           get_feature_counter_pretty                           
+---------------------------------------------------------------------
+ {"Feature_usage":[{"role_create" : 1}, {"role_create_with_parent_roles" : 1}]}
+(1 row)
+
+-- Reusing an existing role name exercises the input-specific counters before
+-- the duplicate-role failure.
+SELECT documentdb_api.create_role('{"createRole":"featureCounterEmptyRole", "roles":[], "privileges":[{"resource":{"db":"featureCounterDb","collection":"featureCounterCollection"},"actions":["find"]}], "$db":"admin"}');
+ERROR:  role "featureCounterEmptyRole" already exists
+CONTEXT:  SQL statement "CREATE ROLE "featureCounterEmptyRole""
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                           get_feature_counter_pretty                           
+---------------------------------------------------------------------
+ {"Feature_usage":[{"role_create" : 1}, {"role_create_custom_privileges" : 1}]}
+(1 row)
+
+SELECT documentdb_api.create_role('{"createRole":"featureCounterParentRole", "roles":["readAnyDatabase"], "privileges":[{"resource":{"db":"featureCounterDb","collection":"featureCounterCollection"},"actions":["find"]}], "$db":"admin"}');
+ERROR:  role "featureCounterParentRole" already exists
+CONTEXT:  SQL statement "CREATE ROLE "featureCounterParentRole""
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                              get_feature_counter_pretty                                               
+---------------------------------------------------------------------
+ {"Feature_usage":[{"role_create" : 1}, {"role_create_custom_privileges" : 1}, {"role_create_with_parent_roles" : 1}]}
+(1 row)
+
+-- User creation with a custom role excludes built-in role assignments.
+SELECT documentdb_api.create_user('{"createUser":"featureCounterCustomUser", "pwd":"Valid$123Pass", "roles":[{"role":"featureCounterParentRole","db":"admin"}], "$db":"admin"}');
+            create_user            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.create_user('{"createUser":"featureCounterBuiltinUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"admin"}');
+            create_user            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                        get_feature_counter_pretty                        
+---------------------------------------------------------------------
+ {"Feature_usage":[{"user_create" : 2}, {"user_create_custom_role" : 1}]}
+(1 row)
+
+-- Password expiration attempts count even when the feature flag rejects them.
+SET documentdb.enable_user_password_expiration TO OFF;
+SELECT documentdb_api.create_user('{"createUser":"featureCounterExpirationUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+ERROR:  Password expiration is not enabled.
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+              get_feature_counter_pretty              
+---------------------------------------------------------------------
+ {"Feature_usage":[{"user_password_expiration" : 1}]}
+(1 row)
+
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterBuiltinUser", "customData":{"validUntil":null}, "$db":"admin"}');
+ERROR:  Password expiration is not enabled.
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+              get_feature_counter_pretty              
+---------------------------------------------------------------------
+ {"Feature_usage":[{"user_password_expiration" : 1}]}
+(1 row)
+
+SET documentdb.enable_user_password_expiration TO ON;
+SELECT documentdb_api.create_user('{"createUser":"featureCounterExpirationUser", "pwd":"Valid$123Pass", "roles":[{"role":"readAnyDatabase","db":"admin"}], "customData":{"validUntil":{"$date":"2500-01-01T00:00:00.123Z"}}, "$db":"admin"}');
+            create_user            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                        get_feature_counter_pretty                         
+---------------------------------------------------------------------
+ {"Feature_usage":[{"user_create" : 1}, {"user_password_expiration" : 1}]}
+(1 row)
+
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterExpirationUser", "customData":{"validUntil":{"$date":"2501-01-01T00:00:00.456Z"}}, "$db":"admin"}');
+            update_user            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.update_user('{"updateUser":"featureCounterExpirationUser", "customData":{"validUntil":null}, "$db":"admin"}');
+            update_user            
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                        get_feature_counter_pretty                         
+---------------------------------------------------------------------
+ {"Feature_usage":[{"user_password_expiration" : 2}, {"user_update" : 2}]}
+(1 row)
+
+RESET documentdb.enable_user_password_expiration;
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterExpirationUser", "$db":"admin"}');
+             drop_user             
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterCustomUser", "$db":"admin"}');
+             drop_user             
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.drop_user('{"dropUser":"featureCounterBuiltinUser", "$db":"admin"}');
+             drop_user             
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.drop_role('{"dropRole":"featureCounterEmptyRole", "$db":"admin"}');
+             drop_role             
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.drop_role('{"dropRole":"featureCounterParentRole", "$db":"admin"}');
+             drop_role             
+---------------------------------------------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+RESET documentdb.enableRoleCrud;
+SELECT count(*) * 0 AS reset_count FROM documentdb_api_internal.command_feature_counter_stats(true);
+ reset_count 
+---------------------------------------------------------------------
+           0
+(1 row)
+
 -- vector index creation error
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "feature_counter_col", "indexes": [ { "key": { "a": "cosmosSearch"}, "name": "foo_1"  } ] }', true);
 ERROR:  Error in specification { "key" : { "a" : "cosmosSearch" }, "name" : "foo_1" }:Index type 'CosmosSearch' was requested, but the 'cosmosSearch' options were not provided.
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "feature_counter_col", "indexes": [ { "key": { "a": 1 }, "name": "foo_1", "cosmosSearchOptions": { } } ] }', true);
 ERROR:  Error in specification { "key" : { "a" : 1 }, "name" : "foo_1", "cosmosSearchOptions" : {  } }:cosmosSearch index kind must be specified
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 -- create collection
 SELECT documentdb_api.create_collection_view('db', '{ "create": "feature_counter_col" }');
 NOTICE:  creating collection
@@ -175,22 +348,17 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 (0 rows)
 
 -- $group
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
  document 
 ---------------------------------------------------------------------
 (0 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
  document 
 ---------------------------------------------------------------------
 (0 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
--- $group with $count with non-empty arg (tracks group_count_with_arg feature counter)
+-- $group with $count with non-empty arg errors (requires 0 arguments)
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "e": { "$count": 1 } } }], "cursor": {} }');
 ERROR:  $count:{} accumulator requires 0 arguments
 -- $group scalar aggregate: constant _id with a simple $field accumulator (tracks group_scalar_agg_index_pushdown feature counter)
@@ -199,11 +367,8 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 ---------------------------------------------------------------------
 (0 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$sum": "$_id" }, "e": { "$count": 1 } } }], "cursor": {} }');
 ERROR:  $count:{} accumulator requires 0 arguments
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 -- $group with first/last
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$first": "$_id" }, "e": { "$last":  "$_id" } } }], "cursor": {} }');
  document 
@@ -234,20 +399,15 @@ SELECT document FROM bson_aggregation_find('db', '{ "find": "feature_counter_col
 ---------------------------------------------------------------------
 (0 rows)
 
--- $group accumulator that cannot honor the collation. The WithExpr accumulators
--- must be on to get past the stage check, and skipFailOnCollation lets the
--- accumulator run so the counter is reported without the error.
-SET documentdb.enableNewMinMaxAccumulators TO on;
-SET documentdb.enableNewWithExprAccumulators TO on;
+-- $group accumulator that cannot honor the collation. skipFailOnCollation lets
+-- the accumulator run so the counter is reported without the error.
 SET documentdb.skipFailOnCollation TO on;
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$addToSet": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$push": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
  document 
 ---------------------------------------------------------------------
 (0 rows)
 
 RESET documentdb.skipFailOnCollation;
-RESET documentdb.enableNewMinMaxAccumulators;
-RESET documentdb.enableNewWithExprAccumulators;
 RESET documentdb_core.enablecollation;
 -- Create TTL index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "feature_counter_col2", "indexes": [{"key": {"ttl": 1}, "name": "ttl_index", "v" : 1, "expireAfterSeconds": 5}]}', true);
@@ -258,20 +418,24 @@ NOTICE:  creating collection
 (1 row)
 
 -- Run validate command
-SELECT documentdb_api.validate('db', '{ "validate" : "validatecoll", "repair" : true }' );
-ERROR:  Running the validate command with { repair: true } is not supported yet.
+SELECT documentdb_api.validate('db', '{ "validate" : "feature_counter_col2", "repair" : true }' );
+                                                                                                                                 validate                                                                                                                                  
+---------------------------------------------------------------------
+ { "ns" : "db.feature_counter_col2", "nIndexes" : { "$numberLong" : "2" }, "indexDetails" : { "_id_" : { "valid" : true }, "ttl_index" : { "valid" : true } }, "valid" : true, "repaired" : true, "warnings" : [  ], "errors" : [  ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
 -- Print without resetting the counters
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(false);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+                                                                                                                                                                                                                                                                                                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                       
 ---------------------------------------------------------------------
- {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_add_to_set" : 1}, {"group_count" : 4}, {"group_count_with_arg" : 2}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 1}, {"create_index_ttl" : 1}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
+ {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
 (1 row)
 
 -- print and reset the counters
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                        get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+                                                                                                                                                                                                                                                                                                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                       
 ---------------------------------------------------------------------
- {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_add_to_set" : 1}, {"group_count" : 4}, {"group_count_with_arg" : 2}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 1}, {"create_index_ttl" : 1}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
+ {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
 (1 row)
 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
@@ -280,6 +444,20 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
  {"Feature_usage":[]}
 (1 row)
 
+-- A supported accumulator reports its own counter, not an unsupported collation.
+SET documentdb_core.enablecollation TO on;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col2", "pipeline": [ { "$group": { "_id": null, "a": { "$addToSet": "$a" } } } ], "cursor": {}, "collation": { "locale": "en", "strength": 1 } }');
+ document 
+---------------------------------------------------------------------
+(0 rows)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                               get_feature_counter_pretty                                                
+---------------------------------------------------------------------
+ {"Feature_usage":[{"group_add_to_set" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"collation" : 1}, {"group" : 1}]}
+(1 row)
+
+RESET documentdb_core.enablecollation;
 -- check other two vector indexes
 SET client_min_messages TO WARNING;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "vectorIndexCollFC", "indexes": [ { "key": { "myvector3": "cosmosSearch" }, "name": "foo_3_ip", "cosmosSearchOptions": { "kind": "vector-ivf", "numLists": 2, "similarity": "IP", "dimensions": 3 } } ] }', true);
@@ -325,7 +503,7 @@ ERROR:  The $vectorSearch needs to appear as the initial stage in the processing
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                     
 ---------------------------------------------------------------------
- {"Feature_usage":[{"command_insert" : 2}, {"command_insert_one" : 2}, {"create_index_vector" : 2}, {"create_index_vector_ip" : 1}, {"create_index_vector_l2" : 1}, {"create_index_vector_type_ivfflat" : 2}, {"project" : 2}, {"search_vector_default_nprobes" : 2}, {"search_vector_ivfflat" : 2}, {"vector_search_native" : 2}]}
+ {"Feature_usage":[{"command_insert" : 2}, {"command_insert_one" : 2}, {"create_index_vector" : 3}, {"create_index_vector_ip" : 2}, {"create_index_vector_l2" : 1}, {"create_index_vector_type_ivfflat" : 3}, {"project" : 2}, {"search_vector_default_nprobes" : 2}, {"search_vector_ivfflat" : 2}, {"vector_search_native" : 2}]}
 (1 row)
 
 -- check vector indexes
@@ -416,10 +594,31 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorInde
 (1 row)
 
 ROLLBACK;
-SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
-                                                                                                                                                                                                                                                                                                get_feature_counter_pretty                                                                                                                                                                                                                                                                                                
+BEGIN;
+SET LOCAL documentdb.enableVectorPreFilter = on;
+SET LOCAL documentdb.vector_auto_filter_selectivity_threshold = 1.0;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorIndexCollFC", "pipeline": [ { "$search": { "cosmosSearch": { "vector": [ 3.0, 4.9, 1.0 ], "k": 2, "path": "vector_ivf", "nProbes": 10, "filter": { "elem": { "$gt": "some p" } }, "filterMode": "autoSelect" } } } ], "cursor": {} }');
+                                                                                                                          document                                                                                                                           
 ---------------------------------------------------------------------
- {"Feature_usage":[{"command_insert" : 2}, {"command_insert_one" : 2}, {"create_index_vector" : 4}, {"create_index_vector_compression_half" : 2}, {"create_index_vector_cos" : 2}, {"create_index_vector_l2" : 2}, {"create_index_vector_type_hnsw" : 2}, {"create_index_vector_type_ivfflat" : 2}, {"query_operator_gt" : 2}, {"search_operator_cosmos_search" : 6}, {"match" : 2}, {"search" : 6}, {"search_vector_compression_half" : 2}, {"search_vector_default_efsearch" : 1}, {"search_vector_default_nprobes" : 1}, {"search_vector_hnsw" : 3}, {"search_vector_ivfflat" : 3}, {"search_vector_pre_filter" : 2}]}
+ { "_id" : { "$numberInt" : "1" }, "elem" : "some sentence ivf", "vector_ivf" : [ { "$numberDouble" : "8.0" }, { "$numberDouble" : "1.0" }, { "$numberDouble" : "9.0" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "10.208329887130052072" } } }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enableVectorPreFilter = on;
+SET LOCAL default_statistics_target = 10000;
+SET LOCAL documentdb.vector_auto_filter_selectivity_threshold = 0;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorIndexCollFC", "pipeline": [ { "$search": { "cosmosSearch": { "vector": [ 3.0, 4.9, 1.0 ], "k": 2, "path": "vector_ivf", "nProbes": 10, "filter": { "elem": { "$gt": "some p" } }, "filterMode": "autoSelect" } } } ], "cursor": {} }');
+                                                                                                                          document                                                                                                                           
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "elem" : "some sentence ivf", "vector_ivf" : [ { "$numberDouble" : "8.0" }, { "$numberDouble" : "1.0" }, { "$numberDouble" : "9.0" } ], "__cosmos_meta__" : { "score" : { "$numberDouble" : "10.208329887130052072" } } }
+(1 row)
+
+ROLLBACK;
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                                                                                                                                                                                                                                                                                                                                    get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                    
+---------------------------------------------------------------------
+ {"Feature_usage":[{"command_insert" : 2}, {"command_insert_one" : 2}, {"create_index_vector" : 4}, {"create_index_vector_compression_half" : 2}, {"create_index_vector_cos" : 2}, {"create_index_vector_l2" : 2}, {"create_index_vector_type_hnsw" : 2}, {"create_index_vector_type_ivfflat" : 2}, {"query_operator_gt" : 4}, {"search_operator_cosmos_search" : 8}, {"match" : 4}, {"search" : 8}, {"search_vector_compression_half" : 2}, {"search_vector_default_efsearch" : 1}, {"search_vector_default_nprobes" : 1}, {"search_vector_hnsw" : 3}, {"search_vector_ivfflat" : 5}, {"search_vector_pre_filter" : 4}, {"search_vector_pre_filter_autoselect_filter" : 1}, {"search_vector_pre_filter_autoselect_vector" : 1}]}
 (1 row)
 
 -- aggregation operators counters
@@ -1020,6 +1219,8 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 (1 row)
 
 -- Local unsharded: getMore path
+-- Keep coverage of the legacy streaming counter independent of the default.
+SET documentdb.enableDynamicCursors TO off;
 CREATE TEMP TABLE topo_first_page AS
 SELECT continuation FROM find_cursor_first_page(database => 'topo_db',
     commandSpec => '{"find": "unshard_coll", "filter": {}, "batchSize": 1}', cursorId => 4294967294);
@@ -1039,6 +1240,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
  {"Feature_usage":[{"command_find_cursor_first_page" : 1}, {"command_get_more" : 1}, {"cursor_local_unsharded" : 2}, {"cursor_type_streaming" : 1}, {"match" : 2}]}
 (1 row)
 
+RESET documentdb.enableDynamicCursors;
 -- Sharded with shard key equality (first page)
 SELECT documentdb_api.shard_collection('topo_db', 'shard_coll', '{"sk": "hashed"}', false);
 NOTICE:  creating collection
@@ -1179,7 +1381,6 @@ SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counte
      0
 (1 row)
 
-SET documentdb.enableDollarSampleReservoirScan TO on;
 SET documentdb.enableDollarSampleHeapSkipReservoirScan TO on;
 SELECT document FROM bson_aggregation_pipeline('feature_counter_hs_db', '{ "aggregate": "sampleHeapSkipColl", "pipeline": [ { "$match": { "_id": { "$gte": 0 } } }, { "$sample": { "size": 40 } }, { "$sort": { "_id": 1 } }, { "$limit": 3 }, { "$project": { "_id": 1 } } ], "cursor": {} }');
               document              
@@ -1190,7 +1391,6 @@ SELECT document FROM bson_aggregation_pipeline('feature_counter_hs_db', '{ "aggr
 (3 rows)
 
 RESET documentdb.enableDollarSampleHeapSkipReservoirScan;
-RESET documentdb.enableDollarSampleReservoirScan;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
                                                                         get_feature_counter_pretty                                                                         
 ---------------------------------------------------------------------
@@ -1207,7 +1407,6 @@ SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counte
      0
 (1 row)
 
-SET documentdb.enableDollarSampleReservoirScan TO on;
 SET documentdb.enableDollarSampleHeapSkipReservoirScan TO off;
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
@@ -1222,7 +1421,6 @@ SELECT document FROM bson_aggregation_pipeline('feature_counter_hs_db', '{ "aggr
 RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET documentdb.enableDollarSampleHeapSkipReservoirScan;
-RESET documentdb.enableDollarSampleReservoirScan;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
                                                                              get_feature_counter_pretty                                                                             
 ---------------------------------------------------------------------
@@ -1278,14 +1476,15 @@ SELECT documentdb_api.update('db', '{"update": "updateMany", "updates":[{"q": {"
 (1 row)
 
 -- index_only_scan_for_find_project_candidate: with enableIndexOnlyScanForFindProject
--- disabled (default) a find with a covered projection over an ordered index is
--- recorded as a candidate so accounts that would benefit can be identified.
+-- disabled a find with a covered projection over an ordered index is recorded as a
+-- candidate so accounts that would benefit can be identified.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "updateMany", "indexes": [ { "key": { "c": 1 }, "storageEngine": { "enableOrderedIndex": true }, "name": "iosfp_c_1" } ] }', true);
                                                                                                    create_indexes_non_concurrently                                                                                                    
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
 (1 row)
 
+SET documentdb.enableIndexOnlyScanForFindProject TO off;
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
 SELECT document FROM bson_aggregation_find('db', '{ "find": "updateMany", "filter": { "c": { "$gte": 1 } }, "projection": { "c": 1, "_id": 0 } }');
@@ -1310,6 +1509,7 @@ SELECT document FROM bson_aggregation_find('db', '{ "find": "updateMany", "filte
 
 RESET enable_seqscan;
 RESET enable_bitmapscan;
+RESET documentdb.enableIndexOnlyScanForFindProject;
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
                                                                                                                                                                                                                               get_feature_counter_pretty                                                                                                                                                                                                                              
 ---------------------------------------------------------------------
@@ -1317,6 +1517,151 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 (1 row)
 
 SELECT documentdb_api.drop_collection('db', 'updateMany');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- Ordered $first distinct-scan candidates suppressed by the feature flag.
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 1, "x": "a", "y": 10 }');
+NOTICE:  creating collection
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 2, "x": "a", "y": 20 }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 3, "x": "b", "y": 30 }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SET documentdb.defaultUseCompositeOpClass TO on;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "orderedFirstCandidate", "indexes": [ { "key": { "x": 1, "y": -1 }, "name": "idx_x_y_desc" } ] }', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+ count 
+---------------------------------------------------------------------
+     0
+(1 row)
+
+SET documentdb.enable_distinct_scan_for_ordered_group_first TO off;
+SET enable_seqscan TO off;
+SET enable_bitmapscan TO off;
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "orderedFirstCandidate", "hint": "idx_x_y_desc", "pipeline": [ { "$sort": { "x": 1, "y": -1 } }, { "$group": { "_id": "$x", "f": { "$first": "$y" } } }, { "$sort": { "_id": 1 } } ] }');
+                    document                    
+---------------------------------------------------------------------
+ { "_id" : "a", "f" : { "$numberInt" : "20" } }
+ { "_id" : "b", "f" : { "$numberInt" : "30" } }
+(2 rows)
+
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET documentdb.enable_distinct_scan_for_ordered_group_first;
+RESET documentdb.defaultUseCompositeOpClass;
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                                                                       get_feature_counter_pretty                                                                                       
+---------------------------------------------------------------------
+ {"Feature_usage":[{"group_first" : 1}, {"group_ordered_first_distinct_scan_candidate" : 1}, {"group_sort_prefix_candidate" : 1}, {"index_hint" : 1}, {"group" : 1}, {"sort" : 1}, {"sort_by_id" : 1}]}
+(1 row)
+
+SELECT documentdb_api.drop_collection('db', 'orderedFirstCandidate');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- Collated term truncation is counted even when rejection is disabled.
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET documentdb.indexTermLimitOverride TO 50;
+SET documentdb.fail_on_collated_index_term_truncation TO off;
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'db',
+    '{"createIndexes":"collatedTruncationCounter","indexes":[{"key":{"a":1},"name":"collated_a_1","collation":{"locale":"en","strength":1},"enableCompositeTerm":true}]}',
+    true);
+NOTICE:  creating collection
+                                                                                                   create_indexes_non_concurrently                                                                                                   
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+ count 
+---------------------------------------------------------------------
+     0
+(1 row)
+
+SELECT documentdb_api.insert_one(
+    'db', 'collatedTruncationCounter',
+    format('{"_id":1,"a":"%s"}', repeat('a', 80))::documentdb_core.bson);
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                           get_feature_counter_pretty                                            
+---------------------------------------------------------------------
+ {"Feature_usage":[{"collation_index_term_truncation" : 1}, {"command_insert" : 1}, {"command_insert_one" : 1}]}
+(1 row)
+
+RESET documentdb.fail_on_collated_index_term_truncation;
+RESET documentdb.indexTermLimitOverride;
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+RESET documentdb_core.enableCollation;
+SELECT documentdb_api.drop_collection('db', 'collatedTruncationCounter');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- An empty array marks a composite index without per-path multi-key tracking as
+-- multi-key, which is counted when the empty array is the only array value.
+SET documentdb.enableIndexMetadataGlobalTracking TO off;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "emptyArrayMultiKey", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', true);
+NOTICE:  creating collection
+                                                                                                   create_indexes_non_concurrently                                                                                                   
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'emptyArrayMultiKey', '{ "_id": 1, "val": 1 }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT count(*) * 0 AS count FROM documentdb_api_internal.command_feature_counter_stats(true);
+ count 
+---------------------------------------------------------------------
+     0
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'emptyArrayMultiKey', '{ "_id": 2, "val": [] }');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
+                                             get_feature_counter_pretty                                             
+---------------------------------------------------------------------
+ {"Feature_usage":[{"command_insert" : 1}, {"command_insert_one" : 1}, {"index_empty_array_marked_multi_key" : 1}]}
+(1 row)
+
+RESET documentdb.enableIndexMetadataGlobalTracking;
+SELECT documentdb_api.drop_collection('db', 'emptyArrayMultiKey');
  drop_collection 
 ---------------------------------------------------------------------
  t

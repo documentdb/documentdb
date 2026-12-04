@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/commands/rename_collection.c
  *
@@ -18,6 +19,7 @@
 #include "utils/documentdb_errors.h"
 #include "metadata/collection.h"
 #include "metadata/metadata_cache.h"
+#include "metadata/writable_contrib_collection.h"
 #include "utils/query_utils.h"
 #include "utils/string_view.h"
 
@@ -141,15 +143,18 @@ ExecuteRenameCollection(char *databaseName, char *sourceCollectionName,
 	Datum collection_datum = CStringGetTextDatum(sourceCollectionName);
 	Datum new_collection_datum = CStringGetTextDatum(targetCollectionName);
 
-	if (EnableNewNamespaceValidation)
+	if (EnableNewNamespaceValidation || EnableWritableContribCollections)
 	{
+		bool allowContribCollections = false;
 		StringView collectionView = CreateStringViewFromString(sourceCollectionName);
-		ValidateCollectionNameForValidSystemNamespace(&collectionView, database_datum);
+		ValidateCollectionNameForValidSystemNamespace(&collectionView, database_datum,
+													  allowContribCollections);
 
 		StringView targetCollectionView = CreateStringViewFromString(
 			targetCollectionName);
 		ValidateCollectionNameForValidSystemNamespace(&targetCollectionView,
-													  database_datum);
+													  database_datum,
+													  allowContribCollections);
 	}
 
 	/*
@@ -167,6 +172,8 @@ ExecuteRenameCollection(char *databaseName, char *sourceCollectionName,
 							   databaseName, sourceCollectionName)));
 	}
 
+	EnsureCollectionOwner(collection);
+
 	/*
 	 * Checking whether the new collection name already exists in the database.
 	 * If yes and drop_target is false, throw an error. Drop it otherwise.
@@ -180,6 +187,7 @@ ExecuteRenameCollection(char *databaseName, char *sourceCollectionName,
 	{
 		if (dropTarget)
 		{
+			EnsureCollectionOwner(target_collection);
 			DropMongoCollection(databaseName, targetCollectionName);
 		}
 		else

@@ -1139,3 +1139,352 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 $cmd$);
 
 SELECT documentdb_api.drop_collection('coll_q_db','coll_minmax_idx');
+
+-- ======================================================================
+-- SECTION: distinct with a collation-aware index
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 1, "a": "cafe" }');
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 2, "a": "CAFE" }');
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 3, "a": "tea" }');
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+  'coll_q_db',
+  '{ "createIndexes": "coll_distinct_explain", "indexes": [ { "key": { "a": 1 }, "name": "idx_a_en_s1", "collation": { "locale": "en", "strength": 1 } } ] }',
+  TRUE);
+
+-- This suite does not load documentdb_extended_rum, so it cannot exercise a
+-- physical ordered distinct scan. Without a selective predicate, the planner
+-- uses the _id index and retains the runtime distinct sort.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+
+-- A matching collated predicate uses the collated index for its bounds, but
+-- that index cannot supply distinct ordering without documentdb_extended_rum,
+-- so the runtime sort remains.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "query": { "a": { "$gte": "cafe" } }, "collation": { "locale": "en", "strength": 1 } }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- A different collation cannot reuse the strength-1 index ordering. With the
+-- distinct-exists filter enabled, the index may still scan
+-- MinKey-to-MaxKey to exclude missing values, but the Sort proves it does not
+-- supply distinct ordering.
+SET documentdb.enable_distinct_exists_filter_pushdown TO on;
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+SET documentdb.enable_distinct_exists_filter_pushdown TO off;
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_distinct_explain');
+
+-- ======================================================================
+-- update: per-operation collation against a matching collated index
+-- ======================================================================
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "coll_update_explain_idx", "indexes": [ { "key": { "a": 1 }, "name": "idx_update_a_en_s1", "collation": { "locale": "en", "strength": 1 } }, { "key": { "simpleA": 1 }, "name": "idx_update_simple_a_binary" } ] }', TRUE);
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "cat", "a": "cat", "simpleA": "cat" }');
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "CAT", "a": "CAT", "simpleA": "CAT" }');
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "dog", "a": "dog", "simpleA": "dog" }');
+
+-- multi:true with a matching collation uses the collated index for its bounds.
+-- The rewrite passes the same collation to the update expression.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- multi:false selects its single candidate through the same collated index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- A collated sort orders on the index term rather than the runtime ordering
+-- value, and the selection predicate still resolves through the collated
+-- index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- The descending form orders through the reverse index term variant.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": -1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- With no selection predicate the collated sort is the only thing the update
+-- carries, and it still orders on the index term while the scan falls back to
+-- the shard key bound.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- The same shape without a collation orders on the plain runtime ordering
+-- value instead of the index term.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- Sorting on a field the collated index does not cover leaves the selection
+-- predicate to drive index choice.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "c": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- A range predicate resolves its bounds through the collated index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- The binary simple collation keeps the physical _id equality fast path.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "b": 1 } }, "multi": false, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- The same physical _id bound is retained for multi-document updates.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- Simple collation is binary, so a matching ordinary index remains usable.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "simpleA": "cat" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- A different strength does not match the index collation, so the predicate
+-- has to be evaluated at runtime.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 2 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- An uncollated update cannot use the collated index either.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+
+-- Schema validation keeps the matching collated predicate on the same index.
+SET documentdb.enableSchemaValidation TO on;
+SELECT documentdb_api.coll_mod(
+  'coll_q_db',
+  'coll_update_explain_idx',
+  '{ "collMod": "coll_update_explain_idx", "validator": { "$jsonSchema": { "bsonType": "object", "properties": { "b": { "bsonType": "int" } } } }, "validationLevel": "strict", "validationAction": "error" }');
+
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+RESET documentdb.enableSchemaValidation;
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_explain_idx');
+-- SECTION: binary $expr index pushdown
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'single_field_binary', '{"_id": 1, "a": "apple", "b": "apple"}');
+SELECT documentdb_api.insert_one('coll_q_db', 'single_field_binary', '{"_id": 2, "a": "APPLE", "b": "APPLE"}');
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "single_field_binary", "indexes": [
+    { "key": {"a": 1}, "name": "idx_a_binary", "collation": {"locale": "simple"} },
+    { "key": {"b": 1}, "name": "idx_b_binary" }
+  ] }', TRUE);
+
+-- Explicit simple and omitted collation can use an index carrying simple.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}} }')
+$cmd$);
+
+-- Explicit simple can also use an index without any collation option.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$b", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }');
+
+-- Non-binary $expr comparison still requires a runtime filter.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "sort": {"_id": 1}, "collation": {"locale": "en", "strength": 1} }');
+
+-- The same binary gate permits indexed $lookup without folding case variants.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}], "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}, {"$project": {"_id": 1, "matchedIds": "$matches._id"}}, {"$sort": {"_id": 1}}], "collation": {"locale": "simple"} }');
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}], "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}, {"$project": {"_id": 1, "matchCount": {"$size": "$matches"}}}, {"$sort": {"_id": 1}}], "collation": {"locale": "en", "strength": 1} }');
+
+-- Simple must not bypass disabled index collation support.
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$b", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+-- An ordinary query without collation can still use the uncollated index.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"} }')
+$cmd$);
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "single_field_binary", "indexes": [{ "key": {"a": 1, "b": 1}, "name": "gate_disabled_support", "collation": {"locale": "simple"} }] }', TRUE);
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+
+-- With collation disabled, a stored collation option remains a pushdown barrier.
+SET documentdb_core.enableCollation TO off;
+SET documentdb.skipFailOnCollation TO off;
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"}, "collation": {"locale": "simple"} }');
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}} }')
+$cmd$);
+RESET documentdb.skipFailOnCollation;
+SET documentdb_core.enableCollation TO on;
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'single_field_binary');
+
+-- Simple must not bypass unsupported single-path, hashed, or wildcard indexes.
+SET documentdb.defaultUseCompositeOpClass TO off;
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_single', '{"_id": 1, "a": "apple"}');
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_single', '{"_id": 2, "a": "APPLE"}');
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_single", "indexes": [{ "key": {"a": 1}, "name": "gate_single" }] }', TRUE);
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_hashed', '{"_id": 1, "a": "apple"}');
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_hashed', '{"_id": 2, "a": "APPLE"}');
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_hashed", "indexes": [{ "key": {"a": "hashed"}, "name": "gate_hashed" }] }', TRUE);
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_wildcard', '{"_id": 1, "a": "apple"}');
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_wildcard', '{"_id": 2, "a": "APPLE"}');
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_wildcard", "indexes": [{ "key": {"$**": 1}, "name": "gate_wildcard", "wildcardProjection": {"a": 1} }] }', TRUE);
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_single", "indexes": [{ "key": {"a": 1}, "name": "gate_single_collation", "collation": {"locale": "simple"} }] }', TRUE);
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_hashed", "indexes": [{ "key": {"a": "hashed"}, "name": "gate_hashed_collation", "collation": {"locale": "simple"} }] }', TRUE);
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_wildcard", "indexes": [{ "key": {"$**": 1}, "name": "gate_wildcard_collation", "wildcardProjection": {"a": 1}, "collation": {"locale": "simple"} }] }', TRUE);
+SET documentdb.defaultUseCompositeOpClass TO on;
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "simple_gate_single", "pipeline": [{"$lookup": {"from": "simple_gate_single", "localField": "a", "foreignField": "a", "as": "matches"}}], "collation": {"locale": "simple"} }')
+$cmd$);
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_single');
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_hashed');
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_wildcard');

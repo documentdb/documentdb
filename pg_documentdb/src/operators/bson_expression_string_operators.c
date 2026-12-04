@@ -10,6 +10,7 @@
 
 #include <postgres.h>
 
+#include "commands/commands_common.h"
 #include "io/bson_core.h"
 #include "query/bson_compare.h"
 #include "operators/bson_expression.h"
@@ -40,7 +41,7 @@ typedef struct DollarConcatOperatorState
 	List *stringList;
 
 	/* required allocation size for concatenating all the strings  */
-	int totalSize;
+	uint32_t totalSize;
 } DollarConcatOperatorState;
 
 /* Struct that represents the parsed arguments to a $regexMatch, $regexFind, $regexFindAll expression. */
@@ -1586,6 +1587,14 @@ ProcessDollarConcatElement(const bson_value_t *currentValue, void *state,
 							BsonTypeName(currentValue->value_type))));
 	}
 
+	if (currentValue->value.v_utf8.len > BSON_MAX_ALLOWED_SIZE_INTERMEDIATE -
+		context->totalSize)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_EXCEEDEDMEMORYLIMIT),
+						errmsg("$concat result exceeds the memory limit of %d bytes",
+							   BSON_MAX_ALLOWED_SIZE_INTERMEDIATE)));
+	}
+
 	StringView *strView = AllocateStringViewFromBsonValueString(currentValue);
 	context->stringList = lappend(context->stringList, strView);
 	context->totalSize += currentValue->value.v_utf8.len;
@@ -2710,10 +2719,11 @@ WriteDollarTrimResult(const bson_value_t *input, bson_value_t *result, int start
 	if (outputLength > 0)
 	{
 		result->value.v_utf8.len = outputLength;
-		result->value.v_utf8.str = palloc(result->value.v_utf8.len);
+		result->value.v_utf8.str = palloc(result->value.v_utf8.len + 1);
 		memcpy(result->value.v_utf8.str,
 			   input->value.v_utf8.str + startIndex,
 			   result->value.v_utf8.len);
+		result->value.v_utf8.str[result->value.v_utf8.len] = '\0';
 	}
 	else
 	{

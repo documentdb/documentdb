@@ -90,7 +90,7 @@ ERROR:  The BSON field 'findAndModify.upsert' has an incorrect type 'array'; it 
 SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "not_supported", "arrayFilters": 1}');
 ERROR:  The BSON field 'findAndModify.arrayFields' has an incorrect type 'int'; it should be of type 'array'.
 SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "not_supported", "hint": 1}');
-ERROR:  findAndModify.hint is not implemented yet
+ERROR:  The BSON field 'findAndModify.hint' has an incorrect type 'int'; it should be one of the following valid types: [object, string]
 -- unknown option
 SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "unknown_option", "unknown_option": 1}');
 ERROR:  The BSON field 'findAndModify.unknown_option' is not recognized as a valid field.
@@ -836,11 +836,11 @@ ROLLBACK;
 SELECT documentdb_api.find_and_modify('db', '{"findAndModify": "find_and_modify_let", "query": {"$expr": {"$lt": ["$_id", "$$varRef"] } }, "sort": {"a": 1}, "update": {"c": "ant"}}');
 ERROR:  Attempting to use an undefined variable: varRef
 CONTEXT:  SQL statement "SELECT ctid, object_id, document, tableoid FROM documentdb_data.documents_5412_540063 WHERE  documentdb_api_internal.bson_query_match(document, $1::documentdb_core.bson, $2::documentdb_core.bson, $3::text) ORDER BY documentdb_api_catalog.bson_orderby(document, $4::documentdb_core.bson) ASC LIMIT 1 FOR UPDATE"
-SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5412 WHERE shard_key_value = 5412"
+SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5412 WHERE shard_key_value = $2"
 SELECT documentdb_api.find_and_modify('db', '{"findAndModify": "find_and_modify_let", "query": {"$expr": {"$lt": ["$_id", "$$varRef2"] } }, "sort": {"a": 1}, "update": {"c": "ant"}, "let": {"varRef1": 3}}');
 ERROR:  Attempting to use an undefined variable: varRef2
 CONTEXT:  SQL statement "SELECT ctid, object_id, document, tableoid FROM documentdb_data.documents_5412_540063 WHERE  documentdb_api_internal.bson_query_match(document, $1::documentdb_core.bson, $2::documentdb_core.bson, $3::text) ORDER BY documentdb_api_catalog.bson_orderby(document, $4::documentdb_core.bson) ASC LIMIT 1 FOR UPDATE"
-SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5412 WHERE shard_key_value = 5412"
+SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_5412 WHERE shard_key_value = $2"
 --- sharded collection
 SELECT documentdb_api.shard_collection('db', 'find_and_modify_let', '{ "_id": "hashed" }', false);
  shard_collection 

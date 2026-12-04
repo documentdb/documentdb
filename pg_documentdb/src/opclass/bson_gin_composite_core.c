@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/opclass/bson_gin_composite_entrypoint.c
+ * src/opclass/bson_gin_composite_core.c
  *
  *
  * Gin operator implementations of BSON for a composite index
@@ -35,6 +36,7 @@
  #include "opclass/bson_gin_index_mgmt.h"
  #include "opclass/bson_gin_index_term.h"
  #include "opclass/bson_gin_index_types_core.h"
+ #include "opclass/bson_gin_composite.h"
  #include "query/bson_compare.h"
  #include "utils/hashset_utils.h"
  #include "utils/documentdb_errors.h"
@@ -45,8 +47,8 @@
  #include "utils/string_view.h"
  #include "utils/utf8_utils.h"
 
-extern bool EnableCompositeReducedCorrelatedPrefixTrim;
-extern bool EnablePerPathMultiKeySortPushdown;
+extern bool EnableSkipSettingOrderScanDirectionForFullScanExpr;
+extern bool EnableSingleBoundaryForDollarNotIn;
 
 /* --------------------------------------------------------- */
 /* Data-types */
@@ -60,6 +62,18 @@ typedef struct CompositeRegexData
 	bool isNegationOperator;
 } CompositeRegexData;
 
+/* Struct tracking the $nin query state in order to recheck the index term. */
+typedef struct NotInRecheckData
+{
+	List *regexDataList;
+
+	HTAB *valuesHash;
+
+	bool hasNulls;
+
+	bool isCollationAware;
+} NotInRecheckData;
+
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -69,6 +83,7 @@ static void ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 										  const char *wildcardPath,
 										  int8_t sortOrder,
 										  ScanDirection *scanDirection,
+										  bool *requiresOrderedScan,
 										  VariableIndexBounds *indexBounds,
 										  const char *indexCollation,
 										  IndexMultiKeyStatus pathMultiKeyState);
@@ -119,6 +134,12 @@ static void AddMultiBoundaryForDollarNotIn(int32_t indexAttribute, const
 										   pgbsonelement *queryElement,
 										   VariableIndexBounds *indexBounds,
 										   IndexMultiKeyStatus pathMultiKeyState);
+static void AddSingleBoundaryForDollarNotIn(int32_t indexAttribute, const
+											char *wildcardPath,
+											pgbsonelement *queryElement,
+											VariableIndexBounds *indexBounds,
+											const char *indexCollation,
+											IndexMultiKeyStatus pathMultiKeyState);
 static void AddMultiBoundaryForBitwiseOperator(BsonIndexStrategy strategy,
 											   int32_t indexAttribute, const
 											   char *wildcardPath,
@@ -136,6 +157,7 @@ static void AddMultiBoundaryForDollarRange(int32_t indexAttribute, const
 										   char *wildcardPath,
 										   pgbsonelement *queryElement,
 										   int8_t sortOrder, ScanDirection *scanDirection,
+										   bool *requiresOrderedScan,
 										   VariableIndexBounds *indexBounds,
 										   const char *indexCollation,
 										   IndexMultiKeyStatus pathMultiKeyState);
@@ -146,6 +168,18 @@ static CompositeIndexBoundsSet * AddMultiBoundaryForDollarRegex(int32_t indexAtt
 																VariableIndexBounds *
 																indexBounds,
 																bool isNegationOp);
+
+inline static void
+RequireRuntimeRecheckForPath(CompositeQueryRunData *runData, int32_t pathIndex)
+{
+	/*
+	 * Keep the path requirement as well as the scan-wide cache so SAOP
+	 * resets cannot forget predicates left for the heap.
+	 */
+	runData->metaInfo->requiresRuntimeRecheck = true;
+	runData->indexBounds[pathIndex].requiresRuntimeRecheck = true;
+}
+
 
 inline static CompositeSingleBound
 GetTypeLowerBound(bson_type_t type)
@@ -163,6 +197,23 @@ GetTypeUpperBound(bson_type_t type)
 	CompositeSingleBound bound = { 0 };
 	bound.bound = GetUpperBound(type, &bound.isBoundInclusive);
 	return bound;
+}
+
+
+/*
+ * requiresRuntimeRecheck tracks predicates that need a heap recheck even
+ * with untruncated index terms. requiresRecheckOnTruncatedIndex tracks
+ * predicates that need a heap recheck when the relevant terms are truncated.
+ * Keeping these separate avoids unconditional heap rechecks for predicates
+ * that are exact on untruncated index terms.
+ */
+inline static void
+MergeBoundsRecheckFlags(const CompositeIndexBounds *sourceBounds,
+						CompositeIndexBounds *targetBounds)
+{
+	targetBounds->requiresRuntimeRecheck |= sourceBounds->requiresRuntimeRecheck;
+	targetBounds->requiresRecheckOnTruncatedIndex |=
+		sourceBounds->requiresRecheckOnTruncatedIndex;
 }
 
 
@@ -190,6 +241,7 @@ BuildLowerBoundTermFromIndexBounds(CompositeQueryRunData *runData,
 								   uint32_t *indexPathLengths, int8_t *sortOrders)
 {
 	bytea *lowerBoundDatums[INDEX_MAX_KEYS] = { 0 };
+	const char *indexCollation = runData->metaInfo->collation;
 
 	for (int i = 0; i < runData->metaInfo->numIndexPaths; i++)
 	{
@@ -198,18 +250,14 @@ BuildLowerBoundTermFromIndexBounds(CompositeQueryRunData *runData,
 			runData->indexBounds[i].
 			requiresRuntimeRecheck;
 
-		runData->metaInfo->requiresRecheckOnTruncatedIndex =
-			runData->metaInfo->requiresRecheckOnTruncatedIndex ||
-			runData->indexBounds[i].
-			requiresRecheckOnTruncatedIndex;
-
 		/* If both lower and upper bound match it's equality */
 		if (runData->indexBounds[i].lowerBound.bound.value_type != BSON_TYPE_EOD &&
 			runData->indexBounds[i].upperBound.bound.value_type != BSON_TYPE_EOD &&
 			runData->indexBounds[i].lowerBound.isBoundInclusive &&
 			runData->indexBounds[i].upperBound.isBoundInclusive &&
-			BsonValueEquals(&runData->indexBounds[i].lowerBound.bound,
-							&runData->indexBounds[i].upperBound.bound))
+			BsonValueEqualsWithCollation(&runData->indexBounds[i].lowerBound.bound,
+										 &runData->indexBounds[i].upperBound.bound,
+										 indexCollation))
 		{
 			runData->indexBounds[i].isEqualityBound = true;
 		}
@@ -318,10 +366,9 @@ BuildLowerBoundTermFromIndexBounds(CompositeQueryRunData *runData,
 
 static void
 MergeSingleCompositeIndexBounds(CompositeIndexBounds *sourceBound,
-								CompositeIndexBounds *targetBound)
+								CompositeIndexBounds *targetBound,
+								const char *indexCollation)
 {
-	const char *indexCollation = NULL;
-
 	if (sourceBound->lowerBound.bound.value_type != BSON_TYPE_EOD)
 	{
 		SetLowerBound(&targetBound->lowerBound,
@@ -341,9 +388,7 @@ MergeSingleCompositeIndexBounds(CompositeIndexBounds *sourceBound,
 						sourceBound->indexRecheckFunctions);
 	}
 
-	targetBound->requiresRuntimeRecheck =
-		targetBound->requiresRuntimeRecheck ||
-		sourceBound->requiresRuntimeRecheck;
+	MergeBoundsRecheckFlags(sourceBound, targetBound);
 }
 
 
@@ -412,7 +457,7 @@ UpdateRunDataForVariableBounds(CompositeQueryRunData *runData,
 
 		/* Update the runData with the selected bounds for this index attribute */
 		CompositeIndexBounds *bound = &set->bounds[index];
-		const char *indexCollation = NULL;
+		const char *indexCollation = runData->metaInfo->collation;
 		if (bound->lowerBound.bound.value_type != BSON_TYPE_EOD)
 		{
 			SetLowerBound(&runData->indexBounds[set->indexAttribute].lowerBound,
@@ -437,9 +482,7 @@ UpdateRunDataForVariableBounds(CompositeQueryRunData *runData,
 			runData->metaInfo->requiresRuntimeRecheck ||
 			bound->requiresRuntimeRecheck;
 
-		runData->metaInfo->requiresRecheckOnTruncatedIndex =
-			runData->metaInfo->requiresRecheckOnTruncatedIndex ||
-			bound->requiresRecheckOnTruncatedIndex;
+		MergeBoundsRecheckFlags(bound, &runData->indexBounds[set->indexAttribute]);
 	}
 }
 
@@ -475,13 +518,14 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 							  int32_t *unsatisfiablePathIndex)
 {
 	*unsatisfiablePathIndex = -1;
+
+	/*
+	 * A new SAOP range may need rechecks even when the previous one did not.
+	 * Recompute here so legacy callbacks can use the cached result per entry.
+	 */
+	runData->metaInfo->requiresRuntimeRecheck = false;
 	for (int i = 0; i < runData->metaInfo->numIndexPaths; i++)
 	{
-		/* Reset rundata before starting with the new bounds */
-		runData->indexBounds[i].requiresRuntimeRecheck = false;
-		runData->indexBounds[i].isEqualityBound = false;
-		runData->indexBounds[i].requiresRecheckOnTruncatedIndex = false;
-
 		/* Free if we have a dupe */
 		if (runData->indexBounds[i].indexRecheckFunctions !=
 			orderedScanEntryData->baseIndexBounds[i].indexRecheckFunctions)
@@ -500,12 +544,14 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 		/* No variable entries for this path, use the base bounds */
 		if (entriesForPath == NIL)
 		{
+			runData->metaInfo->requiresRuntimeRecheck |=
+				runData->indexBounds[i].requiresRuntimeRecheck;
 			continue;
 		}
 
 		ListCell *cell;
 		bool checkForUnsatisfiability = true;
-		const char *indexCollation = NULL;
+		const char *indexCollation = runData->metaInfo->collation;
 		foreach(cell, entriesForPath)
 		{
 			CompositeProcessedPerPathEntry *entry =
@@ -548,25 +594,15 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 			}
 			else
 			{
+				CompositeIndexBounds *activeBounds =
+					&entry->boundsSet->bounds[entry->currentOperatorIndex];
 				SetLowerBound(&runData->indexBounds[i].lowerBound,
-							  &entry->boundsSet->bounds[entry->currentOperatorIndex].
-							  lowerBound, indexCollation);
+							  &activeBounds->lowerBound, indexCollation);
 				SetUpperBound(&runData->indexBounds[i].upperBound,
-							  &entry->boundsSet->bounds[entry->currentOperatorIndex].
-							  upperBound, indexCollation);
-				runData->indexBounds->requiresRuntimeRecheck =
-					runData->indexBounds->requiresRuntimeRecheck ||
-					entry->boundsSet->bounds[entry
-											 ->currentOperatorIndex].
-					requiresRuntimeRecheck;
-				runData->indexBounds[i].requiresRecheckOnTruncatedIndex =
-					runData->indexBounds[i].requiresRecheckOnTruncatedIndex ||
-					entry->boundsSet->bounds[entry->
-											 currentOperatorIndex].
-					requiresRecheckOnTruncatedIndex;
+							  &activeBounds->upperBound, indexCollation);
+				MergeBoundsRecheckFlags(activeBounds, &runData->indexBounds[i]);
 
-				if (entry->boundsSet->bounds[entry->currentOperatorIndex].
-					indexRecheckFunctions != NIL)
+				if (activeBounds->indexRecheckFunctions != NIL)
 				{
 					MemoryContext oldContext =
 						MemoryContextSwitchTo(orderedScanEntryData->scanKeyMemoryContext);
@@ -575,16 +611,13 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 					{
 						runData->indexBounds[i].indexRecheckFunctions = list_concat_copy(
 							orderedScanEntryData->baseIndexBounds[i].indexRecheckFunctions,
-							entry->boundsSet->bounds[entry->currentOperatorIndex].
-							indexRecheckFunctions);
+							activeBounds->indexRecheckFunctions);
 					}
 					else
 					{
 						runData->indexBounds[i].indexRecheckFunctions =
 							list_concat(runData->indexBounds[i].indexRecheckFunctions,
-										entry->boundsSet->bounds[entry->
-																 currentOperatorIndex].
-										indexRecheckFunctions);
+										activeBounds->indexRecheckFunctions);
 					}
 
 					MemoryContextSwitchTo(oldContext);
@@ -597,10 +630,10 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 			runData->indexBounds[i].upperBound.bound.value_type != BSON_TYPE_EOD)
 		{
 			bool isComparisonValidIgnore = false;
-			int boundsCompare = CompareBsonValueAndType(
+			int boundsCompare = CompareBsonValueAndTypeWithCollation(
 				&runData->indexBounds[i].lowerBound.bound,
 				&runData->indexBounds[i].upperBound.bound,
-				&isComparisonValidIgnore);
+				&isComparisonValidIgnore, indexCollation);
 
 			/* lower bound is greater than upperbound (this is unsatisfiable) */
 			if (checkForUnsatisfiability && boundsCompare > 0 &&
@@ -614,6 +647,9 @@ UpdateRunDataForOrderedBounds(CompositeQueryRunData *runData,
 				runData->indexBounds[i].upperBound.isBoundInclusive &&
 				boundsCompare == 0;
 		}
+
+		runData->metaInfo->requiresRuntimeRecheck |=
+			runData->indexBounds[i].requiresRuntimeRecheck;
 	}
 }
 
@@ -665,9 +701,7 @@ MergeBoundsForBoundsSet(CompositeIndexBoundsSet *set, CompositeIndexBounds *merg
 					  &bound->upperBound, indexCollation);
 	}
 
-	mergedBounds[set->indexAttribute].requiresRuntimeRecheck =
-		mergedBounds[set->indexAttribute].requiresRuntimeRecheck ||
-		set->bounds->requiresRuntimeRecheck;
+	MergeBoundsRecheckFlags(bound, &mergedBounds[set->indexAttribute]);
 
 	if (set->bounds->indexRecheckFunctions != NIL)
 	{
@@ -680,7 +714,7 @@ MergeBoundsForBoundsSet(CompositeIndexBoundsSet *set, CompositeIndexBounds *merg
 
 
 List *
-MergeWildCardSingleVariableBounds(List *boundsList)
+MergeWildCardSingleVariableBounds(List *boundsList, const char *indexCollation)
 {
 	/* No array paths, in this case, we merge bounds based off of the wildcard path */
 
@@ -721,7 +755,6 @@ MergeWildCardSingleVariableBounds(List *boundsList)
 															v_int32);
 
 			/* Merge the current set into the target */
-			const char *indexCollation = NULL;
 			MergeBoundsForBoundsSet(set, &(existingSet->bounds[0]), indexCollation);
 		}
 	}
@@ -757,7 +790,7 @@ MergeSingleVariableBounds(List *boundsList, const char **wildcardPath,
 
 		if (hasArrayPaths)
 		{
-			if (multiKeyBitMask == 0 || !EnablePerPathMultiKeySortPushdown)
+			if (multiKeyBitMask == 0)
 			{
 				/* Can't merge since we don't have multi-path information */
 				continue;
@@ -827,27 +860,6 @@ TrimSecondaryVariableBounds(VariableIndexBounds *variableBounds,
 							bool enableMetadataBasedTracking)
 {
 	int32_t numPaths = runData->metaInfo->numIndexPaths;
-
-	/*
-	 * If prefix-group-aware trimming is disabled, fall back to the legacy
-	 * behavior: trim all variable bounds whose indexAttribute > 0.
-	 */
-	if (!EnableCompositeReducedCorrelatedPrefixTrim)
-	{
-		ListCell *cell;
-		foreach(cell, variableBounds->variableBoundsList)
-		{
-			CompositeIndexBoundsSet *set = (CompositeIndexBoundsSet *) lfirst(cell);
-			if (set->indexAttribute > 0)
-			{
-				runData->metaInfo->requiresRuntimeRecheck = true;
-				variableBounds->variableBoundsList = foreach_delete_current(
-					variableBounds->variableBoundsList, cell);
-				continue;
-			}
-		}
-		return;
-	}
 
 	/*
 	 * Build an htab mapping each dotted prefix to the lowest index attribute
@@ -960,7 +972,7 @@ TrimSecondaryVariableBounds(VariableIndexBounds *variableBounds,
 										   HASH_FIND, &found);
 		if (found && attr != entry->bsonValue.value.v_int32)
 		{
-			runData->metaInfo->requiresRuntimeRecheck = true;
+			RequireRuntimeRecheckForPath(runData, attr);
 			variableBounds->variableBoundsList = foreach_delete_current(
 				variableBounds->variableBoundsList, cell);
 
@@ -999,7 +1011,7 @@ PickVariableBoundsForWildcardOrderedScan(VariableIndexBounds *variableBounds,
 
 		if (strcmp(runData->wildcardPath, set->wildcardPath) != 0)
 		{
-			runData->metaInfo->requiresRuntimeRecheck = true;
+			RequireRuntimeRecheckForPath(runData, set->indexAttribute);
 			variableBounds->variableBoundsList = foreach_delete_current(
 				variableBounds->variableBoundsList, cell);
 			continue;
@@ -1035,8 +1047,7 @@ PickVariableBoundsForOrderedScan(VariableIndexBounds *variableBounds,
 								  otherSet->bounds[0].isEqualityBound;
 		bool currentIsEquality = set->numBounds == 1 && set->bounds[0].isEqualityBound;
 
-		/* There's already a condition on the path - requires runtime recheck */
-		runData->metaInfo->requiresRuntimeRecheck = true;
+		RequireRuntimeRecheckForPath(runData, set->indexAttribute);
 
 		if (currentIsEquality && !otherSetIsEquality)
 		{
@@ -1110,9 +1121,14 @@ TryUpdateBoundsForTruncation(CompositeQueryRunData *runData,
 							 const char **indexPaths, uint32_t *indexPathLengths,
 							 int8_t *sortOrders)
 {
-	bool hasTruncation = false;
+	CompositeQueryTruncationFlags truncationFlags = CompositeQueryTruncation_None;
 	for (int i = 0; i < runData->metaInfo->numIndexPaths; i++)
 	{
+		if (runData->indexBounds[i].requiresRecheckOnTruncatedIndex)
+		{
+			truncationFlags |= CompositeQueryTruncation_RequiresCompleteValue;
+		}
+
 		bool hasProcessedLowerBound =
 			runData->indexBounds[i].lowerBound.bound.value_type == BSON_TYPE_EOD ||
 			runData->indexBounds[i].lowerBound.serializedTerm != NULL;
@@ -1122,11 +1138,13 @@ TryUpdateBoundsForTruncation(CompositeQueryRunData *runData,
 
 		if (hasProcessedLowerBound && hasProcessedUpperBound)
 		{
-			hasTruncation = hasTruncation ||
-							(IsIndexTermTruncated(
-								 &runData->indexBounds[i].lowerBound.indexTermValue) ||
-							 IsIndexTermTruncated(
-								 &runData->indexBounds[i].upperBound.indexTermValue));
+			if (IsIndexTermTruncated(
+					&runData->indexBounds[i].lowerBound.indexTermValue) ||
+				IsIndexTermTruncated(
+					&runData->indexBounds[i].upperBound.indexTermValue))
+			{
+				truncationFlags |= CompositeQueryTruncation_BoundTruncated;
+			}
 			continue;
 		}
 
@@ -1137,20 +1155,28 @@ TryUpdateBoundsForTruncation(CompositeQueryRunData *runData,
 
 		bool currentHasTruncation = UpdateSingleBoundForTruncation(
 			runData, i, &runData->indexBounds[i], &metadata);
-		hasTruncation = hasTruncation || currentHasTruncation;
+		if (currentHasTruncation)
+		{
+			truncationFlags |= CompositeQueryTruncation_BoundTruncated;
+		}
 	}
 
-	return hasTruncation;
+	runData->metaInfo->queryTruncationFlags = truncationFlags;
+	return (truncationFlags & CompositeQueryTruncation_BoundTruncated) != 0;
 }
 
 
-bool
+CompositeQueryTruncationFlags
 UpdateBoundsForTruncation(CompositeQueryRunData *runData,
 						  IndexTermCreateMetadata *basePathMetadata,
 						  const char **indexPaths, uint32_t *indexPathLengths,
-						  int8_t *sortOrders)
+						  int8_t *sortOrders,
+						  bool hasTruncatedIndexTerms,
+						  uint32_t truncatedPathBitMask,
+						  bool enableMetadataBasedTracking)
 {
-	bool hasTruncation = false;
+	CompositeQueryMetaInfo *metaInfo = runData->metaInfo;
+	CompositeQueryTruncationFlags truncationFlags = CompositeQueryTruncation_None;
 	for (int i = 0; i < runData->metaInfo->numIndexPaths; i++)
 	{
 		IndexTermCreateMetadata metadata;
@@ -1158,12 +1184,45 @@ UpdateBoundsForTruncation(CompositeQueryRunData *runData,
 										  indexPaths[i], indexPathLengths[i],
 										  sortOrders[i]);
 
+		CompositeIndexBounds *bounds = &runData->indexBounds[i];
 		bool currentHasTruncation = UpdateSingleBoundForTruncation(
-			runData, i, &runData->indexBounds[i], &metadata);
-		hasTruncation = hasTruncation || currentHasTruncation;
+			runData, i, bounds, &metadata);
+
+		/*
+		 * Preserve root-marker generation regardless of index truncation metadata:
+		 * omitting this extra entry could enable RUM's single-entry ordered scan
+		 * promotion even when only the heap-recheck requirement should change.
+		 */
+		if (currentHasTruncation)
+		{
+			truncationFlags |= CompositeQueryTruncation_BoundTruncated;
+		}
+		if (bounds->requiresRecheckOnTruncatedIndex)
+		{
+			truncationFlags |= CompositeQueryTruncation_RequiresCompleteValue;
+		}
+
+		if (!enableMetadataBasedTracking)
+		{
+			metaInfo->requiresRecheckOnTruncatedIndex |=
+				bounds->requiresRecheckOnTruncatedIndex;
+		}
+		else if (hasTruncatedIndexTerms &&
+				 (currentHasTruncation || bounds->requiresRecheckOnTruncatedIndex))
+		{
+			/* Current index has truncated terms.
+			 * A zero mask is unknown; paths beyond the first six use the global bit.
+			 */
+			if (truncatedPathBitMask == 0 ||
+				i >= CompositeIndexMetadata_PerPathTruncatedBitCount ||
+				(truncatedPathBitMask & (UINT32_C(1) << i)) != 0)
+			{
+				metaInfo->requiresRecheckOnTruncatedIndex = true;
+			}
+		}
 	}
 
-	return hasTruncation;
+	return truncationFlags;
 }
 
 
@@ -1208,6 +1267,7 @@ ParseOperatorStrategy(const char **indexPaths, uint32_t *indexPathLengths,
 					  pgbsonelement *queryElement,
 					  BsonIndexStrategy queryStrategy,
 					  ScanDirection *scanDirection,
+					  bool *requiresOrderedScan,
 					  VariableIndexBounds *indexBounds,
 					  const char *indexCollation,
 					  bool hasArrayPaths, uint32_t multiKeyBitMask,
@@ -1255,7 +1315,7 @@ ParseOperatorStrategy(const char **indexPaths, uint32_t *indexPathLengths,
 		pathMultiKeyState = IndexMultiKeyStatus_Unknown;
 	}
 	else if (hasArrayPaths &&
-			 (multiKeyBitMask == 0 || !EnablePerPathMultiKeySortPushdown ||
+			 (multiKeyBitMask == 0 ||
 			  (multiKeyBitMask & (UINT32_C(1) << i)) != 0))
 	{
 		pathMultiKeyState = IndexMultiKeyStatus_HasArrays;
@@ -1266,7 +1326,8 @@ ParseOperatorStrategy(const char **indexPaths, uint32_t *indexPathLengths,
 	}
 
 	ParseOperatorStrategyWithPath(i, queryElement, queryStrategy, wildcardPath,
-								  sortOrders[i], scanDirection, indexBounds,
+								  sortOrders[i], scanDirection,
+								  requiresOrderedScan, indexBounds,
 								  indexCollation, pathMultiKeyState);
 }
 
@@ -1299,12 +1360,180 @@ ParseSortOrderAndSetScanDirection(bson_value_t *queryvalue, int8_t sortOrder,
 }
 
 
+/*
+ * Returns whether an index expression can require a recheck that needs the
+ * reconstructed document rather than the raw projected index tuple.
+ */
+bool
+CompositeIndexExprCanRequireRuntimeRecheck(Expr *expr)
+{
+	if (IsA(expr, BoolExpr))
+	{
+		ListCell *cell;
+		foreach(cell, ((BoolExpr *) expr)->args)
+		{
+			if (CompositeIndexExprCanRequireRuntimeRecheck((Expr *) lfirst(cell)))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	if (!IsA(expr, OpExpr) && !IsA(expr, FuncExpr))
+	{
+		return false;
+	}
+
+	List *args;
+	const MongoIndexOperatorInfo *operatorInfo;
+	if (IsA(expr, OpExpr))
+	{
+		OpExpr *opExpr = (OpExpr *) expr;
+		args = opExpr->args;
+		operatorInfo = GetMongoIndexOperatorByPostgresOperatorId(opExpr->opno);
+	}
+	else
+	{
+		FuncExpr *funcExpr = (FuncExpr *) expr;
+		args = funcExpr->args;
+		operatorInfo = GetMongoIndexOperatorInfoByPostgresFuncId(funcExpr->funcid);
+	}
+
+	if (operatorInfo == NULL || list_length(args) != 2 ||
+		!IsA(lsecond(args), Const))
+	{
+		return false;
+	}
+
+	Const *queryConst = (Const *) lsecond(args);
+	if (queryConst->constisnull)
+	{
+		return true;
+	}
+
+	pgbsonelement queryElement;
+	PgbsonToSinglePgbsonElement(DatumGetPgBson(queryConst->constvalue), &queryElement);
+
+	if (IsA(expr, OpExpr) &&
+		((OpExpr *) expr)->opno == BsonRangeMatchOperatorOid())
+	{
+		DollarRangeParams rangeParams = { 0 };
+		if (!TryGetRangeParamsForRangeArgs(args, &rangeParams))
+		{
+			return false;
+		}
+
+		/* Keep in sync with the $elemMatch branch in AddMultiBoundaryForDollarRange. */
+		if (rangeParams.isElemMatch)
+		{
+			return true;
+		}
+
+		/* Keep in sync with SetArrayEqualityBound and the array range bounds. */
+		if (rangeParams.minValue.value_type == BSON_TYPE_ARRAY ||
+			rangeParams.maxValue.value_type == BSON_TYPE_ARRAY)
+		{
+			return true;
+		}
+
+		/* Keep in sync with the MinKey case in SetGreaterThanBounds. */
+		if (rangeParams.minValue.value_type == BSON_TYPE_MINKEY &&
+			!rangeParams.isMinInclusive)
+		{
+			return true;
+		}
+
+		/* Keep in sync with the MaxKey case in SetLessThanBounds. */
+		if (rangeParams.maxValue.value_type == BSON_TYPE_MAXKEY &&
+			!rangeParams.isMaxInclusive)
+		{
+			return true;
+		}
+
+		return false;
+	}
+
+	/*
+	 * Keep in sync with the unconditional runtime rechecks in
+	 * ParseOperatorStrategyWithPath.
+	 */
+	switch (operatorInfo->indexStrategy)
+	{
+		case BSON_INDEX_STRATEGY_DOLLAR_ELEMMATCH:
+		case BSON_INDEX_STRATEGY_DOLLAR_SIZE:
+		case BSON_INDEX_STRATEGY_DOLLAR_TYPE:
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_IN:
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GT:
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GTE:
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_LT:
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_LTE:
+		{
+			return true;
+		}
+
+		default:
+		{
+			break;
+		}
+	}
+
+	if (operatorInfo->indexStrategy == BSON_INDEX_STRATEGY_DOLLAR_IN)
+	{
+		bson_iter_t iter;
+		BsonValueInitIterator(&queryElement.bsonValue, &iter);
+		while (bson_iter_next(&iter))
+		{
+			const bson_value_t *value = bson_iter_value(&iter);
+
+			/* Keep in sync with the array branch in AddMultiBoundaryForDollarIn. */
+			if (value->value_type == BSON_TYPE_ARRAY)
+			{
+				return true;
+			}
+
+			/* Keep in sync with the regex branch in AddMultiBoundaryForDollarIn. */
+			if (value->value_type == BSON_TYPE_REGEX)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/* Keep in sync with SetArrayEqualityBound. */
+	if (queryElement.bsonValue.value_type == BSON_TYPE_ARRAY)
+	{
+		return true;
+	}
+
+	/* Keep in sync with the MinKey case in SetGreaterThanBounds. */
+	if (operatorInfo->indexStrategy == BSON_INDEX_STRATEGY_DOLLAR_GREATER &&
+		queryElement.bsonValue.value_type == BSON_TYPE_MINKEY)
+	{
+		return true;
+	}
+
+	/* Keep in sync with the MaxKey case in SetLessThanBounds. */
+	if (operatorInfo->indexStrategy == BSON_INDEX_STRATEGY_DOLLAR_LESS &&
+		queryElement.bsonValue.value_type == BSON_TYPE_MAXKEY)
+	{
+		return true;
+	}
+
+	return false;
+}
+
+
 static void
 ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 							  BsonIndexStrategy queryStrategy,
 							  const char *wildcardPath,
 							  int8_t sortOrder,
 							  ScanDirection *scanDirection,
+							  bool *requiresOrderedScan,
 							  VariableIndexBounds *indexBounds,
 							  const char *indexCollation,
 							  IndexMultiKeyStatus pathMultiKeyState)
@@ -1409,6 +1638,8 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 			CompositeIndexBoundsSet *set = CreateAndRegisterSingleIndexBoundsSet(
 				indexBounds, i, wildcardPath);
 			SetBoundsExistsTrue(&set->bounds[0]);
+
+			/* Keep in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			set->bounds[0].requiresRuntimeRecheck = true;
 			break;
 		}
@@ -1435,6 +1666,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 			}
 
 			/* Needs a runtime recheck since we don't know about arrays */
+			/* Keep in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			set->bounds[0].requiresRuntimeRecheck = true;
 			break;
 		}
@@ -1491,13 +1723,15 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 		case BSON_INDEX_STRATEGY_DOLLAR_RANGE:
 		{
 			AddMultiBoundaryForDollarRange(i, wildcardPath, queryElement,
-										   sortOrder, scanDirection, indexBounds,
+										   sortOrder, scanDirection,
+										   requiresOrderedScan, indexBounds,
 										   indexCollation, pathMultiKeyState);
 			break;
 		}
 
 		case BSON_INDEX_STRATEGY_DOLLAR_TYPE:
 		{
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			if (queryElement->bsonValue.value_type == BSON_TYPE_ARRAY)
 			{
 				AddMultiBoundaryForDollarType(i, wildcardPath, queryElement, indexBounds);
@@ -1521,8 +1755,19 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_IN:
 		{
-			AddMultiBoundaryForDollarNotIn(i, wildcardPath, queryElement, indexBounds,
-										   pathMultiKeyState);
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
+			if (EnableSingleBoundaryForDollarNotIn)
+			{
+				AddSingleBoundaryForDollarNotIn(i, wildcardPath, queryElement,
+												indexBounds, indexCollation,
+												pathMultiKeyState);
+			}
+			else
+			{
+				AddMultiBoundaryForDollarNotIn(i, wildcardPath, queryElement, indexBounds,
+											   pathMultiKeyState);
+			}
+
 			break;
 		}
 
@@ -1539,6 +1784,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GT:
 		{
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			bool isEquals = false;
 			AddMultiBoundaryForNotGreater(i, wildcardPath, queryElement, indexBounds,
 										  isEquals);
@@ -1547,6 +1793,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GTE:
 		{
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			bool isEquals = true;
 			AddMultiBoundaryForNotGreater(i, wildcardPath, queryElement, indexBounds,
 										  isEquals);
@@ -1555,6 +1802,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_LT:
 		{
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			bool isEquals = false;
 			AddMultiBoundaryForNotLess(i, wildcardPath, queryElement, indexBounds,
 									   isEquals);
@@ -1563,6 +1811,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_LTE:
 		{
+			/* Keep this strategy in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			bool isEquals = true;
 			AddMultiBoundaryForNotLess(i, wildcardPath, queryElement, indexBounds,
 									   isEquals);
@@ -1574,6 +1823,7 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 		case BSON_INDEX_STRATEGY_DOLLAR_ORDERBY_INDEXTERM:
 		{
 			/* It's a full scan */
+			*requiresOrderedScan = true;
 			ParseSortOrderAndSetScanDirection(&queryElement->bsonValue, sortOrder,
 											  scanDirection);
 			break;
@@ -1596,6 +1846,27 @@ ParseOperatorStrategyWithPath(int i, pgbsonelement *queryElement,
 			break;
 		}
 	}
+}
+
+
+static inline bool
+RecheckNotEqualsNull(BsonIndexTerm *term, bson_value_t *queryValue, const
+					 char *indexCollation, IndexMultiKeyStatus pathMultiKeyState)
+{
+	if (pathMultiKeyState == IndexMultiKeyStatus_HasNoArrays)
+	{
+		/* No arrays: an undefined term is a missing field and a
+		 * literal-null term equals null; exclude both, keep defined
+		 * non-null. Exact -- no heap recheck. */
+		return !IsIndexTermValueUndefined(term) &&
+			   !BsonValueEqualsWithCollation(
+			&term->element.bsonValue, queryValue,
+			indexCollation);
+	}
+
+	/* Arrays may contain undefined values: include if maybe undefined.
+	 * Not exact, these strategies must do heap recheck. */
+	return !IsIndexTermMaybeUndefined(term);
 }
 
 
@@ -1665,25 +1936,76 @@ IsValidRecheckForIndexValue(SerializedCompositeTermPair *termPair,
 			InitializeBsonIndexTermIfNeeded(termPair);
 			if (notEqualQuery->value_type == BSON_TYPE_NULL)
 			{
-				if (recheckArgs->pathMultiKeyState == IndexMultiKeyStatus_HasNoArrays)
-				{
-					/* No arrays: an undefined term is a missing field and a
-					 * literal-null term equals null; exclude both, keep defined
-					 * non-null. Exact -- no heap recheck. */
-					return !IsIndexTermValueUndefined(&termPair->term) &&
-						   !BsonValueEqualsWithCollation(
-						&termPair->term.element.bsonValue, notEqualQuery,
-						indexCollation);
-				}
-
-				/* Multi-key: a maybe-undefined term yields to a defined sibling; a
-				 * definite-undefined term may be an empty array, so let the heap
-				 * recheck disambiguate. */
-				return !IsIndexTermMaybeUndefined(&termPair->term);
+				return RecheckNotEqualsNull(&termPair->term, notEqualQuery,
+											indexCollation,
+											recheckArgs->pathMultiKeyState);
 			}
 
 			return !BsonValueEqualsWithCollation(&termPair->term.element.bsonValue,
 												 notEqualQuery, indexCollation);
+		}
+
+		case BSON_INDEX_STRATEGY_DOLLAR_NOT_IN:
+		{
+			if (IsSerializedIndexTermTruncated(termPair->serializedTerm))
+			{
+				/* don't bother, let the runtime check on this */
+				return true;
+			}
+
+			NotInRecheckData *recheckData = (NotInRecheckData *) recheckArgs->queryDatum;
+			InitializeBsonIndexTermIfNeeded(termPair);
+			bson_value_t *termValue = &termPair->term.element.bsonValue;
+
+			/* NULL needs special handling */
+			if (recheckData->hasNulls)
+			{
+				bson_value_t nullValue = {
+					.value_type = BSON_TYPE_NULL,
+				};
+
+				/* If it is equal, then we early exit, else we check against the htab and regex. */
+				if (!RecheckNotEqualsNull(&termPair->term, &nullValue, indexCollation,
+										  recheckArgs->pathMultiKeyState))
+				{
+					return false;
+				}
+			}
+
+			/* If there was REGEX values in the $nin array we need to evaluate strings against it. */
+			if (list_length(recheckData->regexDataList) > 0 &&
+				termValue->value_type == BSON_TYPE_UTF8)
+			{
+				ListCell *regexDataCell;
+				foreach(regexDataCell, recheckData->regexDataList)
+				{
+					RegexData *regexData = (RegexData *) lfirst(regexDataCell);
+					if (CompareRegexTextMatch(termValue, regexData))
+					{
+						/* If it matches the string, we return false since is a $nin, else we
+						 * continue and check the string against the htab. */
+						return false;
+					}
+				}
+			}
+
+			bool found = false;
+			if (recheckData->isCollationAware)
+			{
+				BsonValueHashEntry entry = {
+					.bsonValue = termPair->term.element.bsonValue,
+					.collationString = indexCollation,
+				};
+				hash_search(recheckData->valuesHash, &entry, HASH_FIND, &found);
+			}
+			else
+			{
+				hash_search(recheckData->valuesHash,
+							&termPair->term.element.bsonValue,
+							HASH_FIND, &found);
+			}
+
+			return !found;
 		}
 
 		case BSON_INDEX_STRATEGY_DOLLAR_BITS_ALL_CLEAR:
@@ -1751,7 +2073,6 @@ IsValidRecheckForIndexValue(SerializedCompositeTermPair *termPair,
 		case BSON_INDEX_STRATEGY_DOLLAR_TYPE:
 		case BSON_INDEX_STRATEGY_DOLLAR_ALL:
 		case BSON_INDEX_STRATEGY_DOLLAR_IN:
-		case BSON_INDEX_STRATEGY_DOLLAR_NOT_IN:
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GT:
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_GTE:
 		case BSON_INDEX_STRATEGY_DOLLAR_NOT_LT:
@@ -1920,6 +2241,7 @@ SetArrayEqualityBound(const bson_value_t *queryValue,
 	SetEqualityBound(&firstElement, &bounds[1], pathMultiKeyState);
 
 	/* Add a runtime recheck */
+	/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 	bounds[1].requiresRuntimeRecheck = true;
 }
 
@@ -1980,6 +2302,8 @@ SetGreaterThanBounds(const bson_value_t *queryValue,
 		 * a term level or split it into two bounds - equality on MinKey with recheck and
 		 * > Minkey without recheck.
 		 */
+
+		/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 		queryBounds->requiresRuntimeRecheck = !isMinBoundInclusive;
 		return;
 	}
@@ -1989,6 +2313,7 @@ SetGreaterThanBounds(const bson_value_t *queryValue,
 	if (compareValue.value_type == BSON_TYPE_ARRAY)
 	{
 		/* Arrays require runtime recheck on the greater than value */
+		/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 		queryBounds->requiresRuntimeRecheck = true;
 
 		/* Arrays need to skip typebracketing - it'll be all values until maxKey */
@@ -2081,6 +2406,7 @@ SetLessThanBounds(const bson_value_t *queryValue,
 	if (compareValue.value_type == BSON_TYPE_ARRAY)
 	{
 		/* Arrays require runtime recheck on the greater than value */
+		/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 		queryBounds->requiresRuntimeRecheck = true;
 
 		/* Arrays need to skip typebracketing - it'll be all values until maxKey */
@@ -2114,6 +2440,8 @@ SetLessThanBounds(const bson_value_t *queryValue,
 	{
 		/* Special case, maxKey is always inclusive */
 		SetBoundsExistsTrue(queryBounds);
+
+		/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 		queryBounds->requiresRuntimeRecheck = true;
 		return;
 	}
@@ -2292,7 +2620,7 @@ TryBuildNextUtf8PrefixBoundary(char *prefix, uint32_t codePointStart,
 
 
 static bool
-HasValidRegexOptions(const char *regexOptions)
+HasValidRegexOptions(const char *regexOptions, bool hasAbsoluteStartAnchor)
 {
 	if (regexOptions == NULL)
 	{
@@ -2312,6 +2640,17 @@ HasValidRegexOptions(const char *regexOptions)
 				continue;
 			}
 
+			case 'm':
+			{
+				/* Multiline mode changes ^, but not the absolute start anchor \A. */
+				if (!hasAbsoluteStartAnchor)
+				{
+					return false;
+				}
+
+				continue;
+			}
+
 			case 'a':
 			{
 				/* TODO: Handle anchor set via options*/
@@ -2327,6 +2666,39 @@ HasValidRegexOptions(const char *regexOptions)
 }
 
 
+/* \cX consumes X even when it is a backslash or pipe. */
+static inline bool
+IsRegexControlEscape(const StringView *regex, uint32_t startIndex)
+{
+	return startIndex + 2 < regex->length && regex->string[startIndex + 1] == 'c';
+}
+
+
+static bool
+HasRegexAlternation(const StringView *regex, uint32_t startIndex)
+{
+	uint32_t i = startIndex;
+	while (i < regex->length)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (regex->string[i] == '\\')
+		{
+			i += IsRegexControlEscape(regex, i) ? 3 : 2;
+		}
+		else if (regex->string[i] == '|')
+		{
+			return true;
+		}
+		else
+		{
+			i++;
+		}
+	}
+
+	return false;
+}
+
+
 void
 GetBoundsForRegex(const char *regexString, const char *regexOptions,
 				  bson_value_t *lowerBound, bool *lowerBoundInclusive,
@@ -2334,10 +2706,12 @@ GetBoundsForRegex(const char *regexString, const char *regexOptions,
 {
 	StringView strView = regexString != NULL ? CreateStringViewFromString(
 		regexString) : CreateStringViewFromString("");
+	StringView absoluteStartAnchor = CreateStringViewFromString("\\A");
+	bool hasAbsoluteStartAnchor = StringViewStartsWithStringView(&strView,
+																 &absoluteStartAnchor);
 
-	/* We can only optimize if we have no options and the regex starts with ^ */
-	if (!HasValidRegexOptions(regexOptions) ||
-		!StringViewStartsWith(&strView, '^'))
+	if (!HasValidRegexOptions(regexOptions, hasAbsoluteStartAnchor) ||
+		(!hasAbsoluteStartAnchor && !StringViewStartsWith(&strView, '^')))
 	{
 		/* Set the bounds to be all strings since we can't optimize based on the regex expression */
 		CompositeSingleBound bounds = GetTypeLowerBound(BSON_TYPE_UTF8);
@@ -2350,10 +2724,11 @@ GetBoundsForRegex(const char *regexString, const char *regexOptions,
 		return;
 	}
 
-	strView = StringViewSubstring(&strView, 1); /* skip the '^' character */
+	strView = StringViewSubstring(&strView, hasAbsoluteStartAnchor ?
+								  absoluteStartAnchor.length : 1);
 	char *anchorPrefixBuffer = palloc0(sizeof(char) * (strView.length + 1));
 	uint32_t prefixLength = 0;
-	int32_t lastNonAsciiCodepointStart = -1;
+	uint32_t lastCodepointStart = 0;
 
 	uint32_t i = 0;
 	for (; i < strView.length; i++)
@@ -2362,55 +2737,81 @@ GetBoundsForRegex(const char *regexString, const char *regexOptions,
 
 		if (currentChar == '\\')
 		{
-			/* Escaped literals like \. can contribute to prefix, but
-			 * escaped regex classes like \d cannot be safely range-bounded. */
-			if (i + 1 >= strView.length)
+			if (i + 1 >= strView.length || IsRegexControlEscape(&strView, i))
 			{
 				break;
 			}
 
 			char escapedChar = strView.string[i + 1];
+
+			/* Ignored markers leave the preceding literal available for quantifiers. */
+			if (escapedChar == 'E')
+			{
+				i++;
+				continue;
+			}
+
+			if (escapedChar == 'Q' && i + 3 < strView.length &&
+				strView.string[i + 2] == '\\' && strView.string[i + 3] == 'E')
+			{
+				i += 3;
+				continue;
+			}
+
+			/* Only escaped metacharacters contribute known literal bytes. */
 			if (!IsRegexMetaCharacter(escapedChar))
 			{
 				break;
 			}
 
+			lastCodepointStart = prefixLength;
 			anchorPrefixBuffer[prefixLength++] = escapedChar;
 			i++;
 			continue;
 		}
 
-		if (currentChar == '|')
-		{
-			/* We can't optimize this since the anchor has an OR so the boundary is not stable. */
-			prefixLength = 0;
-			break;
-		}
-
 		if (IsRegexMetaCharacter(currentChar))
 		{
+			bool isInlineComment = false;
+			if (currentChar == '(')
+			{
+				isInlineComment = i + 2 < strView.length &&
+								  strView.string[i + 1] == '?' &&
+								  strView.string[i + 2] == '#';
+			}
+
+			if (isInlineComment || currentChar == '*' || currentChar == '?')
+			{
+				/* A comment can hide a quantifier, so conservatively remove the
+				 * preceding literal's complete UTF-8 codepoint as well. */
+				prefixLength = lastCodepointStart;
+				while (lastCodepointStart > 0)
+				{
+					lastCodepointStart--;
+					if (!is_utf8_continuation_byte(
+							anchorPrefixBuffer[lastCodepointStart]))
+					{
+						break;
+					}
+				}
+			}
+			else if (currentChar == '{')
+			{
+				prefixLength = 0;
+			}
+
 			break;
 		}
 
-		/* Track the start of non-ASCII UTF-8 codepoints as we build the prefix */
-		if (!isascii((unsigned char) currentChar))
+		if (!is_utf8_continuation_byte(currentChar))
 		{
-			/* If this is a UTF-8 start byte (not continuation), update the position. We need to check this in case we have 2 UTF8 codepoints in a row at the end of the prefix i.e (^éñ.) */
-			if (!is_utf8_continuation_byte(currentChar))
-			{
-				lastNonAsciiCodepointStart = prefixLength;
-			}
-		}
-		else
-		{
-			/* ASCII character resets - we only care about trailing non-ASCII codepoints */
-			lastNonAsciiCodepointStart = -1;
+			lastCodepointStart = prefixLength;
 		}
 
 		anchorPrefixBuffer[prefixLength++] = currentChar;
 	}
 
-	if (prefixLength > 0)
+	if (prefixLength > 0 && !HasRegexAlternation(&strView, i))
 	{
 		/* Keep lower-bound storage stable since upper-bound generation may rewrite the work buffer. */
 		char *lowerBoundary = pnstrdup(anchorPrefixBuffer, prefixLength);
@@ -2423,10 +2824,10 @@ GetBoundsForRegex(const char *regexString, const char *regexOptions,
 		char *upperBoundary = NULL;
 		uint32_t upperBoundaryLength = 0;
 		bool hasUpperBoundary = false;
-		if (lastNonAsciiCodepointStart >= 0)
+		if (!isascii((unsigned char) anchorPrefixBuffer[lastCodepointStart]))
 		{
 			hasUpperBoundary = TryBuildNextUtf8PrefixBoundary(anchorPrefixBuffer,
-															  lastNonAsciiCodepointStart,
+															  lastCodepointStart,
 															  &upperBoundary,
 															  &upperBoundaryLength);
 		}
@@ -2647,6 +3048,10 @@ AddMultiBoundaryForDollarIn(int32_t indexAttribute, const char *wildcardPath,
 
 		if (element.bsonValue.value_type == BSON_TYPE_REGEX)
 		{
+			/*
+			 * Keep this multi-bound recheck case in sync with
+			 * CompositeIndexExprCanRequireRuntimeRecheck.
+			 */
 			CompositeIndexBoundsSet *regexSet = AddMultiBoundaryForDollarRegex(index,
 																			   wildcardPath,
 																			   &element,
@@ -2659,6 +3064,7 @@ AddMultiBoundaryForDollarIn(int32_t indexAttribute, const char *wildcardPath,
 		else if (element.bsonValue.value_type == BSON_TYPE_ARRAY)
 		{
 			/* Array equality has 2 boundaries */
+			/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 			SetArrayEqualityBound(&element.bsonValue, &set->bounds[index],
 								  pathMultiKeyState);
 			index += 2;
@@ -2671,6 +3077,159 @@ AddMultiBoundaryForDollarIn(int32_t indexAttribute, const char *wildcardPath,
 		}
 	}
 	indexBounds->variableBoundsList = lappend(indexBounds->variableBoundsList, set);
+}
+
+
+/* For $nin we can do a single boundary [MinKey, MaxKey] and add an index recheck function with the following constraints:
+ *   1. We will store all values except nulls in an HTAB.
+ *   3. We track if the array had nulls.
+ *   2. Regex values will be stored in both the HTAB as the raw value and compiled in a list.
+ *   3. We can skip runtime recheck we are sure it is NON multi-key index or non multi-key at the path when tracked per path.
+ *
+ *  When rechecking in the index:
+ *   1. If the array had nulls, we handle specially for multi-key with maybe undefined. For non multi-key we evaluate against literal null and undefined metadata.
+ *   2. If the null evaluation was false, we fallback to regex check. We evaluate the compiled regex arguments if any ONLY against strings.
+ *   3. If the string didn't match a regex, lastly we check the index term in the HTAB, if it is there, it is not a match.
+ */
+static void
+AddSingleBoundaryForDollarNotIn(int32_t indexAttribute, const char *wildcardPath,
+								pgbsonelement *queryElement,
+								VariableIndexBounds *indexBounds,
+								const char *indexCollation,
+								IndexMultiKeyStatus pathMultiKeyState)
+{
+	if (queryElement->bsonValue.value_type != BSON_TYPE_ARRAY)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE), errmsg(
+							"$nin should have an array of values")));
+	}
+
+	bson_iter_t arrayIter;
+	bson_iter_init_from_data(&arrayIter, queryElement->bsonValue.value.v_doc.data,
+							 queryElement->bsonValue.value.v_doc.data_len);
+
+	HTAB *regularValuesHash = NULL;
+	bool isCollationApplicable = IsCollationValid(indexCollation);
+	if (isCollationApplicable)
+	{
+		int extraDataSize = 0;
+		regularValuesHash = CreateBsonValueWithCollationHashSet(extraDataSize);
+	}
+	else
+	{
+		regularValuesHash = CreateBsonValueHashSet();
+	}
+
+	List *regexDataValues = NIL;
+	int numberOfValues = 0;
+	bool hasNull = false;
+	const bson_value_t *lastSeenValue = NULL;
+	while (bson_iter_next(&arrayIter))
+	{
+		lastSeenValue = bson_iter_value(&arrayIter);
+
+		/* if it is bson document and valid one for $in/$nin array. It fails with exact same error for both $in/$nin. */
+		if (!IsValidBsonDocumentForDollarInOrNinOp(lastSeenValue))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE), errmsg(
+								"cannot nest $ under $nin")));
+		}
+
+		numberOfValues++;
+
+		if (lastSeenValue->value_type == BSON_TYPE_NULL)
+		{
+			hasNull = true;
+			continue;
+		}
+
+		if (lastSeenValue->value_type == BSON_TYPE_REGEX)
+		{
+			/* Store the compiled regex data for the index check function. */
+			RegexData *regexData = (RegexData *) palloc0(sizeof(RegexData));
+			regexData->regex = lastSeenValue->value.v_regex.regex;
+			regexData->options = lastSeenValue->value.v_regex.options;
+			regexData->pcreData = RegexCompile(regexData->regex,
+											   regexData->options);
+			regexDataValues = lappend(regexDataValues, regexData);
+		}
+
+		if (isCollationApplicable)
+		{
+			BsonValueHashEntry entry =
+			{
+				.bsonValue = *lastSeenValue,
+				.collationString = indexCollation,
+			};
+
+			hash_search(regularValuesHash, &entry, HASH_ENTER, NULL);
+		}
+		else
+		{
+			hash_search(regularValuesHash, lastSeenValue, HASH_ENTER, NULL);
+		}
+	}
+
+	CompositeIndexBoundsSet *set = CreateCompositeIndexBoundsSet(1,
+																 indexAttribute,
+																 wildcardPath);
+
+	CompositeIndexBounds *queryBounds = &set->bounds[0];
+
+	if (numberOfValues == 0)
+	{
+		/* It is essentially the same as exists: true. */
+		hash_destroy(regularValuesHash);
+
+		SetBoundsExistsTrue(queryBounds);
+		indexBounds->variableBoundsList = lappend(indexBounds->variableBoundsList, set);
+		return;
+	}
+
+	/* We have values, we need to walk from [MinKey, MaxKey] and append
+	 * The recheck args for the index to recheck appropiately. */
+	CompositeSingleBound bounds = GetTypeLowerBound(BSON_TYPE_MINKEY);
+	SetLowerBound(&queryBounds->lowerBound, &bounds, indexCollation);
+	bounds = GetTypeUpperBound(BSON_TYPE_MAXKEY);
+	SetUpperBound(&queryBounds->upperBound, &bounds, indexCollation);
+
+	indexBounds->variableBoundsList = lappend(indexBounds->variableBoundsList, set);
+
+	/*
+	 * Multi-key negations need the heap recheck (mixed array elements, or an
+	 * empty-array term that matches $ne null). IndexMultiKeyStatus_HasNoArrays paths are handled
+	 * exactly by the term-level recheck (IsValidRecheckForIndexValue).
+	 */
+	queryBounds->requiresRuntimeRecheck = pathMultiKeyState !=
+										  IndexMultiKeyStatus_HasNoArrays;
+
+	if (numberOfValues == 1 && lastSeenValue->value_type != BSON_TYPE_REGEX)
+	{
+		/* effectively NOT_EQ */
+		hash_destroy(regularValuesHash);
+
+		SetBoundsForNotEqual(lastSeenValue, queryBounds,
+							 pathMultiKeyState);
+	}
+	else
+	{
+		/* Freeze the htab so nothing can write more items to it. */
+		hash_freeze(regularValuesHash);
+
+		/* add the index check function and it's arguments. */
+		NotInRecheckData *recheckData = palloc(sizeof(NotInRecheckData));
+		recheckData->regexDataList = regexDataValues;
+		recheckData->valuesHash = regularValuesHash;
+		recheckData->hasNulls = hasNull;
+		recheckData->isCollationAware = isCollationApplicable;
+
+		IndexRecheckArgs *recheckArgs = palloc(sizeof(IndexRecheckArgs));
+		recheckArgs->queryDatum = (Pointer) recheckData;
+		recheckArgs->pathMultiKeyState = pathMultiKeyState;
+		recheckArgs->queryStrategy = BSON_INDEX_STRATEGY_DOLLAR_NOT_IN;
+		queryBounds->indexRecheckFunctions =
+			lappend(queryBounds->indexRecheckFunctions, recheckArgs);
+	}
 }
 
 
@@ -3060,6 +3619,7 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 							   const char *wildcardPath,
 							   pgbsonelement *queryElement,
 							   int8_t sortOrder, ScanDirection *scanDirection,
+							   bool *requiresOrderedScan,
 							   VariableIndexBounds *indexBounds,
 							   const char *indexCollation,
 							   IndexMultiKeyStatus pathMultiKeyState)
@@ -3071,6 +3631,11 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 	if (params->dedupState.value_type == BSON_TYPE_BINARY)
 	{
 		indexBounds->dedupState = params->dedupState;
+	}
+
+	if (params->numGroupKeyPaths > 0)
+	{
+		indexBounds->numGroupKeyPaths = params->numGroupKeyPaths;
 	}
 
 	if (params->isMergeSortInPrefixMarker)
@@ -3092,7 +3657,11 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 			sortValue.value_type = BSON_TYPE_INT32;
 			sortValue.value.v_int32 = params->orderScanDirection;
 
-			ParseSortOrderAndSetScanDirection(&sortValue, sortOrder, scanDirection);
+			*requiresOrderedScan = true;
+			if (!EnableSkipSettingOrderScanDirectionForFullScanExpr)
+			{
+				ParseSortOrderAndSetScanDirection(&sortValue, sortOrder, scanDirection);
+			}
 		}
 
 		return;
@@ -3124,6 +3693,7 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 
 	if (params->isElemMatch)
 	{
+		/* Keep this case in sync with CompositeIndexExprCanRequireRuntimeRecheck. */
 		pgbsonelement innerElemMatchElement = { 0 };
 		innerElemMatchElement.path = queryElement->path;
 		innerElemMatchElement.pathLength = queryElement->pathLength;
@@ -3193,12 +3763,14 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 
 				/* $elemMatch implies array semantics, so force the multi-key path. */
 				IndexMultiKeyStatus multiKeyHasArrays = IndexMultiKeyStatus_HasArrays;
+				bool requireOrderedScanIgnore = false;
 				if (isTopLevelPath)
 				{
 					/* Top level path conditions are mergable */
 					ParseOperatorStrategyWithPath(indexAttribute, &innerElemMatchElement,
 												  queryStrategy, wildcardPath,
 												  sortOrder, &scanDirIgnore,
+												  &requireOrderedScanIgnore,
 												  &localBounds, indexCollation,
 												  multiKeyHasArrays);
 				}
@@ -3207,7 +3779,9 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 					/* deduced child path conditions are not mergeable */
 					ParseOperatorStrategyWithPath(indexAttribute, &innerElemMatchElement,
 												  queryStrategy, wildcardPath,
-												  sortOrder, &scanDirIgnore, indexBounds,
+												  sortOrder, &scanDirIgnore,
+												  &requireOrderedScanIgnore,
+												  indexBounds,
 												  indexCollation,
 												  multiKeyHasArrays);
 				}
@@ -3230,10 +3804,16 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 			/* hasArrays is false here since it's per element of the array check */
 			bool hasArrays = false;
 			uint32_t multiKeyBitMask = 0;
+
+			/* The merge addresses bounds by index attribute, not by set position. */
+			CompositeIndexBounds *attributeBounds = palloc0(
+				(indexAttribute + 1) * sizeof(CompositeIndexBounds));
 			localBounds.variableBoundsList =
 				MergeSingleVariableBounds(localBounds.variableBoundsList,
-										  &nestedWildcardPath, singleBounds->bounds,
+										  &nestedWildcardPath, attributeBounds,
 										  indexCollation, hasArrays, multiKeyBitMask);
+			singleBounds->bounds[0] = attributeBounds[indexAttribute];
+			pfree(attributeBounds);
 
 			if (list_length(localBounds.variableBoundsList) == initialVariableBoundsCount)
 			{
@@ -3262,7 +3842,8 @@ AddMultiBoundaryForDollarRange(int32_t indexAttribute,
 					for (int i = 0; i < set->numBounds; i++)
 					{
 						MergeSingleCompositeIndexBounds(singleBounds->bounds,
-														&set->bounds[i]);
+														&set->bounds[i],
+														indexCollation);
 					}
 				}
 

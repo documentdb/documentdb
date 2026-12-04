@@ -22,6 +22,11 @@ set documentdb.enableExplainScanIndexCosts to off;
 set enable_seqscan to off;
 set enable_bitmapscan to off;
 
+-- The safe multi-key group-by order pushdown is enabled by default.
+SELECT current_setting('documentdb.enable_group_by_multi_key_sort_pushdown') = 'on'
+       AS default_enabled \gset
+\echo :default_enabled
+
 -- ============================================================================
 -- A per-path multi-key composite ordered index: the leading dotted prefix
 -- (region.city, region.area, region.grade) is an array path (multi-key), while
@@ -64,7 +69,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
 --     appears and the index scan has no "Order By:" line.
 -- ============================================================================
 
--- Flag OFF (default): a group-by over a multi-key index blocks order-by
+-- Flag OFF: a group-by over a multi-key index blocks order-by
 -- pushdown, so the grouping falls back to a HashAggregate.
 set documentdb.enable_group_by_multi_key_sort_pushdown to off;
 SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
@@ -140,8 +145,7 @@ SELECT documentdb_api.drop_collection('gbmk_db', 'recs2');
 -- (cat). With reduced-correlated-terms planning on, an $elemMatch equality on
 -- the "tags" prefix binds the leading columns, and a $group/$sort on the
 -- trailing top-level "cat" path can stream its order out of the ordered index
--- scan -- but only a NON-leading (secondary) top-level path, which is gated by
--- documentdb.enable_composite_secondary_path_order_pushdown.
+-- scan for a NON-leading (secondary) top-level path.
 --
 -- Because the prefix is multi-key, a single document can match the $elemMatch
 -- through more than one array element, so the streamed scan can emit that
@@ -164,25 +168,80 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('gbmk_db',
 
 ANALYZE;
 
--- Flag OFF: the order-by on the secondary top-level "cat" path is NOT pushed
--- into the ordered index scan, so a blocking Sort appears and the index scan
--- has no "Order By:" line.
-set documentdb.enable_composite_secondary_path_order_pushdown to off;
+-- Group multi-key sort pushdown OFF: the secondary "cat" order is not pushed
+-- into the index scan, so a blocking Sort appears with no "Order By:" line.
+set documentdb.enable_group_by_multi_key_sort_pushdown to off;
 SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
     EXPLAIN (COSTS OFF, SUMMARY OFF, TIMING OFF) SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs3", "pipeline": [ { "$match": { "tags": { "$elemMatch": { "k": "x", "v": 1 } } } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } } ], "cursor": {}, "hint": "idx_tags_cat" }') $cmd$);
 
--- Flag ON: the order-by streams out of the ordered index scan (an "Order By:"
--- line, no blocking Sort).
-set documentdb.enable_composite_secondary_path_order_pushdown to on;
+-- Group multi-key sort pushdown ON: the order streams out of the index
+-- (an "Order By:" line, no blocking Sort).
+set documentdb.enable_group_by_multi_key_sort_pushdown to on;
 SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
     EXPLAIN (COSTS OFF, SUMMARY OFF, TIMING OFF) SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs3", "pipeline": [ { "$match": { "tags": { "$elemMatch": { "k": "x", "v": 1 } } } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } } ], "cursor": {}, "hint": "idx_tags_cat" }') $cmd$);
 
 -- Correctness: the grouped counts are identical with the pushdown off and on.
 -- _id 1 (two matching elements) must contribute exactly once to "alpha", so the
 -- expected result is alpha:2, beta:1 regardless of the flag.
-set documentdb.enable_composite_secondary_path_order_pushdown to off;
+set documentdb.enable_group_by_multi_key_sort_pushdown to off;
 SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs3", "pipeline": [ { "$match": { "tags": { "$elemMatch": { "k": "x", "v": 1 } } } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
-set documentdb.enable_composite_secondary_path_order_pushdown to on;
+set documentdb.enable_group_by_multi_key_sort_pushdown to on;
 SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs3", "pipeline": [ { "$match": { "tags": { "$elemMatch": { "k": "x", "v": 1 } } } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
 
 SELECT documentdb_api.drop_collection('gbmk_db', 'recs3');
+
+-- ============================================================================
+-- A matching non-default collation must preserve both index ordering and group
+-- equivalence when the scalar group path follows a multi-key equality prefix.
+-- ============================================================================
+\pset format unaligned
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+
+SELECT documentdb_api.insert_one('gbmk_db', 'recs4',
+    '{ "_id": 1, "labels": [ 1, 2 ], "cat": "cafe" }');
+SELECT documentdb_api.insert_one('gbmk_db', 'recs4',
+    '{ "_id": 2, "labels": [ 1, 3 ], "cat": "CAFE" }');
+SELECT documentdb_api.insert_one('gbmk_db', 'recs4',
+    '{ "_id": 3, "labels": [ 1, 4 ], "cat": "tea" }');
+SELECT documentdb_api.insert_one('gbmk_db', 'recs4',
+    '{ "_id": 4, "labels": [ 1, 5 ], "cat": "TEA" }');
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('gbmk_db',
+    '{ "createIndexes": "recs4", "indexes": [ { "key": { "labels": 1, "cat": 1 }, "name": "idx_prefix_collation", "enableOrderedIndex": 1, "collation": { "locale": "en", "strength": 1 } } ] }',
+    true);
+
+ANALYZE;
+
+SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
+    EXPLAIN (COSTS OFF, SUMMARY OFF, TIMING OFF) SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs4", "pipeline": [ { "$match": { "labels": 1 } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } } ], "collation": { "locale": "en", "strength": 1 }, "cursor": {}, "hint": "idx_prefix_collation" }') $cmd$);
+
+SELECT document FROM bson_aggregation_pipeline('gbmk_db', '{ "aggregate": "recs4", "pipeline": [ { "$match": { "labels": 1 } }, { "$group": { "_id": "$cat", "n": { "$sum": 1 } } }, { "$sort": { "_id": 1 } } ], "collation": { "locale": "en", "strength": 1 }, "cursor": {}, "hint": "idx_prefix_collation" }');
+
+SELECT documentdb_api.drop_collection('gbmk_db', 'recs4');
+\pset format aligned
+
+-- ============================================================================
+-- A sort on a dotted secondary path of a multi-key reduced correlated index is
+-- not pushed, even when the correlated quals are pruned at planning time. The
+-- index orders a document by the role of the element matching the $elemMatch,
+-- while the sort key is the smallest role across all elements: _id 2 sorts on
+-- "a" and must come first.
+-- ============================================================================
+RESET documentdb_core.enableCollation;
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('gbmk_db',
+    '{ "createIndexes": "recs5", "indexes": [ { "key": { "items.id": 1, "items.city": 1, "items.role": 1 }, "name": "idx_items_role", "enableOrderedIndex": 1 } ] }',
+    true);
+SELECT documentdb_api.insert_one('gbmk_db', 'recs5', '{ "_id": 1, "items": [ { "id": "A", "city": "sea", "role": "m" } ] }');
+SELECT documentdb_api.insert_one('gbmk_db', 'recs5', '{ "_id": 2, "items": [ { "id": "A", "city": "sea", "role": "z" }, { "id": "B", "city": "x", "role": "a" } ] }');
+SELECT documentdb_api.insert_one('gbmk_db', 'recs5', '{ "_id": 3, "items": [ { "id": "A", "city": "sea", "role": "c" }, { "id": "A", "city": "sea", "role": "y" } ] }');
+
+\set recs5Asc '{ "find": "recs5", "filter": { "items": { "$elemMatch": { "id": "A", "city": "sea" } } }, "sort": { "items.role": 1 }, "projection": { "_id": 1 }, "hint": "idx_items_role" }'
+\set recs5Desc '{ "find": "recs5", "filter": { "items": { "$elemMatch": { "id": "A", "city": "sea" } } }, "sort": { "items.role": -1 }, "projection": { "_id": 1 }, "hint": "idx_items_role" }'
+SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
+    EXPLAIN (COSTS OFF, SUMMARY OFF, TIMING OFF) SELECT document FROM bson_aggregation_find('gbmk_db', '{ "find": "recs5", "filter": { "items": { "$elemMatch": { "id": "A", "city": "sea" } } }, "sort": { "items.role": 1 }, "projection": { "_id": 1 }, "hint": "idx_items_role" }') $cmd$);
+SELECT document FROM bson_aggregation_find('gbmk_db', :'recs5Asc');
+SELECT document FROM bson_aggregation_find('gbmk_db', :'recs5Desc');
+
+SELECT documentdb_api.drop_collection('gbmk_db', 'recs5');

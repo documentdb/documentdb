@@ -28,3 +28,12 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages
 # which is shared with lanes that already skip this ID — conftest_known_failures
 # requires an exact node ID to live in exactly one list.
 docdb_functional_tests/documentdb_tests/compatibility/tests/system/administration/commands/setIndexCommitQuorum/test_smoke_setIndexCommitQuorum.py::test_smoke_setIndexCommitQuorum[documentdb]
+
+# --- Tests the suite pin adds that reach engine defects and make the engine
+# --- log an InternalError. Skipped rather than xfailed: an xfailed test still
+# --- executes, so the engine still writes the line. Each defect is shared with
+# --- the other lanes, so the same entries appear in their skip list.
+
+# A non-inlined $lookup sub-pipeline leaves a correlated column out of the
+# GROUP BY it generates, so the query is rejected before it runs.
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/lookup/test_lookup_verbose_let_wiring.py

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/index_am/rum.c
  *
@@ -53,7 +54,8 @@ extern bool EnableExtendedExplainPlans;
 extern bool EnableExplainScanIndexCosts;
 extern bool EnableOrderByIndexTerm;
 extern bool EnableMergeSortForInPrefix;
-extern bool EnableDynamicCursorDedupTracking;
+extern bool EnableCompositeRangeSelectivity;
+extern int MaxExplainIndexCosts;
 
 bool RumHasMultiKeyPaths = false;
 
@@ -71,6 +73,10 @@ typedef struct DocumentDBRumIndexState
 	IndexMultiKeyStatus multiKeyStatus;
 
 	bool hasCorrelatedReducedTerms;
+
+	bool hasTruncatedIndexTerms;
+
+	uint32_t truncatedPathBitMask;
 
 	uint32_t multiKeyPerPathStatus;
 } DocumentDBRumIndexState;
@@ -103,8 +109,6 @@ static bool ValidateMatchForOrderbyQuals(IndexPath *path);
 static bool IsTextIndexMatch(IndexPath *path);
 
 
-#define MAX_EXPLAIN_COSTS_SIZE 100
-#define MAX_LOGGED_PLANS 8
 static IndexCostsData IndexExplainCosts[MAX_EXPLAIN_COSTS_SIZE] = { 0 };
 static int IndexExplainCostsIndex = 0;
 
@@ -197,8 +201,8 @@ extension_rumcostestimate_core(PlannerInfo *root, IndexPath *path, double loop_c
 	if (enableCompositePlannerCosts &&
 		orderedCostEstimateCoreFunc != NULL && isCompositeOpFamily)
 	{
-		LOCAL_FCINFO(fcinfo, 13);
-		memset(fcinfo->args, 0, sizeof(NullableDatum) * 13);
+		LOCAL_FCINFO(fcinfo, 14);
+		memset(fcinfo->args, 0, sizeof(NullableDatum) * 14);
 		fcinfo->args[0].value = PointerGetDatum(root);
 		fcinfo->args[1].value = PointerGetDatum(path);
 		fcinfo->args[2].value = Float8GetDatum(loop_count);
@@ -213,7 +217,15 @@ extension_rumcostestimate_core(PlannerInfo *root, IndexPath *path, double loop_c
 		fcinfo->args[11].value = PointerGetDatum(&dataPagesProportionFetched);
 		fcinfo->args[12].value = PointerGetDatum(ExtractBoundaryQualsForOrderedIndexPath);
 
-		InitFunctionCallInfoData(*fcinfo, NULL, 13, InvalidOid, NULL, NULL);
+		int numArgs = 13;
+		if (EnableCompositeRangeSelectivity)
+		{
+			fcinfo->args[13].value = PointerGetDatum(
+				GetModifiedClauseListForOrderedIndexPath);
+			numArgs++;
+		}
+
+		InitFunctionCallInfoData(*fcinfo, NULL, numArgs, InvalidOid, NULL, NULL);
 		orderedCostEstimateCoreFunc(fcinfo);
 
 		/* if possible also record correlation via stats if available */
@@ -281,13 +293,14 @@ extension_rumcostestimate_core(PlannerInfo *root, IndexPath *path, double loop_c
  * accounted for truncation from the tracked metadata, so it is not re-read here.
  */
 bool
-CompositeIndexSupportsIndexOnlyScan(const IndexPath *indexPath, bool skipTruncationCheck)
+CompositeIndexSupportsIndexOnlyScan(const IndexOptInfo *indexInfo, bool
+									skipTruncationCheck)
 {
 	PGFunction getMultiKeyStatusFunc = NULL;
 	GetTruncationStatusFunc getTruncationStatusFunc = NULL;
 
-	bool supports = GetIndexAmSupportsIndexOnlyScan(indexPath->indexinfo->relam,
-													indexPath->indexinfo->opfamily[0],
+	bool supports = GetIndexAmSupportsIndexOnlyScan(indexInfo->relam,
+													indexInfo->opfamily[0],
 													&getMultiKeyStatusFunc,
 													&getTruncationStatusFunc,
 													NULL);
@@ -298,13 +311,13 @@ CompositeIndexSupportsIndexOnlyScan(const IndexPath *indexPath, bool skipTruncat
 		return false;
 	}
 
-	if (indexPath->indexinfo->opclassoptions == NULL)
+	if (indexInfo->opclassoptions == NULL)
 	{
 		return false;
 	}
 
 	BsonGinIndexOptionsBase *options =
-		(BsonGinIndexOptionsBase *) indexPath->indexinfo->opclassoptions[0];
+		(BsonGinIndexOptionsBase *) indexInfo->opclassoptions[0];
 	if (options->type != IndexOptionsType_Composite)
 	{
 		return false;
@@ -332,7 +345,7 @@ CompositeIndexSupportsIndexOnlyScan(const IndexPath *indexPath, bool skipTruncat
 	 */
 	if (!skipTruncationCheck)
 	{
-		Relation indexRelation = index_open(indexPath->indexinfo->indexoid, NoLock);
+		Relation indexRelation = index_open(indexInfo->indexoid, NoLock);
 		bool hasTruncatedTerms = getTruncationStatusFunc(indexRelation);
 		index_close(indexRelation, NoLock);
 
@@ -652,10 +665,8 @@ extension_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 			if (options->enableMetadataBasedTracking &&
 				getopclassMetadataFunc != NULL)
 			{
-				uint32_t truncatedPerPathStatus = 0;
 				bool hasReducedCorrelatedTerms = false;
 				bool indexHasArrays = false;
-				bool indexHasTruncation = false;
 				uint64_t opclassMetadata = DatumGetUInt64(DirectFunctionCall1(
 															  getopclassMetadataFunc,
 															  PointerGetDatum(
@@ -664,8 +675,9 @@ extension_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 													&indexHasArrays,
 													&outerScanState->multiKeyPerPathStatus,
 													&hasReducedCorrelatedTerms,
-													&indexHasTruncation,
-													&truncatedPerPathStatus);
+													&outerScanState->
+													hasTruncatedIndexTerms,
+													&outerScanState->truncatedPathBitMask);
 				outerScanState->multiKeyStatus = indexHasArrays ?
 												 IndexMultiKeyStatus_HasArrays :
 												 IndexMultiKeyStatus_HasNoArrays;
@@ -717,7 +729,9 @@ extension_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nscankeys,
 										   IndexMultiKeyStatus_HasArrays,
 										   outerScanState->hasCorrelatedReducedTerms,
 										   supportsOrderedOperatorScans,
-										   outerScanState->multiKeyPerPathStatus))
+										   outerScanState->multiKeyPerPathStatus,
+										   outerScanState->hasTruncatedIndexTerms,
+										   outerScanState->truncatedPathBitMask))
 		{
 			innerScanKey = &outerScanState->compositeKey;
 			nInnerScanKeys = 1;
@@ -791,12 +805,12 @@ extension_documentdb_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nsc
 			(BsonGinCompositePathOptions *) scan->indexRelation->rd_opcoptions[0];
 		IndexMultiKeyStatus indexHasArrays = IndexMultiKeyStatus_Unknown;
 		bool hasCorrelatedReducedTerms = false;
+		bool hasTruncatedIndexTerms = false;
 		uint32_t multiKeyPerPathStatus = 0;
+		uint32_t truncatedPathBitMask = 0;
 		if (options->enableMetadataBasedTracking)
 		{
 			bool indexHasArraysBool = false;
-			bool indexHasTruncation = false;
-			uint32_t truncatedPerPathStatus = 0;
 			uint64_t opclassMetadata = DatumGetUInt64(DirectFunctionCall1(
 														  getopclassMetadataFunc,
 														  PointerGetDatum(
@@ -805,8 +819,8 @@ extension_documentdb_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nsc
 												&indexHasArraysBool,
 												&multiKeyPerPathStatus,
 												&hasCorrelatedReducedTerms,
-												&indexHasTruncation,
-												&truncatedPerPathStatus);
+												&hasTruncatedIndexTerms,
+												&truncatedPathBitMask);
 			indexHasArrays = indexHasArraysBool ? IndexMultiKeyStatus_HasArrays :
 							 IndexMultiKeyStatus_HasNoArrays;
 		}
@@ -847,7 +861,9 @@ extension_documentdb_rumrescan_core(IndexScanDesc scan, ScanKey scankey, int nsc
 										   IndexMultiKeyStatus_HasArrays,
 										   hasCorrelatedReducedTerms,
 										   supportsOrderedOperatorScans,
-										   multiKeyPerPathStatus))
+										   multiKeyPerPathStatus,
+										   hasTruncatedIndexTerms,
+										   truncatedPathBitMask))
 		{
 			int numscankeys = 1;
 			coreRoutine->amrescan(scan, &compositeKey, numscankeys, orderbys, norderbys);
@@ -1154,6 +1170,7 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 	bool isTruncated = false;
 	List *truncatedPerPathList = NIL;
 	uint32_t multiKeyBitMask = 0;
+	uint32_t truncatedPathBitMask = 0;
 	if (getOpclassMetadataFunc != NULL && options != NULL &&
 		options->enableMetadataBasedTracking)
 	{
@@ -1164,7 +1181,7 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 		DecodeCompositeOpClassMetadata(options, opclassMetadata, &isMultiKey,
 									   &multiKeyBitMask, &multiKeyPerPathList,
 									   &hasCorrelatedTerms, &isTruncated,
-									   &truncatedPerPathList);
+									   &truncatedPathBitMask, &truncatedPerPathList);
 	}
 	else
 	{
@@ -1206,7 +1223,8 @@ ExplainCompositeProperties(void *state, PGFunction multiKeyStatusFunc,
 	Datum compositeDatum = FormCompositeDatumFromQuals(indexQuals,
 													   isMultiKey, hasCorrelatedTerms,
 													   supportsOrderedOperatorScans,
-													   multiKeyBitMask);
+													   multiKeyBitMask, isTruncated,
+													   truncatedPathBitMask);
 	if (compositeDatum != 0)
 	{
 		ScanDirection scanDir = NoMovementScanDirection;
@@ -1423,6 +1441,7 @@ ExplainCompositeScanCore(IndexScanDesc scan, void *state,
 	bool hasTruncation = false;
 	List *truncatedPerPathList = NIL;
 	uint32_t multiKeyBitMask = 0;
+	uint32_t truncatedPathBitMask = 0;
 
 	bool supportsOrderedOperatorScans = false;
 	PGFunction multiKeyStatusFunc = NULL;
@@ -1441,7 +1460,7 @@ ExplainCompositeScanCore(IndexScanDesc scan, void *state,
 		DecodeCompositeOpClassMetadata(options, opclassMetadata, &hasMultiKey,
 									   &multiKeyBitMask, &multiKeyPerPathList,
 									   &hasCorrelatedReducedTerms, &hasTruncation,
-									   &truncatedPerPathList);
+									   &truncatedPathBitMask, &truncatedPerPathList);
 	}
 	else
 	{
@@ -1750,7 +1769,9 @@ GetReportedIndexKeyString(Oid indexOid)
 
 
 void
-LogReportedIndexCosts(Oid relOid, struct ExplainState *es)
+LogReportedIndexCosts(Oid relOid, struct ExplainState *es,
+					  const char *(*getIndexName)(Oid indexOid, void *context),
+					  void *context)
 {
 	if (!EnableExtendedExplainPlans || !EnableExplainScanIndexCosts)
 	{
@@ -1771,7 +1792,7 @@ LogReportedIndexCosts(Oid relOid, struct ExplainState *es)
 	initStringInfo(&buf);
 	int numPlansLogged = 0;
 	for (int i = 0; i < IndexExplainCostsIndex && i < MAX_EXPLAIN_COSTS_SIZE &&
-		 numPlansLogged < MAX_LOGGED_PLANS; i++)
+		 numPlansLogged < MaxExplainIndexCosts; i++)
 	{
 		if (IndexExplainCosts[i].indexOid == InvalidOid)
 		{
@@ -1783,8 +1804,7 @@ LogReportedIndexCosts(Oid relOid, struct ExplainState *es)
 			continue;
 		}
 
-		const char *indexName = ExtensionExplainGetIndexName(
-			IndexExplainCosts[i].indexOid);
+		const char *indexName = getIndexName(IndexExplainCosts[i].indexOid, context);
 		if (indexName == NULL)
 		{
 			continue;
@@ -1892,19 +1912,6 @@ DocumentDBRumGetCurrentIndexKey(IndexScanDesc scan, bytea **dedupState)
 
 	if (IsPathKeySummarizationScan(scan->indexRelation->rd_rel->relam))
 	{
-		/* When dedup tracking is disabled, do not request the dedup state from
-		 * the index: call without the out-pointer and report none, so no dedup
-		 * state is serialized into the continuation. */
-		if (!EnableDynamicCursorDedupTracking)
-		{
-			if (dedupState != NULL)
-			{
-				*dedupState = NULL;
-			}
-
-			return DirectFunctionCall1(getCurrentIndexKey, PointerGetDatum(scan));
-		}
-
 		return DirectFunctionCall2(getCurrentIndexKey, PointerGetDatum(scan),
 								   PointerGetDatum(dedupState));
 	}

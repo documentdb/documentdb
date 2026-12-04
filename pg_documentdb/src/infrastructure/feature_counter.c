@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
+ * SPDX-License-Identifier: MIT
  *
  * src/oss_backend/infrastructure/feature_counter.c
  *
@@ -209,7 +211,6 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_AGGREGATE_GROUP_BOTTOM_N] = "group_bottom_n",
 	[FEATURE_AGGREGATE_GROUP_CONCAT_ARRAYS] = "group_concat_arrays",
 	[FEATURE_AGGREGATE_GROUP_COUNT] = "group_count",
-	[FEATURE_AGGREGATE_GROUP_COUNT_WITH_ARG] = "group_count_with_arg",
 	[FEATURE_AGGREGATE_GROUP_DECOMPOSED_GROUP_BY] = "group_decomposed_group_by",
 	[FEATURE_AGGREGATE_GROUP_FIRST] = "group_first",
 	[FEATURE_AGGREGATE_GROUP_FIRST_N] = "group_first_n",
@@ -221,6 +222,8 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_AGGREGATE_GROUP_MERGE_OBJECTS] = "group_merge_objects",
 	[FEATURE_AGGREGATE_GROUP_MIN] = "group_min",
 	[FEATURE_AGGREGATE_GROUP_MIN_N] = "group_min_n",
+	[FEATURE_AGGREGATE_GROUP_ORDERED_FIRST_DISTINCT_SCAN_CANDIDATE] =
+		"group_ordered_first_distinct_scan_candidate",
 	[FEATURE_AGGREGATE_GROUP_PERCENTILE] = "group_percentile",
 	[FEATURE_AGGREGATE_GROUP_PUSH] = "group_push",
 	[FEATURE_AGGREGATE_GROUP_SCALAR_AGG_INDEX_PUSHDOWN] =
@@ -267,10 +270,16 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_AGGREGATE_WINDOW_TOP] = "window_top",
 	[FEATURE_AGGREGATE_WINDOW_TOP_N] = "window_top_n",
 
+	/* Feature Mapping region - Change stream */
+	[FEATURE_CHANGE_STREAM_CLUSTER_TIME] = "change_stream_cluster_time",
+	[FEATURE_CHANGE_STREAM_CLUSTER_TIME_STALLED] = "change_stream_cluster_time_stalled",
+	[FEATURE_CHANGE_STREAM_HISTORICAL] = "change_stream_historical",
+
 	/* Find/Aggregate using collation */
 	[FEATURE_COLLATION] = "collation",
 	[FEATURE_COLLATION_CREATE_COLLECTION] = "collation_with_collection",
 	[FEATURE_COLLATION_CREATE_INDEX] = "collation_with_indexes",
+	[FEATURE_COLLATION_INDEX_TERM_TRUNCATION] = "collation_index_term_truncation",
 	[FEATURE_COLLATION_UNSUPPORTED_GROUP_ACCUMULATOR] =
 		"collation_unsupported_group_accumulator",
 
@@ -316,6 +325,7 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_COMMAND_INSERT_BULK] = "command_insert_bulk",
 	[FEATURE_COMMAND_INSERT_EXTENDED] = "command_insert_extended",
 	[FEATURE_COMMAND_INSERT_ONE] = "command_insert_one",
+	[FEATURE_COMMAND_KILL_CURSORS] = "command_kill_cursors",
 	[FEATURE_COMMAND_LIST_COLLECTIONS_CURSOR_FIRST_PAGE] =
 		"command_list_collections_cursor_first_page",
 	[FEATURE_COMMAND_LIST_DATABASES] =
@@ -407,6 +417,7 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 
 	[FEATURE_INDEX_AM_PREREGISTERED] = "index_am_preregistered",
 	[FEATURE_INDEX_DOTTED_FIELD_NAME_SKIPPED] = "index_dotted_field_name_skipped",
+	[FEATURE_INDEX_EMPTY_ARRAY_MARKED_MULTI_KEY] = "index_empty_array_marked_multi_key",
 	[FEATURE_INDEX_HINT] = "index_hint",
 	[FEATURE_INDEX_ONLY_SCAN_FOR_FIND_PROJECT_CANDIDATE] =
 		"index_only_scan_for_find_project_candidate",
@@ -457,6 +468,14 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 
 	/* Feature mapping region - Role CRUD */
 	[FEATURE_ROLE_CREATE] = "role_create",
+	[FEATURE_ROLE_CREATE_CUSTOM_PRIVILEGES] = "role_create_custom_privileges",
+	[FEATURE_ROLE_CREATE_WITH_PARENT_ROLES] = "role_create_with_parent_roles",
+	[FEATURE_ROLE_GRANT_PRIVILEGES_TO_ROLE] = "role_grant_privileges_to_role",
+	[FEATURE_ROLE_GRANT_ROLES_TO_ROLE] = "role_grant_roles_to_role",
+	[FEATURE_ROLE_GRANT_ROLES_TO_USER] = "role_grant_roles_to_user",
+	[FEATURE_ROLE_REVOKE_PRIVILEGES_FROM_ROLE] = "role_revoke_privileges_from_role",
+	[FEATURE_ROLE_REVOKE_ROLES_FROM_ROLE] = "role_revoke_roles_from_role",
+	[FEATURE_ROLE_REVOKE_ROLES_FROM_USER] = "role_revoke_roles_from_user",
 
 	/* Feature mapping region - Search operators */
 	[FEATURE_SEARCH_OPERATOR_AUTO_COMPLETE] = "search_operator_auto_complete",
@@ -495,7 +514,6 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_STAGE_GROUP] = "group",
 	[FEATURE_STAGE_GROUP_ACC_FIRSTN_GT10] = "firstN_acc_GT10",
 	[FEATURE_STAGE_GROUP_ACC_LASTN_GT10] = "lastN_acc_GT10",
-	[FEATURE_STAGE_GROUP_DUPLICATE_ID] = "group_duplicate_id",
 	[FEATURE_STAGE_INDEXSTATS] = "indexStats",
 	[FEATURE_STAGE_INTERNAL_INHIBIT_OPTIMIZATION] = "_internalInhibitOptimization",
 	[FEATURE_STAGE_INVERSEMATCH] = "inverseMatch",
@@ -528,6 +546,10 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_STAGE_SEARCH_VECTOR_HNSW] = "search_vector_hnsw",
 	[FEATURE_STAGE_SEARCH_VECTOR_IVFFLAT] = "search_vector_ivfflat",
 	[FEATURE_STAGE_SEARCH_VECTOR_PRE_FILTER] = "search_vector_pre_filter",
+	[FEATURE_STAGE_SEARCH_VECTOR_PRE_FILTER_AUTOSELECT_FILTER] =
+		"search_vector_pre_filter_autoselect_filter",
+	[FEATURE_STAGE_SEARCH_VECTOR_PRE_FILTER_AUTOSELECT_VECTOR] =
+		"search_vector_pre_filter_autoselect_vector",
 	[FEATURE_STAGE_SET] = "set",
 	[FEATURE_STAGE_SETWINDOWFIELDS] = "setWindowFields",
 	[FEATURE_STAGE_SKIP] = "skip",
@@ -539,6 +561,10 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 	[FEATURE_STAGE_UNWIND] = "unwind",
 	[FEATURE_STAGE_VECTOR_SEARCH_KNN] = "vector_search_knn",
 	[FEATURE_STAGE_VECTOR_SEARCH_NATIVE] = "vector_search_native",
+
+	/* Feature Mapping region - Unique shard key path */
+	[FEATURE_UNIQUE_SHARD_KEY_MISMATCH_SUPPRESSED_CONFLICT] =
+		"unique_shard_key_mismatch_suppressed_conflict",
 
 	/* Feature Mapping region - Update operators / options */
 	[FEATURE_UPDATE_MANY] = "update_many",
@@ -561,8 +587,10 @@ static char FeatureMapping[MAX_FEATURE_COUNT][MAX_FEATURE_NAME_LENGTH] = {
 
 	/* Feature mapping region - User CRUD*/
 	[FEATURE_USER_CREATE] = "user_create",
+	[FEATURE_USER_CREATE_CUSTOM_ROLE] = "user_create_custom_role",
 	[FEATURE_USER_DROP] = "user_drop",
 	[FEATURE_USER_GET] = "user_get",
+	[FEATURE_USER_PASSWORD_EXPIRATION] = "user_password_expiration",
 	[FEATURE_USER_UPDATE] = "user_update",
 };
 

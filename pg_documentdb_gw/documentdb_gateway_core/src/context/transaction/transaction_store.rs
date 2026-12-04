@@ -6,7 +6,7 @@
  *-------------------------------------------------------------------------
  */
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use dashmap::DashMap;
 use tokio::time::Duration;
@@ -20,7 +20,7 @@ use crate::{
             transaction_error::map_transaction_error, GatewayTransaction, RequestTransactionInfo,
             TransactionError,
         },
-        ConnectionContext, LogicalSessionId, TransactionNumber,
+        ConnectionContext, LogicalSessionId, SessionResourceMetrics, TransactionNumber,
     },
     error::{DocumentDBError, ErrorCode, Result},
     postgres::{conn_mgmt::Connection, PgDataClient},
@@ -68,12 +68,13 @@ type TransactionEntry = (u64, GatewayTransaction);
 pub struct TransactionStore {
     pub transactions: Arc<DashMap<SessionKey, TransactionEntry>>,
     last_seen_transactions: Arc<TtlCache<SessionKey, LastSeenTransaction>>,
+    metrics: SessionResourceMetrics,
     default_ttl: Duration,
 }
 
 impl TransactionStore {
     #[must_use]
-    pub fn new(default_ttl: Duration) -> Self {
+    pub fn new(default_ttl: Duration, metrics: SessionResourceMetrics) -> Self {
         let transactions = Arc::new(DashMap::new());
         let last_seen_transactions =
             Arc::new(TtlCache::new(CacheConfiguration::with_ttl(default_ttl)));
@@ -81,8 +82,19 @@ impl TransactionStore {
         Self {
             default_ttl,
             transactions: Arc::clone(&transactions),
+            metrics,
             last_seen_transactions: Arc::clone(&last_seen_transactions),
         }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.transactions.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.transactions.is_empty()
     }
 
     /// Removes every transaction whose lease has elapsed and hands ownership
@@ -111,6 +123,9 @@ impl TransactionStore {
         }
 
         let _ = self.last_seen_transactions.evict_expired_async().await;
+
+        // Track expiring transaction count
+        self.metrics.transactions_expired(evicted.len());
 
         evicted
     }
@@ -198,6 +213,8 @@ impl TransactionStore {
                         activity_id,
                     )
                 })?;
+
+                self.metrics.transaction_aborted();
             }
 
             let is_replica_cluster = connection_context
@@ -231,6 +248,9 @@ impl TransactionStore {
             let expires_at = EpochClock::almost_now_timestamp() + self.default_ttl.as_secs();
 
             self.transactions.insert(key, (expires_at, transaction));
+
+            // Track transaction start metric
+            self.metrics.transaction_started();
 
             return Ok(());
         }
@@ -295,6 +315,7 @@ impl TransactionStore {
         };
 
         transaction_entry.1.abort().await?;
+        self.metrics.transaction_aborted();
 
         let last_seen_transaction =
             LastSeenTransaction::aborted(transaction_entry.1.transaction_number());
@@ -329,6 +350,80 @@ impl TransactionStore {
             })
     }
 
+    /// Aborts and removes every active transaction owned by `owner`, returning
+    /// the aborted transaction numbers.
+    ///
+    /// Matching is by owner identity, so this never aborts another principal's
+    /// transactions. It backs the caller-scoped form of `killAllSessions`.
+    pub async fn remove_transactions_by_owner(&self, owner: &Principal) -> Vec<TransactionNumber> {
+        self.remove_transactions_where(|transaction_owner| transaction_owner == owner)
+            .await
+    }
+
+    /// Aborts and removes every active transaction owned by a principal whose
+    /// name is in `user_names`, returning the aborted transaction numbers.
+    ///
+    /// This backs the privileged, user-scoped form of `killAllSessions`.
+    pub async fn remove_transactions_by_owner_names(
+        &self,
+        user_names: &HashSet<String>,
+    ) -> Vec<TransactionNumber> {
+        self.remove_transactions_where(|transaction_owner| {
+            user_names.contains(transaction_owner.name())
+        })
+        .await
+    }
+
+    /// Aborts and removes every active transaction, regardless of owner,
+    /// returning the aborted transaction numbers.
+    ///
+    /// This backs the privileged, unrestricted form of `killAllSessions`.
+    pub async fn remove_all_transactions(&self) -> Vec<TransactionNumber> {
+        self.remove_transactions_where(|_| true).await
+    }
+
+    /// Aborts and removes every active transaction whose owner satisfies
+    /// `should_remove_owner`, returning the aborted transaction numbers.
+    ///
+    /// Aborts are best effort: a failure is logged and the transaction is still
+    /// dropped so the session is terminated.
+    async fn remove_transactions_where(
+        &self,
+        should_remove_owner: impl Fn(&Principal) -> bool,
+    ) -> Vec<TransactionNumber> {
+        let matching_keys: Vec<SessionKey> = self
+            .transactions
+            .iter()
+            .filter(|entry| should_remove_owner(entry.key().owner()))
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        let mut aborted = Vec::new();
+        for key in matching_keys {
+            let Some((_, (_, mut transaction))) = self.transactions.remove(&key) else {
+                continue;
+            };
+
+            let transaction_number = transaction.transaction_number();
+            if let Err(e) = transaction.abort().await {
+                tracing::warn!(
+                    "Failed to abort transaction {transaction_number} during killAllSessions: {e}"
+                );
+            } else {
+                self.metrics.transaction_aborted();
+            }
+
+            let _ = self
+                .last_seen_transactions
+                .upsert_async(key, LastSeenTransaction::aborted(transaction_number))
+                .await;
+
+            aborted.push(transaction_number);
+        }
+
+        aborted
+    }
+
     /// Commits a transaction
     ///
     /// # Errors
@@ -352,6 +447,7 @@ impl TransactionStore {
                 )
                 .await;
 
+            self.metrics.transaction_committed();
             Ok(())
         } else {
             Err(TransactionError::SimpleError(

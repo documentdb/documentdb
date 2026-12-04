@@ -109,8 +109,6 @@ SET documentdb.next_collection_index_id TO 18400;
 
 SET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters TO on;
 
--- Pushing a $group / sort on _id down to the primary key index requires this companion GUC.
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 
 -- avoid sequential scans being preferred on small tables so the index choice is visible
 SET enable_seqscan TO off;
@@ -122,6 +120,9 @@ SET documentdb.forceUseIndexIfAvailable TO on;
 -- Sort even though the _id_ index is used; disabling it also keeps the plans stable across
 -- PostgreSQL versions / row-count estimates.
 SET enable_bitmapscan TO off;
+
+-- Avoid parallel-worker GUC restoration failures while testing primary-key plans.
+SET max_parallel_workers_per_gather TO 0;
 
 -- A session-level SET is NOT propagated to Citus worker tasks, so any EXPLAIN whose plan is a
 -- remote 'Custom Scan (Citus Adaptive)' would otherwise be generated on the worker with the
@@ -146,6 +147,9 @@ ANALYZE documentdb_data.documents_18400;
 SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_native", "pipeline": [ { "$count": "total" } ], "cursor": {} }');
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_native", "pipeline": [ { "$count": "total" } ], "cursor": {} }');
 
+-- A real document filter must not be discarded with the marker.
+SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_native", "pipeline": [ { "$match": { "a": 5 } }, { "$count": "total" } ], "cursor": {} }');
+
 -- (2) match (find) with an _id filter should use the primary key index. The shard key
 -- filter is re-added alongside the _id filter so the index cond covers (shard_key_value, object_id).
 SELECT document FROM bson_aggregation_find('pkdb', '{ "find": "pk_native", "filter": { "_id": 5 } }');
@@ -165,7 +169,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('pkdb
 -- rows from a different logical collection sharing the shard).
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -182,7 +185,6 @@ ROLLBACK;
 -- the object_id filter on the probe-side _id_ index.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -235,8 +237,8 @@ SELECT collection_id AS native_union_id FROM documentdb_api_catalog.collections 
 SELECT FORMAT('ANALYZE documentdb_data.documents_%s', :native_union_id) \gexec
 SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_native", "pipeline": [ { "$unionWith": { "coll": "pk_native_union" } }, { "$match": { "_id": 5 } } ], "cursor": {} }');
 BEGIN;
+set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -276,7 +278,6 @@ SELECT FORMAT('ANALYZE documentdb_data.documents_%s', :nocolo_id) \gexec
 SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocolo", "pipeline": [ { "$count": "total" } ], "cursor": {} }');
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -287,7 +288,6 @@ ROLLBACK;
 SELECT document FROM bson_aggregation_find('pkdb', '{ "find": "pk_nocolo", "filter": { "_id": 5 } }');
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -302,7 +302,6 @@ ROLLBACK;
 -- with its shard_key_value, as the (shard_key_value, object_id) index requires.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -318,7 +317,6 @@ ROLLBACK;
 -- Index Cond carries '(shard_key_value = <collId>) AND (object_id = ...)'.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -335,7 +333,6 @@ ROLLBACK;
 -- an _id filter keeps the same ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -352,7 +349,6 @@ ROLLBACK;
 -- ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -382,8 +378,8 @@ SELECT collection_id AS nocolo_union_id FROM documentdb_api_catalog.collections 
 SELECT FORMAT('ANALYZE documentdb_data.documents_%s', :nocolo_union_id) \gexec
 SELECT document FROM bson_aggregation_pipeline('pkdb', '{ "aggregate": "pk_nocolo", "pipeline": [ { "$unionWith": { "coll": "pk_nocolo_union" } }, { "$match": { "_id": 5 } } ], "cursor": {} }');
 BEGIN;
+set local max_parallel_workers_per_gather to 0;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -399,7 +395,6 @@ ROLLBACK;
 -- keeps the ordered Index Scan using _id_.
 BEGIN;
 set local documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters to on;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local enable_seqscan to off;
 set local enable_bitmapscan to off;
@@ -407,9 +402,55 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_distinct('pkdb', '{ "distinct": "pk_nocolo", "key": "_id", "query": { "_id": { "$gt": 0 } } }');
 ROLLBACK;
 
+----------------------------------------------------------------------------------------
+-- Scenario set 3: sharded counts must retain non-redundant restrictions.
+----------------------------------------------------------------------------------------
+SELECT documentdb_api.create_collection('pkdb', 'pk_sharded');
+SELECT COUNT(documentdb_api.insert_one('pkdb', 'pk_sharded',
+    bson_build_document('_id'::text, i, 'a'::text, i % 10,
+        'label'::text, CASE WHEN i % 2 = 0 THEN 'Alpha' ELSE 'Beta' END)))
+FROM generate_series(1, 1000) i;
+SELECT documentdb_api.shard_collection('pkdb', 'pk_sharded', '{ "a": "hashed" }', false);
+SELECT documentdb_api.compact('{ "compact": "pk_sharded", "$db": "pkdb", "mode": "updateStats" }');
+
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO on;
+SET LOCAL documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters TO on;
+SET LOCAL documentdb.forceUseIndexIfAvailable TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL max_parallel_workers_per_gather TO 0;
+
+-- An unfiltered count can scan the primary-key index on every shard.
+SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$count": "total" } ], "cursor": {} }');
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$count": "total" } ], "cursor": {} }')
+$cmd$);
+
+-- A genuine shard-key restriction must not become an unbounded index scan.
+SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "a": 5 } }, { "$count": "total" } ], "cursor": {} }');
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "a": 5 } }, { "$count": "total" } ], "cursor": {} }')
+$cmd$);
+
+-- A collation-sensitive residual filter still needs the document on each shard.
+SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "label": "alpha" } }, { "$count": "total" } ], "cursor": {}, "collation": { "locale": "en", "strength": 2 } }');
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('pkdb',
+    '{ "aggregate": "pk_sharded", "pipeline": [ { "$match": { "label": "alpha" } }, { "$count": "total" } ], "cursor": {}, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+
 RESET documentdb.enableNativeColocation;
 RESET documentdb.enableAddShardKeyOnlyOnPrimaryKeyFilters;
-RESET documentdb.enableGroupByCompoundIdIndexPushdown;
 RESET enable_seqscan;
 RESET documentdb.forceUseIndexIfAvailable;
 RESET citus.propagate_set_commands;
+RESET max_parallel_workers_per_gather;

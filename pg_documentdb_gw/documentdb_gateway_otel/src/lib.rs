@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * documentdb_gateway_otel/src/lib.rs
  *
@@ -12,19 +13,16 @@ mod consts;
 use std::{
     borrow::Cow,
     collections::HashMap,
+    str::FromStr,
     time::{Duration, SystemTime},
 };
 
-#[cfg(feature = "postgres-sql-commenter")]
-use documentdb_gateway_core::telemetry::sql_commenter::{
-    install_sql_commenter_hook, SqlCommenterHook,
-};
 use documentdb_gateway_core::{
     error::{DocumentDBError, Result},
     telemetry::{
-        consts::metric_names,
+        consts::{histogram_bounds, metric_names},
         context_propagation::{install_trace_context_bridge, TraceContextBridge},
-        TelemetrySettings,
+        describe_metrics, TelemetrySettings,
     },
 };
 use metrics_exporter_opentelemetry::Recorder;
@@ -38,7 +36,10 @@ use opentelemetry::{
 };
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::{
-    metrics::{PeriodicReader, SdkMeterProvider, Temporality},
+    metrics::{
+        exporter::PushMetricExporter, Aggregation, Instrument, InstrumentKind, PeriodicReader,
+        SdkMeterProvider, Stream, Temporality,
+    },
     propagation::TraceContextPropagator,
     trace::{RandomIdGenerator, Sampler, SdkTracer, SdkTracerProvider},
     Resource,
@@ -64,8 +65,8 @@ impl TelemetryManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for reserved resource attributes, exporter construction
-    /// failures, or failure to install the global metrics recorder.
+    /// Returns an error for invalid configuration, reserved resource attributes,
+    /// exporter construction, or failure to install the global metrics recorder.
     pub fn init_telemetry(
         options: Option<&serde_json::Value>,
         attributes: Option<HashMap<String, String>>,
@@ -101,10 +102,6 @@ impl TelemetryManager {
             global::set_tracer_provider(provider.clone());
             global::set_text_map_propagator(TraceContextPropagator::new());
             let _ = install_trace_context_bridge(&OTEL_TRACE_CONTEXT_BRIDGE);
-            #[cfg(feature = "postgres-sql-commenter")]
-            if config.tracing().sql_commenter_enabled() {
-                let _ = install_sql_commenter_hook(&OTEL_SQL_COMMENTER_HOOK);
-            }
         }
 
         Ok(Self {
@@ -244,15 +241,53 @@ fn create_metrics_provider(
             DocumentDBError::internal_error(format!("Failed to build metrics exporter: {error}"))
         })?;
 
+    Ok(Some(build_metrics_pipeline(
+        exporter,
+        resource,
+        Duration::from_millis(config.export_interval_ms()),
+    )))
+}
+
+/// Builds the meter provider that exports through `exporter` every
+/// `export_interval`, and the `metrics` recorder that feeds it.
+fn build_metrics_pipeline<E>(
+    exporter: E,
+    resource: Resource,
+    export_interval: Duration,
+) -> (SdkMeterProvider, Recorder)
+where
+    E: PushMetricExporter,
+{
     let reader = PeriodicReader::builder(exporter)
-        .with_interval(Duration::from_millis(config.export_interval_ms()))
+        .with_interval(export_interval)
         .build();
 
-    Ok(Some(
-        Recorder::builder(instrumentation::SCOPE)
-            .with_meter_provider(|builder| builder.with_resource(resource).with_reader(reader))
-            .build(),
-    ))
+    Recorder::builder(instrumentation::SCOPE)
+        .with_meter_provider(|builder| {
+            builder
+                .with_resource(resource)
+                .with_reader(reader)
+                .with_view(histogram_bucket_view)
+        })
+        .build()
+}
+
+/// Applies explicit bucket boundaries to the operation duration histogram.
+/// Every other instrument keeps the SDK default aggregation.
+fn histogram_bucket_view(instrument: &Instrument) -> Option<Stream> {
+    if instrument.kind() != InstrumentKind::Histogram
+        || instrument.name() != metric_names::OPERATION_DURATION
+    {
+        return None;
+    }
+
+    Stream::builder()
+        .with_aggregation(Aggregation::ExplicitBucketHistogram {
+            boundaries: histogram_bounds::OPERATION_DURATION.to_vec(),
+            record_min_max: true,
+        })
+        .build()
+        .ok()
 }
 
 fn create_tracer_provider(
@@ -285,103 +320,22 @@ fn create_tracer_provider(
     Ok(Some(provider))
 }
 
-fn describe_metrics() {
-    metrics::describe_histogram!(
-        metric_names::DB_CLIENT_OPERATION_DURATION,
-        metrics::Unit::Seconds,
-        "Duration of database client operations"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_OPERATIONS,
-        metrics::Unit::Count,
-        "Count of database client operations"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_REQUEST_SIZE_TOTAL,
-        metrics::Unit::Bytes,
-        "Total size of database client request payloads"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_RESPONSE_SIZE_TOTAL,
-        metrics::Unit::Bytes,
-        "Total size of database client response payloads"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_DOCUMENTS_RETURNED,
-        metrics::Unit::Count,
-        "Documents returned by read operations"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_DOCUMENTS_INSERTED,
-        metrics::Unit::Count,
-        "Documents inserted"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_DOCUMENTS_UPDATED,
-        metrics::Unit::Count,
-        "Documents updated"
-    );
-    metrics::describe_counter!(
-        metric_names::DB_CLIENT_DOCUMENTS_DELETED,
-        metrics::Unit::Count,
-        "Documents deleted"
-    );
-    metrics::describe_histogram!(
-        metric_names::GATEWAY_STARTUP_DELAY_MS,
-        metrics::Unit::Milliseconds,
-        "Time until the gateway is ready to accept connections"
-    );
-    metrics::describe_counter!(
-        metric_names::GATEWAY_STARTS,
-        metrics::Unit::Count,
-        "Count of gateway readiness events"
-    );
-}
-
 #[derive(Debug)]
 struct OpenTelemetryTraceContextBridge;
 
 static OTEL_TRACE_CONTEXT_BRIDGE: OpenTelemetryTraceContextBridge = OpenTelemetryTraceContextBridge;
 
-#[cfg(feature = "postgres-sql-commenter")]
-#[derive(Debug)]
-struct OpenTelemetrySqlCommenterHook;
-
-#[cfg(feature = "postgres-sql-commenter")]
-static OTEL_SQL_COMMENTER_HOOK: OpenTelemetrySqlCommenterHook = OpenTelemetrySqlCommenterHook;
-
-#[cfg(feature = "postgres-sql-commenter")]
-impl SqlCommenterHook for OpenTelemetrySqlCommenterHook {
-    fn current_comment(&self) -> Option<String> {
-        let context = tracing::Span::current().context();
-        let span = context.span();
-        let span_context = span.span_context();
-        if !span_context.is_valid() || !span_context.is_sampled() {
-            return None;
-        }
-
-        Some(format_traceparent_comment(span_context))
-    }
-}
-
-#[cfg(feature = "postgres-sql-commenter")]
-fn format_traceparent_comment(span_context: &SpanContext) -> String {
-    format!(
-        "/*traceparent='00-{}-{}-{:02x}'*/",
-        span_context.trace_id(),
-        span_context.span_id(),
-        span_context.trace_flags().to_u8()
-    )
-}
-
 impl TraceContextBridge for OpenTelemetryTraceContextBridge {
-    fn set_parent(&self, span: &tracing::Span, traceparent: &str) -> bool {
-        let Some(parent) = parse_traceparent(traceparent) else {
+    fn set_parent(
+        &self,
+        span: &tracing::Span,
+        traceparent: &str,
+        tracestate: Option<&str>,
+    ) -> bool {
+        let Some(span_context) = parse_remote_span_context(traceparent, tracestate) else {
             return false;
         };
 
-        let span_context =
-            SpanContext::new(parent.0, parent.1, parent.2, true, TraceState::default());
         span.set_parent(Context::current().with_remote_span_context(span_context))
             .is_ok()
     }
@@ -575,8 +529,28 @@ fn parse_traceparent(traceparent: &str) -> Option<(TraceId, SpanId, TraceFlags)>
     Some((trace_id, span_id, flags))
 }
 
+fn parse_remote_span_context(traceparent: &str, tracestate: Option<&str>) -> Option<SpanContext> {
+    let (trace_id, span_id, flags) = parse_traceparent(traceparent)?;
+    // A malformed tracestate must not invalidate an otherwise valid traceparent.
+    let remote_state = tracestate
+        .and_then(|value| TraceState::from_str(value).ok())
+        .unwrap_or_default();
+
+    Some(SpanContext::new(
+        trace_id,
+        span_id,
+        flags,
+        true,
+        remote_state,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use opentelemetry_sdk::metrics::{
+        data::{AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics},
+        InMemoryMetricExporter,
+    };
     use serde_json::json;
 
     use super::*;
@@ -664,6 +638,49 @@ mod tests {
     }
 
     #[test]
+    fn only_operation_duration_uses_explicit_bucket_boundaries() {
+        let exporter = InMemoryMetricExporter::default();
+        let (provider, recorder) = build_metrics_pipeline(
+            exporter.clone(),
+            Resource::builder().build(),
+            Duration::from_hours(1),
+        );
+
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!(metric_names::OPERATION_DURATION).record(0.2);
+            metrics::histogram!(metric_names::GATEWAY_STARTUP_DELAY_MS).record(0.2);
+        });
+        provider.force_flush().expect("metrics should flush");
+
+        let flushed = exporter
+            .get_finished_metrics()
+            .expect("the exporter should hold the flushed metrics");
+        let bounds = |name: &str| -> Option<Vec<f64>> {
+            let metric = flushed
+                .iter()
+                .flat_map(ResourceMetrics::scope_metrics)
+                .flat_map(ScopeMetrics::metrics)
+                .find(|metric| metric.name() == name)?;
+            let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                return None;
+            };
+            Some(histogram.data_points().next()?.bounds().collect())
+        };
+
+        assert_eq!(
+            bounds(metric_names::OPERATION_DURATION),
+            Some(histogram_bounds::OPERATION_DURATION.to_vec())
+        );
+        let startup_bounds = bounds(metric_names::GATEWAY_STARTUP_DELAY_MS)
+            .expect("the startup delay should be exported as a histogram");
+        assert_ne!(
+            startup_bounds,
+            histogram_bounds::OPERATION_DURATION,
+            "other histograms keep the default boundaries"
+        );
+    }
+
+    #[test]
     fn validates_w3c_traceparent() {
         let parsed = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
             .expect("traceparent should be valid");
@@ -680,26 +697,45 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "postgres-sql-commenter")]
     #[test]
-    fn formats_sampled_traceparent_sql_comment() {
-        let span_context = SpanContext::new(
-            TraceId::from_hex("0af7651916cd43dd8448eb211c80319c").expect("valid trace ID"),
-            SpanId::from_hex("b7ad6b7169203331").expect("valid span ID"),
-            TraceFlags::SAMPLED,
-            false,
-            TraceState::default(),
-        );
-        let comment = format_traceparent_comment(&span_context);
+    fn preserves_valid_w3c_tracestate() {
+        let span_context = parse_remote_span_context(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            Some("vendor1=opaqueValue1,vendor2=opaqueValue2"),
+        )
+        .expect("valid trace context should parse");
 
         assert_eq!(
-            comment,
-            "/*traceparent='00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'*/"
+            span_context.trace_state().header(),
+            "vendor1=opaqueValue1,vendor2=opaqueValue2"
         );
-        assert!(!comment
-            .trim_start_matches("/*")
-            .trim_end_matches("*/")
-            .contains("*/"));
+    }
+
+    #[test]
+    fn uses_default_w3c_tracestate_when_absent() {
+        let span_context = parse_remote_span_context(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            None,
+        )
+        .expect("valid traceparent should parse");
+
+        assert_eq!(span_context.trace_state(), &TraceState::default());
+    }
+
+    #[test]
+    fn ignores_partially_malformed_w3c_tracestate() {
+        let span_context = parse_remote_span_context(
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            Some("vendor1=opaqueValue1,invalid"),
+        )
+        .expect("valid traceparent should parse");
+
+        assert_eq!(
+            span_context.trace_id().to_string(),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(span_context.span_id().to_string(), "00f067aa0ba902b7");
+        assert_eq!(span_context.trace_state(), &TraceState::default());
     }
 
     #[test]

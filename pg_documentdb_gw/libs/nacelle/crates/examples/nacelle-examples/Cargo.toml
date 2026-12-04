@@ -1,0 +1,122 @@
+[package]
+name = "nacelle-examples"
+version = "0.0.0"
+edition = "2024"
+rust-version.workspace = true
+description = "Unpublished runnable examples and benchmarks for Nacelle."
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+autobins = false
+
+[features]
+default = ["tcp"]
+tcp = ["nacelle/tcp"]
+http = ["nacelle/http", "dep:http"]
+experimental-memory = ["nacelle/experimental-memory"]
+peer-limits = ["nacelle/peer-limits"]
+tls-self-signed = ["nacelle/tls-self-signed"]
+openssl = ["tcp", "nacelle/openssl"]
+bench = []
+
+[dependencies]
+bytes = { workspace = true }
+http = { workspace = true, optional = true }
+nacelle = { path = "../../nacelle", version = "0.3.3", default-features = false }
+nacelle-reference-protocol = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+actix-codec = { workspace = true }
+criterion = { workspace = true, features = ["async_tokio"] }
+futures-core = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+
+[[bench]]
+name = "codec_comparison"
+harness = false
+
+[[bench]]
+name = "critical_paths"
+harness = false
+required-features = ["bench", "tcp", "experimental-memory"]
+
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "manual_host"
+path = "src/bin/manual_host.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "direct_tcp"
+path = "src/bin/direct_tcp.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "listener_tcp"
+path = "src/bin/listener_tcp.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "unix_echo"
+path = "src/bin/unix_echo.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "openssl_echo"
+path = "src/bin/openssl_echo.rs"
+required-features = ["openssl"]
+
+[[bin]]
+name = "app_core"
+path = "src/bin/app_core.rs"
+required-features = ["tcp"]
+
+[[bin]]
+name = "http_echo"
+path = "src/bin/http_echo.rs"
+required-features = ["http"]
+
+[[bin]]
+name = "direct_http"
+path = "src/bin/direct_http.rs"
+required-features = ["http"]
+
+[[bin]]
+name = "memory_guard"
+path = "src/bin/memory_guard.rs"
+required-features = ["http", "experimental-memory"]
+
+[[bin]]
+name = "tcp_memory_guard"
+path = "src/bin/tcp_memory_guard.rs"
+required-features = ["tcp", "experimental-memory"]
+
+[[bin]]
+name = "tls_http_echo"
+path = "src/bin/tls_http_echo.rs"
+required-features = ["http", "tls-self-signed"]
+
+[[bin]]
+name = "tls_echo"
+path = "src/bin/tls_echo.rs"
+required-features = ["tcp", "tls-self-signed"]
+
+[[bin]]
+name = "dual_echo"
+path = "src/bin/dual_echo.rs"
+required-features = ["tcp", "http"]
+
+[[bin]]
+name = "compiler-pressure"
+path = "src/bin/compiler_pressure.rs"
+required-features = ["tcp", "http", "tls-self-signed"]
+
+[[bin]]
+name = "line_codec"
+path = "src/bin/line_codec.rs"

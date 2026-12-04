@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/documentdb_distributed_init.c
  *
@@ -11,6 +12,7 @@
 #include <utils/guc.h>
 
 #include "documentdb_distributed_init.h"
+#include "metadata/documentdb_distributed_extension_version.h"
 
 
 /* --------------------------------------------------------- */
@@ -25,18 +27,23 @@ bool EnableMetadataReferenceTableSync = DEFAULT_ENABLE_METADATA_REFERENCE_SYNC;
 #define DEFAULT_ENABLE_SHARD_REBALANCER false
 bool EnableShardRebalancer = DEFAULT_ENABLE_SHARD_REBALANCER;
 
+/* FeatureFlag */
+/* Added on v1.3, enabled on v1.3, remove after v1.6 */
+#define DEFAULT_ENABLE_REBALANCER_RAW_PROGRESS true
+bool EnableRebalancerRawProgress = DEFAULT_ENABLE_REBALANCER_RAW_PROGRESS;
+
 /* SystemConfig */
 #define DEFAULT_CLUSTER_ADMIN_ROLE ""
 char *ClusterAdminRole = DEFAULT_CLUSTER_ADMIN_ROLE;
 
 /* FeatureFlag */
-/* Added in v0.114, enabled in v0.114, remove after v0.119 */
-#define DEFAULT_ENABLE_MOVE_COLLECTION true
-bool EnableMoveCollection = DEFAULT_ENABLE_MOVE_COLLECTION;
+/* Added in v1.2, Pending stabilization, enable in v1.4 */
+#define DEFAULT_ENABLE_NON_BLOCKING_UNIQUE_INDEX_BUILD_ON_MULTI_NODE false
+bool EnableNonBlockingUniqueIndexBuildOnMultiNode =
+	DEFAULT_ENABLE_NON_BLOCKING_UNIQUE_INDEX_BUILD_ON_MULTI_NODE;
 
-/* FeatureFlag */
-/* Added in v0.116, Pending stabilization, enable in v0.118 */
-#define DEFAULT_ENABLE_SKIP_UPGRADE_FOR_UNINITIALIZED_CLUSTER false
+/* SystemConfig */
+#define DEFAULT_ENABLE_SKIP_UPGRADE_FOR_UNINITIALIZED_CLUSTER true
 bool EnableSkipUpgradeForUninitializedCluster =
 	DEFAULT_ENABLE_SKIP_UPGRADE_FOR_UNINITIALIZED_CLUSTER;
 
@@ -47,6 +54,13 @@ bool AddNodePortToNodeName = DEFAULT_ADD_NODE_PORT_TO_NODE_NAME;
 /* --------------------------------------------------------- */
 /* Top level exports */
 /* --------------------------------------------------------- */
+
+const char *
+GetDocumentDBDistributedBinaryVersion(void)
+{
+	return EXTENSION_VERSION_STR;
+}
+
 
 /*
  * Initializes core configurations pertaining to documentdb distributed.
@@ -69,10 +83,19 @@ InitDocumentDBDistributedConfigurations(const char *prefix)
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.enable_move_collection", prefix),
+		psprintf("%s.enable_rebalancer_raw_progress", prefix),
 		gettext_noop(
-			"Determines whether or not to enable move collection."),
-		NULL, &EnableMoveCollection, DEFAULT_ENABLE_MOVE_COLLECTION,
+			"Determines whether rebalancer status includes the raw per-shard move "
+			"progress and whether that progress is emitted to telemetry."),
+		NULL, &EnableRebalancerRawProgress, DEFAULT_ENABLE_REBALANCER_RAW_PROGRESS,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_non_blocking_unique_index_build_on_multi_node", prefix),
+		gettext_noop(
+			"Whether to enable non-blocking unique index builds across multiple nodes."),
+		NULL, &EnableNonBlockingUniqueIndexBuildOnMultiNode,
+		DEFAULT_ENABLE_NON_BLOCKING_UNIQUE_INDEX_BUILD_ON_MULTI_NODE,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(

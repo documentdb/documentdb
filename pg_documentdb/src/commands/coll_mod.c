@@ -17,10 +17,14 @@
 #include <utils/snapmgr.h>
 #include <utils/lsyscache.h>
 #include <utils/inval.h>
+#include <access/heapam.h>
 #include <access/table.h>
+#include <commands/progress.h>
+#include <utils/backend_progress.h>
 
 #include "commands/parse_error.h"
 #include "commands/commands_common.h"
+#include "commands/create_indexes.h"
 #include "io/bsonvalue_utils.h"
 #include "utils/documentdb_errors.h"
 #include "metadata/collection.h"
@@ -34,8 +38,6 @@
 #include "utils/feature_counter.h"
 #include "commands/coll_mod.h"
 
-extern bool EnablePrepareUnique;
-extern bool EnableCollModUnique;
 extern bool ForceUpdateIndexInline;
 extern bool EnablePreImages;
 extern bool EnablePerCollectionPlannerStatistics;
@@ -54,6 +56,7 @@ typedef struct
 {
 	pgbson *keyPattern;
 	char *name;
+	char *newName;
 	bool hidden;
 	bool prepareUnique;
 	bool unique;
@@ -140,6 +143,9 @@ typedef enum CollModSpecFlags
 	/* reindex sub-option: regenerate index options/opclass settings on rebuild */
 	HAS_INDEX_OPTION_UPDATE_OPTIONS = 1 << 14,
 
+	/* Rename an index selected by both its name and key pattern */
+	HAS_INDEX_OPTION_NEW_NAME = 1 << 15,
+
 	/* TODO: More OPTIONS to follow */
 } CollModSpecFlags;
 
@@ -158,6 +164,8 @@ static void ModifyIndexSpecsInCollection(const MongoCollection *collection,
 										 const CollModIndexOptions *indexOption,
 										 const CollModSpecFlags *specFlags,
 										 pgbson_writer *writer);
+static void ValidateIndexForTTLConversion(const IndexSpec *indexSpec,
+										  int expireAfterSeconds);
 static void ModifyViewDefinition(Datum databaseDatum,
 								 const MongoCollection *collection,
 								 const ViewDefinition *viewDefinition,
@@ -171,8 +179,7 @@ static pgbson * UpdateOperationKeyInIndexOptions(pgbson *indexOptions,
 static void UpdatePostgresIndex(uint64_t collectionId, int indexId, int operation, bool
 								value);
 static void UpdatePostgresIndexOverride(uint64_t collectionId, int indexId, int operation,
-										bool
-										value);
+										bool value, const char *indexNameSuffix);
 static void UpdatePostgresIndexesForHide(List *indexOids, bool hidden);
 static void UpdatePostgresIndexesForUnique(List *indexOids, bool unique);
 static void RegisterExclusionInPgIndexCatalog(Oid indexoid);
@@ -258,6 +265,8 @@ command_coll_mod(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_NAMESPACENOTFOUND),
 						errmsg("The specified namespace does not exist")));
 	}
+
+	EnsureCollectionOwner(collection);
 
 	pgbson_writer writer;
 	PgbsonWriterInit(&writer);
@@ -539,11 +548,36 @@ ParseSpecSetCollModOptions(const pgbson *collModSpec,
 									~HAS_INDEX_OPTION &
 									~HAS_INDEX_OPTION_NAME &
 									~HAS_INDEX_OPTION_KEYPATTERN;
+
+		if ((tmpFlags & HAS_INDEX_OPTION_NEW_NAME) != 0)
+		{
+			if ((specFlags & HAS_INDEX_OPTION_NAME) == 0 ||
+				(specFlags & HAS_INDEX_OPTION_KEYPATTERN) == 0)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+								errmsg(
+									"collMod.index.newName requires both name and keyPattern")));
+			}
+
+			if (tmpFlags != HAS_INDEX_OPTION_NEW_NAME)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+								errmsg(
+									"collMod.index.newName cannot be combined with other index options")));
+			}
+		}
+		else if ((specFlags & HAS_INDEX_OPTION_NAME) != 0 &&
+				 (specFlags & HAS_INDEX_OPTION_KEYPATTERN) != 0)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+							errmsg("Both name and key pattern cannot be present")));
+		}
+
 		if (tmpFlags == 0)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
 							errmsg(
-								"no expireAfterSeconds, hidden, prepareUnique or unique field")));
+								"no expireAfterSeconds, hidden, prepareUnique, unique, reindex or newName field")));
 		}
 
 		if ((tmpFlags & HAS_INDEX_OPTION_PREPARE_UNIQUE) != 0 &&
@@ -605,27 +639,24 @@ ParseIndexSpecSetCollModOptions(bson_iter_t *indexSpecIter,
 		{
 			EnsureTopLevelFieldType("collMod.index.keyPattern", indexSpecIter,
 									BSON_TYPE_DOCUMENT);
-			if (*specFlags & HAS_INDEX_OPTION_NAME)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-								errmsg(
-									"Both name and key pattern cannot be present")));
-			}
 			collModIndexOptions->keyPattern = PgbsonInitFromDocumentBsonValue(value);
 			*specFlags |= HAS_INDEX_OPTION_KEYPATTERN;
 		}
 		else if (strcmp(key, "name") == 0)
 		{
 			EnsureTopLevelFieldType("collMod.index.name", indexSpecIter, BSON_TYPE_UTF8);
-			if (*specFlags & HAS_INDEX_OPTION_KEYPATTERN)
-			{
-				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-								errmsg(
-									"Both name and key pattern cannot be present")));
-			}
-			collModIndexOptions->name = palloc(value->value.v_utf8.len + 1);
-			strcpy(collModIndexOptions->name, value->value.v_utf8.str);
+			collModIndexOptions->name = pnstrdup(value->value.v_utf8.str,
+												 value->value.v_utf8.len);
 			*specFlags |= HAS_INDEX_OPTION_NAME;
+		}
+		else if (strcmp(key, "newName") == 0)
+		{
+			EnsureTopLevelFieldType("collMod.index.newName", indexSpecIter,
+									BSON_TYPE_UTF8);
+			ValidateIndexName(value);
+			collModIndexOptions->newName = pnstrdup(value->value.v_utf8.str,
+													value->value.v_utf8.len);
+			*specFlags |= HAS_INDEX_OPTION_NEW_NAME;
 		}
 		else if (strcmp(key, "hidden") == 0)
 		{
@@ -721,18 +752,47 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 {
 	StringInfo cmdStr = makeStringInfo();
 	bool searchWithName = *specFlags & HAS_INDEX_OPTION_NAME;
+	bool renameIndex = *specFlags & HAS_INDEX_OPTION_NEW_NAME;
 	appendStringInfo(cmdStr,
 					 "SELECT index_id, index_spec, index_is_valid "
 					 "FROM %s.collection_indexes "
-					 "WHERE collection_id = $2 AND (index_spec).%s = $1;",
-					 ApiCatalogSchemaName,
-					 searchWithName ? "index_name" : "index_key");
+					 "WHERE ",
+					 ApiCatalogSchemaName);
+	if (renameIndex)
+	{
+		appendStringInfo(cmdStr,
+						 "collection_id = $3 AND "
+						 "(index_spec).index_name = $1 AND "
+						 "(index_spec).index_key::%s OPERATOR(%s.=) $2::%s;",
+						 FullBsonTypeName, CoreSchemaName, FullBsonTypeName);
+	}
+	else if (searchWithName)
+	{
+		appendStringInfoString(cmdStr,
+							   "collection_id = $2 AND (index_spec).index_name = $1;");
+	}
+	else
+	{
+		appendStringInfo(cmdStr,
+						 "collection_id = $2 AND "
+						 "(index_spec).index_key::%s OPERATOR(%s.=) $1::%s;",
+						 FullBsonTypeName, CoreSchemaName, FullBsonTypeName);
+	}
 
-	int argCount = 2;
-	Oid argTypes[2];
-	Datum argValues[2];
+	int argCount = renameIndex ? 3 : 2;
+	Oid argTypes[3];
+	Datum argValues[3];
 
-	if (searchWithName)
+	if (renameIndex)
+	{
+		argTypes[0] = TEXTOID;
+		argValues[0] = CStringGetTextDatum(indexOption->name);
+		argTypes[1] = BsonTypeId();
+		argValues[1] = PointerGetDatum(indexOption->keyPattern);
+		argTypes[2] = INT8OID;
+		argValues[2] = UInt64GetDatum(collection->collectionId);
+	}
+	else if (searchWithName)
 	{
 		argTypes[0] = TEXTOID;
 		argValues[0] = CStringGetTextDatum(indexOption->name);
@@ -743,8 +803,11 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 		argValues[0] = PointerGetDatum(indexOption->keyPattern);
 	}
 
-	argTypes[1] = INT8OID;
-	argValues[1] = UInt64GetDatum(collection->collectionId);
+	if (!renameIndex)
+	{
+		argTypes[1] = INT8OID;
+		argValues[1] = UInt64GetDatum(collection->collectionId);
+	}
 
 	/* all args are non-null */
 	char *argNulls = NULL;
@@ -761,9 +824,11 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 		/* No matching index found with the criteria */
 		ereport(ERROR,
 				(errcode(ERRCODE_DOCUMENTDB_INDEXNOTFOUND),
-				 errmsg("cannot find index %s for ns %s.%s",
-						searchWithName ? indexOption->name : PgbsonToJsonForLogging(
-							indexOption->keyPattern),
+				 errmsg("cannot find index %s%s%s for ns %s.%s",
+						searchWithName ? indexOption->name : "",
+						renameIndex ? " with key " : "",
+						searchWithName && !renameIndex ? "" :
+						PgbsonToJsonForLogging(indexOption->keyPattern),
 						collection->name.databaseName, collection->name.collectionName)));
 	}
 
@@ -781,24 +846,63 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 	BoolIndexOption oldUnique = BoolIndexOption_Undefined;
 	BoolIndexOption newUnique = BoolIndexOption_Undefined;
 	int oldTTL = 0, newTTL = 0;
+	bool hadOldTTL = false;
 
 	bool updateNeeded = false;
+
+	if (renameIndex)
+	{
+		if (!isIndexValid)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+							errmsg("cannot rename an invalid index")));
+		}
+
+		if (strcmp(indexDetails.indexSpec.indexName, "_id_") == 0)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
+							errmsg("cannot rename the _id_ index")));
+		}
+
+		IndexSpec renamedIndexSpec = indexDetails.indexSpec;
+		renamedIndexSpec.indexName = indexOption->newName;
+		int inBuildIndexId = INVALID_INDEX_ID;
+		if (CheckIndexSpecConflictWithExistingIndexes(
+				collection->collectionId, &renamedIndexSpec, &inBuildIndexId,
+				indexDetails.indexId))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INDEXALREADYEXISTS),
+							errmsg("Identical index already exists: %s",
+								   indexOption->newName)));
+		}
+
+		if (strcmp(indexDetails.indexSpec.indexName, indexOption->newName) != 0)
+		{
+			indexDetails.indexSpec.indexName = indexOption->newName;
+			updateNeeded = true;
+		}
+	}
 
 	if ((*specFlags & HAS_INDEX_OPTION_EXPIRE_AFTER_SECONDS) ==
 		HAS_INDEX_OPTION_EXPIRE_AFTER_SECONDS)
 	{
+		newTTL = indexOption->expireAfterSeconds;
 		if (indexDetails.indexSpec.indexExpireAfterSeconds == NULL)
 		{
-			/* we doesn't allow non-TTL index to be converted to TTL index */
-			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-							errmsg("no expireAfterSeconds field to update")));
-		}
-		oldTTL = *(indexDetails.indexSpec.indexExpireAfterSeconds);
-		newTTL = indexOption->expireAfterSeconds;
-		if (oldTTL != newTTL)
-		{
+			ValidateIndexForTTLConversion(&indexDetails.indexSpec, newTTL);
+			indexDetails.indexSpec.indexExpireAfterSeconds = palloc(sizeof(int));
 			*(indexDetails.indexSpec.indexExpireAfterSeconds) = newTTL;
 			updateNeeded = true;
+		}
+		else
+		{
+			hadOldTTL = true;
+			oldTTL = *(indexDetails.indexSpec.indexExpireAfterSeconds);
+			if (oldTTL != newTTL)
+			{
+				*(indexDetails.indexSpec.indexExpireAfterSeconds) = newTTL;
+				updateNeeded = true;
+			}
 		}
 	}
 
@@ -847,12 +951,6 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 
 	if ((*specFlags & HAS_INDEX_OPTION_PREPARE_UNIQUE) == HAS_INDEX_OPTION_PREPARE_UNIQUE)
 	{
-		if (!EnablePrepareUnique)
-		{
-			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-							errmsg("prepareUnique index option is not supported yet")));
-		}
-
 		if (!isIndexValid)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
@@ -907,12 +1005,6 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 
 	if ((*specFlags & HAS_INDEX_OPTION_UNIQUE) == HAS_INDEX_OPTION_UNIQUE)
 	{
-		if (!EnableCollModUnique)
-		{
-			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
-							errmsg("unique index option is not supported yet")));
-		}
-
 		if (!isIndexValid)
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INVALIDOPTIONS),
@@ -1057,8 +1149,11 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 	if ((*specFlags & HAS_INDEX_OPTION_EXPIRE_AFTER_SECONDS) ==
 		HAS_INDEX_OPTION_EXPIRE_AFTER_SECONDS)
 	{
-		PgbsonWriterAppendInt64(writer, "expireAfterSeconds_old",
-								22, oldTTL);
+		if (hadOldTTL)
+		{
+			PgbsonWriterAppendInt64(writer, "expireAfterSeconds_old",
+									22, oldTTL);
+		}
 		PgbsonWriterAppendDouble(writer, "expireAfterSeconds_new",
 								 22, (double) newTTL);
 	}
@@ -1082,6 +1177,33 @@ ModifyIndexSpecsInCollection(const MongoCollection *collection,
 							   10, GetBoolFromBoolIndexOptionDefaultFalse(
 								   newUnique));
 	}
+}
+
+
+static void
+ValidateIndexForTTLConversion(const IndexSpec *indexSpec, int expireAfterSeconds)
+{
+	IndexSpec ttlIndexSpec = *indexSpec;
+	ttlIndexSpec.indexExpireAfterSeconds = &expireAfterSeconds;
+
+	pgbson *indexSpecBson = IndexSpecAsBson(&ttlIndexSpec);
+	const char *indexSpecRepresentation = PgbsonToJsonForLogging(indexSpecBson);
+	bson_iter_t indexSpecIter;
+	PgbsonInitIterator(indexSpecBson, &indexSpecIter);
+
+	bool ignoreUnknownIndexOptions = true;
+	bool buildAsUniqueForPrepareUnique = false;
+	const bool useTTLIndexInvalidOptionsError = true;
+
+	/* We do not need to send a defaultCollation here since the original index
+	 * would have registered the default collation in the spec already by construction.
+	 */
+	const bson_value_t *defaultCollation = NULL;
+	ParseIndexDefDocumentInternal(&indexSpecIter, indexSpecRepresentation,
+								  ignoreUnknownIndexOptions,
+								  buildAsUniqueForPrepareUnique,
+								  useTTLIndexInvalidOptionsError,
+								  defaultCollation);
 }
 
 
@@ -1326,17 +1448,21 @@ UpdatePostgresIndex(uint64_t collectionId, int indexId, int operation, bool valu
 	}
 	else
 	{
+		const char *indexNameSuffix = NULL;
 		UpdatePostgresIndexWithOverride(collectionId, indexId, operation, value,
+										indexNameSuffix,
 										UpdatePostgresIndexOverride);
 	}
 }
 
 
 static void
-UpdatePostgresIndexOverride(uint64_t collectionId, int indexId, int operation, bool value)
+UpdatePostgresIndexOverride(uint64_t collectionId, int indexId, int operation, bool value,
+							const char *indexNameSuffix)
 {
 	bool ignoreMissingShards = false;
-	UpdatePostgresIndexCore(collectionId, indexId, operation, value, ignoreMissingShards);
+	UpdatePostgresIndexCoreWithSuffix(collectionId, indexId, operation, value,
+									  indexNameSuffix, ignoreMissingShards);
 }
 
 
@@ -1344,9 +1470,23 @@ void
 UpdatePostgresIndexCore(uint64_t collectionId, int indexId, IndexMetadataUpdateOperation
 						operation, bool value, bool ignoreMissingShards)
 {
+	const char *indexNameSuffix = NULL;
+	UpdatePostgresIndexCoreWithSuffix(collectionId, indexId, operation, value,
+									  indexNameSuffix,
+									  ignoreMissingShards);
+}
+
+
+void
+UpdatePostgresIndexCoreWithSuffix(uint64_t collectionId, int indexId,
+								  IndexMetadataUpdateOperation operation, bool value,
+								  const char *indexNameSuffix, bool ignoreMissingShards)
+{
 	/* First get the OID of the index */
 	char postgresIndexName[NAMEDATALEN] = { 0 };
-	pg_sprintf(postgresIndexName, DOCUMENT_DATA_TABLE_INDEX_NAME_FORMAT, indexId);
+	pg_snprintf(postgresIndexName, sizeof(postgresIndexName),
+				DOCUMENT_DATA_TABLE_INDEX_NAME_FORMAT "%s", indexId,
+				indexNameSuffix == NULL ? "" : indexNameSuffix);
 	Oid indexOid = get_relname_relid(postgresIndexName, ApiDataNamespaceOid());
 
 	List *indexOidList = NIL;
@@ -1457,7 +1597,7 @@ UpdatePostgresIndexesForPrepareUnique(List *indexOids, bool prepareUnique)
 		Oid currentIndexOid = lfirst_oid(cell);
 		Relation indexRel = index_open(currentIndexOid, AccessShareLock);
 		IndexInfo *indexInfo = BuildIndexInfo(indexRel);
-		const char *indexName = RelationGetRelationName(indexRel);
+		const char *indexName = pstrdup(RelationGetRelationName(indexRel));
 		Oid shardTableOid = indexRel->rd_index->indrelid;
 		RelationClose(indexRel);
 
@@ -1572,9 +1712,69 @@ IndexCheckExclusion(Relation heapRelation,
 								 true,  /* buffer access strategy OK */
 								 true); /* syncscan OK */
 
+	HeapScanDesc heapScan = (HeapScanDesc) scan;
+	int64 blocksTotal = heapScan->rs_nblocks;
+	int64 tuplesTotal = Max((int64) heapRelation->rd_rel->reltuples, 0);
+	pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX,
+								  RelationGetRelid(heapRelation));
+	const int progressIndices[] = {
+		PROGRESS_CREATEIDX_COMMAND,
+		PROGRESS_CREATEIDX_PHASE,
+		PROGRESS_CREATEIDX_INDEX_OID,
+		PROGRESS_CREATEIDX_ACCESS_METHOD_OID,
+		PROGRESS_SCAN_BLOCKS_TOTAL,
+		PROGRESS_CREATEIDX_TUPLES_TOTAL
+	};
+	const int64 progressValues[] = {
+		PROGRESS_CREATEIDX_COMMAND_CREATE_CONCURRENTLY,
+		PROGRESS_CREATEIDX_PHASE_VALIDATE_TABLESCAN,
+		RelationGetRelid(indexRelation),
+		indexRelation->rd_rel->relam,
+		blocksTotal,
+		tuplesTotal
+	};
+	pgstat_progress_update_multi_param(lengthof(progressIndices), progressIndices,
+									   progressValues);
+
+	int64 tuplesDone = 0;
+	int64 blocksDone = 0;
+	BlockNumber block = InvalidBlockNumber;
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
 		CHECK_FOR_INTERRUPTS();
+
+		BlockNumber currentBlock = ItemPointerGetBlockNumber(&slot->tts_tid);
+		if (currentBlock != block)
+		{
+			if (block == InvalidBlockNumber)
+			{
+				block = heapScan->rs_startblock;
+			}
+
+			if (currentBlock > block)
+			{
+				/* Moved forward in blocks */
+				blocksDone += (currentBlock - block);
+			}
+			else if (currentBlock < block)
+			{
+				/* Wraparound of blocks */
+				blocksDone += blocksTotal - block + currentBlock;
+			}
+
+			const int progressDoneIndices[] = {
+				PROGRESS_SCAN_BLOCKS_DONE,
+				PROGRESS_CREATEIDX_TUPLES_DONE
+			};
+			const int64 progressDoneValues[] = { blocksDone, tuplesDone };
+			pgstat_progress_update_multi_param(lengthof(progressDoneIndices),
+											   progressDoneIndices, progressDoneValues);
+
+			/* Update progress for blocks done so far */
+			block = currentBlock;
+		}
+
+		tuplesDone++;
 
 		/*
 		 * In a partial index, ignore tuples that don't satisfy the predicate.
@@ -1607,6 +1807,8 @@ IndexCheckExclusion(Relation heapRelation,
 		MemoryContextReset(econtext->ecxt_per_tuple_memory);
 	}
 
+	pgstat_progress_update_param(PROGRESS_SCAN_BLOCKS_DONE, blocksTotal);
+	pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, tuplesDone);
 	table_endscan(scan);
 	UnregisterSnapshot(snapshot);
 
@@ -1617,6 +1819,7 @@ IndexCheckExclusion(Relation heapRelation,
 	/* These may have been pointing to the now-gone estate */
 	indexInfo->ii_ExpressionsState = NIL;
 	indexInfo->ii_PredicateState = NULL;
+	pgstat_progress_end_command();
 }
 
 

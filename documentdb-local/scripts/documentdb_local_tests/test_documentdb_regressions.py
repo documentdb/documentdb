@@ -45,6 +45,18 @@ TUNE_SCRIPT = SCRIPTS_DIR / "documentdb-tune.sh"
 GATEWAY_SETUP_SCRIPT = SCRIPTS_DIR / "documentdb-register-gateway.sh"
 ENTRYPOINT = SCRIPTS_DIR / "emulator_entrypoint.sh"
 TOOLS_LIB = SCRIPTS_DIR / "documentdb-tools-lib.sh"
+PRELOAD_LIB = OSS_ROOT / "scripts" / "preload_libraries.sh"
+
+
+def stage_tools_lib(directory):
+    """Stage documentdb-tools-lib.sh with the file it is installed beside.
+
+    The library takes its required shared_preload_libraries set from the
+    extension-owned preload_libraries.sh and fails closed without it.
+    """
+    directory = Path(directory)
+    shutil.copy2(TOOLS_LIB, directory / "documentdb-tools-lib.sh")
+    shutil.copy2(PRELOAD_LIB, directory / "preload_libraries.sh")
 UTILS_SH = OSS_ROOT / "scripts" / "utils.sh"
 
 
@@ -234,7 +246,7 @@ class TuneDebianIncludeLineAnchoringTests(unittest.TestCase):
                 if line != 'main "$@"'
             )
             (td_path / "documentdb-tune.sh").write_text(stripped, encoding="utf-8")
-            shutil.copy2(TOOLS_LIB, td_path / "documentdb-tools-lib.sh")
+            stage_tools_lib(td_path)
             live = td_path / "postgresql.conf"
             live.write_text(live_content, encoding="utf-8")
             script = (
@@ -459,17 +471,18 @@ class EntrypointGatewaySelfExitPgStopTests(unittest.TestCase):
         m = re.search(r"cleanup\(\)\s*\{(?P<body>[\s\S]*?)\n\}", text)
         self.assertIsNotNone(m)
         body = m.group("body")
-        # The clean stop stays in cleanup (docker-stop path)...
-        self.assertIn('stop -D "${DATA_PATH}" -m fast', body)
-        # ...guarded against a double stop when a signal lands while the
-        # self-exit path is already running cleanup.
-        self.assertIn('if [ "${POSTGRES_STOPPED:-false}" != "true" ]', body)
-        self.assertIn("POSTGRES_STOPPED=true", body)
-        # cleanup propagates a caller-supplied exit code (0 for the trap).
-        self.assertIn('exit "${1:-0}"', body)
+        stop = re.search(r"stop_owned_postgresql\(\)\s*\{(?P<body>[\s\S]*?)\n\}", text)
+        self.assertIsNotNone(stop)
+        self.assertIn("stop_owned_postgresql", body)
+        self.assertIn('stop -D "${DATA_PATH}" -m fast', stop.group("body"))
+        # One handler for every exit; signals only exit, so it runs once and
+        # leaves the pending exit status alone.
+        self.assertIn("trap cleanup EXIT", text)
+        self.assertIn("trap 'exit 0' TERM INT", text)
+        self.assertNotRegex(body, r"(?m)^\s*exit\b")
 
     def test_gateway_self_exit_path_runs_cleanup(self):
-        text = ENTRYPOINT.read_text(encoding="utf-8")
+        text = ENTRYPOINT.with_name("lib").joinpath("serve.sh").read_text(encoding="utf-8")
         m = re.search(r"\nwait \$gateway_pid(?P<after>[\s\S]*)$", text)
         self.assertIsNotNone(m)
         after = m.group("after")
@@ -478,9 +491,9 @@ class EntrypointGatewaySelfExitPgStopTests(unittest.TestCase):
         self.assertIn("|| gateway_rc=$?", after,
                       "wait must capture a nonzero gateway status without "
                       "tripping set -e before the clean stop runs")
-        self.assertIn('cleanup "$gateway_rc"', after,
-                      "the post-wait (gateway self-exit) path must run the "
-                      "same cleanup as the signal trap, stopping PG cleanly")
+        self.assertIn('exit "$gateway_rc"', after,
+                      "the post-wait (gateway self-exit) path must exit with "
+                      "the gateway's status, through the cleanup EXIT trap")
 
 
 class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
@@ -492,7 +505,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
     build_and_start_gateway.sh and stays unchanged."""
 
     def test_entrypoint_defines_hardened_shadow(self):
-        text = ENTRYPOINT.read_text(encoding="utf-8")
+        text = ENTRYPOINT.with_name("lib").joinpath("serve.sh").read_text(encoding="utf-8")
         # Shadow only the stock (insecure) implementation; stubs/overrides
         # sourced from utils.sh keep working.
         self.assertIn("declare -f SetupCustomAdminUser", text)
@@ -501,7 +514,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
         # SQL goes to psql over stdin, never argv.
         self.assertRegex(
             text,
-            r"printf '%s\\n' \"SELECT documentdb_api\.create_user\('\$\{doc_sql\}'\);\"\s*\\\n\s*\| psql",
+            r"printf '%s\\n' \\\n(\s*\"SET [^\n]*\" \\\n)*\s*\"SELECT documentdb_api\.create_user\('\$\{doc_sql\}'\);\"\s*\\\n\s*\| psql",
         )
         # The single-quote doubling for the SQL literal.
         self.assertIn("doc_sql=${create_user_doc//\\'/\\'\\'}", text)
@@ -512,7 +525,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
         # it, a failed documentdb_api.create_user would slip past the
         # caller's error guard and the container would report ready with no
         # usable admin login.
-        text = ENTRYPOINT.read_text(encoding="utf-8")
+        text = ENTRYPOINT.with_name("lib").joinpath("serve.sh").read_text(encoding="utf-8")
         shadow = text[text.index("SetupCustomAdminUser() {"):]
         shadow = shadow[:shadow.index("\n        }")]
         create_stmt_idx = shadow.index("documentdb_api.create_user")
@@ -638,10 +651,26 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
             # The SQL arrives on stdin with the JSON-escaped double quote and
             # the SQL-doubled single quote intact.
             self.assertIn("documentdb_api.create_user", sql)
+            # The capture concatenates every psql call, so check the SETs and
+            # the create_user arrive as one block (same connection), not
+            # merely somewhere in the file.
+            self.assertIn(
+                "SET log_statement = 'none';\n"
+                "SET log_min_duration_statement = -1;\n"
+                "SET log_min_error_statement = 'panic';\n"
+                "SELECT documentdb_api.create_user(",
+                sql,
+            )
             self.assertIn('"createUser":"default_user"', sql)
             self.assertIn('pa\\"ss\'\'wd', sql)
             # Role-existence probe also travels via stdin + psql variable.
             self.assertIn("WHERE rolname = :'u';", sql)
+            # psql prints a "LINE 1:" excerpt of a failing statement unless
+            # VERBOSITY is terse, and stderr is tee'd into the entrypoint log.
+            create_call = [a for a in argv.splitlines() if "ON_ERROR_STOP=1" in a]
+            self.assertEqual(len(create_call), 1, argv)
+            self.assertIn("VERBOSITY=terse", create_call[0])
+            self.assertNotIn(password, r.stdout + r.stderr)
 
     def test_stub_override_from_utils_is_still_honored(self):
         # The shadow must replace ONLY the stock implementation: a custom

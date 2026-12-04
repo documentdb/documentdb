@@ -3,7 +3,8 @@
  * rumvacuum.c
  *	  delete & vacuum routines for the postgres RUM
  *
- * Portions Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Portions Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  * Portions Copyright (c) 2015-2022, Postgres Professional
  * Portions Copyright (c) 1996-2016, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -34,7 +35,6 @@
 	vacuum_delay_point();
 #endif
 
-extern bool RumSkipRetryOnDeletePage;
 extern bool RumPruneEmptyPages;
 extern bool RumEnableNewBulkDelete;
 extern bool RumVacuumSkipPrunePostingTreePages;
@@ -43,6 +43,8 @@ extern bool RumSkipGlobalVisibilityCheckOnPrune;
 extern bool RumEnableOverwriteEntryTupleOnVacuum;
 extern bool RumEnableTargetedPostingTreePruning;
 extern bool RumEnableSinglePassPostingTreeVacuum;
+extern bool RumEnableSinglePassDeferredLeafDelete;
+extern bool RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped;
 
 typedef struct
 {
@@ -55,6 +57,8 @@ typedef struct
 	RumVacuumCycleId cycleId;
 	bool inlineVacuumBulkDelDataPages;
 	AttrNumber postingTreeAttNum;
+	BlockNumber cleanupScanBlockNumber;
+	uint32 dataPagesDeletedBeforeScan;
 }   RumVacuumState;
 
 typedef struct RumVacuumStatistics
@@ -76,6 +80,11 @@ typedef struct RumVacuumStatistics
 	uint32_t numDataPages;
 	uint32_t numVoidPages;
 	uint32_t numPagesSkippedForBackTrack;
+	uint32_t numCleanupRetryRuns;
+	uint32_t numCleanupRetryPostingTrees;
+	uint32_t numCleanupRetryPostingPagesDeleted;
+	uint32_t numCleanupRetryEntryPagesPruned;
+	uint32_t numCleanupRetryEntriesPruned;
 } RumVacuumStatistics;
 
 typedef struct RumPostingTreeDeleteEntry
@@ -92,9 +101,11 @@ static IndexBulkDeleteResult * rumBulkDeleteDiskOrdered(IndexVacuumInfo *info,
 static void LogFinalVacuumState(Relation index, RumVacuumStatistics *stats,
 								bool isNewBulkDelete, bool isVacuumCleanup);
 
-static void TraverseAndPrunePostingTrees(RumVacuumState *gvs, Page page, Buffer buffer,
-										 BlockNumber currentBlockNo,
-										 RumVacuumStatistics *vacStats);
+static RumStatsData TraverseAndPrunePostingTrees(RumVacuumState *gvs, Page page, Buffer
+												 buffer,
+												 BlockNumber currentBlockNo,
+												 RumVacuumStatistics *vacStats,
+												 bool isCleanupRetry);
 
 static uint32_t rumPostingTreePruneEmptyPagesTargeted(RumVacuumState *gvs,
 													  OffsetNumber attnum,
@@ -372,10 +383,8 @@ rumCleanPostingTreeLeafTids(RumVacuumState *gvs,
 	 * always assigned below; rumCleanPostingTreeLeavesTidsByRightlink does that
 	 * so a stranded leaf is retried on a later bulk-delete pass.
 	 *
-	 * Remaining gap: that walk only runs from ambulkdelete, so a workload that
-	 * stops producing dead tuples never revisits the tree at all. Reclaiming
-	 * those leaves needs posting-tree page pruning to also run in
-	 * rumvacuumcleanup, which executes even when ambulkdelete was skipped.
+	 * The optional cleanup-only retry also revisits these leaves when future
+	 * VACUUMs skip ambulkdelete because there are no new dead tuples.
 	 */
 
 	*maxOffsetAfterPrune = newMaxOff;
@@ -415,7 +424,11 @@ restart:
 	leftBlkno = RumPageGetOpaque(dPage)->leftlink;
 	rightBlkno = RumPageGetOpaque(dPage)->rightlink;
 
-	/* do not remove left/right most pages */
+	/*
+	 * TODO: Support boundary-page and parent collapse. Refusing both boundary
+	 * pages leaves a fully empty posting tree permanently multi-level, which
+	 * also prevents its entry page from becoming reclaimable.
+	 */
 	if (leftBlkno == InvalidBlockNumber || rightBlkno == InvalidBlockNumber)
 	{
 		UnlockReleaseBuffer(dBuffer);
@@ -452,8 +465,7 @@ restart:
 		 * those are held would stall other backends. The loop is bounded via
 		 * maxRetryCount instead.
 		 */
-		if (RumSkipRetryOnDeletePage &&
-			retryCount >= maxRetryCount)
+		if (retryCount >= maxRetryCount)
 		{
 			return false;
 		}
@@ -522,8 +534,7 @@ restart:
 		 * those cleanup/exclusive locks are held, stalling every backend blocked
 		 * on them. The loop is instead kept bounded via maxRetryCount.
 		 */
-		if (RumSkipRetryOnDeletePage &&
-			retryCount >= maxRetryCount)
+		if (retryCount >= maxRetryCount)
 		{
 			return false;
 		}
@@ -551,6 +562,12 @@ restart:
 
 	/* Delete downlink from parent */
 	parentPage = GenericXLogRegisterBuffer(state, pBuffer, 0);
+
+	/*
+	 * TODO: Replace the assertion-only parent check with a runtime validation
+	 * of this downlink and the following right-sibling downlink. On mismatch,
+	 * report index corruption and leave the parent unchanged.
+	 */
 #ifdef USE_ASSERT_CHECKING
 	do {
 		RumPostingItem *tod = (RumPostingItem *) RumDataPageGetItem(parentPage, myoff);
@@ -575,6 +592,10 @@ restart:
 	UnlockReleaseBuffer(rBuffer);
 
 	gvs->result->pages_deleted++;
+	if (deleteBlkno < gvs->cleanupScanBlockNumber)
+	{
+		gvs->dataPagesDeletedBeforeScan++;
+	}
 
 	return true;
 }
@@ -709,6 +730,18 @@ FindLeftMostLeafDataPage(RumVacuumState *gvs, BlockNumber blkno, bool *isPageRoo
 			{
 				LockBuffer(buffer, RUM_UNLOCK);
 				LockBuffer(buffer, RUM_EXCLUSIVE);
+				page = BufferGetPage(buffer);
+
+				/*
+				 * A concurrent root split can turn this leaf into an internal page
+				 * while no lock is held. Restart from the same root block to descend
+				 * to the new leftmost leaf.
+				 */
+				if (!RumPageIsLeaf(page))
+				{
+					UnlockReleaseBuffer(buffer);
+					continue;
+				}
 			}
 
 			break;
@@ -731,6 +764,12 @@ FindLeftMostLeafDataPage(RumVacuumState *gvs, BlockNumber blkno, bool *isPageRoo
 /*
  * Scan through posting tree leafs, delete empty tuples.
  * Returns the number of empty pages in the leaves.
+ *
+ * TODO: Delete this walk when RumEnableSinglePassDeferredLeafDelete is
+ * retired, and call rumCleanPostingTreeLeavesTidsByRightlinkDeferred from
+ * both callers. Switching the inline bulk delete caller does not change its
+ * behavior: the walk never deletes leaves when inlineVacuumBulkDelDataPages
+ * is set.
  */
 static int
 rumCleanPostingTreeLeavesTidsByRightlink(RumVacuumState *gvs, OffsetNumber attnum,
@@ -801,7 +840,8 @@ rumCleanPostingTreeLeavesTidsByRightlink(RumVacuumState *gvs, OffsetNumber attnu
 				vacStats->numStaleEmptyLeafRetries++;
 			}
 
-			if (RumEnableSinglePassPostingTreeVacuum &&
+			if (!gvs->inlineVacuumBulkDelDataPages &&
+				RumEnableSinglePassPostingTreeVacuum &&
 				!RumVacuumSkipPrunePostingTreePages &&
 				isPrunableEmptyLeaf)
 			{
@@ -837,11 +877,176 @@ rumCleanPostingTreeLeavesTidsByRightlink(RumVacuumState *gvs, OffsetNumber attnu
 			break;
 		}
 
+		/* Delay and accept interrupts while no buffer lock is held. */
+		RumVacuumDelayPointCompat();
+
 		buffer = ReadBufferExtended(gvs->index, MAIN_FORKNUM, blkno,
 									RBM_NORMAL, gvs->strategy);
 		LockBuffer(buffer, RUM_EXCLUSIVE);
 		page = BufferGetPage(buffer);
 	}
+
+	*nonVoidPageCount = numNonVoidPages;
+	return numVoidPages;
+}
+
+
+/*
+ * Variant of rumCleanPostingTreeLeavesTidsByRightlink used when
+ * RumEnableSinglePassDeferredLeafDelete is on: single-pass vacuum deletes an
+ * emptied leaf only after vacuuming its right sibling. Keep the two walks in
+ * sync until the flag is retired; this walk then replaces the original.
+ */
+static int
+rumCleanPostingTreeLeavesTidsByRightlinkDeferred(RumVacuumState *gvs, OffsetNumber attnum,
+												 BlockNumber blkno,
+												 int32_t *nonVoidPageCount,
+												 RumVacuumStatistics *vacStats)
+{
+	Buffer buffer;
+	Page page;
+	bool isPageRoot = true;
+	int numVoidPages = 0;
+	int32_t numNonVoidPages = 0;
+	bool exclusive = true;
+	BlockNumber rootBlockNo = blkno;
+
+	/*
+	 * Single-pass deletes an empty leaf only after vacuuming its right
+	 * sibling. rumDeletePage() unlinks the leaf by rewriting the right
+	 * sibling's left link, so its WAL record also includes the right sibling.
+	 * The first change to a page after a checkpoint logs a full image of that
+	 * page, so deleting first would log the sibling with all of its dead TIDs
+	 * still on it. Vacuuming the sibling first means its image is of the
+	 * cleaned page. If vacuum removes nothing from the sibling, both orders
+	 * log the same image of it.
+	 */
+	RumPostingTreeDeleteEntry pendingDeleteEntry = { 0 };
+	bool hasPendingDelete = false;
+
+	/* Find leftmost leaf page of posting tree and lock it in exclusive mode */
+	buffer = FindLeftMostLeafDataPage(gvs, blkno, &isPageRoot, exclusive);
+	page = BufferGetPage(buffer);
+
+	/* Iterate all posting tree leaves using rightlinks and vacuum them */
+	while (true)
+	{
+		bool deferLeafDelete = false;
+		RumPostingTreeDeleteEntry leafDeleteEntry = { 0 };
+		OffsetNumber maxOffAfterPrune;
+		blkno = RumPageGetOpaque(page)->rightlink;
+		bool pageEmptiedThisCycle = rumCleanPostingTreeLeafTids(gvs, attnum, page, buffer,
+																isPageRoot,
+																&maxOffAfterPrune);
+		bool isPageEmpty = maxOffAfterPrune < FirstOffsetNumber;
+
+		/*
+		 * A leaf with no left or right sibling is the posting tree's
+		 * leftmost/rightmost bound, which rumDeletePage always refuses to
+		 * remove. Skip the inline prune for those so we do not take the
+		 * posting-tree root cleanup lock for a delete that cannot succeed.
+		 */
+		bool isBoundLeaf =
+			RumPageGetOpaque(page)->leftlink == InvalidBlockNumber ||
+			RumPageGetOpaque(page)->rightlink == InvalidBlockNumber;
+
+		bool isPrunableEmptyLeaf = isPageEmpty && !isPageRoot && !isBoundLeaf;
+
+		/*
+		 * This leaf may have had all its tids removed in an earlier cycle
+		 * without being deleted, because structural pruning could not proceed
+		 * or was disabled. Such a leaf is empty on arrival and can never shed
+		 * more tids to re-trigger pruning, so treat it as pruning work again.
+		 *
+		 * Bound leaves are excluded even though they are empty: they can never
+		 * be deleted, so counting them on every cycle would inflate the empty
+		 * page total without ever adding a matching deletion.
+		 */
+		bool isPreviouslySkippedPrunableLeaf = isPrunableEmptyLeaf &&
+											   !pageEmptiedThisCycle;
+
+		if (pageEmptiedThisCycle || isPreviouslySkippedPrunableLeaf)
+		{
+			numVoidPages++;
+
+			/*
+			 * All structural-pruning strategies retry stale, prunable leaves:
+			 * single-pass deletes them inline, while targeted and full-scan
+			 * use numVoidPages to arm their second pruning pass. Do not count
+			 * a retry when the structural-pruning kill switch suppresses it.
+			 */
+			if (isPreviouslySkippedPrunableLeaf &&
+				!RumVacuumSkipPrunePostingTreePages)
+			{
+				vacStats->numStaleEmptyLeafRetries++;
+			}
+
+			if (!gvs->inlineVacuumBulkDelDataPages &&
+				RumEnableSinglePassPostingTreeVacuum &&
+				!RumVacuumSkipPrunePostingTreePages &&
+				isPrunableEmptyLeaf)
+			{
+				/*
+				 * Single-pass vacuum: prune the empty leaf during this walk
+				 * instead of in a second pass in rumVacuumPostingTree. The
+				 * delete itself waits until the next leaf is vacuumed.
+				 */
+				RumItem *maxEntry = RumDataPageGetRightBound(page);
+				leafDeleteEntry.deleteBlock = BufferGetBlockNumber(buffer);
+				leafDeleteEntry.pageMaxItem = *maxEntry;
+				leafDeleteEntry.entryDeleted = false;
+				deferLeafDelete = true;
+			}
+		}
+		else if (!isPageEmpty)
+		{
+			numNonVoidPages++;
+		}
+
+		UnlockReleaseBuffer(buffer);
+
+		/*
+		 * The previous leaf's delete locks the posting-tree root and then
+		 * this leaf, its right sibling, so it runs only after this leaf is
+		 * released. Check the settings again: a configuration reload in
+		 * vacuum_delay_point() may have turned them off since the delete
+		 * was deferred.
+		 */
+		if (hasPendingDelete && RumEnableSinglePassPostingTreeVacuum &&
+			!RumVacuumSkipPrunePostingTreePages)
+		{
+			TryDeletePostingLeafFromTree(gvs, rootBlockNo, attnum,
+										 &pendingDeleteEntry, vacStats);
+		}
+
+		hasPendingDelete = false;
+
+		if (deferLeafDelete)
+		{
+			pendingDeleteEntry = leafDeleteEntry;
+			hasPendingDelete = true;
+		}
+
+		if (blkno == InvalidBlockNumber)
+		{
+			break;
+		}
+
+		/* Delay and accept interrupts while no buffer lock is held. */
+		RumVacuumDelayPointCompat();
+
+		buffer = ReadBufferExtended(gvs->index, MAIN_FORKNUM, blkno,
+									RBM_NORMAL, gvs->strategy);
+		LockBuffer(buffer, RUM_EXCLUSIVE);
+		page = BufferGetPage(buffer);
+	}
+
+	/*
+	 * No delete can still be pending: the walk ends on the rightmost leaf,
+	 * and a bound leaf (no right sibling) is never made pending above. If
+	 * rightmost leaves ever become deletable, run the pending delete here.
+	 */
+	Assert(!hasPendingDelete);
 
 	*nonVoidPageCount = numNonVoidPages;
 	return numVoidPages;
@@ -877,10 +1082,18 @@ rumVacuumPostingTree(RumVacuumState *gvs,
 	 * below is skipped. Once single-pass is the default this second pass (and
 	 * the targeted/full-scan branches) can be removed entirely.
 	 */
-	int numEmptyLeafPages = rumCleanPostingTreeLeavesTidsByRightlink(gvs, attnum,
-																	 rootBlkno,
-																	 &numNonEmptyLeafPages,
-																	 vacStats);
+	int numEmptyLeafPages;
+
+	if (RumEnableSinglePassDeferredLeafDelete)
+	{
+		numEmptyLeafPages = rumCleanPostingTreeLeavesTidsByRightlinkDeferred(
+			gvs, attnum, rootBlkno, &numNonEmptyLeafPages, vacStats);
+	}
+	else
+	{
+		numEmptyLeafPages = rumCleanPostingTreeLeavesTidsByRightlink(
+			gvs, attnum, rootBlkno, &numNonEmptyLeafPages, vacStats);
+	}
 
 	if (!RumEnableSinglePassPostingTreeVacuum &&
 		!RumVacuumSkipPrunePostingTreePages && numEmptyLeafPages > 0)
@@ -1067,10 +1280,24 @@ IsRumEntryPageEmptyCheck(Page page, Relation index, BufferAccessStrategy bufferS
 }
 
 
+/*
+ * TODO: Add coverage for entry-page deletion under streaming-standby page
+ * reuse, serializable scans, persistent buffer-pin contention, and crash
+ * recovery between posting-root pruning and entry-page unlink. Also verify
+ * that fully empty multi-level posting trees are structurally reclaimed.
+ * These scenarios require isolation, recovery, or replication tests beyond
+ * the current SQL regression coverage.
+ *
+ * TODO: Include entry pages and posting roots deleted here in
+ * IndexBulkDeleteResult.pages_deleted. The posting-page deletion path updates
+ * that field, but this path currently updates only private vacuum counters.
+ */
 static bool
 CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrategy,
 						  BlockNumber blkno,
-						  uint32 *numPostingTreesDeleted)
+						  uint32 *numPostingTreesDeleted,
+						  uint32 *numPrunedEntries,
+						  uint32 *numDataPagesDeletedBeforeScan)
 {
 	Buffer buffer, leftBuffer = InvalidBuffer, rightBuffer = InvalidBuffer;
 	Page page, parentPage, leftPage, rightPage;
@@ -1084,6 +1311,7 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 	List *postingRootList = NIL;
 	bool parentNeedsUnlock = false, bufferNeedsUnlock = false;
 	bool cleanedPage = false;
+	uint32 numPrunedEntriesInRecord = 0;
 	Datum key;
 
 	if (blkno == RUM_ROOT_BLKNO)
@@ -1106,6 +1334,11 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 		return false;
 	}
 
+	/*
+	 * TODO: Support deleting boundary entry leaves and collapsing their
+	 * parents. Keeping both boundary leaves means the entry tree cannot
+	 * reclaim all empty levels after large deletions.
+	 */
 	if (RumPageRightMost(page) || RumPageLeftMost(page))
 	{
 		/* never prune leftmost or rightmost pages */
@@ -1427,13 +1660,20 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 				{
 					/* entry is empty: prune it and readjust the pruned rows */
 					PageIndexTupleDelete(page, off);
+					numPrunedEntriesInRecord++;
 					off--;
 				}
 
 				GenericXLogFinish(state);
+				*numPrunedEntries += numPrunedEntriesInRecord;
+				numPrunedEntriesInRecord = 0;
 				UnlockReleaseBuffer(postingRootBuffer);
 
 				(*numPostingTreesDeleted)++;
+				if (numDataPagesDeletedBeforeScan != NULL && postingTreeBlock < blkno)
+				{
+					(*numDataPagesDeletedBeforeScan)++;
+				}
 
 				state = GenericXLogStart(rumState->index);
 				page = GenericXLogRegisterBuffer(state, stack->buffer, 0);
@@ -1451,6 +1691,7 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 				 * To preserve the high key invariant, we don't delete the last tuple.
 				 */
 				PageIndexTupleDelete(page, off);
+				numPrunedEntriesInRecord++;
 				off--;
 				wroteSomething = true;
 			}
@@ -1459,6 +1700,8 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 		if (wroteSomething)
 		{
 			GenericXLogFinish(state);
+			*numPrunedEntries += numPrunedEntriesInRecord;
+			numPrunedEntriesInRecord = 0;
 		}
 		else
 		{
@@ -1510,6 +1753,7 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 		if (off != PageGetMaxOffsetNumber(page))
 		{
 			PageIndexTupleDelete(page, off);
+			numPrunedEntriesInRecord++;
 			off--;
 		}
 		else
@@ -1543,6 +1787,7 @@ CheckAndPruneEmptyRumPage(RumState *rumState, BufferAccessStrategy bufferStrateg
 
 	/* Since we can only register 4 xlog pages per xlog, do the posting tree in a new xlog */
 	GenericXLogFinish(state);
+	*numPrunedEntries += numPrunedEntriesInRecord;
 	cleanedPage = true;
 
 cleanupState:
@@ -1768,6 +2013,7 @@ rumFindLeftMostLeafPage(Relation index, BlockNumber blkno,
 		IndexTuple itup;
 
 		LockBuffer(buffer, RUM_SHARE);
+		rumCheckTreePage(index, buffer);
 
 		Assert(!RumPageIsData(page));
 
@@ -1890,7 +2136,8 @@ rumBulkDeleteOneEntryPage(Page page, Buffer buffer, BlockNumber currentBlockNo,
 	if (isEmptyPage && RumPruneEmptyPages)
 	{
 		if (CheckAndPruneEmptyRumPage(&gvs->rumstate, gvs->strategy,
-									  currentBlockNo, prunedEmptyPostingRoots))
+									  currentBlockNo, prunedEmptyPostingRoots,
+									  numPrunedEntries, NULL))
 		{
 			(*numPrunedPages)++;
 		}
@@ -1912,6 +2159,8 @@ InitRumVacuumState(RumVacuumState *gvs, Relation rel, IndexBulkDeleteResult *sta
 	gvs->index = rel;
 	gvs->inlineVacuumBulkDelDataPages = false;
 	gvs->postingTreeAttNum = InvalidAttrNumber;
+	gvs->cleanupScanBlockNumber = 0;
+	gvs->dataPagesDeletedBeforeScan = 0;
 	gvs->result = stats;
 	initRumState(&gvs->rumstate, rel);
 
@@ -2045,7 +2294,8 @@ LogFinalVacuumState(Relation index, RumVacuumStatistics *stats, bool isNewBulkDe
 		"prunedPostingTrees=%u, postingPagesDeleted=%u, emptyPostingPages=%u, numBacktracks=%u, isNewBulkDelete=%d, "
 		"numEntryPages=%u, numDataPages=%u, numVoidPages=%u, "
 		"fullScanPostingTreePrunes=%u, targetedPostingTreePrunes=%u, singlePassPostingTreePrunes=%u, "
-		"staleEmptyLeafRetries=%u",
+		"staleEmptyLeafRetries=%u, cleanupRetryRuns=%u, cleanupRetryPostingTrees=%u, "
+		"cleanupRetryPostingPagesDeleted=%u, cleanupRetryEntryPagesPruned=%u, cleanupRetryEntriesPruned=%u",
 		index->rd_id, isVacuumCleanup, stats->numEmptyPages, stats->numEmptyEntries,
 		stats->numEmptyPostingTrees,
 		stats->numPrunedEntries, stats->numPrunedPages, stats->prunedEmptyPostingRoots,
@@ -2055,7 +2305,10 @@ LogFinalVacuumState(Relation index, RumVacuumStatistics *stats, bool isNewBulkDe
 		stats->numVoidPages,
 		stats->numFullScanPostingTreePrunes, stats->numTargetedPostingTreePrunes,
 		stats->numSinglePassPostingTreePrunes,
-		stats->numStaleEmptyLeafRetries);
+		stats->numStaleEmptyLeafRetries,
+		stats->numCleanupRetryRuns, stats->numCleanupRetryPostingTrees,
+		stats->numCleanupRetryPostingPagesDeleted, stats->numCleanupRetryEntryPagesPruned,
+		stats->numCleanupRetryEntriesPruned);
 
 	/* Log test only stats */
 	if (stats->numPagesSkippedForBackTrack > 0)
@@ -2214,7 +2467,8 @@ rumVacuumPruneEmptyEntries(Relation index)
 		{
 			BufferAccessStrategy bufferStrategy = NULL;
 			if (CheckAndPruneEmptyRumPage(&rumState, bufferStrategy, currentBlockNo,
-										  &prunedEmptyPostingRoots))
+										  &prunedEmptyPostingRoots, &numPrunedEntries,
+										  NULL))
 			{
 				numPrunedPages++;
 			}
@@ -2301,6 +2555,14 @@ rumvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 	RumVacuumStatistics vacStats = { 0 };
 
 	/*
+	 * A NULL stats argument is the AM contract's signal that ambulkdelete was
+	 * not called in this VACUUM, i.e. the table had no dead tuples to remove.
+	 * Capture it before the placeholder is allocated below, because that
+	 * allocation erases the distinction.
+	 */
+	bool isBulkDeleteSkipped = stats == NULL;
+
+	/*
 	 * In an autovacuum analyze, we want to clean up pending insertions.
 	 * Otherwise, an ANALYZE-only call is a no-op.
 	 */
@@ -2319,6 +2581,9 @@ rumvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 	}
 
 	InitRumVacuumState(&gvs, index, stats);
+
+	/* Share VACUUM's buffer-reuse policy with the posting-tree pruning helpers. */
+	gvs.strategy = info->strategy;
 	memset(&idxStat, 0, sizeof(idxStat));
 
 	/*
@@ -2416,30 +2681,53 @@ rumvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 			 */
 			vacStats.numEmptyPostingTreePages++;
 		}
+		else if (RumPageIsHalfDead(page))
+		{
+			vacStats.numVoidPages++;
+		}
 		else
 		{
 			idxStat.nEntryPages++;
 
 			if (RumPageIsLeaf(page))
 			{
+				/*
+				 * Inline bulk deletion always defers structural pruning here.
+				 * Otherwise, only retry when bulk deletion was skipped: it
+				 * already retries stale empty leaves when it runs.
+				 *
+				 * TODO (work item 5609292): Avoid repeated cleanup-only scans
+				 * once no prunable work remains, without losing retries after
+				 * contention or interrupted cleanup.
+				 */
+				bool isCleanupRetry =
+					!gvs.inlineVacuumBulkDelDataPages &&
+					RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped &&
+					isBulkDeleteSkipped &&
+					(RumEnableSinglePassPostingTreeVacuum ||
+					 RumEnableTargetedPostingTreePruning);
+				bool shouldPrunePostingTrees =
+					!RumVacuumSkipPrunePostingTreePages &&
+					(gvs.inlineVacuumBulkDelDataPages || isCleanupRetry);
+
+				/*
+				 * Read the entry count before pruning: TraverseAndPrunePostingTrees
+				 * unpins the buffer, after which "page" no longer refers to this
+				 * block and may be recycled for an unrelated one by another
+				 * backend. Reading it afterwards would feed a bogus count into the
+				 * metapage via rumUpdateStats.
+				 */
 				OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
 				idxStat.nEntries += maxoff;
 
-				if (gvs.inlineVacuumBulkDelDataPages &&
-					!RumVacuumSkipPrunePostingTreePages)
+				if (shouldPrunePostingTrees)
 				{
-					/* If we did an inline bulk delete of data pages, then
-					 * We will have empty data pages that are still parented
-					 * to their posting trees. We don't want to prune them in
-					 * bulk delete since that would happen with multiple cycles
-					 * on large indexes. Instead we do the pruning as part of the
-					 * vacuumcleanup once per vacuum cycle here.
-					 * As part of that, if the page becomes empty, we apply page
-					 * deletion to the page.
-					 * TraverseAndPrunePostingTrees will release the buffer as well.
-					 */
 					releaseBuffer = false;
-					TraverseAndPrunePostingTrees(&gvs, page, buffer, blkno, &vacStats);
+					RumStatsData prunedStats = TraverseAndPrunePostingTrees(
+						&gvs, page, buffer, blkno, &vacStats, isCleanupRetry);
+					idxStat.nEntryPages -= prunedStats.nEntryPages;
+					idxStat.nEntries -= prunedStats.nEntries;
+					idxStat.nDataPages -= prunedStats.nDataPages;
 				}
 				else if (maxoff == 1)
 				{
@@ -2489,7 +2777,7 @@ rumvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 
 	vacStats.numEntryPages = idxStat.nEntryPages;
 	vacStats.numDataPages = idxStat.nDataPages;
-	vacStats.numVoidPages = stats->pages_free;
+	vacStats.numVoidPages += stats->pages_free;
 
 	LogFinalVacuumState(index, &vacStats, RumEnableNewBulkDelete, isVacuumCleanup);
 	return stats;
@@ -2618,6 +2906,31 @@ backtrack:
 	LockBuffer(buf, RUM_UNLOCK);
 	LockBuffer(buf, RUM_EXCLUSIVE);
 	page = BufferGetPage(buf);
+
+	/*
+	 * A root split can turn a leaf into an internal page while no lock is held.
+	 * If it's an index entry root, the new leaves will be ahead in the disk scan
+	 * and we can return.
+	 * If it's an inline-vacuumed posting tree, we must descend from its root
+	 * because a new leaf may have been allocated behind scanblkno.
+	 */
+	if (!RumPageIsLeaf(page))
+	{
+		bool shouldVacuumPostingTree =
+			gvs->inlineVacuumBulkDelDataPages && RumPageIsData(page);
+
+		UnlockReleaseBuffer(buf);
+		if (shouldVacuumPostingTree)
+		{
+			int32_t nonVoidPageCount;
+
+			(void) rumCleanPostingTreeLeavesTidsByRightlink(gvs, gvs->postingTreeAttNum,
+															blkno, &nonVoidPageCount,
+															vacStats);
+		}
+
+		return;
+	}
 
 	/*
 	 * Check whether we need to backtrack to earlier pages.  What we are
@@ -2956,9 +3269,9 @@ TryDeletePostingLeafFromTree(RumVacuumState *gvs, BlockNumber rootBlkno,
  * Prune empty pages from the posting tree.
  * Returns the number of posting tree pages deleted.
  *
- * Walks leaves without holding the root cleanup lock. For each empty leaf, takes
- * the root cleanup lock only for a targeted descent to that leaf. Also prunes
- * empty ancestors on the stack unwind.
+ * Walks leaves without holding the root cleanup lock. For each prunable empty
+ * leaf, takes the root cleanup lock only for a targeted descent to that leaf.
+ * Also prunes empty ancestors on the stack unwind.
  *
  * This intentionally mirrors RumVacuumPrunePostingTree, but keeps an ambulkdelete-facing
  * contract: rumVacuumPostingTree already computed leaf emptiness during TID cleanup and
@@ -3002,14 +3315,17 @@ rumPostingTreePruneEmptyPagesTargeted(RumVacuumState *gvs,
 	}
 
 	/*
-	 * Iterate posting tree leaves using rightlinks. For each empty leaf, use a
+	 * Iterate posting tree leaves using rightlinks. For each prunable empty leaf, use a
 	 * targeted descent from the root to attempt to delete the leaf and prune empty ancestors.
 	 */
 	while (true)
 	{
 		BlockNumber currentBlockNo = BufferGetBlockNumber(buffer);
 		nextBlockNumber = RumPageGetOpaque(page)->rightlink;
-		if (RumDataPageMaxOff(page) < FirstOffsetNumber)
+
+		/* Do not lock the root for boundary leaves that cannot be unlinked. */
+		if (RumDataPageMaxOff(page) < FirstOffsetNumber &&
+			!RumPageLeftMost(page) && !RumPageRightMost(page))
 		{
 			/* We're trying to delete this page - send the right bound entry of the current page
 			 * So that's the one being searched for in the parents.
@@ -3080,9 +3396,16 @@ RumVacuumPrunePostingTree(RumVacuumState *gvs, OffsetNumber attnum, BlockNumber 
 	 */
 	while (true)
 	{
+		/*
+		 * TODO: Use BufferGetBlockNumber(buffer), as the targeted path above
+		 * does. On the first iteration blockNo still identifies the root,
+		 * not the leftmost leaf returned by FindLeftMostLeafDataPage().
+		 * That first boundary leaf is skipped before constructing a deletion.
+		 */
 		BlockNumber currentBlockNo = blockNo;
+		bool isPageEmpty = RumDataPageMaxOff(page) < FirstOffsetNumber;
 		blockNo = RumPageGetOpaque(page)->rightlink;
-		if (RumDataPageMaxOff(page) < FirstOffsetNumber)
+		if (isPageEmpty && !RumPageLeftMost(page) && !RumPageRightMost(page))
 		{
 			/* We're trying to delete this page - send the right bound entry of the current page
 			 * So that's the one being searched for in the parents.
@@ -3103,7 +3426,10 @@ RumVacuumPrunePostingTree(RumVacuumState *gvs, OffsetNumber attnum, BlockNumber 
 		else
 		{
 			isPostingTreePrunableEmpty = false;
-			isPostingTreeLeavesEmpty = false;
+			if (!isPageEmpty)
+			{
+				isPostingTreeLeavesEmpty = false;
+			}
 			UnlockReleaseBuffer(buffer);
 		}
 
@@ -3131,10 +3457,11 @@ RumVacuumPrunePostingTree(RumVacuumState *gvs, OffsetNumber attnum, BlockNumber 
 }
 
 
-static void
+static RumStatsData
 TraverseAndPrunePostingTrees(RumVacuumState *gvs, Page page, Buffer buffer,
 							 BlockNumber currentBlockNo,
-							 RumVacuumStatistics *vacStats)
+							 RumVacuumStatistics *vacStats,
+							 bool isCleanupRetry)
 {
 	bool isEmptyPage = true;
 	uint32_t i;
@@ -3143,9 +3470,25 @@ TraverseAndPrunePostingTrees(RumVacuumState *gvs, Page page, Buffer buffer,
 	BlockNumber rootOfPostingTree[BLCKSZ / (sizeof(IndexTupleData) + sizeof(ItemId))];
 	OffsetNumber attnumOfPostingTree[BLCKSZ / (sizeof(IndexTupleData) + sizeof(ItemId))];
 	uint32 nRoot = 0;
+	uint32 postingPagesDeletedBefore = vacStats->numPostingTreePagesDeleted +
+									   vacStats->prunedEmptyPostingRoots;
+	uint32 entryPagesPrunedBefore = vacStats->numPrunedPages;
+	uint32 entriesPrunedBefore = vacStats->numPrunedEntries;
 
+	/* Only pages behind the physical scan have already contributed to nDataPages. */
+	gvs->cleanupScanBlockNumber = currentBlockNo;
+	gvs->dataPagesDeletedBeforeScan = 0;
+
+	/*
+	 * Entry pages only. This runs from rumvacuumcleanup for two reasons: to
+	 * drain the empty data pages an inline bulk delete deliberately left
+	 * parented to their posting trees, and to reclaim leaves a weak-lock
+	 * pruning algorithm skipped on a prior cycle. The latter must work even
+	 * when ambulkdelete never ran, so nothing here may depend on bulk-delete
+	 * state: the attribute number is taken from each tuple rather than from
+	 * gvs->postingTreeAttNum, and the dead-tid callback is never consulted.
+	 */
 	Assert(!RumPageIsData(page));
-	Assert(gvs->inlineVacuumBulkDelDataPages);
 	for (i = FirstOffsetNumber; i <= maxoff; i++)
 	{
 		IndexTuple itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, i));
@@ -3193,7 +3536,38 @@ TraverseAndPrunePostingTrees(RumVacuumState *gvs, Page page, Buffer buffer,
 	/* If we found a truly empty page, now handle this here */
 	if (isEmptyPage && RumPruneEmptyPages)
 	{
-		CheckAndPruneEmptyRumPage(&gvs->rumstate, gvs->strategy,
-								  currentBlockNo, &vacStats->prunedEmptyPostingRoots);
+		if (CheckAndPruneEmptyRumPage(&gvs->rumstate, gvs->strategy,
+									  currentBlockNo, &vacStats->prunedEmptyPostingRoots,
+									  &vacStats->numPrunedEntries,
+									  &gvs->dataPagesDeletedBeforeScan))
+		{
+			vacStats->numPrunedPages++;
+		}
 	}
+
+	if (isCleanupRetry)
+	{
+		/* One retry per VACUUM, including retries that reclaim nothing. */
+		vacStats->numCleanupRetryRuns = 1;
+		vacStats->numCleanupRetryPostingTrees += nRoot;
+		vacStats->numCleanupRetryPostingPagesDeleted +=
+			vacStats->numPostingTreePagesDeleted + vacStats->prunedEmptyPostingRoots -
+			postingPagesDeletedBefore;
+		vacStats->numCleanupRetryEntryPagesPruned += vacStats->numPrunedPages -
+													 entryPagesPrunedBefore;
+
+		/* Count leaf tuple removals, not parent downlinks or retained high keys. */
+		vacStats->numCleanupRetryEntriesPruned += vacStats->numPrunedEntries -
+												  entriesPrunedBefore;
+	}
+
+	RumStatsData prunedStats = { 0 };
+	prunedStats.nEntryPages = vacStats->numPrunedPages - entryPagesPrunedBefore;
+
+	/* An unlinked leaf contributes no live entries, including its retained high key. */
+	prunedStats.nEntries = prunedStats.nEntryPages > 0 ? maxoff :
+						   vacStats->numPrunedEntries - entriesPrunedBefore;
+	prunedStats.nDataPages = gvs->dataPagesDeletedBeforeScan;
+	gvs->cleanupScanBlockNumber = 0;
+	return prunedStats;
 }

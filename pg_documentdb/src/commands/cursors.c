@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/commands/cursors.c
  *
@@ -15,6 +16,8 @@
 #include <nodes/params.h>
 #include <utils/portal.h>
 #include <utils/varlena.h>
+#include <utils/builtins.h>
+#include <port/pg_bswap.h>
 #include <utils/typcache.h>
 #include <executor/spi.h>
 #include <tcop/dest.h>
@@ -22,7 +25,11 @@
 #include <tcop/tcopprot.h>
 #include <executor/tstoreReceiver.h>
 #include <nodes/makefuncs.h>
+#include <access/table.h>
+#include <storage/lmgr.h>
+#include <storage/lock.h>
 #include <utils/lsyscache.h>
+#include <utils/rel.h>
 #include <utils/ruleutils.h>
 #include <metadata/metadata_cache.h>
 #include <io/bson_core.h>
@@ -50,11 +57,13 @@
  */
 extern int32_t MaxWorkerCursorSize;
 extern bool EnablePrimaryKeyCursorScan;
+extern bool EnableIndexScanOnStreamingCursors;
 extern bool UseFileBasedPersistedCursors;
+extern bool UseFileBasedPersistedDynamicCursors;
 extern bool EnableDebugQueryText;
-extern bool EnableDynamicCursorFastStartupScan;
 extern bool EnableDynamicCursorParallelPlans;
-extern bool EnableSingleResultQueryParallelPlans;
+extern bool EnableNonDynamicCursorParallelPlans;
+extern bool EnableDynamicCursorEarlyIndexLockRelease;
 
 
 /*
@@ -99,6 +108,9 @@ typedef struct CursorContinuationEntry
 
 	/* The cursor entry. cursorEntry is specifically used with EnablePrimaryKeyCursorScan */
 	pgbson *cursorEntry;
+
+	/* The cursor entry. used for Secondary Index Scans. */
+	pgbson *secondaryEntry;
 } CursorContinuationEntry;
 
 
@@ -261,6 +273,10 @@ typedef struct PersistentTupleDestReceiver
 
 typedef void (*UpdateCustomScanState)(PlanState *, DestReceiver *);
 
+static bool CollectUsedIndexOids(Plan *plan, List **usedIndexOids);
+static bool CollectUsedIndexOidsFromPlans(List *plans, List **usedIndexOids);
+static int ReleaseUnusedDynamicCursorIndexLocks(PlannedStmt *queryPlan);
+
 static void HoldPortal(Portal portal);
 static uint32 CursorHashEntryHashFunc(const void *obj, size_t objsize);
 static int CursorHashEntryCompareFunc(const void *obj1, const void *obj2,
@@ -333,7 +349,7 @@ static PersistentTupleDestReceiver * CreatePersistentTupleDestReceiver(
 static void DrainStatementViaExecutor(PlannedStmt *queryPlan, ParamListInfo paramList,
 									  const char *sourceText, DestReceiver *destReceiver,
 									  MemoryContext currentContext,
-									  UpdateCustomScanState updateFunc);
+									  UpdateCustomScanState updateFunc, bool drainQuery);
 
 const char NodeId[] = "nodeId";
 uint32_t NodeIdLength = 7;
@@ -345,6 +361,29 @@ uint32_t ContiunationTokenLength = 16;
 #define TAILABLE_CURSOR_CONTINUATION_ATTRIB_NUM 2
 
 
+bool
+ShouldUseFileBasedPersistedCursor(QueryCursorType cursorType)
+{
+	switch (cursorType)
+	{
+		case QueryCursorType_Persistent:
+		{
+			return UseFileBasedPersistedCursors;
+		}
+
+		case QueryCursorType_Dynamic:
+		{
+			return UseFileBasedPersistedDynamicCursors;
+		}
+
+		default:
+		{
+			return false;
+		}
+	}
+}
+
+
 /*
  * Executes a query that returns a single row (e.g. Count/Distinct)
  * And returns the first datum.
@@ -353,9 +392,9 @@ pgbson *
 DrainSingleResultQuery(Query *query)
 {
 	int cursorOptions = CURSOR_OPT_NO_SCROLL | CURSOR_OPT_BINARY;
-	if (EnableSingleResultQueryParallelPlans)
+
+	if (EnableNonDynamicCursorParallelPlans)
 	{
-		/* Allow the planner to consider parallel plans for the query. */
 		cursorOptions |= CURSOR_OPT_PARALLEL_OK;
 	}
 	MemoryContext currentContext = CurrentMemoryContext;
@@ -378,14 +417,17 @@ DrainSingleResultQuery(Query *query)
 	uint32_t accumulatedSize = 0;
 	bool closeCursor = true;
 	bool isSingleResult = true;
+	bool useFileBasedPersistedCursorForSingleBatch = false;
 	PersistentTupleDestReceiver *receiver = CreatePersistentTupleDestReceiver(
 		arrayWriter, currentContext, batchSize, cursorName,
 		accumulatedSize, closeCursor, isSingleResult,
-		UseFileBasedPersistedCursors);
+		useFileBasedPersistedCursorForSingleBatch);
 
 	UpdateCustomScanState stateFunc = NULL;
+	bool drainQuery = true;
 	DrainStatementViaExecutor(queryPlan, paramListInfo, sourceText,
-							  (DestReceiver *) receiver, currentContext, stateFunc);
+							  (DestReceiver *) receiver, currentContext, stateFunc,
+							  drainQuery);
 
 	return receiver->singleResult;
 }
@@ -405,13 +447,6 @@ DrainStreamingQuery(HTAB *cursorMap, Query *query, int batchSize,
 	bool queryFullyDrained = false;
 	int32_t accumulatedRows = 0;
 	int cursorOptions = CURSOR_OPT_NO_SCROLL | CURSOR_OPT_BINARY;
-
-	/* batchSize=0 means no documents should be returned; skip executor startup. */
-	if (batchSize == 0)
-	{
-		(*numIterations)++;
-		return false;
-	}
 
 	MemoryContext currentContext = CurrentMemoryContext;
 	while (true)
@@ -458,11 +493,15 @@ DrainStreamingQuery(HTAB *cursorMap, Query *query, int batchSize,
 		receiver->base.numRowsFetched = accumulatedRows;
 
 		UpdateCustomScanState stateFunc = NULL;
+		bool drainQuery = batchSize > 0;
 		DrainStatementViaExecutor(queryPlan, paramListInfo, sourceText,
-								  (DestReceiver *) receiver, currentContext, stateFunc);
+								  (DestReceiver *) receiver, currentContext, stateFunc,
+								  drainQuery);
+
+		TerminationReason reason = drainQuery ? receiver->terminationReason :
+								   TerminationReason_BatchSizeLimit;
 
 		/* Extract scalar results before freeing the iteration context. */
-		TerminationReason reason = receiver->terminationReason;
 		uint64_t currentAccumulatedSize = receiver->streamingAccumulatedSize;
 		accumulatedRows = receiver->base.numRowsFetched;
 		accumulatedSize = receiver->base.currentAccumulatedSize;
@@ -512,16 +551,18 @@ PlanResultHasParallelPlan(QueryCursorPlanResult *planResult)
 
 
 int
-GetDynamicCursorCursorOptions(void)
+GetDynamicCursorCursorOptions(bool allowFastPlan)
 {
 	int cursorOptions = CURSOR_OPT_BINARY;
-	if (EnableDynamicCursorFastStartupScan)
+
+	/* Turn on fast plan to consider statistics tupleFraction
+	 * for startup path.
+	 */
+	if (allowFastPlan)
 	{
-		/* Turn on fast plan to consider statistics tupleFraction
-		 * for startup path.
-		 */
 		cursorOptions |= CURSOR_OPT_FAST_PLAN;
 	}
+
 
 	if (EnableDynamicCursorParallelPlans)
 	{
@@ -534,12 +575,15 @@ GetDynamicCursorCursorOptions(void)
 
 
 QueryCursorPlanResult *
-PlanDynamicQueryAndDetermineCursorType(Query *query, bool *isDynamicStreamable)
+PlanDynamicQueryAndDetermineCursorType(Query *query,
+									   bool allowOffsetLimitNode,
+									   bool allowFastPlan,
+									   bool *isDynamicStreamable)
 {
 	/* Deparse query text before planning since the planner may modify the query tree */
 	char *sourceText = "";
 
-	int cursorOptions = GetDynamicCursorCursorOptions();
+	int cursorOptions = GetDynamicCursorCursorOptions(allowFastPlan);
 	if (EnableDebugQueryText)
 	{
 		bool pretty = false;
@@ -551,7 +595,20 @@ PlanDynamicQueryAndDetermineCursorType(Query *query, bool *isDynamicStreamable)
 	PlannedStmt *queryPlan = PgPlanQueryCompat(query, NULL, cursorOptions, paramList);
 
 	Plan *outerPlan = queryPlan->planTree;
-	*isDynamicStreamable = IsDynamicCustomScanPath(outerPlan);
+	*isDynamicStreamable = IsDynamicCustomScanPath(outerPlan, allowOffsetLimitNode);
+	if (*isDynamicStreamable && EnableDynamicCursorEarlyIndexLockRelease)
+	{
+		int releasedIndexLockCount = ReleaseUnusedDynamicCursorIndexLocks(queryPlan);
+
+		/*
+		 * Log the number of unused planner index locks released for this
+		 * planning call at DEBUG1.
+		 */
+		ereport(DEBUG1,
+				(errmsg(
+					 "dynamic cursor released %d unused planner index lock(s)",
+					 releasedIndexLockCount)));
+	}
 
 	QueryCursorPlanResult *result = palloc0(sizeof(QueryCursorPlanResult));
 	result->queryPlan = queryPlan;
@@ -559,6 +616,275 @@ PlanDynamicQueryAndDetermineCursorType(Query *query, bool *isDynamicStreamable)
 	result->cursorOptions = cursorOptions;
 	result->paramList = paramList;
 	return result;
+}
+
+
+static bool
+CollectUsedIndexOids(Plan *plan, List **usedIndexOids)
+{
+	if (plan == NULL)
+	{
+		return true;
+	}
+
+	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
+
+	/*
+	 * Only IndexScan, IndexOnlyScan and BitmapIndexScan reference an index by
+	 * OID. To be certain we discover every referenced index we must visit every
+	 * node in the plan tree. Every recognized node below either has no children
+	 * or exposes them through lefttree/righttree or one of the dedicated child
+	 * lists handled here. If we encounter a node type we do not recognize we
+	 * cannot prove we visited all of its children, so we fail closed and return
+	 * false; the caller then releases no locks.
+	 */
+	switch (nodeTag(plan))
+	{
+		/* Nodes that reference an index directly. */
+		case T_IndexScan:
+		{
+			*usedIndexOids = list_append_unique_oid(*usedIndexOids,
+													((IndexScan *) plan)->indexid);
+			break;
+		}
+
+		case T_IndexOnlyScan:
+		{
+			*usedIndexOids = list_append_unique_oid(*usedIndexOids,
+													((IndexOnlyScan *) plan)->indexid);
+			break;
+		}
+
+		case T_BitmapIndexScan:
+		{
+			*usedIndexOids = list_append_unique_oid(*usedIndexOids,
+													((BitmapIndexScan *) plan)->indexid);
+			break;
+		}
+
+		/* Container nodes whose children live in dedicated fields. */
+		case T_Append:
+		{
+			if (!CollectUsedIndexOidsFromPlans(((Append *) plan)->appendplans,
+											   usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		case T_MergeAppend:
+		{
+			if (!CollectUsedIndexOidsFromPlans(((MergeAppend *) plan)->mergeplans,
+											   usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		case T_BitmapAnd:
+		{
+			if (!CollectUsedIndexOidsFromPlans(((BitmapAnd *) plan)->bitmapplans,
+											   usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		case T_BitmapOr:
+		{
+			if (!CollectUsedIndexOidsFromPlans(((BitmapOr *) plan)->bitmapplans,
+											   usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		case T_SubqueryScan:
+		{
+			if (!CollectUsedIndexOids(((SubqueryScan *) plan)->subplan, usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		case T_CustomScan:
+		{
+			if (!CollectUsedIndexOidsFromPlans(((CustomScan *) plan)->custom_plans,
+											   usedIndexOids))
+			{
+				return false;
+			}
+			break;
+		}
+
+		/*
+		 * Nodes with no index reference whose children (if any) are reached
+		 * through lefttree/righttree below.
+		 */
+		case T_SeqScan:
+		case T_SampleScan:
+		case T_BitmapHeapScan:
+		case T_TidScan:
+		case T_TidRangeScan:
+		case T_FunctionScan:
+		case T_ValuesScan:
+		case T_TableFuncScan:
+		case T_CteScan:
+		case T_NamedTuplestoreScan:
+		case T_WorkTableScan:
+		case T_Result:
+		case T_ProjectSet:
+		case T_Material:
+		case T_Memoize:
+		case T_Sort:
+		case T_IncrementalSort:
+		case T_Group:
+		case T_Agg:
+		case T_WindowAgg:
+		case T_Unique:
+		case T_Hash:
+		case T_SetOp:
+		case T_LockRows:
+		case T_Limit:
+		case T_Gather:
+		case T_GatherMerge:
+		case T_NestLoop:
+		case T_MergeJoin:
+		case T_HashJoin:
+		case T_RecursiveUnion:
+		{
+			/*
+			 * Gather and GatherMerge expose the plan executed by parallel workers
+			 * through lefttree, so the generic child traversal below covers them.
+			 */
+			break;
+		}
+
+		default:
+		{
+			/* Unrecognized node type: fail closed. */
+			return false;
+		}
+	}
+
+	if (!CollectUsedIndexOids(plan->lefttree, usedIndexOids))
+	{
+		return false;
+	}
+
+	return CollectUsedIndexOids(plan->righttree, usedIndexOids);
+}
+
+
+static bool
+CollectUsedIndexOidsFromPlans(List *plans, List **usedIndexOids)
+{
+	ListCell *cell;
+	foreach(cell, plans)
+	{
+		if (!CollectUsedIndexOids((Plan *) lfirst(cell), usedIndexOids))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+static int
+ReleaseUnusedDynamicCursorIndexLocks(PlannedStmt *queryPlan)
+{
+	List *usedIndexOids = NIL;
+	int releasedIndexLockCount = 0;
+
+	/*
+	 * If the traversal encountered a plan node we could not descend into, a
+	 * used index may have gone undetected. Releasing its lock would let
+	 * execution touch the index without holding a lock, so release nothing in
+	 * that case.
+	 */
+	if (!CollectUsedIndexOids(queryPlan->planTree, &usedIndexOids) ||
+		!CollectUsedIndexOidsFromPlans(queryPlan->subplans, &usedIndexOids))
+	{
+		list_free(usedIndexOids);
+		return 0;
+	}
+
+	/*
+	 * The candidate indexes are exactly those the planner opened while building
+	 * access paths: for every base relation in the finished plan's range table,
+	 * that relation's index list. We recover them from the plan rather than
+	 * capturing them during planning, so there is no planner-global state to
+	 * manage. The relation's AccessShareLock is still held here, so its index
+	 * list is stable and matches what get_relation_info locked. Only documentdb
+	 * data relations are considered, mirroring ExtensionGetRelationInfoHookCore.
+	 */
+	ListCell *rteCell;
+	foreach(rteCell, queryPlan->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(rteCell);
+		if (rte->rtekind != RTE_RELATION || rte->inh ||
+			rte->rellockmode != AccessShareLock ||
+			get_rel_namespace(rte->relid) != ApiDataNamespaceOid())
+		{
+			continue;
+		}
+
+		Relation relation = table_open(rte->relid, NoLock);
+		List *indexOids = RelationGetIndexList(relation);
+		table_close(relation, NoLock);
+
+		ListCell *indexCell;
+		foreach(indexCell, indexOids)
+		{
+			Oid indexOid = lfirst_oid(indexCell);
+
+			/*
+			 * Release this index lock only when both conditions hold:
+			 *
+			 * 1. !list_member_oid(usedIndexOids, indexOid): the executable plan
+			 *    does not reference this index, so no scan will touch it and its
+			 *    planner-acquired lock is unnecessary.
+			 * 2. CheckRelationOidLockedByMe(indexOid, AccessShareLock, false):
+			 *    this backend actually still holds an AccessShareLock on the
+			 *    index. This keeps the release fail-safe (never unlock something
+			 *    we do not hold, which would underflow the local lock) and
+			 *    naturally matches lock multiplicity when a relation is
+			 *    referenced by more than one range table entry.
+			 *
+			 * The count is incremented only when LockRelease reports that a
+			 * lock was actually removed. UnlockRelationOid returns void and
+			 * would let us count even if nothing was released, so we release
+			 * through LockRelease directly and gate the count on its bool
+			 * result. Index relations under the data schema are never shared
+			 * catalogs, so the lock tag is always scoped to the current
+			 * database, matching what UnlockRelationOid would build.
+			 */
+			if (!list_member_oid(usedIndexOids, indexOid) &&
+				CheckRelationOidLockedByMe(indexOid, AccessShareLock, false))
+			{
+				LOCKTAG unusedIndexLockTag;
+
+				/* MyDatabaseId is PostgreSQL's backend-local current database OID. */
+				SET_LOCKTAG_RELATION(unusedIndexLockTag, MyDatabaseId, indexOid);
+				if (LockRelease(&unusedIndexLockTag, AccessShareLock, false))
+				{
+					releasedIndexLockCount++;
+				}
+			}
+		}
+		list_free(indexOids);
+	}
+
+	list_free(usedIndexOids);
+	return releasedIndexLockCount;
 }
 
 
@@ -595,20 +921,25 @@ pgbson *
 DrainDynamicStreamingCursor(QueryCursorPlanResult *planResult,
 							int batchSize, pgbson *inputContinuation,
 							pgbson_array_writer *arrayWriter,
-							uint32_t accumulatedSize)
+							uint32_t accumulatedSize, int64 *numRowsFetchedOut)
 {
-	/* batchSize=0 means no documents should be returned; skip executor startup. */
-	if (batchSize == 0)
+	Assert(numRowsFetchedOut != NULL);
+	*numRowsFetchedOut = 0;
+
+	DynamicStreamingTupleDestReceiver *receiver = CreateDynamicStreamingTupleDestReceiver(
+		arrayWriter, CurrentMemoryContext, batchSize, accumulatedSize);
+	UpdateCustomScanState stateFunc = UpdateQueryDescriptionForDynamicCursor;
+	bool drainQuery = batchSize > 0;
+	DrainStatementViaExecutor(planResult->queryPlan, NULL, planResult->queryString,
+							  (DestReceiver *) receiver, CurrentMemoryContext, stateFunc,
+							  drainQuery);
+
+	*numRowsFetchedOut = (int64) receiver->base.numRowsFetched;
+
+	if (!drainQuery)
 	{
 		return inputContinuation;
 	}
-
-	DynamicStreamingTupleDestReceiver *receiver = CreateDynamicStreamingTupleDestReceiver(
-		arrayWriter, CurrentMemoryContext, batchSize,
-		accumulatedSize);
-	UpdateCustomScanState stateFunc = UpdateQueryDescriptionForDynamicCursor;
-	DrainStatementViaExecutor(planResult->queryPlan, NULL, planResult->queryString,
-							  (DestReceiver *) receiver, CurrentMemoryContext, stateFunc);
 
 	switch (receiver->terminationReason)
 	{
@@ -680,10 +1011,15 @@ DrainTailableQuery(pgbson *cursorSpec, Query *query, int batchSize,
 
 
 QueryCursorPlanResult *
-PlanForcedPersistentQuery(Query *query, bool isHoldCursor)
+PlanForcedPersistentQuery(Query *query, bool isHoldCursor, bool useFileBasedCursors)
 {
 	/* Set up cursor flags */
 	int cursorOptions = CURSOR_OPT_BINARY;
+
+	/*
+	 * A hold cursor option is set here, however it will be ignored when file-based
+	 * cursors are used.
+	 */
 	if (isHoldCursor)
 	{
 		cursorOptions = cursorOptions | CURSOR_OPT_HOLD;
@@ -702,7 +1038,8 @@ PlanForcedPersistentQuery(Query *query, bool isHoldCursor)
 	 * executor detects the row-count-bounded fetch and simply runs the
 	 * Gather leader-only — correct, just not parallel.
 	 */
-	if (isHoldCursor && UseFileBasedPersistedCursors &&
+	if (EnableNonDynamicCursorParallelPlans &&
+		isHoldCursor && useFileBasedCursors &&
 		query->commandType == CMD_SELECT && !query->hasModifyingCTE)
 	{
 		cursorOptions |= CURSOR_OPT_PARALLEL_OK;
@@ -753,7 +1090,8 @@ CreateAndDrainSingleBatchQuery(const char *cursorName, Query *query,
 	 *
 	 * Read-only queries only: a parallel plan cannot contain writes.
 	 */
-	if (query->commandType == CMD_SELECT && !query->hasModifyingCTE)
+	if (EnableNonDynamicCursorParallelPlans &&
+		query->commandType == CMD_SELECT && !query->hasModifyingCTE)
 	{
 		cursorOptions |= CURSOR_OPT_PARALLEL_OK;
 	}
@@ -773,6 +1111,7 @@ CreateAndDrainSingleBatchQuery(const char *cursorName, Query *query,
 	ParamListInfo paramList = NULL;
 	PlannedStmt *queryPlan = PgPlanQueryCompat(query, NULL, cursorOptions, paramList);
 	bool isSingleResult = false;
+	bool useFileBasedPersistedCursorForSingleBatch = false;
 	PersistentTupleDestReceiver *receiver = CreatePersistentTupleDestReceiver(
 		arrayWriter,
 		CurrentMemoryContext,
@@ -781,10 +1120,11 @@ CreateAndDrainSingleBatchQuery(const char *cursorName, Query *query,
 		accumulatedSize,
 		closeCursor,
 		isSingleResult,
-		UseFileBasedPersistedCursors);
+		useFileBasedPersistedCursorForSingleBatch);
 	UpdateCustomScanState stateFunc = NULL;
+	bool drainQuery = true;
 	DrainStatementViaExecutor(queryPlan, paramList, sourceText, (DestReceiver *) receiver,
-							  currentContext, stateFunc);
+							  currentContext, stateFunc, drainQuery);
 }
 
 
@@ -938,9 +1278,10 @@ CreateAndDrainPersistedQueryWithFiles(const char *cursorName,
 																			  isSingleResult,
 																			  useFileBasedCursors);
 	UpdateCustomScanState stateFunc = NULL;
+	bool drainQuery = true;
 	DrainStatementViaExecutor(result->queryPlan, result->paramList, result->queryString,
 							  (DestReceiver *) receiver,
-							  currentContext, stateFunc);
+							  currentContext, stateFunc, drainQuery);
 
 	/* return the continuation state */
 	return receiver->continuationState;
@@ -985,6 +1326,7 @@ CreateAndDrainPointReadQuery(const char *cursorName, Query *query,
 	int32_t batchSize = INT32_MAX;
 	bool closeCursor = true;
 	bool isSingleResult = false;
+	bool useFileBasedPersistedCursorForPointRead = false;
 	PersistentTupleDestReceiver *receiver = CreatePersistentTupleDestReceiver(
 		arrayWriter,
 		CurrentMemoryContext,
@@ -992,10 +1334,12 @@ CreateAndDrainPointReadQuery(const char *cursorName, Query *query,
 		accumulatedSize,
 		closeCursor,
 		isSingleResult,
-		UseFileBasedPersistedCursors);
+		useFileBasedPersistedCursorForPointRead);
 	UpdateCustomScanState stateFunc = NULL;
+	bool drainQuery = true;
 	DrainStatementViaExecutor(queryPlan, paramList, sourceText,
-							  (DestReceiver *) receiver, currentContext, stateFunc);
+							  (DestReceiver *) receiver, currentContext, stateFunc,
+							  drainQuery);
 }
 
 
@@ -1480,7 +1824,7 @@ static void
 DrainStatementViaExecutor(PlannedStmt *queryPlan, ParamListInfo paramList, const
 						  char *sourceText,
 						  DestReceiver *destReceiver, MemoryContext currentContext,
-						  UpdateCustomScanState updateFunc)
+						  UpdateCustomScanState updateFunc, bool drainQuery)
 {
 	ScanDirection scanDirection = ForwardScanDirection;
 	QueryEnvironment *queryEnv = create_queryEnv();
@@ -1498,12 +1842,18 @@ DrainStatementViaExecutor(PlannedStmt *queryPlan, ParamListInfo paramList, const
 										   queryEnv, 0);
 
 	ExecutorStart(queryDesc, eflags);
-	if (updateFunc)
+
+	/* drainQuery=false means no documents should be returned; skip executor after startup. */
+	if (drainQuery)
 	{
-		updateFunc(queryDesc->planstate, destReceiver);
+		if (updateFunc)
+		{
+			updateFunc(queryDesc->planstate, destReceiver);
+		}
+
+		ExecutorRun_Compat(queryDesc, scanDirection, 0L, true);
 	}
 
-	ExecutorRun_Compat(queryDesc, scanDirection, 0L, true);
 	ExecutorFinish(queryDesc);
 	ExecutorEnd(queryDesc);
 
@@ -2079,30 +2429,36 @@ UpdateCursorInContinuationMapCore(bson_iter_t *singleContinuationDoc, HTAB *curs
 	bson_value_t continuationBinaryValue = { 0 };
 	CursorContinuationEntry searchEntry = { 0 };
 	bson_value_t primaryKeyValue = { 0 };
+	bson_value_t secondaryIndexValue = { 0 };
 	while (bson_iter_next(singleContinuationDoc))
 	{
 		StringView keyView = bson_iter_key_string_view(singleContinuationDoc);
-		if (StringViewEquals(&keyView, &CursorContinuationTableName))
+		if (StringViewEquals(&keyView, &ContinuationFields.TableName))
 		{
 			if (!BSON_ITER_HOLDS_UTF8(singleContinuationDoc))
 			{
 				ereport(ERROR, (errmsg("Expecting a valid string value for %s",
-									   CursorContinuationTableName.string)));
+									   ContinuationFields.TableName.string)));
 			}
 
 			searchEntry.tableName = bson_iter_utf8(singleContinuationDoc,
 												   &searchEntry.tableNameLength);
 		}
 		else if (StringViewEquals(&keyView,
-								  &CursorContinuationValue))
+								  &ContinuationFields.Value))
 		{
 			continuationBinaryValue = *bson_iter_value(
 				singleContinuationDoc);
 		}
 		else if (EnablePrimaryKeyCursorScan &&
-				 StringViewEquals(&keyView, &PrimaryKeyShardKey))
+				 StringViewEquals(&keyView, &ContinuationFields.PrimaryKey))
 		{
 			primaryKeyValue = *bson_iter_value(singleContinuationDoc);
+		}
+		else if (EnableIndexScanOnStreamingCursors &&
+				 StringViewEquals(&keyView, &ContinuationFields.SecondaryIndex))
+		{
+			secondaryIndexValue = *bson_iter_value(singleContinuationDoc);
 		}
 	}
 
@@ -2115,7 +2471,7 @@ UpdateCursorInContinuationMapCore(bson_iter_t *singleContinuationDoc, HTAB *curs
 	{
 		ereport(ERROR, (errmsg(
 							"Expected a binary value for %s but instead encountered %s",
-							CursorContinuationValue.string, BsonTypeName(
+							ContinuationFields.Value.string, BsonTypeName(
 								continuationBinaryValue.value_type))));
 	}
 
@@ -2151,6 +2507,17 @@ UpdateCursorInContinuationMapCore(bson_iter_t *singleContinuationDoc, HTAB *curs
 
 		hashEntry->cursorEntry = BsonValueToDocumentPgbson(&primaryKeyValue);
 	}
+
+	if (EnableIndexScanOnStreamingCursors &&
+		secondaryIndexValue.value_type != BSON_TYPE_EOD)
+	{
+		if (hashEntry->secondaryEntry != NULL)
+		{
+			pfree(hashEntry->secondaryEntry);
+		}
+
+		hashEntry->secondaryEntry = BsonValueToDocumentPgbson(&secondaryIndexValue);
+	}
 }
 
 
@@ -2168,7 +2535,7 @@ BuildContinuationMap(pgbson *continuationValue, HTAB *cursorMap)
 		const char *currentField = bson_iter_key(&continuationIterator);
 
 		/* Ignore all other valuesin this stage. */
-		if (strcmp(currentField, "continuation") != 0)
+		if (strcmp(currentField, ContinuationFields.Continuation.string) != 0)
 		{
 			continue;
 		}
@@ -2259,7 +2626,8 @@ void
 SerializeContinuationsToWriter(pgbson_writer *writer, HTAB *cursorMap)
 {
 	pgbson_array_writer childWriter;
-	PgbsonWriterStartArray(writer, "continuation", -1, &childWriter);
+	PgbsonWriterStartArray(writer, ContinuationFields.Continuation.string,
+						   ContinuationFields.Continuation.length, &childWriter);
 
 	HASH_SEQ_STATUS hashStatus;
 	CursorContinuationEntry *entry;
@@ -2270,16 +2638,16 @@ SerializeContinuationsToWriter(pgbson_writer *writer, HTAB *cursorMap)
 		pgbson_writer entryWriter;
 		PgbsonArrayWriterStartDocument(&childWriter, &entryWriter);
 
-		PgbsonWriterAppendUtf8(&entryWriter, CursorContinuationTableName.string,
-							   CursorContinuationTableName.length, entry->tableName);
+		PgbsonWriterAppendUtf8(&entryWriter, ContinuationFields.TableName.string,
+							   ContinuationFields.TableName.length, entry->tableName);
 
 		bson_value_t continuationValue;
 		continuationValue.value_type = BSON_TYPE_BINARY;
 		continuationValue.value.v_binary.subtype = BSON_SUBTYPE_BINARY;
 		continuationValue.value.v_binary.data = (uint8_t *) &entry->continuation;
 		continuationValue.value.v_binary.data_len = sizeof(ItemPointerData);
-		PgbsonWriterAppendValue(&entryWriter, CursorContinuationValue.string,
-								CursorContinuationValue.length,
+		PgbsonWriterAppendValue(&entryWriter, ContinuationFields.Value.string,
+								ContinuationFields.Value.length,
 								&continuationValue);
 
 		if (EnablePrimaryKeyCursorScan &&
@@ -2287,7 +2655,20 @@ SerializeContinuationsToWriter(pgbson_writer *writer, HTAB *cursorMap)
 		{
 			pgbsonelement element = { 0 };
 			PgbsonToSinglePgbsonElement(entry->cursorEntry, &element);
-			PgbsonWriterAppendValue(&entryWriter, "pk", 2, &element.bsonValue);
+			PgbsonWriterAppendValue(&entryWriter, ContinuationFields.PrimaryKey.string,
+									ContinuationFields.PrimaryKey.length,
+									&element.bsonValue);
+		}
+
+		if (EnableIndexScanOnStreamingCursors &&
+			entry->secondaryEntry != NULL)
+		{
+			pgbsonelement element = { 0 };
+			PgbsonToSinglePgbsonElement(entry->secondaryEntry, &element);
+			PgbsonWriterAppendValue(&entryWriter,
+									ContinuationFields.SecondaryIndex.string,
+									ContinuationFields.SecondaryIndex.length,
+									&element.bsonValue);
 		}
 
 		PgbsonArrayWriterEndDocument(&childWriter, &entryWriter);
@@ -2320,12 +2701,15 @@ SerializeContinuationForWorker(HTAB *cursorMap, int32_t batchSize)
 	}
 
 	/* Write the batchCount and batchSize */
-	PgbsonWriterAppendInt32(&finalWriter, "getpage_batchCount", -1, batchSize);
-	PgbsonWriterAppendInt32(&finalWriter, "getpage_batchSizeHint", -1,
+	PgbsonWriterAppendInt32(&finalWriter, ContinuationFields.BatchCount.string,
+							ContinuationFields.BatchCount.length, batchSize);
+	PgbsonWriterAppendInt32(&finalWriter, ContinuationFields.BatchSizeHint.string,
+							ContinuationFields.BatchSizeHint.length,
 							MaxWorkerCursorSize);
 
 	/* We only track the size of attribute 1 (the bson document attribute). */
-	PgbsonWriterAppendInt32(&finalWriter, "getpage_batchSizeAttr", -1, 1);
+	PgbsonWriterAppendInt32(&finalWriter, ContinuationFields.BatchSizeAttribute.string,
+							ContinuationFields.BatchSizeAttribute.length, 1);
 	return PgbsonWriterGetPgbson(&finalWriter);
 }
 
@@ -2347,11 +2731,14 @@ ExtendTailableContinuation(pgbson *continuationValue, int32_t batchSize)
 	}
 
 	/* Write the batchCount and batchSize */
-	PgbsonWriterAppendInt32(&writer, "getpage_batchCount", -1, batchSize);
-	PgbsonWriterAppendInt32(&writer, "getpage_batchSize", -1, MaxWorkerCursorSize);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.BatchCount.string,
+							ContinuationFields.BatchCount.length, batchSize);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.BatchSize.string,
+							ContinuationFields.BatchSize.length, MaxWorkerCursorSize);
 
 	/* We only track the size of attribute 1 (the bson document attribute). */
-	PgbsonWriterAppendInt32(&writer, "getpage_batchSizeAttr", -1, 1);
+	PgbsonWriterAppendInt32(&writer, ContinuationFields.BatchSizeAttribute.string,
+							ContinuationFields.BatchSizeAttribute.length, 1);
 	return PgbsonWriterGetPgbson(&writer);
 }
 
@@ -2515,6 +2902,47 @@ FormFinalCursorResultTuple(pgbson *resultDocument, pgbson *continuation, bool
 
 
 /*
+ * Encodes a raw resume token, optionally embedding a cluster time ahead of the
+ * base64 body. When clusterTime is non-zero the result is prefixed with
+ * RESUME_TOKEN_PREFIX_HEX_LEN hex chars (a type marker + the 8 cluster-time
+ * bytes, network order) so clients can read the timestamp from the leading
+ * bytes; when zero it is the plain base64 body (legacy form). Returns a
+ * palloc'd string.
+ */
+char *
+EncodeResumeTokenWithClusterTime(const char *rawToken, uint64 clusterTime)
+{
+	Assert(rawToken != NULL);
+
+	size_t tokenLen = strlen(rawToken);
+	int base64Len = pg_b64_enc_len(tokenLen);
+	bool hasPrefix = clusterTime != 0;
+	int prefixLen = hasPrefix ? RESUME_TOKEN_PREFIX_HEX_LEN : 0;
+
+	char *encoded = palloc0(prefixLen + base64Len + 1);
+
+	if (hasPrefix)
+	{
+		uint64 networkClusterTime = pg_hton64(clusterTime);
+		uint8 prefixBytes[RESUME_TOKEN_PREFIX_BIN_LEN];
+		prefixBytes[0] = RESUME_TOKEN_TIMESTAMP_TYPE;
+		memcpy(&prefixBytes[1], &networkClusterTime, sizeof(networkClusterTime));
+
+		uint64 hexWritten PG_USED_FOR_ASSERTS_ONLY =
+			hex_encode((const char *) prefixBytes,
+					   RESUME_TOKEN_PREFIX_BIN_LEN, encoded);
+		Assert(hexWritten == (uint64) RESUME_TOKEN_PREFIX_HEX_LEN);
+	}
+
+	int base64Written = pg_b64_encode((char_uint8_compat *) rawToken, (int) tokenLen,
+									  encoded + prefixLen, base64Len);
+	encoded[prefixLen + base64Written] = '\0';
+
+	return encoded;
+}
+
+
+/*
  * Appends the last continuation token to the cursor document.
  */
 static void
@@ -2524,7 +2952,8 @@ AppendLastContinuationTokenToCursor(pgbson_writer *writer, pgbson *lastContinuat
 	bson_iter_t continuationTokenIter;
 
 	/* Make sure the lastContinuationDoc has continuationToken field. */
-	if (!PgbsonInitIteratorAtPath(lastContinuationDoc, "rt",
+	if (!PgbsonInitIteratorAtPath(lastContinuationDoc,
+								  ContinuationFields.ResumeToken.string,
 								  &continuationTokenIter))
 	{
 		ereport(ERROR, (errmsg("Field 'rt' not found in lastContinuationDoc.")));
@@ -2535,21 +2964,32 @@ AppendLastContinuationTokenToCursor(pgbson_writer *writer, pgbson *lastContinuat
 	{
 		const char *resumeToken = bson_iter_utf8(&continuationTokenIter, &length);
 
-		/* Encode resume token */
-		size_t tokenLen = strlen(resumeToken);
-		int encodedLen = pg_b64_enc_len(tokenLen);
-		char *encodedResumeToken = palloc0(encodedLen + 1);
+		/*
+		 * Optional "ct" cluster time gets embedded in the token prefix; absent
+		 * for non-change-stream cursors, where zero yields a plain token.
+		 */
+		uint64 clusterTime = 0;
+		bson_iter_t clusterTimeIter;
+		if (PgbsonInitIteratorAtPath(lastContinuationDoc,
+									 ContinuationFields.ClusterTime.string,
+									 &clusterTimeIter) &&
+			BSON_ITER_HOLDS_INT64(&clusterTimeIter))
+		{
+			clusterTime = (uint64) bson_iter_int64(&clusterTimeIter);
+		}
 
-		encodedLen = pg_b64_encode((char_uint8_compat *) resumeToken, (int) tokenLen,
-								   encodedResumeToken, encodedLen);
-		encodedResumeToken[encodedLen] = '\0';
+		char *encodedResumeToken = EncodeResumeTokenWithClusterTime(resumeToken,
+																	clusterTime);
 
 		/* Write resume token */
 		pgbson_writer resumeTokenWriter;
 		PgbsonWriterInit(&resumeTokenWriter);
 		PgbsonWriterStartDocument(writer, "postBatchResumeToken", 20,
 								  &resumeTokenWriter);
-		PgbsonWriterAppendUtf8(&resumeTokenWriter, "_data", 5, encodedResumeToken);
+		PgbsonWriterAppendUtf8(&resumeTokenWriter,
+							   ContinuationFields.ResumeTokenData.string,
+							   ContinuationFields.ResumeTokenData.length,
+							   encodedResumeToken);
 		PgbsonWriterEndDocument(writer, &resumeTokenWriter);
 
 		pfree(encodedResumeToken);

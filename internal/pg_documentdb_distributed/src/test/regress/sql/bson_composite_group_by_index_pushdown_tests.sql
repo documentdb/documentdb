@@ -3,21 +3,10 @@ SET citus.next_shard_id TO 860000;
 SET documentdb.next_collection_id TO 8600;
 SET documentdb.next_collection_index_id TO 8600;
 
--- enableGroupByDistinctScan and enableDistinctScanForGroupFirst are enabled by
--- default starting in v116. Pin them off here so this suite keeps exercising the
--- non-distinct-scan plan shapes. Remove these pins when the flags are retired.
-SET documentdb.enableGroupByDistinctScan TO off;
-SET documentdb.enableDistinctScanForGroupFirst TO off;
-
-
 -- if documentdb_extended_rum exists, set alternate index handler
 SELECT pg_catalog.set_config('documentdb.alternate_index_handler_name', 'extended_rum', false), extname FROM pg_extension WHERE extname = 'documentdb_extended_rum';
 
 set documentdb.defaultUseCompositeOpClass to on;
-set documentdb.enableGroupByCompoundIdIndexPushdown to on;
-set documentdb_core.enableWriteDocumentsInRepath to on;
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'group_idx_db', '{ "createIndexes": "group_push", "indexes": [ { "name": "a_1", "key": { "a": 1 } }, { "name": "b_c_1", "key": { "b": 1, "c": 1 } } ] }', TRUE);
@@ -108,11 +97,6 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- EDGE CASE: accumulator references grouped field (was the original bug)
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');
 
--- EDGE CASE: GUC off - should NOT decompose
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO off;
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "count": { "$sum": 1 } } } ] }');
-SET documentdb.enableGroupByCompoundIdIndexPushdown TO on;
-
 -----------------------------------------------------------------------------------------------------
 -- these don't work:
 -- does not work with inequality prefix
@@ -123,7 +107,6 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 
 BEGIN;
 set citus.enable_local_execution to off;
-set local documentdb.enableGroupByCompoundIdIndexPushdown to on;
 set local enable_seqscan to off;
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "offset": "$$myVar" }, "count": { "$sum": 1 } } } ], "let": { "myVar": 42 } }');
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('group_idx_db', '{ "aggregate": "group_push", "pipeline": [ { "$group": { "_id": { "b": "$b", "c": "$c" }, "max_b": { "$max": "$b" }, "sum_c": { "$sum": "$c" } } } ] }');
@@ -140,6 +123,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('group_idx_db
 
 TRUNCATE documentdb_data.documents_8601;
 SELECT COUNT(documentdb_api.insert_one('group_idx_db', 'group_push', bson_build_document('_id', i, 'a', i % 100, 'b', i % 10, 'c', i) )) FROM generate_series(1, 1000) AS i;
+ANALYZE documentdb_data.documents_8601;
 
 -----------------------------------------------------------------------------------------------------
 -- Group by $_id (the document's own _id field)

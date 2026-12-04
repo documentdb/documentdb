@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/planner/documentdb_plan_cache.h
  *
@@ -15,12 +16,14 @@
 typedef struct CursorFileState CursorFileState;
 
 void SetupCursorStorage(void);
+void RegisterCursorCleanupBackgroundWorkerJob(void);
 void InitializeFileCursorShmem(void);
 Size FileCursorShmemSize(void);
 
 void DeletePendingCursorFiles(void);
 void GetCurrentCursorCount(int32_t *currentCursorCount, int32_t *measuredCursorCount,
-						   int64_t *lastCursorSize);
+						   int64_t *lastCursorSize,
+						   int64_t *cursorDirectorySizeOnDiskBytes);
 void DeleteCursorFile(const char *cursorName);
 CursorFileState * CreateCursorFile(const char *cursorName,
 								   bool useFileBasedCursors);

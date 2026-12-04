@@ -467,25 +467,19 @@ dependencies = [
 
 [[package]]
 name = "deadpool"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0be2b1d1d6ec8d846f05e137292d0b89133caf95ef33695424c09568bdd39b1b"
+version = "0.13.1"
 dependencies = [
  "deadpool-runtime",
- "lazy_static",
- "num_cpus",
  "tokio",
 ]
 
 [[package]]
 name = "deadpool-postgres"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d697d376cbfa018c23eb4caab1fd1883dd9c906a8c034e8d9a3cb06a7e0bef9"
+version = "0.14.2"
 dependencies = [
  "async-trait",
  "deadpool",
- "getrandom 0.2.17",
+ "getrandom 0.4.2",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -493,9 +487,7 @@ dependencies = [
 
 [[package]]
 name = "deadpool-runtime"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
+version = "0.3.1"
 dependencies = [
  "tokio",
 ]
@@ -616,13 +608,16 @@ dependencies = [
  "dashmap",
  "deadpool",
  "deadpool-postgres",
- "documentdb_macros",
  "dyn-clone",
  "either",
  "hex",
  "metrics",
+ "nacelle",
+ "num_cpus",
  "once_cell",
  "openssl",
+ "proc-macro2",
+ "quote",
  "rand 0.10.2",
  "regex",
  "scc",
@@ -630,11 +625,13 @@ dependencies = [
  "serde_json",
  "socket2",
  "strum_macros",
+ "syn",
  "tokio",
  "tokio-openssl",
  "tokio-postgres",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "whoami",
 ]
@@ -655,10 +652,6 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
 ]
-
-[[package]]
-name = "documentdb_macros"
-version = "0.1.0"
 
 [[package]]
 name = "documentdb_tests"
@@ -892,11 +885,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.0",
  "wasip2",
  "wasip3",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -958,9 +953,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hermit-abi"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "hex"
@@ -1523,6 +1518,62 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "nacelle"
+version = "0.3.3"
+dependencies = [
+ "bytes",
+ "nacelle-codec",
+ "nacelle-core",
+ "nacelle-openssl",
+ "nacelle-tcp",
+ "tokio",
+]
+
+[[package]]
+name = "nacelle-codec"
+version = "0.3.3"
+dependencies = [
+ "bytes",
+ "tokio",
+]
+
+[[package]]
+name = "nacelle-core"
+version = "0.3.3"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "metrics",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "nacelle-openssl"
+version = "0.3.3"
+dependencies = [
+ "nacelle-core",
+ "openssl",
+ "openssl-sys",
+]
+
+[[package]]
+name = "nacelle-tcp"
+version = "0.3.3"
+dependencies = [
+ "bytes",
+ "nacelle-codec",
+ "nacelle-core",
+ "nacelle-openssl",
+ "openssl",
+ "socket2",
+ "tokio",
+ "tokio-openssl",
+ "tracing",
 ]
 
 [[package]]
@@ -2545,9 +2596,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.1"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67dee974fe86fd92cc45b7a95fdd2f99a36a6d7b0d431a231178d3d670bbcc6"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
@@ -2586,8 +2637,6 @@ dependencies = [
 [[package]]
 name = "tokio-postgres"
 version = "0.7.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -2603,6 +2652,7 @@ dependencies = [
  "postgres-protocol",
  "postgres-types",
  "rand 0.10.2",
+ "sha1",
  "socket2",
  "tokio",
  "tokio-util",

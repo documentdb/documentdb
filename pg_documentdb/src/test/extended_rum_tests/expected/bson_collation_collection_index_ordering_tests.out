@@ -1,0 +1,332 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- SPDX-License-Identifier: MIT
+SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
+SET documentdb.next_collection_id TO 3100;
+SET documentdb.next_collection_index_id TO 3100;
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enable_collation_with_create_collection TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET documentdb.enable_collated_unique_indexes TO on;
+SET documentdb.enable_composite_unique_optional_key TO on;
+SET documentdb.defaultUseCompositeOpClass TO on;
+SET documentdb.enableExtendedExplainPlans TO on;
+SET documentdb.use_pg_stats_live_tuples_for_count TO off;
+SELECT documentdb_api.create_collection_with_options(
+    'collation_collection_ordering_db', 'count_values',
+    '{"collation":{"locale":"fr","strength":1}}');
+NOTICE:  creating collection
+ create_collection_with_options 
+--------------------------------
+ t
+(1 row)
+
+SELECT 'documentdb_data.documents_' || collection_id AS ordering_table
+FROM documentdb_api_catalog.collections
+WHERE database_name = 'collation_collection_ordering_db'
+  AND collection_name = 'count_values' \gset
+\d :ordering_table
+          Table "documentdb_data.documents_3101"
+     Column      |  Type  | Collation | Nullable | Default 
+-----------------+--------+-----------+----------+---------
+ shard_key_value | bigint |           | not null | 
+ object_id       | bson   |           | not null | 
+ document        | bson   |           | not null | 
+Indexes:
+    "collection_pk_3101" PRIMARY KEY, btree (shard_key_value, object_id)
+    "documents_rum_index_3101" EXCLUDE USING documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "_id" ]', tl='2691', mkp='true', cl='fr-u-ks-level1') WITH =?=, documentdb_api_internal.generate_unique_shard_document(document, shard_key_value, '{ "_id" : { "$numberInt" : "1" } }'::bson, false, true, 'fr-u-ks-level1'::text) documentdb_extended_rum_catalog.bson_extended_rum_unique_shard_path_ops (cmp='true', optsk='3101') WITH OPERATOR(documentdb_api_internal.=#=))
+Check constraints:
+    "shard_key_value_check" CHECK (shard_key_value = '3101'::bigint)
+
+-- The binary primary key and collated backing are one logical _id_ index.
+SELECT document FROM bson_aggregation_pipeline(
+    'collation_collection_ordering_db',
+    '{"aggregate":"count_values","pipeline":[{"$collStats":{"count":{},"storageStats":{}}},{"$project":{"_id":0,"count":1,"logical_indexes":"$storageStats.nindexes","index_size_entries":{"$size":{"$objectToArray":"$storageStats.indexSizes"}}}}]}');
+                                                            document                                                             
+---------------------------------------------------------------------------------------------------------------------------------
+ { "count" : { "$numberInt" : "0" }, "logical_indexes" : { "$numberInt" : "1" }, "index_size_entries" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT COUNT(documentdb_api.insert_one(
+    'collation_collection_ordering_db',
+    'count_values',
+    bson_build_document('_id', id, 'value', value)))
+FROM (VALUES
+    (1, 'cafe'),
+    (2, 'CAFE'),
+    (3, convert_from(decode('636166c3a9', 'hex'), 'UTF8')),
+    (4, convert_from(decode('434146c389', 'hex'), 'UTF8'))
+) AS docs(id, value);
+ count 
+-------
+     4
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline(
+    'collation_collection_ordering_db',
+    '{"aggregate":"count_values","pipeline":[{"$collStats":{"count":{},"storageStats":{}}},{"$project":{"_id":0,"count":1,"logical_indexes":"$storageStats.nindexes","index_size_entries":{"$size":{"$objectToArray":"$storageStats.indexSizes"}},"id_index_has_storage":{"$gt":["$storageStats.indexSizes._id_",0]}}}]}');
+                                                                            document                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "count" : { "$numberInt" : "4" }, "logical_indexes" : { "$numberInt" : "1" }, "index_size_entries" : { "$numberInt" : "1" }, "id_index_has_storage" : true }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'collation_collection_ordering_db',
+    '{
+      "createIndexes": "count_values",
+      "indexes": [
+        {
+          "key": { "value": 1 },
+          "name": "idx_value_fr_s1",
+          "collation": { "locale": "fr", "strength": 1 },
+          "storageEngine": { "enableOrderedIndex": true }
+        },
+        {
+          "key": { "value": 1 },
+          "name": "idx_value_fr_s2",
+          "collation": { "locale": "fr", "strength": 2 },
+          "storageEngine": { "enableOrderedIndex": true }
+        },
+        {
+          "key": { "value": 1 },
+          "name": "idx_value_simple",
+          "collation": { "locale": "simple" },
+          "storageEngine": { "enableOrderedIndex": true }
+        }
+      ]
+    }',
+    true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "4" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+\d :ordering_table
+          Table "documentdb_data.documents_3101"
+     Column      |  Type  | Collation | Nullable | Default 
+-----------------+--------+-----------+----------+---------
+ shard_key_value | bigint |           | not null | 
+ object_id       | bson   |           | not null | 
+ document        | bson   |           | not null | 
+Indexes:
+    "collection_pk_3101" PRIMARY KEY, btree (shard_key_value, object_id)
+    "documents_rum_index_3101" EXCLUDE USING documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "_id" ]', tl='2691', mkp='true', cl='fr-u-ks-level1') WITH =?=, documentdb_api_internal.generate_unique_shard_document(document, shard_key_value, '{ "_id" : { "$numberInt" : "1" } }'::bson, false, true, 'fr-u-ks-level1'::text) documentdb_extended_rum_catalog.bson_extended_rum_unique_shard_path_ops (cmp='true', optsk='3101') WITH OPERATOR(documentdb_api_internal.=#=))
+    "documents_rum_index_3102" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "value" ]', tl='2691', mkp='true', cl='fr-u-ks-level1'))
+    "documents_rum_index_3103" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "value" ]', tl='2691', mkp='true', cl='fr-u-ks-level2'))
+    "documents_rum_index_3104" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "value" ]', tl='2691', mkp='true'))
+Check constraints:
+    "shard_key_value_check" CHECK (shard_key_value = '3101'::bigint)
+
+SELECT document FROM bson_aggregation_pipeline(
+    'collation_collection_ordering_db',
+    '{"aggregate":"count_values","pipeline":[{"$collStats":{"count":{},"storageStats":{}}},{"$project":{"_id":0,"count":1,"logical_indexes":"$storageStats.nindexes","index_size_entries":{"$size":{"$objectToArray":"$storageStats.indexSizes"}},"id_index_has_storage":{"$gt":["$storageStats.indexSizes._id_",0]}}}]}');
+                                                                            document                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "count" : { "$numberInt" : "4" }, "logical_indexes" : { "$numberInt" : "4" }, "index_size_entries" : { "$numberInt" : "4" }, "id_index_has_storage" : true }
+(1 row)
+
+SET enable_seqscan TO off;
+SET enable_bitmapscan TO off;
+SET documentdb.forceIndexOnlyScanIfAvailable TO on;
+-- Omitted, null, and empty command collations inherit the collection default.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" } }')
+$cmd$);
+                                         run_explain_and_trim                                         
+------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: collation_collection_ordering_db.count_values
+         indexName: idx_value_fr_s1
+         indexKey: {"value": 1}
+         indexCollation: fr-u-ks-level1
+         isMultiKey: false
+         indexBounds: ["value": ["cafe", "cafe"]]
+         ->  Index Only Scan using idx_value_fr_s1 on documents_3101 collection
+               Index Cond: (document @= '{ "value" : "cafe", "collation" : "fr-u-ks-level1" }'::bson)
+(10 rows)
+
+SELECT document FROM documentdb_api.count_query(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" } }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": null }')
+$cmd$);
+                                         run_explain_and_trim                                         
+------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: collation_collection_ordering_db.count_values
+         indexName: idx_value_fr_s1
+         indexKey: {"value": 1}
+         indexCollation: fr-u-ks-level1
+         isMultiKey: false
+         indexBounds: ["value": ["cafe", "cafe"]]
+         ->  Index Only Scan using idx_value_fr_s1 on documents_3101 collection
+               Index Cond: (document @= '{ "value" : "cafe", "collation" : "fr-u-ks-level1" }'::bson)
+(10 rows)
+
+SELECT document FROM documentdb_api.count_query(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": null }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": {} }')
+$cmd$);
+                                         run_explain_and_trim                                         
+------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: collation_collection_ordering_db.count_values
+         indexName: idx_value_fr_s1
+         indexKey: {"value": 1}
+         indexCollation: fr-u-ks-level1
+         isMultiKey: false
+         indexBounds: ["value": ["cafe", "cafe"]]
+         ->  Index Only Scan using idx_value_fr_s1 on documents_3101 collection
+               Index Cond: (document @= '{ "value" : "cafe", "collation" : "fr-u-ks-level1" }'::bson)
+(10 rows)
+
+SELECT document FROM documentdb_api.count_query(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": {} }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "4" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Meaningful explicit collations select their matching ordered indexes.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": { "locale": "fr", "strength": 2 } }')
+$cmd$);
+                                         run_explain_and_trim                                         
+------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: collation_collection_ordering_db.count_values
+         indexName: idx_value_fr_s2
+         indexKey: {"value": 1}
+         indexCollation: fr-u-ks-level2
+         isMultiKey: false
+         indexBounds: ["value": ["cafe", "cafe"]]
+         ->  Index Only Scan using idx_value_fr_s2 on documents_3101 collection
+               Index Cond: (document @= '{ "value" : "cafe", "collation" : "fr-u-ks-level2" }'::bson)
+(10 rows)
+
+SELECT document FROM documentdb_api.count_query(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": { "locale": "fr", "strength": 2 } }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "2" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_count(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": { "locale": "simple" } }')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: collation_collection_ordering_db.count_values
+         indexName: idx_value_simple
+         indexKey: {"value": 1}
+         isMultiKey: false
+         indexBounds: ["value": ["cafe", "cafe"]]
+         ->  Index Only Scan using idx_value_simple on documents_3101 collection
+               Index Cond: (document @= '{ "value" : "cafe" }'::bson)
+(9 rows)
+
+SELECT document FROM documentdb_api.count_query(
+    'collation_collection_ordering_db',
+    '{ "count": "count_values", "query": { "value": "cafe" }, "collation": { "locale": "simple" } }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+CALL documentdb_api.drop_indexes('collation_collection_ordering_db',
+    '{"dropIndexes":"count_values","index":"idx_value_simple"}');
+                          retval                          
+----------------------------------------------------------
+ { "ok" : true, "nIndexesWas" : { "$numberLong" : "4" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline(
+    'collation_collection_ordering_db',
+    '{"aggregate":"count_values","pipeline":[{"$collStats":{"count":{},"storageStats":{}}},{"$project":{"_id":0,"count":1,"logical_indexes":"$storageStats.nindexes","index_size_entries":{"$size":{"$objectToArray":"$storageStats.indexSizes"}}}}]}');
+                                                            document                                                             
+---------------------------------------------------------------------------------------------------------------------------------
+ { "count" : { "$numberInt" : "4" }, "logical_indexes" : { "$numberInt" : "3" }, "index_size_entries" : { "$numberInt" : "3" } }
+(1 row)
+
+-- A simple-collation control needs only the binary primary key.
+SELECT documentdb_api.create_collection_with_options(
+    'collation_collection_ordering_db', 'simple_control',
+    '{"collation":{"locale":"simple"}}');
+NOTICE:  creating collection
+ create_collection_with_options 
+--------------------------------
+ t
+(1 row)
+
+SELECT 'documentdb_data.documents_' || collection_id AS simple_table
+FROM documentdb_api_catalog.collections
+WHERE database_name = 'collation_collection_ordering_db'
+  AND collection_name = 'simple_control' \gset
+\d :simple_table
+          Table "documentdb_data.documents_3102"
+     Column      |  Type  | Collation | Nullable | Default 
+-----------------+--------+-----------+----------+---------
+ shard_key_value | bigint |           | not null | 
+ object_id       | bson   |           | not null | 
+ document        | bson   |           | not null | 
+Indexes:
+    "collection_pk_3102" PRIMARY KEY, btree (shard_key_value, object_id)
+Check constraints:
+    "shard_key_value_check" CHECK (shard_key_value = '3102'::bigint)
+
+SELECT document FROM bson_aggregation_pipeline(
+    'collation_collection_ordering_db',
+    '{"aggregate":"simple_control","pipeline":[{"$collStats":{"count":{},"storageStats":{}}},{"$project":{"_id":0,"count":1,"logical_indexes":"$storageStats.nindexes","index_size_entries":{"$size":{"$objectToArray":"$storageStats.indexSizes"}}}}]}');
+                                                            document                                                             
+---------------------------------------------------------------------------------------------------------------------------------
+ { "count" : { "$numberInt" : "0" }, "logical_indexes" : { "$numberInt" : "1" }, "index_size_entries" : { "$numberInt" : "1" } }
+(1 row)
+
+RESET documentdb.use_pg_stats_live_tuples_for_count;
+RESET documentdb.forceIndexOnlyScanIfAvailable;
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET documentdb.enableExtendedExplainPlans;
+RESET documentdb.defaultUseCompositeOpClass;
+RESET documentdb.enable_composite_unique_optional_key;
+RESET documentdb.enable_collated_unique_indexes;
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+RESET documentdb.enable_collation_with_create_collection;
+RESET documentdb_core.enableCollation;
+RESET search_path;

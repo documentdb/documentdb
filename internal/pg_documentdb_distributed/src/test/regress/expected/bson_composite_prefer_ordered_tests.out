@@ -38,7 +38,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_db2', '{ "c
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_68501" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_68502" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "a" ]', tl='2691'))
+    "documents_rum_index_68502" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "a" ]', tl='2691', mkp='true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '68501'::bigint)
 
@@ -251,13 +251,13 @@ $cmd$);
    Filter: (collection.document @<= '{ "a" : { "$numberInt" : "4" } }'::bson)
 (3 rows)
 
-SELECT document FROM bson_aggregation_pipeline('comp_db2', '{ "aggregate": "ordered_delete", "pipeline": [ { "$match": { "a": { "$lte": 4 } } }, { "$group": { "_id": "$a", "c": { "$count": {} } }} ] }');
+SELECT document FROM bson_aggregation_pipeline('comp_db2', '{ "aggregate": "ordered_delete", "pipeline": [ { "$match": { "a": { "$lte": 4 } } }, { "$group": { "_id": "$a", "c": { "$count": {} } }}, { "$sort": { "_id": 1 } } ] }');
                               document                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "5000" } }
  { "_id" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "3001" } }
- { "_id" : { "$numberInt" : "4" }, "c" : { "$numberInt" : "5000" } }
  { "_id" : { "$numberInt" : "3" }, "c" : { "$numberInt" : "2501" } }
+ { "_id" : { "$numberInt" : "4" }, "c" : { "$numberInt" : "5000" } }
 (4 rows)
 
 reset enable_indexscan;
@@ -280,7 +280,7 @@ $cmd$);
          Order By: (collection.document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
 (7 rows)
 
-SELECT document FROM bson_aggregation_pipeline('comp_db2', '{ "aggregate": "ordered_delete", "pipeline": [ { "$match": { "a": { "$lte": 4 } } }, { "$group": { "_id": "$a", "c": { "$count": {} } }} ] }');
+SELECT document FROM bson_aggregation_pipeline('comp_db2', '{ "aggregate": "ordered_delete", "pipeline": [ { "$match": { "a": { "$lte": 4 } } }, { "$group": { "_id": "$a", "c": { "$count": {} } }}, { "$sort": { "_id": 1 } } ] }');
                               document                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "5000" } }
@@ -416,7 +416,7 @@ $cmd$);
    indexBounds: ["a": [2, 4], "b": (MinKey, MaxKey), "c": [3, 5]]
    innerScanLoops: 151 loops
    scanType: ordered
-   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 24)]
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 78)]
    ->  Index Scan using a_1 on documentdb_data.documents_68503_685006 collection (actual rows=90 loops=1)
          Output: document
          Index Cond: ((collection.document @>= '{ "a" : { "$numberInt" : "2" } }'::bson) AND (collection.document @<= '{ "a" : { "$numberInt" : "4" } }'::bson) AND (collection.document @>= '{ "c" : { "$numberInt" : "3" } }'::bson) AND (collection.document @<= '{ "c" : { "$numberInt" : "5" } }'::bson))
@@ -436,7 +436,7 @@ $cmd$);
    indexBounds: ["a": DESC[2, 4], "b": DESC(MinKey, MaxKey), "c": DESC[3, 5]]
    innerScanLoops: 151 loops
    scanType: ordered
-   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 6)]
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 63)]
    ->  Index Scan using a_1 on documentdb_data.documents_68504_685008 collection (actual rows=90 loops=1)
          Output: document
          Index Cond: ((collection.document @>= '{ "a" : { "$numberInt" : "2" } }'::bson) AND (collection.document @<= '{ "a" : { "$numberInt" : "4" } }'::bson) AND (collection.document @>= '{ "c" : { "$numberInt" : "3" } }'::bson) AND (collection.document @<= '{ "c" : { "$numberInt" : "5" } }'::bson))

@@ -1,5 +1,15 @@
 CREATE SCHEMA IF NOT EXISTS documentdb_distributed_test_helpers;
 
+CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.refresh_pg_stat_snapshot()
+RETURNS void
+AS $$
+BEGIN
+    PERFORM pg_stat_force_next_flush();
+    PERFORM pg_stat_clear_snapshot();
+END;
+$$
+LANGUAGE plpgsql;
+
 SELECT citus_set_coordinator_host('localhost', current_setting('port')::integer);
 SELECT citus_set_node_property('localhost', current_setting('port')::integer, 'shouldhaveshards', true);
 
@@ -130,6 +140,9 @@ BEGIN
   FOR v_explain_row IN EXECUTE p_query
   LOOP
     IF v_explain_row ~ '^\s+Disabled: true\s*$' THEN
+      CONTINUE;
+    ELSIF v_explain_row ~ '^\s+Replaces: Scan on collection\s*$' THEN
+      -- Omit the generic replacement label, not physical scans or their quals.
       CONTINUE;
     ELSIF v_explain_row ~ '^\s+Index Searches: [0-9]+\s*$' THEN
       CONTINUE;
@@ -273,7 +286,7 @@ DECLARE
   indexRequest text;
   index_cmd_stored text;
   attempt_count int := 0;
-  max_attempts int := 600;
+  max_attempts int := 1800;
 BEGIN
   SET search_path TO documentdb_core,documentdb_api;
   SELECT * INTO create_index_response FROM documentdb_api.create_indexes_background(p_database_name, p_index_spec);
@@ -303,10 +316,12 @@ BEGIN
           
           COMMIT; -- COMMIT so that CREATE INDEX CONCURRENTLY does not wait for documentdb_distributed_test_helpers.create_indexes_background
 
-          -- Background index builds can take longer on slower CI runners.
-          -- Allow up to 60 seconds before treating the build as hung.
+          -- Background index builds can take longer on slower CI runners, and a
+          -- CREATE INDEX CONCURRENTLY has to wait out every snapshot held by tests
+          -- running in parallel. Allow up to 180 seconds before treating the build
+          -- as hung.
           IF attempt_count >= max_attempts THEN
-            SELECT string_agg(index_cmd || index_cmd_status || comment || attempt || update_time, ',') into index_cmd_stored FROM documentdb_api_catalog.documentdb_index_queue;
+            SELECT string_agg(concat_ws(':', index_cmd, index_cmd_status, comment, attempt, update_time), ',') into index_cmd_stored FROM documentdb_api_catalog.documentdb_index_queue;
             RAISE INFO 'Index Queue Commands: %', index_cmd_stored;
             SELECT string_agg(index_id || ':' || collection_id || ':' || index_is_valid, ',') into index_cmd_stored FROM documentdb_api_catalog.collection_indexes;
             RAISE INFO 'Collection Indexes: %', index_cmd_stored;

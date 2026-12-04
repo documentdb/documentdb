@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Licensed under the MIT License. See LICENSE in the project root for license information.
+ * SPDX-License-Identifier: MIT
  *
  * src/sharding.c
  *
@@ -32,17 +34,16 @@
 #include "utils/guc_utils.h"
 #include "utils/version_utils.h"
 #include "utils/list_utils.h"
+#include "utils/role_utils.h"
 #include "index_am/index_am_extend_create.h"
 #include "index_am/index_am_utils.h"
 #include "metadata/index.h"
 #include "commands/retryable_writes.h"
-#include "rbac_hooks.h"
 
 extern bool EnableNativeColocation;
 extern int ShardingMaxChunks;
 extern char *ApiGucPrefixV2;
 extern bool EnableRbacCompliantSchemas;
-extern bool EnablePrepareUnique;
 
 /* Metadata about shard keys - this is unchanged through
  * iterating though the query for the shard key.
@@ -1446,7 +1447,8 @@ ShardCollectionCore(ShardCollectionArgs *args)
 								args->databaseName, args->collectionName)));
 		}
 
-		CreateCollection(databaseDatum, collectionDatum);
+		bool canUseLibPq = false;
+		CreateCollection(databaseDatum, collectionDatum, canUseLibPq);
 		collection = GetMongoCollectionByNameDatum(
 			databaseDatum, collectionDatum, AccessShareLock);
 
@@ -1461,6 +1463,8 @@ ShardCollectionCore(ShardCollectionArgs *args)
 		}
 	}
 
+	EnsureCollectionOwner(collection);
+
 	if (collection->shardKey == NULL &&
 		args->shardingMode != ShardCollectionMode_Shard)
 	{
@@ -1470,6 +1474,13 @@ ShardCollectionCore(ShardCollectionArgs *args)
 						errdetail_log(
 							"Can not re/unshard collection that is not sharded: %s.%s",
 							args->databaseName, args->collectionName)));
+	}
+
+	if (collection->options.collationString[0] != '\0')
+	{
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg(
+							"Sharding, resharding, or unsharding a collection with a non-simple default collation is not supported")));
 	}
 
 	if (!args->forceRedistribution &&
@@ -1534,8 +1545,7 @@ ShardCollectionCore(ShardCollectionArgs *args)
 	/*
 	 * Planner statistics are intentionally not touched here. The statsEnabled
 	 * collection metadata is left enabled throughout, so this flow performs no
-	 * options update on the collections reference table (which would otherwise
-	 * deadlock against the commutative shard_key update above). The statistics
+	 * options update on the collections reference table. The statistics
 	 * objects on the old data table are dropped when that table is dropped, and
 	 * the index recreation below recreates them on the rebuilt table because the
 	 * collection still has statistics enabled.
@@ -1548,6 +1558,15 @@ ShardCollectionCore(ShardCollectionArgs *args)
 					 "CREATE TABLE %s (LIKE %s INCLUDING ALL EXCLUDING INDEXES EXCLUDING STATISTICS)",
 					 tmpDataTableName, qualifiedDataTableName);
 	ExtensionExecuteQueryViaSPI(queryInfo->data, readOnly, SPI_OK_UTILITY, &isNull);
+
+	/* LIKE does not copy replica identity; restore it before creating the shards. */
+	if (collection->options.changeStreamPreAndPostImagesEnabled)
+	{
+		resetStringInfo(queryInfo);
+		appendStringInfo(queryInfo,
+						 "ALTER TABLE %s REPLICA IDENTITY FULL", tmpDataTableName);
+		ExtensionExecuteQueryViaSPI(queryInfo->data, readOnly, SPI_OK_UTILITY, &isNull);
+	}
 
 	/* change the shard_key_value constraint */
 	resetStringInfo(queryInfo);
@@ -1697,22 +1716,19 @@ ShardCollectionCore(ShardCollectionArgs *args)
 	bool isPrepareUniqueArrayNull = true;
 	Datum prepareUniqueNamesArray = (Datum) 0;
 
-	if (EnablePrepareUnique)
-	{
-		/* Get prepareUnique index names that need to be converted after rebuilt. */
-		resetStringInfo(queryInfo);
-		appendStringInfo(queryInfo,
-						 " SELECT array_agg((index_spec).index_name)::text[] FROM %s.collection_indexes WHERE "
-						 "(index_is_valid OR %s.index_build_is_in_progress(index_id)) AND collection_id = %lu AND "
-						 "(index_spec).index_options::%s OPERATOR(%s.#=) '{\"prepareUnique\": true}';",
-						 ApiCatalogSchemaName, ApiInternalSchemaName,
-						 collection->collectionId, FullBsonTypeName,
-						 ApiCatalogSchemaName);
+	/* Get prepareUnique index names that need to be converted after rebuilt. */
+	resetStringInfo(queryInfo);
+	appendStringInfo(queryInfo,
+					 " SELECT array_agg((index_spec).index_name)::text[] FROM %s.collection_indexes WHERE "
+					 "(index_is_valid OR %s.index_build_is_in_progress(index_id)) AND collection_id = %lu AND "
+					 "(index_spec).index_options::%s OPERATOR(%s.#=) '{\"prepareUnique\": true}';",
+					 ApiCatalogSchemaName, ApiInternalSchemaName,
+					 collection->collectionId, FullBsonTypeName,
+					 ApiCatalogSchemaName);
 
-		prepareUniqueNamesArray = ExtensionExecuteQueryViaSPI(queryInfo->data, readOnly,
-															  SPI_OK_SELECT,
-															  &isPrepareUniqueArrayNull);
-	}
+	prepareUniqueNamesArray = ExtensionExecuteQueryViaSPI(queryInfo->data, readOnly,
+														  SPI_OK_SELECT,
+														  &isPrepareUniqueArrayNull);
 
 	/* Get extended index ids to be recreated from metadata, including valid and in-progress indexes*/
 	bool isExtendedIndexIdsArrayNull = true;
@@ -1800,16 +1816,18 @@ ShardCollectionCore(ShardCollectionArgs *args)
 		int savedGUCLevel = NewGUCNestLevel();
 		SetGUCLocally(psprintf("%s.defaultUseCompositeOpClass", ApiGucPrefixV2), "false");
 
-		bool buildAsUniqueForPrepareUnique = EnablePrepareUnique;
+		bool buildAsUniqueForPrepareUnique = true;
 		CreateIndexesArg createIndexesArg = ParseCreateIndexesArg(&databaseDatum,
-																  createIndexesMsg,
-																  buildAsUniqueForPrepareUnique);
+																  createIndexesMsg);
 		bool skipCheckCollectionCreate = createIndexesArg.blocking;
 		bool uniqueIndexOnly = false;
 
 		/* We call it good if it doesn't throw. */
+		List *optionalIndexList = NIL;
 		create_indexes_non_concurrently(databaseDatum, createIndexesArg,
-										skipCheckCollectionCreate, uniqueIndexOnly);
+										skipCheckCollectionCreate, uniqueIndexOnly,
+										buildAsUniqueForPrepareUnique,
+										optionalIndexList);
 
 		/* recreate extended indexes */
 		if (EnableExtendedIndexes)

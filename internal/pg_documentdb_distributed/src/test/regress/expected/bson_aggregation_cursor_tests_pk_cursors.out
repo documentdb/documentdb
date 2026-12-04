@@ -1,7 +1,11 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, documentdb_api, documentdb_core, public;
 SET documentdb.next_collection_id TO 400;
 SET documentdb.next_collection_index_id TO 400;
 SET citus.next_shard_id TO 40000;
+-- These assertions cover legacy primary-key scan and continuation behavior.
+SET documentdb.enableDynamicCursors TO off;
 -- insert 10 documents - but insert the _id as reverse order of insertion order (so that TID and insert order do not match)
 DO $$
 DECLARE i int;
@@ -535,7 +539,7 @@ EXPLAIN (VERBOSE OFF, COSTS OFF, BUFFERS OFF, ANALYZE ON, TIMING OFF, SUMMARY OF
                cursorScanType: streaming
                ->  Bitmap Heap Scan on documents_402_40013 collection (actual rows=1 loops=1)
                      Recheck Cond: (document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ "003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] }'::documentdb_core.bson)
-                     Filter: ((object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : \"003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }","{ \"\" : \"002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }"}'::documentdb_core.bson[])) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson) AND ((shard_key_value = '-8689222912922845676'::bigint) OR (shard_key_value = '-1683133392141199226'::bigint)))
+                     Filter: ((object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : \"003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }","{ \"\" : \"002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }"}'::documentdb_core.bson[])) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson))
                      Heap Blocks: exact=1
                      ->  Bitmap Index Scan on _id_ (actual rows=1 loops=1)
                            Index Cond: (document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ "003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] }'::documentdb_core.bson)
@@ -558,7 +562,7 @@ EXPLAIN (VERBOSE OFF, COSTS OFF, BUFFERS OFF, ANALYZE ON, TIMING OFF, SUMMARY OF
                Page Size Hint: 16777216 bytes
                ->  Bitmap Heap Scan on documents_402_40013 collection (actual rows=1 loops=1)
                      Recheck Cond: (document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ "003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] }'::documentdb_core.bson)
-                     Filter: ((object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : \"003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }","{ \"\" : \"002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }"}'::documentdb_core.bson[])) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_402_40011", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "4" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND ((shard_key_value = '-8689222912922845676'::bigint) OR (shard_key_value = '-1683133392141199226'::bigint)))
+                     Filter: ((object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : \"003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }","{ \"\" : \"002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }"}'::documentdb_core.bson[])) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_402_40011", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "4" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson))
                      Heap Blocks: exact=1
                      ->  Bitmap Index Scan on _id_ (actual rows=1 loops=1)
                            Index Cond: (document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ "003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ] }'::documentdb_core.bson)
@@ -656,7 +660,7 @@ EXPLAIN (VERBOSE OFF, COSTS OFF, BUFFERS OFF, ANALYZE ON, TIMING OFF, SUMMARY OF
                cursorScanType: streaming
                ->  Bitmap Heap Scan on documents_402_40019 collection (actual rows=13 loops=1)
                      Recheck Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "_id" : { "min" : "002", "max" : "015", "minInclusive" : false, "maxInclusive" : false } }'::documentdb_core.bson)
-                     Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "sk" : "skval" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>) '{ "" : "002" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : "015" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>=) '{ "" : "" }'::documentdb_core.bson) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson) AND (shard_key_value = '5502411283078044214'::bigint))
+                     Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "sk" : "skval" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>) '{ "" : "002" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : "015" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>=) '{ "" : "" }'::documentdb_core.bson) AND documentdb_api_internal.cursor_state(document, '{ }'::documentdb_core.bson))
                      Heap Blocks: exact=5
                      ->  Bitmap Index Scan on _id_ (actual rows=13 loops=1)
                            Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "_id" : { "min" : "002", "max" : "015", "minInclusive" : false, "maxInclusive" : false } }'::documentdb_core.bson)
@@ -680,7 +684,7 @@ EXPLAIN (VERBOSE OFF, COSTS OFF, BUFFERS OFF, ANALYZE ON, TIMING OFF, SUMMARY OF
                Continuation: { "table_name" : "documents_402_40019", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } }
                ->  Bitmap Heap Scan on documents_402_40019 collection (actual rows=7 loops=1)
                      Recheck Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "_id" : { "min" : "002", "max" : "015", "minInclusive" : false, "maxInclusive" : false } }'::documentdb_core.bson)
-                     Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "sk" : "skval" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>) '{ "" : "002" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : "015" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>=) '{ "" : "" }'::documentdb_core.bson) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_402_40019", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "4" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson) AND (shard_key_value = '5502411283078044214'::bigint))
+                     Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "sk" : "skval" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>) '{ "" : "002" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : "015" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.>=) '{ "" : "" }'::documentdb_core.bson) AND documentdb_api_internal.cursor_state(document, '{ "continuation" : [ { "table_name" : "documents_402_40019", "value" : { "$binary" : { "base64" : "AAAAAAIA", "subType" : "00" } } } ], "getpage_batchCount" : { "$numberInt" : "4" }, "getpage_batchSizeHint" : { "$numberInt" : "16777216" }, "getpage_batchSizeAttr" : { "$numberInt" : "1" } }'::documentdb_core.bson))
                      Heap Blocks: exact=4
                      ->  Bitmap Index Scan on _id_ (actual rows=13 loops=1)
                            Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "_id" : { "min" : "002", "max" : "015", "minInclusive" : false, "maxInclusive" : false } }'::documentdb_core.bson)

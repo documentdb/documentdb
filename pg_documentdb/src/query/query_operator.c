@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * src/query/query_operator.c
  *
@@ -144,9 +145,9 @@ typedef struct MatchNamespaceFiltersContext
 	bool isInvalidNSFilters;
 } MatchNamespaceFiltersContext;
 
-extern bool EnableObjectIdFuncExprConversion;
-extern bool EnablePartialFilterEvalOnPlanner;
 extern bool EnableSupportFunctionIdPushdown;
+extern bool EnableBsonTypeArgumentValidation;
+extern bool EnableShardedQualPlannerOptimization;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -293,6 +294,7 @@ ThrowInvalidRegexOptions(char c)
 /* --------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(bson_query_match);
 PG_FUNCTION_INFO_V1(bson_true_match);
+PG_FUNCTION_INFO_V1(shard_key_qual);
 PG_FUNCTION_INFO_V1(query_match_support);
 
 
@@ -393,6 +395,18 @@ bson_query_match(PG_FUNCTION_ARGS)
  */
 Datum
 bson_true_match(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(true);
+}
+
+
+/*
+ * The marker's RestrictInfo is shared by shard_key_value and composite index
+ * paths to avoid a redundant BitmapAnd. Runtime evaluation returns true;
+ * the BSON query quals still enforce matching.
+ */
+Datum
+shard_key_qual(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_BOOL(true);
 }
@@ -524,6 +538,86 @@ ReplaceBsonQueryOperators(Query *node, ParamListInfo boundParams)
 	context.boundParams = boundParams;
 
 	return ReplaceBsonQueryOperatorsMutator((Node *) node, &context);
+}
+
+
+/*
+ * Expand a BSON match and derive collection-key quals from its source relation.
+ * Callers supply documentExpr, variableContext and collationString, and apply
+ * any returned sort clauses/target entries with UpdateQueryOperatorContextSortList.
+ * Parameter liveness remains the caller's responsibility.
+ */
+List *
+CreateQualsForBsonQuery(pgbson *queryDocument, BsonQueryOperatorContext *context,
+						Query *query, ParamListInfo boundParams)
+{
+	context->inputType = MongoQueryOperatorInputType_Bson;
+	context->simplifyOperators = true;
+	context->coerceOperatorExprIfApplicable = true;
+	context->skipIdBtreeCoercion = EnableSupportFunctionIdPushdown &&
+								   IsClusterVersionAtleast(DocDB_V0, 112, 1);
+
+	bson_iter_t queryDocIter;
+	PgbsonInitIterator(queryDocument, &queryDocIter);
+	List *quals = CreateQualsFromQueryDocIterator(&queryDocIter, context);
+	if (quals == NIL)
+	{
+		return quals;
+	}
+
+	Index collectionVarno = 0;
+	bool isCollectionBasedRTE = false;
+	MongoCollection *collection = GetCollectionByDocumentVar(context->documentExpr,
+															 query, &collectionVarno,
+															 boundParams,
+															 &isCollectionBasedRTE);
+	if (collection == NULL)
+	{
+		return quals;
+	}
+
+	bool hasShardKeyFilters = false;
+
+	/* Collection-function RTEs receive their unsharded filter separately. */
+	if (!isCollectionBasedRTE || collection->shardKey != NULL)
+	{
+		bson_value_t queryDocValue = ConvertPgbsonToBsonValue(queryDocument);
+		bool areShardKeysCollationAware = false;
+		Expr *shardKeyFilters = CreateShardKeyFiltersForQuery(
+			&queryDocValue, collection->shardKey, collection->collectionId,
+			collectionVarno, &areShardKeysCollationAware);
+		if (shardKeyFilters != NULL &&
+			!(IsCollationApplicable(context->collationString) &&
+			  areShardKeysCollationAware))
+		{
+			hasShardKeyFilters = true;
+			quals = lappend(quals, shardKeyFilters);
+			quals = AddShardKeyQual(quals, context->documentExpr, collection->shardKey,
+									collectionVarno);
+		}
+	}
+	else
+	{
+		hasShardKeyFilters = true;
+	}
+
+	/* Support-function pushdown also rewrites ID expressions for scatter queries. */
+	if (hasShardKeyFilters || context->skipIdBtreeCoercion)
+	{
+		bool isCollationAware;
+		bool isPointRead;
+		bool hasObjectIdFuncExprs;
+		Expr *idFilter = CreateIdFilterForQuery(quals, collectionVarno,
+												&isCollationAware, &isPointRead,
+												&hasObjectIdFuncExprs);
+		if (idFilter != NULL &&
+			!(isCollationAware && IsCollationApplicable(context->collationString)))
+		{
+			quals = lappend(quals, idFilter);
+		}
+	}
+
+	return quals;
 }
 
 
@@ -1597,9 +1691,7 @@ ReplaceBsonQueryOperatorsMutator(Node *node, ReplaceBsonQueryOperatorsContext *c
 
 /*
  * ExpandBsonQueryOperator returns an expanded expression that is logically
- * equivalent to the Mongo query BSON on the right side of the expression.
- * hasSublink flag is set when query tree has SUBLINK. This is used later in ReplaceBsonQueryOperatorsMutator to set Query->hasSubLinks flag.
- * Example: There is $elemMatch operator in expression which results in creation of SUBLINK in query tree.
+ * equivalent to the query BSON on the right side of the expression.
  */
 static Expr *
 ExpandBsonQueryOperator(OpExpr *queryOpExpr, Node *queryNode,
@@ -1609,21 +1701,6 @@ ExpandBsonQueryOperator(OpExpr *queryOpExpr, Node *queryNode,
 {
 	BsonQueryOperatorContext context = { 0 };
 	context.documentExpr = linitial(queryOpExpr->args);
-	context.inputType = MongoQueryOperatorInputType_Bson;
-	context.simplifyOperators = true;
-	context.coerceOperatorExprIfApplicable = true;
-	context.skipIdBtreeCoercion = EnableSupportFunctionIdPushdown &&
-								  IsClusterVersionAtleast(DocDB_V0, 112, 1);
-	context.requiredFilterPathNameHashSet = NULL;
-
-	/* Resolve the collection early only when the GUC is enabled so we can
-	 * gate _id coercion before qual generation. Otherwise the lookup is
-	 * deferred until after quals are generated (and skipped entirely when
-	 * there are no quals). */
-	Index collectionVarno = 0;
-	bool isCollectionBasedRTE = false;
-
-	context.variableContext = NULL;
 	if (variableSpec != NULL && !variableSpec->constisnull)
 	{
 		context.variableContext = (Expr *) variableSpec;
@@ -1653,12 +1730,8 @@ ExpandBsonQueryOperator(OpExpr *queryOpExpr, Node *queryNode,
 
 	pgbson *queryDocument = DatumGetPgBson(queryConst->constvalue);
 
-	/* open the Mongo query document */
-	bson_iter_t queryDocIter;
-	PgbsonInitIterator(queryDocument, &queryDocIter);
-
-	/* convert the Mongo query to a list of Postgres quals */
-	List *quals = CreateQualsFromQueryDocIterator(&queryDocIter, &context);
+	List *quals = CreateQualsForBsonQuery(queryDocument, &context, currentQuery,
+										  boundParams);
 
 	if (context.targetEntries != NULL)
 	{
@@ -1667,77 +1740,6 @@ ExpandBsonQueryOperator(OpExpr *queryOpExpr, Node *queryNode,
 	if (context.sortClauses != NULL)
 	{
 		*sortClauses = context.sortClauses;
-	}
-
-	/* extract the collection via the document Var */
-	if (quals != NIL)
-	{
-		MongoCollection *collection = GetCollectionByDocumentVar(context.documentExpr,
-																 currentQuery,
-																 &collectionVarno,
-																 boundParams,
-																 &isCollectionBasedRTE);
-
-		if (collection != NULL)
-		{
-			bool hasShardKeyFilters = false;
-
-			/* For collection-based RTE on unsharded collections, shard_key_value is already appended, so skip here */
-			if (!isCollectionBasedRTE ||
-				collection->shardKey != NULL)
-			{
-				/* Retrieve the shard_key_value filter applicable to the specified collection */
-				bson_value_t queryDocValue = ConvertPgbsonToBsonValue(queryDocument);
-				bool areShardKeysCollationAware = false;
-				Expr *shardKeyFilters =
-					CreateShardKeyFiltersForQuery(&queryDocValue, collection->shardKey,
-												  collection->collectionId,
-												  collectionVarno,
-												  &areShardKeysCollationAware);
-
-				/* add the shard key filter if the query's shard key value is */
-				/* not collation-sensitive. */
-				/* If it is, we ignore the filter and distribute the execution. */
-				if (shardKeyFilters != NULL &&
-					!(IsCollationApplicable(collationString) &&
-					  areShardKeysCollationAware))
-				{
-					hasShardKeyFilters = true;
-					quals = lappend(quals, shardKeyFilters);
-				}
-			}
-			else
-			{
-				hasShardKeyFilters = true;
-			}
-
-			/* When support function Id Pushdown is enable, we want to unify qual generation for _id even if there is no shard key filter so that we
-			 * update the old func exprs to the new object_id funcexprs. That way queries on _id remain consistent when there is no shard key filter.
-			 */
-			if (hasShardKeyFilters ||
-				(EnableSupportFunctionIdPushdown &&
-				 IsClusterVersionAtleast(DocDB_V0, 112, 1)))
-			{
-				/* Mongo allows collation on _id field. We need to make sure we do that as well. We can't
-				 * push the Id filter to primary key index if the type needs to be collation aware (e.g., _id contains UTF8 )*/
-				bool isCollationAware;
-				bool isPointRead;
-				bool hasObjectIdFuncExprs;
-				Expr *idFilter = CreateIdFilterForQuery(quals,
-														collectionVarno,
-														&isCollationAware,
-														&isPointRead,
-														&hasObjectIdFuncExprs);
-
-				/* include _id filter in quals */
-				if (idFilter != NULL &&
-					!(isCollationAware &&
-					  IsCollationApplicable(context.collationString)))
-				{
-					quals = lappend(quals, idFilter);
-				}
-			}
-		}
 	}
 
 	/* create a function and hide it. Make the function point to the parameterized value
@@ -2153,6 +2155,12 @@ CreateBoolExprFromLogicalExpression(bson_iter_t *queryDocIterator,
 		SchemaTreeState localTreeStateIgnore = { };
 		bson_iter_t schemaIter;
 		const bson_value_t *queryDocValue = bson_iter_value(queryDocIterator);
+		if (EnableBsonTypeArgumentValidation &&
+			queryDocValue->value_type != BSON_TYPE_DOCUMENT)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
+							errmsg("$jsonSchema must be of object type")));
+		}
 		BsonValueInitIterator(queryDocValue, &schemaIter);
 		BuildSchemaTree(&localTreeStateIgnore, &schemaIter);
 
@@ -2647,33 +2655,6 @@ CreateOpExprFromOperatorDocIteratorCore(bson_iter_t *operatorDocIterator,
 				Expr *inExpr = CreateFuncExprForSimpleQueryOperator(operatorDocIterator,
 																	context, operator,
 																	path);
-
-				/*
-				 * For $in queries to match indexes that have partial filter expressions
-				 * on them, we need a ScalarArrayOpExpr - do this with a custom bson type
-				 * that we can then remove in the relpathlist to avoid runtime evaluation
-				 */
-				if (context->simplifyOperators &&
-					context->coerceOperatorExprIfApplicable &&
-					context->inputType == MongoQueryOperatorInputType_Bson &&
-					operator->operatorType == QUERY_OPERATOR_IN &&
-					!hasRegex && !EnablePartialFilterEvalOnPlanner)
-				{
-					if (bson_iter_recurse(operatorDocIterator, &arrayIterator))
-					{
-						Expr *inOperator =
-							CreateScalarArrayOpExprForInWithBsonIndexBounds(
-								context->documentExpr, path,
-								context->
-								collationString, &arrayIterator);
-
-						if (inOperator != NULL)
-						{
-							inExpr = (Expr *) make_and_qual((Node *) inExpr,
-															(Node *) inOperator);
-						}
-					}
-				}
 
 				return inExpr;
 			}
@@ -3831,6 +3812,43 @@ CreateExprForDollarAll(const char *path,
 
 
 /*
+ * Call after CreateShardKeyFiltersForQuery supplies collation-safe shard quals.
+ * Query expansion and pipeline $match rewriting use the same builder.
+ * Pass document, the shard-key BSON definition, and the shard_key_value Var,
+ * not a hash Const, so support can match indexarg 0 (document) and 2 (shard value).
+ * Require cluster schema 1.4 and the feature flag; otherwise retain existing
+ * quals. Once enabled on that schema, the marker function must exist.
+ */
+List *
+AddShardKeyQual(List *quals, Expr *documentExpr, pgbson *shardKeyBson,
+				Index collectionVarno)
+{
+	if (shardKeyBson == NULL || !EnableShardedQualPlannerOptimization ||
+		!IsClusterVersionAtleast(DocDB_V1, 4, 0))
+	{
+		return quals;
+	}
+
+	Oid shardKeyQualFunctionOid = ShardKeyQualFunctionOid();
+	if (!OidIsValid(shardKeyQualFunctionOid))
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg("shard_key_qual function is unavailable")));
+	}
+
+	Var *shardKeyValueVar = makeVar(collectionVarno,
+									DOCUMENT_DATA_TABLE_SHARD_KEY_VALUE_VAR_ATTR_NUMBER,
+									INT8OID, -1, InvalidOid, 0);
+	FuncExpr *shardKeyQual = makeFuncExpr(shardKeyQualFunctionOid, BOOLOID,
+										  list_make3(documentExpr,
+													 MakeBsonConst(shardKeyBson),
+													 shardKeyValueVar),
+										  InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	return lappend(quals, shardKeyQual);
+}
+
+
+/*
  * CreateShardKeyFiltersForQuery returns a filter of the form:
  * shard_key_value = <hash of shard key fields>
  * if the list of quals restricts the shard key to a single value.
@@ -4291,8 +4309,7 @@ VisitIdFilterExpression(Node *node, IdFilterWalkerContext *context)
 				/* For $regex on _id, we can mutate the existing expression if applicable
 				 * TODO: Expand this to more scenarios and operators.
 				 */
-				if (EnableObjectIdFuncExprConversion &&
-					TryConvertExistingExpression(funcExpr, context, indexOp))
+				if (TryConvertExistingExpression(funcExpr, context, indexOp))
 				{
 					return false;
 				}

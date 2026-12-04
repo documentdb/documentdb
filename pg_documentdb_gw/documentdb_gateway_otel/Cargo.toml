@@ -9,10 +9,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-default = []
-postgres-sql-commenter = ["documentdb_gateway_core/postgres-sql-commenter"]
-
 [dependencies]
 documentdb_gateway_core.workspace = true
 metrics.workspace = true
@@ -25,6 +21,9 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

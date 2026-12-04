@@ -1,6 +1,7 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/configuration/mod.rs
  *
  *-------------------------------------------------------------------------
@@ -16,8 +17,11 @@ use std::fmt::Debug;
 
 pub use certs::{CertInputType, CertificateOptions};
 use dyn_clone::{clone_trait_object, DynClone};
-pub use dynamic::{ClusterVersion, DynamicConfiguration};
-pub use pg_configuration::PgConfiguration;
+pub use dynamic::{
+    ClusterVersion, DynamicConfiguration, MAX_REQUEST_TIMEOUT_DEFAULT_SEC,
+    MAX_REQUEST_TIMEOUT_SEC_KEY, TRANSACTION_TIMEOUT_DEFAULT_SEC, TRANSACTION_TIMEOUT_SEC_KEY,
+};
+pub use pg_configuration::{ConfigurationRefreshObserver, PgConfiguration};
 pub use setup::{env_keys, DocumentDBSetupConfiguration};
 pub use version::Version;
 
@@ -25,6 +29,24 @@ use crate::telemetry::TelemetrySettings;
 
 pub(crate) const SOCKET_CONNECTION_IDLE_TIMEOUT_KEY: &str = "SocketConnectionIdleTimeout";
 pub(crate) const SOCKET_CONNECTION_IDLE_TIMEOUT_DEFAULT_SECS: u64 = 18_000;
+pub const ENABLE_REQUEST_METRICS_KEY: &str = "enable_request_metrics";
+
+/// Dynamic-configuration key gating writeConcern field and sub-field validation
+/// during request parsing. When the value is `false`, the writeConcern argument
+/// is accepted without validation, restoring the pre-validation behavior.
+pub(crate) const ENABLE_WRITE_CONCERN_VALIDATION_KEY: &str = "enable_write_concern_validation";
+
+/// Dynamic-configuration key controlling whether a connection is closed
+/// gracefully once the server certificate is rotated on disk.
+pub(crate) const ENABLE_GRACEFUL_CLOSURE_ON_CERT_ROTATION_KEY: &str =
+    "enableGracefulClosureOnCertRotation";
+/// Dynamic-configuration key for the minimum interval between certificate
+/// rotation checks on a connection.
+pub(crate) const CONNECTION_GRACEFUL_CLOSURE_INTERVAL_SEC_KEY: &str =
+    "connectionGracefulClosureIntervalSec";
+/// Default interval, in seconds, between certificate rotation checks when the
+/// dynamic-configuration value is absent.
+pub(crate) const CONNECTION_GRACEFUL_CLOSURE_INTERVAL_DEFAULT_SECS: u64 = 300;
 
 /// These are the required configuration fields.
 ///
@@ -59,9 +81,6 @@ pub trait SetupConfiguration: DynClone + Send + Sync + Debug {
     /// Returns the password for the data user to connect to the backend `PostgreSQL` server.
     fn postgres_data_user_password(&self) -> Option<&str>;
 
-    /// Returns the timeout duration (in seconds) for transactions.
-    fn transaction_timeout_secs(&self) -> u64;
-
     /// Indicates whether the application should only serve on local host or
     /// be available from all addresses.
     fn use_local_host(&self) -> bool;
@@ -71,9 +90,6 @@ pub trait SetupConfiguration: DynClone + Send + Sync + Debug {
 
     /// Returns a list of role prefixes that are blocked.
     fn blocked_role_prefixes(&self) -> &[String];
-
-    /// Returns the timeout duration (in seconds) for `PostgreSQL` commands.
-    fn postgres_command_timeout_secs(&self) -> u64;
 
     /// Returns the hostname of the current node for the purposes of the `IsDBGrid` command.
     fn node_host_name(&self) -> &str;

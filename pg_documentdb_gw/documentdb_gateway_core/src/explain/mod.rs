@@ -9,12 +9,11 @@
 use core::f64;
 use std::{cmp::Ordering, collections::HashMap, str::FromStr, sync::LazyLock};
 
-use bson::{rawdoc, Document, RawArrayBuf, RawBson, RawDocument, RawDocumentBuf};
+use bson::{rawdoc, DateTime, Document, RawArrayBuf, RawBson, RawDocumentBuf};
 use model::{
     DistributedJob, DistributedQueryPlan, DistributedSubPlan, ExplainPlan, ExplainWorker,
     IndexCost, IndexDetails, PostgresExplain, VectorSearchParams,
 };
-use serde_json::Value;
 
 use crate::{
     context::{ConnectionContext, RequestContext},
@@ -199,7 +198,6 @@ impl Verbosity {
     }
 }
 
-#[expect(clippy::expect_used, reason = "values are checked before access")]
 async fn run_explain(
     request_context: &RequestContext<'_>,
     target: &ExplainTarget<'_>,
@@ -210,7 +208,7 @@ async fn run_explain(
 ) -> Result<Response> {
     let request = request_context.request();
 
-    let (explain_response, query) = pg_data_client
+    let (explain_response, _) = pg_data_client
         .execute_explain(
             request_context,
             target,
@@ -224,10 +222,6 @@ async fn run_explain(
 
     match explain_response {
         Some(content) => {
-            let explain_content = dynamic_config
-                .enable_developer_explain()
-                .then(|| convert_to_bson(content.clone()));
-
             let (collection_name, subtype) = get_subtype_and_collection_name(target)?;
             let (body, planning_time, execution_time, data_size) = transform_explain(
                 content,
@@ -241,6 +235,7 @@ async fn run_explain(
 
             let mut explain = RawDocumentBuf::new();
             explain.append("explainVersion", 2.0);
+            explain.append("currentDateTime", DateTime::now());
 
             let command_str = format!(
                 "db.runCommand({{explain: {}}})",
@@ -286,18 +281,6 @@ async fn run_explain(
                 explain.append(key, val.to_raw_bson());
             }
 
-            if dynamic_config.enable_developer_explain() {
-                explain.append(
-                    "internal",
-                    developer_explain(
-                        &query,
-                        explain_content.expect("Set during developer explain"),
-                        target.document(),
-                        request.db(),
-                    ),
-                );
-            }
-
             explain.append("ok", OK_SUCCEEDED);
 
             Ok(Response::Raw(RawResponse::new(explain)))
@@ -305,21 +288,6 @@ async fn run_explain(
         None => Err(DocumentDBError::internal_error(
             "PG returned no rows in response".to_owned(),
         )),
-    }
-}
-
-fn developer_explain(
-    query: &str,
-    explain_content: RawBson,
-    request: &RawDocument,
-    db: &str,
-) -> RawDocumentBuf {
-    rawdoc! {
-        "sql": {
-            "query": query
-        },
-        "query_parameters":[db, request.to_raw_document_buf()],
-        "explain": explain_content
     }
 }
 
@@ -759,9 +727,10 @@ fn get_aggregate_plan_from_output<'a>(
             let facet_names: Vec<&str> = output.split('\'').collect();
             (facet_names.len() > 4).then(|| facet_names[facet_names.len() - 4])
         }
-    } else if output.contains("coord_combine_agg") {
+    } else if output.contains("coord_combine_agg") || output.contains("coord_binary_combine_agg") {
         Some("MERGE_CURSORS")
-    } else if output.contains("worker_partial_agg") {
+    } else if output.contains("worker_partial_agg") || output.contains("worker_binary_partial_agg")
+    {
         Some("WORKER_PARTIAL_AGG")
     } else {
         None
@@ -1376,6 +1345,17 @@ fn query_planner(
                 doc.append("ns", namespace_name);
             }
 
+            if plan.estimated_document_count.is_some() || plan.all_visible_fraction.is_some() {
+                let mut statistics = RawDocumentBuf::new();
+                if let Some(estimated_document_count) = plan.estimated_document_count {
+                    statistics.append("estimatedDocumentCount", estimated_document_count);
+                }
+                if let Some(all_visible_fraction) = plan.all_visible_fraction {
+                    statistics.append("allVisibleFraction", all_visible_fraction);
+                }
+                doc.append("collectionPlannerStatistics", statistics);
+            }
+
             if let Some(cursor_scan_type) = plan.cursor_scan_type.as_deref() {
                 doc.append("cursorScanType", cursor_scan_type);
             }
@@ -1838,6 +1818,9 @@ fn execution_stats(plan: ExplainPlan, query_catalog: &QueryCatalog) -> RawDocume
             "executionStartAtTimeMillis",
             smallest_from_f64(truncate_latency(plan.actual_startup_time.unwrap_or(0.0))),
         );
+        if let Some(actual_loops) = plan.actual_loops.filter(|value| *value > 1.0) {
+            doc.append("actualLoops", smallest_from_f64(actual_loops));
+        }
         if plan.index_name.is_none()
             || plan.filter.is_some()
             || plan.rows_removed_by_filter.unwrap_or(0) > 0
@@ -1963,6 +1946,10 @@ fn execution_stats(plan: ExplainPlan, query_catalog: &QueryCatalog) -> RawDocume
         }
         if let Some(workers) = plan.workers.as_ref() {
             if !workers.is_empty() {
+                doc.append(
+                    "stageWorkerCount",
+                    i32::try_from(workers.len()).unwrap_or(i32::MAX),
+                );
                 let mut worker_array = RawArrayBuf::new();
                 for worker in workers {
                     worker_array.push(build_worker_doc(worker));
@@ -2142,6 +2129,8 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
         // capture before `plan` is consumed and re-apply after the collapse.
         let carried_distinct_dedup = plan.has_distinct_dedup;
         let carried_multi_key_row_dedup = plan.has_multi_key_row_dedup;
+        let carried_estimated_document_count = plan.estimated_document_count;
+        let carried_all_visible_fraction = plan.all_visible_fraction;
 
         plan = if plan.node_type == "Subquery Scan"
             && plan.output.as_ref().is_some_and(|o| {
@@ -2162,15 +2151,9 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
         {
             let mut new_plan = plan.inner_plans.expect("Checked").remove(0);
             new_plan.output = plan.output;
-            if new_plan.namespace_name.is_none() {
-                new_plan.namespace_name = plan.namespace_name.clone();
-            }
-            if new_plan.cursor_scan_type.is_none() {
-                new_plan.cursor_scan_type = plan.cursor_scan_type;
-            }
-            if new_plan.skipped_tuples.is_none() {
-                new_plan.skipped_tuples = plan.skipped_tuples;
-            }
+            new_plan.namespace_name = new_plan.namespace_name.or(plan.namespace_name);
+            new_plan.cursor_scan_type = new_plan.cursor_scan_type.or(plan.cursor_scan_type);
+            new_plan.skipped_tuples = new_plan.skipped_tuples.or(plan.skipped_tuples);
 
             distribute_index_details(&mut new_plan, plan.index_details);
             new_plan
@@ -2246,6 +2229,10 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
             break plan;
         };
 
+        plan.estimated_document_count = plan
+            .estimated_document_count
+            .or(carried_estimated_document_count);
+        plan.all_visible_fraction = plan.all_visible_fraction.or(carried_all_visible_fraction);
         plan.has_distinct_dedup |= carried_distinct_dedup;
         plan.has_multi_key_row_dedup |= carried_multi_key_row_dedup;
     }
@@ -2350,37 +2337,6 @@ fn truncate_latency(latency: f64) -> f64 {
     (latency * 1000.0).trunc() / 1000.0
 }
 
-fn convert_to_bson(val: serde_json::Value) -> RawBson {
-    match val {
-        Value::Number(n) => {
-            if let Some(n) = n.as_i64() {
-                RawBson::Int64(n)
-            } else if let Some(n) = n.as_f64() {
-                RawBson::Double(n)
-            } else {
-                RawBson::Double(f64::NAN)
-            }
-        }
-        Value::Object(map) => {
-            let mut doc = RawDocumentBuf::new();
-            for (k, v) in map {
-                doc.append(k, convert_to_bson(v));
-            }
-            RawBson::Document(doc)
-        }
-        Value::Array(arr) => {
-            let mut bson_array = RawArrayBuf::new();
-            for v in arr {
-                bson_array.push(convert_to_bson(v));
-            }
-            RawBson::Array(bson_array)
-        }
-        Value::Null => RawBson::Null,
-        Value::Bool(b) => RawBson::Boolean(b),
-        Value::String(s) => RawBson::String(s),
-    }
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "intentional truncation of f64 to i64 for smallest representation"
@@ -2413,6 +2369,38 @@ mod tests {
         ExplainPlan {
             node_type: node_type.to_owned(),
             ..Default::default()
+        }
+    }
+
+    fn assert_collection_statistics_schema(statistics: &bson::raw::RawDocument) {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("documentdb_explain_output.schema.json"))
+                .expect("explain schema should be valid JSON");
+        assert_eq!(
+            schema["$defs"]["QueryPlanStage"]["properties"]["collectionPlannerStatistics"]["$ref"],
+            "#/$defs/CollectionPlannerStatistics"
+        );
+        let definition = &schema["$defs"]["CollectionPlannerStatistics"];
+        let minimum_properties = definition["minProperties"]
+            .as_u64()
+            .expect("statistics schema should require a nonempty object");
+        assert!(
+            u64::try_from(statistics.into_iter().count()).expect("field count should fit")
+                >= minimum_properties
+        );
+        for entry in statistics {
+            let (name, value) = entry.expect("statistics should contain valid BSON");
+            let property = definition["properties"]
+                .get(name)
+                .expect("every emitted statistic should be documented");
+            assert_eq!(property["type"], "number");
+            let value = value.as_f64().expect("statistics should be numeric");
+            if let Some(minimum) = property["minimum"].as_f64() {
+                assert!(value >= minimum);
+            }
+            if let Some(maximum) = property["maximum"].as_f64() {
+                assert!(value <= maximum);
+            }
         }
     }
 
@@ -2486,14 +2474,19 @@ mod tests {
         .expect("PostgreSQL worker data should deserialize");
         let plan = ExplainPlan {
             node_type: "Gather".to_owned(),
-            workers: Some(vec![worker]),
+            actual_loops: Some(2.0),
+            actual_rows: Some(2),
+            workers: Some(vec![worker, ExplainWorker::default()]),
             ..Default::default()
         };
 
         let stats = execution_stats(plan, &QueryCatalog::default());
-        let workers = stats
+        let execution_stage = stats
             .get_document("executionStages")
-            .expect("execution stages should be present")
+            .expect("execution stages should be present");
+        assert_eq!(execution_stage.get_i32("actualLoops"), Ok(2));
+        assert_eq!(execution_stage.get_i32("stageWorkerCount"), Ok(2));
+        let workers = execution_stage
             .get_array("stageWorkerData")
             .expect("stage worker data should be present");
         let worker = workers
@@ -2647,6 +2640,184 @@ mod tests {
 
         assert_eq!(index_usage.get_str("indexKeyString"), Ok(r#"{"x": 1}"#));
         assert_eq!(index_usage.get_str("indexCollation"), Ok("en-u-ks-level2"));
+    }
+
+    #[test]
+    fn collection_planner_statistics_survive_chained_wrappers() {
+        for (estimated_document_count, all_visible_fraction) in
+            [(100.25, 0.5), (0.0, 0.0), (-1.0, 1.0)]
+        {
+            let plan: ExplainPlan = serde_json::from_value(serde_json::json!({
+                "Node Type": "Custom Scan",
+                "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+                "estimatedDocumentCount": estimated_document_count,
+                "allVisibleFraction": all_visible_fraction,
+                "Plans": [{
+                    "Node Type": "Custom Scan",
+                    "Custom Plan Provider": "DocumentDBApiCursorScan",
+                    "Plans": [{
+                        "Node Type": "Custom Scan",
+                        "Custom Plan Provider": "DocumentDBApiRumIndexOnlyScan",
+                        "Plans": [{ "Node Type": "Index Only Scan" }]
+                    }]
+                }]
+            }))
+            .expect("explain wrapper should deserialize");
+
+            let is_aggregation_stage = false;
+            let explain = cursor_explain(
+                plan,
+                "db.collection",
+                is_aggregation_stage,
+                Verbosity::ExecutionStats,
+                &create_query_catalog(),
+            );
+            let winning_plan = explain
+                .get_document("queryPlanner")
+                .expect("query planner should be present")
+                .get_document("winningPlan")
+                .expect("winning plan should be present");
+            assert_eq!(winning_plan.get_str("stage"), Ok("IXSCAN"));
+            assert!(winning_plan.get("ns").expect("valid BSON").is_none());
+            let statistics = winning_plan
+                .get_document("collectionPlannerStatistics")
+                .expect("collection statistics should survive all wrapper collapses");
+            assert_collection_statistics_schema(statistics);
+            assert_eq!(
+                statistics.get_f64("estimatedDocumentCount"),
+                Ok(estimated_document_count)
+            );
+            assert_eq!(
+                statistics.get_f64("allVisibleFraction"),
+                Ok(all_visible_fraction)
+            );
+            let execution_stage = explain
+                .get_document("executionStats")
+                .expect("execution statistics should be present")
+                .get_document("executionStages")
+                .expect("execution stage should be present");
+            assert!(execution_stage
+                .get("collectionPlannerStatistics")
+                .expect("valid BSON")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn collection_planner_statistics_are_omitted_when_unavailable() {
+        let plan: ExplainPlan = serde_json::from_value(serde_json::json!({
+            "Node Type": "Custom Scan",
+            "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+            "namespaceName": "db.collection",
+            "Plans": [{ "Node Type": "Seq Scan" }]
+        }))
+        .expect("older explain wrapper should deserialize");
+        let is_aggregation_stage = false;
+        let planner = query_planner(
+            plan,
+            "db.collection",
+            is_aggregation_stage,
+            &create_query_catalog(),
+        );
+        let winning_plan = planner
+            .get_document("winningPlan")
+            .expect("winning plan should be present");
+
+        assert_eq!(winning_plan.get_str("ns"), Ok("db.collection"));
+        assert!(winning_plan
+            .get("collectionPlannerStatistics")
+            .expect("valid BSON")
+            .is_none());
+    }
+
+    #[test]
+    fn collection_planner_statistics_stay_on_the_owning_nested_stage() {
+        let plan: ExplainPlan = serde_json::from_value(serde_json::json!({
+            "Node Type": "Nested Loop",
+            "Join Type": "Left",
+            "Plans": [
+                {
+                    "Node Type": "Custom Scan",
+                    "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+                    "namespaceName": "db.source",
+                    "estimatedDocumentCount": 10.0,
+                    "allVisibleFraction": 0.25,
+                    "Plans": [{ "Node Type": "Seq Scan" }]
+                },
+                {
+                    "Node Type": "Custom Scan",
+                    "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+                    "namespaceName": "db.target",
+                    "estimatedDocumentCount": 20.0,
+                    "allVisibleFraction": 0.75,
+                    "Plans": [{ "Node Type": "Seq Scan" }]
+                }
+            ]
+        }))
+        .expect("nested collection scans should deserialize");
+        let is_aggregation_stage = false;
+        let planner = query_planner(
+            plan,
+            "db.source",
+            is_aggregation_stage,
+            &create_query_catalog(),
+        );
+        let winning_plan = planner
+            .get_document("winningPlan")
+            .expect("winning plan should be present");
+        assert!(winning_plan
+            .get("collectionPlannerStatistics")
+            .expect("valid BSON")
+            .is_none());
+        let stages = winning_plan
+            .get_array("inputStages")
+            .expect("lookup inputs should be present");
+        assert_eq!(stages.into_iter().count(), 2);
+        for (stage, (namespace, count, fraction)) in stages
+            .into_iter()
+            .zip([("db.source", 10.0, 0.25), ("db.target", 20.0, 0.75)])
+        {
+            let stage = stage
+                .expect("valid BSON")
+                .as_document()
+                .expect("input stage should be a document");
+            assert_eq!(stage.get_str("ns"), Ok(namespace));
+            let statistics = stage
+                .get_document("collectionPlannerStatistics")
+                .expect("input stage should retain its own statistics");
+            assert_collection_statistics_schema(statistics);
+            assert_eq!(statistics.get_f64("estimatedDocumentCount"), Ok(count));
+            assert_eq!(statistics.get_f64("allVisibleFraction"), Ok(fraction));
+        }
+    }
+
+    #[test]
+    fn collection_planner_statistics_allow_partial_metadata() {
+        for field in ["estimatedDocumentCount", "allVisibleFraction"] {
+            let mut plan = serde_json::json!({
+                "Node Type": "Custom Scan",
+                "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+                "Plans": [{ "Node Type": "Seq Scan" }]
+            });
+            plan[field] = serde_json::json!(0.0);
+            let plan = serde_json::from_value(plan).expect("partial statistics should deserialize");
+            let is_aggregation_stage = false;
+            let planner = query_planner(
+                plan,
+                "db.collection",
+                is_aggregation_stage,
+                &create_query_catalog(),
+            );
+            let statistics = planner
+                .get_document("winningPlan")
+                .expect("winning plan should be present")
+                .get_document("collectionPlannerStatistics")
+                .expect("present statistic should be emitted");
+
+            assert_collection_statistics_schema(statistics);
+            assert_eq!(statistics.into_iter().count(), 1);
+            assert_eq!(statistics.get_f64(field), Ok(0.0));
+        }
     }
 
     #[test]
@@ -2841,5 +3012,44 @@ mod tests {
             .expect_err("non-aggregate numeric target should reject");
 
         assert_eq!(error.error_code(), crate::error::ErrorCode::BadValue);
+    }
+
+    #[test]
+    fn parses_pg18_fractional_actual_rows() {
+        let pg18_explain = serde_json::json!([
+            {
+                "Plan": {
+                    "Node Type": "Nested Loop",
+                    "Actual Rows": 7.0,
+                    "Actual Loops": 1,
+                    "Plans": [
+                        {
+                            "Node Type": "Index Only Scan",
+                            "Index Name": "in2_k_idx",
+                            "Actual Rows": 2.33,
+                            "Actual Loops": 3,
+                            "Rows Removed by Filter": 1.67,
+                            "Heap Fetches": 0.5,
+                            "Shared Hit Blocks": 4.5
+                        }
+                    ]
+                },
+                "Planning Time": 0.1,
+                "Execution Time": 0.2
+            }
+        ]);
+
+        let parsed: serde_json::Result<Vec<super::model::PostgresExplain>> =
+            serde_json::from_value(pg18_explain);
+
+        let plans = parsed.expect("PG18 fractional row counts must deserialize");
+        let root = &plans[0].plan;
+        assert_eq!(root.actual_rows, Some(7));
+        let inner = &root.inner_plans.as_ref().expect("inner plan")[0];
+        // 2.33 rounds to 2, 1.67 rounds to 2.
+        assert_eq!(inner.actual_rows, Some(2));
+        assert_eq!(inner.rows_removed_by_filter, Some(2));
+        assert_eq!(inner.heap_fetches, Some(1));
+        assert_eq!(inner.shared_hit_blocks, Some(5));
     }
 }

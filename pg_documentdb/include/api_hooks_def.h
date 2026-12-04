@@ -1,11 +1,10 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
  *
  * include/api_hooks_def.h
  *
- * Definition of hooks for the extension that allow for handling
- * distribution type scenarios. These can be overriden to implement
- * custom distribution logic.
+ * Definitions of API hooks that allow extension-specific behavior.
  *
  *-------------------------------------------------------------------------
  */
@@ -23,6 +22,7 @@
 
 #include "metadata/collection.h"
 #include "update/update_hooks.h"
+#include "utils/string_view.h"
 
 
 /* Section: General Extension points */
@@ -43,6 +43,14 @@ extern IsMetadataCoordinator_HookType is_metadata_coordinator_hook;
 typedef bool (*IsClusterInitialized_HookType)(void);
 extern IsClusterInitialized_HookType is_cluster_initialized_hook;
 
+typedef void (*NotifyCollectionMetadataInvalidated_HookType)(void);
+extern NotifyCollectionMetadataInvalidated_HookType
+	notify_collection_metadata_invalidated_hook;
+
+typedef void (*NotifyCollectionRelationInvalidated_HookType)(Oid relationId);
+extern NotifyCollectionRelationInvalidated_HookType
+	notify_collection_relation_invalidated_hook;
+
 /*
  * Indicates whether the Change Stream feature is currently enabled
  */
@@ -61,6 +69,19 @@ typedef DistributedRunCommandResult (*RunCommandOnMetadataCoordinator_HookType)(
 																				char *
 																				query);
 extern RunCommandOnMetadataCoordinator_HookType run_command_on_metadata_coordinator_hook;
+
+typedef pgbson *(*ExecuteTransactionalCommandOnMetadataCoordinator_HookType)(Oid
+																			 nodeFunction,
+																			 pgbson *
+																			 argument,
+																			 bool readOnly);
+extern ExecuteTransactionalCommandOnMetadataCoordinator_HookType
+	execute_transactional_command_on_metadata_coordinator_hook;
+
+typedef void (*ExecuteAdminWriteCommandOnAllNodes_HookType)(Oid nodeFunction,
+															pgbson *argument);
+extern ExecuteAdminWriteCommandOnAllNodes_HookType
+	execute_admin_write_command_on_all_nodes_hook;
 
 /*
  * Runs a query via SPI with commutative writes on for distributed scenarios.
@@ -87,6 +108,10 @@ typedef void (*RunMultiValueQueryWithCommutativeWrites_HookType)(const char *que
 																 long maxTupleCount);
 extern RunMultiValueQueryWithCommutativeWrites_HookType
 	run_multi_value_query_with_commutative_writes_hook;
+
+typedef void (*AllowCommutativeWritesInCurrentTransaction_HookType)(void);
+extern AllowCommutativeWritesInCurrentTransaction_HookType
+	allow_commutative_writes_in_current_transaction_hook;
 
 
 /*
@@ -152,11 +177,6 @@ extern GetUserInfoFromExternalIdentityProvider_HookType
 	get_user_info_from_external_identity_provider_hook;
 
 
-/* Method for username validation */
-typedef bool (*UserNameValidation_HookType)(const char *username);
-extern UserNameValidation_HookType username_validation_hook;
-
-
 /* Method for password validation */
 typedef bool (*PasswordValidation_HookType)(const char *username, const char *password);
 extern PasswordValidation_HookType password_validation_hook;
@@ -185,6 +205,10 @@ typedef bool (*IsShardTableForDocumentDbTable_HookType)(const char *relName, con
 
 extern IsShardTableForDocumentDbTable_HookType is_shard_table_for_documentdb_table_hook;
 
+typedef bool (*IsShardTableForRelation_HookType)(const StringView *relName,
+												 size_t logicalNameLength);
+extern IsShardTableForRelation_HookType is_shard_table_for_relation_hook;
+
 typedef void (*HandleColocation_HookType)(MongoCollection *collection,
 										  const bson_value_t *colocationOptions);
 
@@ -195,6 +219,12 @@ extern RewriteListCollectionsQueryForDistribution_HookType
 	rewrite_list_collections_query_hook;
 
 typedef struct AggregationPipelineBuildContext AggregationPipelineBuildContext;
+
+/* Returns a guaranteed-empty collection for anchoring a source-free merge, or NULL. */
+typedef MongoCollection *(*GetEmptyMergeSourceCollection_HookType)(
+	MongoCollection *targetCollection);
+extern GetEmptyMergeSourceCollection_HookType get_empty_merge_source_collection_hook;
+
 typedef Query *(*RewriteListExtendedIndexesQuery_HookType)(const bson_value_t *specValue,
 														   Query *query,
 														   AggregationPipelineBuildContext
@@ -242,6 +272,9 @@ extern TryCustomParseAndValidateVectorQuerySpec_HookType
 extern bool DefaultInlineWriteOperations;
 extern bool ShouldUpgradeDataTables;
 
+/* Supplied by the distribution provider; NULL when routing is unavailable. */
+extern PGDLLIMPORT const char *CoordinatorRoutingTableName;
+
 typedef char *(*TryGetExtendedVersionRefreshQuery_HookType)(void);
 extern TryGetExtendedVersionRefreshQuery_HookType
 	try_get_extended_version_refresh_query_hook;
@@ -278,7 +311,8 @@ typedef List *(*GetShardIndexOids_HookType)(uint64_t collectionId, Oid indexOid,
 extern GetShardIndexOids_HookType get_shard_index_oids_hook;
 
 typedef void (*UpdatePostgresIndex_HookType)(uint64_t collectionId, int indexId, int
-											 operation, bool value);
+											 operation, bool value,
+											 const char *indexNameSuffix);
 extern UpdatePostgresIndex_HookType update_postgres_index_hook;
 
 typedef const char *(*GetOperationCancellationQuery_HookType)(int64 shardId,
@@ -291,9 +325,24 @@ extern GetOperationCancellationQuery_HookType get_operation_cancellation_query_h
 typedef bool (*DefaultEnableCompositeOpClass_HookType)(void);
 extern DefaultEnableCompositeOpClass_HookType default_enable_composite_op_class_hook;
 
+typedef bool (*DefaultEnableCompositeUniqueOptionalKey_HookType)(void);
+extern DefaultEnableCompositeUniqueOptionalKey_HookType
+	default_enable_composite_unique_optional_key_hook;
+
+typedef bool (*DefaultEnableIndexMetadataGlobalTracking_HookType)(void);
+extern DefaultEnableIndexMetadataGlobalTracking_HookType
+	default_enable_index_metadata_global_tracking_hook;
+
 typedef bool (*DefaultEnableStatsCreationOnNewCollections_HookType)(void);
 extern DefaultEnableStatsCreationOnNewCollections_HookType
 	default_enable_stats_creation_on_new_collections_hook;
+
+typedef bool (*DefaultEnableIndexOnlyScanForFindProject_HookType)(void);
+extern DefaultEnableIndexOnlyScanForFindProject_HookType
+	default_enable_index_only_scan_for_find_project_hook;
+
+typedef bool (*DefaultEnableDynamicCursors_HookType)(void);
+extern DefaultEnableDynamicCursors_HookType default_enable_dynamic_cursors_hook;
 
 /*
  * Hook for resolving a search operator definition by operator name.
@@ -385,4 +434,12 @@ typedef bool (*GetEffectiveAggregateFunctionOid_HookType)(Aggref *aggref,
 extern GetEffectiveAggregateFunctionOid_HookType
 	get_effective_aggregate_function_oid_hook;
 
+
+typedef bool (*ShouldRunOptionalCatalogUpgrades_HookType)(void);
+extern ShouldRunOptionalCatalogUpgrades_HookType
+	should_run_optional_catalog_upgrades_hook;
+
+
+typedef void (*RunOptionalUpgradeDataTables_HookType)(int major, int minor, int patch);
+extern RunOptionalUpgradeDataTables_HookType run_optional_upgrade_data_tables_hook;
 #endif

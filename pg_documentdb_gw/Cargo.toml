@@ -5,13 +5,16 @@ members = [
     "documentdb_gateway",
     "documentdb_gateway_core",
     "documentdb_gateway_otel",
-    "documentdb_macros",
     "documentdb_tests"
 ]
-# Locally vendored, patched copy of tokio-postgres (see [patch.crates-io] below).
-# Excluded so it is built only as a patched dependency, not as a workspace member.
+
+# Exclude members so they are built only as a patched dependencies, not as proper workspace members.
 exclude = [
-    "libs/tokio-postgres"
+    "libs/tokio-postgres/crates/tokio-postgres",
+    "libs/deadpool/crates/deadpool",
+    "libs/deadpool/crates/deadpool-postgres",
+    "libs/deadpool/crates/deadpool-runtime",
+    "libs/nacelle/crates"
 ]
 resolver = "2"
 
@@ -34,9 +37,8 @@ bytes = "1.12.1"
 cmov = "0.5.4"
 criterion = { version = "0.8.2", features = ["async_tokio", "html_reports"] }
 dashmap = { version = "6.1.0", default-features = false, features = ["inline"] }
-deadpool = { version = "0.12.3", features = ["rt_tokio_1"] }
-deadpool-postgres = "0.14.1"
-documentdb_macros = { path = "documentdb_macros" }
+deadpool = { version = "0.13.1", features = ["rt_tokio_1"] }
+deadpool-postgres = "0.14.2"
 documentdb_gateway_core = { path = "documentdb_gateway_core" }
 documentdb_gateway_otel = { path = "documentdb_gateway_otel" }
 dyn-clone = "1.0.20"
@@ -44,10 +46,12 @@ either = "1.15.0"
 futures = "0.3.32"
 hex = "0.4.3"
 metrics = "0.24.6"
+num_cpus = "1.17.0"
 # FIXME: When the metrics-exporter-opentelemetry crate version is bumped with a supported otel version - add a specific version here instead. 
 # This is currently pinned to this git commit in order to support OpenTelemetry 0.32+
 metrics-exporter-opentelemetry = { git = "https://github.com/Noelware/metrics-exporter-opentelemetry", rev = "493caa6f428013dcab57a89883671e3d46969ccf" }
 mimalloc = "0.1.52"
+nacelle = { path = "libs/nacelle/crates/nacelle", default-features = false, features = ["buffer-rotation", "openssl", "tcp"] }
 # mongodb rust driver that we use to write test cases for DocumentDB
 mongodb = { version = "3.6.0", default-features = false, features = [
     "openssl-tls",
@@ -58,6 +62,8 @@ openssl = "0.10.81"
 opentelemetry = { version = "0.32.0", features = ["metrics", "trace"] }
 opentelemetry-otlp = { version = "0.32.0", features = ["grpc-tonic", "metrics", "trace"] }
 opentelemetry_sdk = { version = "0.32.0", features = ["rt-tokio", "metrics", "trace"] }
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
 rand = "0.10.2"
 regex = "1.12.3"
 scc = { version = "3.7.0", features = ["equivalent", "serde"] }
@@ -65,6 +71,7 @@ serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
 socket2 = "0.6.4"
 strum_macros = "0.28.0"
+syn = { version = "2.0", default-features = false, features = ["derive", "printing"] }
 tokio = { version = "1", features = ["full", "tracing"] }
 tokio-openssl = "0.6.5"
 tokio-postgres = { version = "0.7.18", features = ["with-serde_json-1", "array-impls"] }
@@ -149,3 +156,11 @@ codegen-units = 1
 [profile.profiling]
 inherits = "release"
 debug = true
+
+## Patch section
+[patch.crates-io]
+tokio-postgres = { path = "libs/tokio-postgres/crates/tokio-postgres" }
+deadpool = { path = "libs/deadpool/crates/deadpool" }
+deadpool-runtime = { path = "libs/deadpool/crates/deadpool-runtime" }
+deadpool-postgres = { path = "libs/deadpool/crates/deadpool-postgres" }
+nacelle = { path = "libs/nacelle/crates/nacelle" }

@@ -176,22 +176,24 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_array_filter", "pipeline": [ { "$sort": { "_id": 1 } }, { "$addFields": { "e": {  "f": "$a" } } }, { "$replaceRoot": { "newRoot": "$e" } }, { "$match" : { "f": { "$elemMatch": {"$eq": "cAt"} } } }, {"$project": { "items" : { "$filter" : { "input" : "$f", "as" : "animal", "cond" : { "$eq" : ["$$animal", "CAT"] } }} }} ],
  "cursor": {}, "collation": { "locale": "en", "strength" : 1} }')
 $cmd$);
-                                                                                                                                                                                                                                                                                                                                                                                 run_explain_and_trim                                                                                                                                                                                                                                                                                                                                                                                  
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- Sort
-   Output: (documentdb_api_internal.bson_dollar_project(documentdb_api_internal.bson_dollar_replace_root(documentdb_api_internal.bson_dollar_add_fields(document, '{ "e" : { "f" : "$a" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "newRoot" : "$e" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "items" : { "$filter" : { "input" : "$f", "as" : "animal", "cond" : { "$eq" : [ "$$animal", "CAT" ] } } } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text))
-   Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)) NULLS FIRST
-   ->  Custom Scan (DocumentDBApiExplainQueryScan)
-         Output: documentdb_api_internal.bson_dollar_project(documentdb_api_internal.bson_dollar_replace_root(documentdb_api_internal.bson_dollar_add_fields(document, '{ "e" : { "f" : "$a" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "newRoot" : "$e" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "items" : { "$filter" : { "input" : "$f", "as" : "animal", "cond" : { "$eq" : [ "$$animal", "CAT" ] } } } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)
-         namespaceName: coll_q_db.coll_array_filter
-         indexName: _id_
-         ->  Bitmap Heap Scan on documentdb_data.documents_8800 collection
-               Output: document
-               Recheck Cond: (collection.shard_key_value = '8800'::bigint)
-               Filter: (documentdb_api_internal.bson_dollar_replace_root(documentdb_api_internal.bson_dollar_add_fields(collection.document, '{ "e" : { "f" : "$a" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "newRoot" : "$e" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text) @#? '{ "f" : { "$eq" : "cAt" }, "collation" : "en-u-ks-level1" }'::bson)
-               ->  Bitmap Index Scan on _id_
-                     Index Cond: (collection.shard_key_value = '8800'::bigint)
-(13 rows)
+                                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                                              
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Subquery Scan on agg_stage_3
+   Output: documentdb_api_internal.bson_dollar_project(agg_stage_3.document, '{ "items" : { "$filter" : { "input" : "$f", "as" : "animal", "cond" : { "$eq" : [ "$$animal", "CAT" ] } } } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text)
+   Filter: bson_dollar_elemmatch(agg_stage_3.document, '{ "f" : { "$eq" : "cAt" }, "collation" : "en-u-ks-level1" }'::bson)
+   ->  Sort
+         Output: (documentdb_api_internal.bson_dollar_replace_root(documentdb_api_internal.bson_dollar_add_fields(collection.document, '{ "e" : { "f" : "$a" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "newRoot" : "$e" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text)), (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text))
+         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)) NULLS FIRST
+         ->  Custom Scan (DocumentDBApiExplainQueryScan)
+               Output: documentdb_api_internal.bson_dollar_replace_root(documentdb_api_internal.bson_dollar_add_fields(collection.document, '{ "e" : { "f" : "$a" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), '{ "newRoot" : "$e" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)
+               namespaceName: coll_q_db.coll_array_filter
+               indexName: _id_
+               ->  Bitmap Heap Scan on documentdb_data.documents_8800 collection
+                     Output: collection.document
+                     Recheck Cond: (collection.shard_key_value = '8800'::bigint)
+                     ->  Bitmap Index Scan on _id_
+                           Index Cond: (collection.shard_key_value = '8800'::bigint)
+(15 rows)
 
 -- ======================================================================
 -- SECTION 3: $expr and ICU locale semantics
@@ -479,21 +481,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "CAT"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple"} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "CAT" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "CAT" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -501,21 +503,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "cat"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple"} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -524,21 +526,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "cat"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple", "strength": 1} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -546,21 +548,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "cat"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple", "strength": 3} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -568,21 +570,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "cat"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple", "caseFirst": "upper"} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -590,21 +592,21 @@ $cmd$);
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_proj",  "filter": { "$expr": {"$eq": ["$a", "cat"]} }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "simple", "caseFirst": "lower"} }')
 $cmd$);
-                                                                                                          run_explain_and_trim                                                                                                          
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                              run_explain_and_trim                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
-   Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
+   Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
    ->  Sort
-         Output: document, (documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text))
-         Sort Key: (documentdb_api_internal.bson_orderby_index(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)) NULLS FIRST
+         Output: document, (bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+         Sort Key: (bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
          ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: document, documentdb_api_internal.bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'simple'::text)
+               Output: document, bson_orderby(document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
                namespaceName: coll_q_db.coll_agg_proj
                indexName: _id_
                ->  Bitmap Heap Scan on documentdb_data.documents_8801 collection
                      Output: document
                      Recheck Cond: (collection.shard_key_value = '8801'::bigint)
-                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] }, "collation" : "simple" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+                     Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "cat" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (collection.shard_key_value = '8801'::bigint)
 (15 rows)
@@ -3402,7 +3404,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_lookup", "pipeline": [{"$merge" : { "into": "coll_merge_target", "whenMatched" : "replace" }} ], "collation": { "locale": "en", "strength" : 1} }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:817: ERROR:  collation is not supported with $merge yet
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- ======================================================================
 -- SECTION 10: $in with deeply nested arrays — collection-backed find plans
 -- ======================================================================
@@ -3727,7 +3729,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:906: ERROR:  Collation is currently unsupported in the $bucket stage.
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $geoNear
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db',
@@ -3746,7 +3748,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:924: ERROR:  collation is not supported in the $geoNear stage yet.
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $fill
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', 
@@ -3771,7 +3773,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:948: ERROR:  collation is not supported in the $fill stage yet.
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $setWindowFields
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db',
@@ -3788,7 +3790,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:964: ERROR:  collation is not supported in the $setWindowFields stage yet.
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $sortByCount
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db',
@@ -3807,7 +3809,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }')
 $cmd$);
 psql:sql/bson_collation_query_tests_explain_index.sql:982: ERROR:  collation is not supported in the $sortByCount stage yet.
-CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean) line 5 at FOR over EXECUTE statement
+CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- ======================================================================
 -- TODO_COLLATION: $expr / $lookup must not use a collation-aware secondary index,
 -- and a collated $expr / $lookup must not use any secondary index. single_field
@@ -3932,25 +3934,28 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_merge_src", "pipeline": [{"$merge" : { "into": "coll_merge_dst", "on": "k", "whenMatched" : "replace", "whenNotMatched": "insert" }} ], "cursor": {} }')
 $cmd$);
-                                                                                                                              run_explain_and_trim                                                                                                                               
----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                               run_explain_and_trim                                                                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Merge on documentdb_data.documents_8815
    ->  Nested Loop Left Join
-         Output: documents_8815.ctid, collection.document, collection.ctid
-         ->  Custom Scan (DocumentDBApiExplainQueryScan)
-               Output: collection.document, collection.ctid
-               namespaceName: coll_q_db.coll_merge_src
-               indexName: _id_
-               ->  Bitmap Heap Scan on documentdb_data.documents_8814 collection
-                     Output: collection.document, collection.ctid
-                     Recheck Cond: (collection.shard_key_value = '8814'::bigint)
-                     ->  Bitmap Index Scan on _id_
-                           Index Cond: (collection.shard_key_value = '8814'::bigint)
+         Output: documents_8815.ctid, agg_stage_0.document, agg_stage_0.generated_object_id, agg_stage_0.*
+         ->  Subquery Scan on agg_stage_0
+               Output: agg_stage_0.document, agg_stage_0.generated_object_id, agg_stage_0.*
+               Filter: (agg_stage_0.document IS NOT NULL)
+               ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                     Output: collection.document, '8815'::bigint, documentdb_api_internal.bson_dollar_merge_generate_object_id(collection.document)
+                     namespaceName: coll_q_db.coll_merge_src
+                     indexName: _id_
+                     ->  Bitmap Heap Scan on documentdb_data.documents_8814 collection
+                           Output: collection.document
+                           Recheck Cond: (collection.shard_key_value = '8814'::bigint)
+                           ->  Bitmap Index Scan on _id_
+                                 Index Cond: (collection.shard_key_value = '8814'::bigint)
          ->  Index Scan using uq_merge_k on documentdb_data.documents_8815
                Output: documents_8815.ctid, documents_8815.document
-               Index Cond: (documents_8815.document @= documentdb_api_internal.bson_dollar_extract_merge_filter(collection.document, 'k'::text))
-               Filter: ((documents_8815.shard_key_value OPERATOR(pg_catalog.=) '8815'::bigint) AND documentdb_api_internal.bson_dollar_merge_join(documents_8815.document, documentdb_api_internal.bson_dollar_extract_merge_filter(collection.document, 'k'::text), 'k'::text))
-(16 rows)
+               Index Cond: (documents_8815.document @= documentdb_api_internal.bson_dollar_extract_merge_filter(agg_stage_0.document, 'k'::text))
+               Filter: documentdb_api_internal.bson_dollar_merge_join(documents_8815.document, documentdb_api_internal.bson_dollar_extract_merge_filter(agg_stage_0.document, 'k'::text), 'k'::text)
+(19 rows)
 
 SELECT documentdb_api.drop_collection('coll_q_db','coll_merge_src');
  drop_collection 
@@ -4347,6 +4352,1234 @@ $cmd$);
 (11 rows)
 
 SELECT documentdb_api.drop_collection('coll_q_db','coll_minmax_idx');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- ======================================================================
+-- SECTION: distinct with a collation-aware index
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 1, "a": "cafe" }');
+psql:sql/bson_collation_query_tests_explain_index.sql:1146: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 2, "a": "CAFE" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 3, "a": "tea" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+  'coll_q_db',
+  '{ "createIndexes": "coll_distinct_explain", "indexes": [ { "key": { "a": 1 }, "name": "idx_a_en_s1", "collation": { "locale": "en", "strength": 1 } } ] }',
+  TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+-- This suite does not load documentdb_extended_rum, so it cannot exercise a
+-- physical ordered distinct scan. Without a selective predicate, the planner
+-- uses the _id index and retains the runtime distinct sort.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+                                               run_explain_and_trim                                               
+------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)))
+   ->  Unique
+         Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text))
+         ->  Sort
+               Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text))
+               Sort Key: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)) USING <<<
+               ->  ProjectSet
+                     Output: bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)
+                     ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                           Output: collection.document
+                           namespaceName: coll_q_db.coll_distinct_explain
+                           indexName: idx_a_en_s1
+                           indexKey: {"a": 1}
+                           indexCollation: en-u-ks-level1
+                           isMultiKey: false
+                           indexBounds: ["a": [MinKey, MaxKey]]
+                           ->  Index Scan using idx_a_en_s1 on documentdb_data.documents_8819 collection
+                                 Output: collection.document
+                                 Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
+(20 rows)
+
+-- A matching collated predicate uses the collated index for its bounds, but
+-- that index cannot supply distinct ordering without documentdb_extended_rum,
+-- so the runtime sort remains.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "query": { "a": { "$gte": "cafe" } }, "collation": { "locale": "en", "strength": 1 } }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                           regexp_replace                                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)))
+   ->  Unique
+         Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text))
+         ->  Sort
+               Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text))
+               Sort Key: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)) USING <<<
+               ->  ProjectSet
+                     Output: bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level1'::text)
+                     ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                           Output: collection.document
+                           namespaceName: coll_q_db.coll_distinct_explain
+                           indexName: idx_a_en_s1
+                           indexKey: {"a": 1}
+                           indexCollation: en-u-ks-level1
+                           isMultiKey: false
+                           indexBounds: ["a": ["cafe", { })]
+                           ->  Index Scan using idx_a_en_s1 on documentdb_data.documents_x collection
+                                 Output: collection.document
+                                 Index Cond: ((collection.document @>= '{ "a" : "cafe", "collation" : "en-u-ks-level1" }'::bson) AND (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson))
+(20 rows)
+
+-- A different collation cannot reuse the strength-1 index ordering. With the
+-- distinct-exists filter enabled, the index may still scan
+-- MinKey-to-MaxKey to exclude missing values, but the Sort proves it does not
+-- supply distinct ordering.
+SET documentdb.enable_distinct_exists_filter_pushdown TO on;
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_distinct(
+  'coll_q_db',
+  '{ "distinct": "coll_distinct_explain", "key": "a", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                  regexp_replace                                                  
+------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_distinct_agg((bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level2'::text)))
+   ->  Unique
+         Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level2'::text))
+         ->  Sort
+               Output: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level2'::text))
+               Sort Key: (bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level2'::text)) USING <<<
+               ->  ProjectSet
+                     Output: bson_distinct_unwind(collection.document, 'a'::text, 'en-u-ks-level2'::text)
+                     ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                           Output: collection.document
+                           namespaceName: coll_q_db.coll_distinct_explain
+                           indexName: idx_a_en_s1
+                           indexKey: {"a": 1}
+                           indexCollation: en-u-ks-level1
+                           isMultiKey: false
+                           indexBounds: ["a": [MinKey, MaxKey]]
+                           ->  Index Scan using idx_a_en_s1 on documentdb_data.documents_x collection
+                                 Output: collection.document
+                                 Index Cond: (collection.document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
+(20 rows)
+
+SET documentdb.enable_distinct_exists_filter_pushdown TO off;
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_distinct_explain');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- ======================================================================
+-- update: per-operation collation against a matching collated index
+-- ======================================================================
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "coll_update_explain_idx", "indexes": [ { "key": { "a": 1 }, "name": "idx_update_a_en_s1", "collation": { "locale": "en", "strength": 1 } }, { "key": { "simpleA": 1 }, "name": "idx_update_simple_a_binary" } ] }', TRUE);
+psql:sql/bson_collation_query_tests_explain_index.sql:1197: NOTICE:  creating collection
+                                                                                                   create_indexes_non_concurrently                                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "cat", "a": "cat", "simpleA": "cat" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "CAT", "a": "CAT", "simpleA": "CAT" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_explain_idx', '{ "_id": "dog", "a": "dog", "simpleA": "dog" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- multi:true with a matching collation uses the collated index for its bounds.
+-- The rewrite passes the same collation to the update expression.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                                  regexp_replace
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "a" : "CaT" }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: idx_update_a_en_s1
+                 indexKey: {"a": 1}
+                 indexCollation: en-u-ks-level1
+                 isMultiKey: false
+                 indexBounds: ["a": ["CaT", "CaT"]]
+                 ->  Bitmap Heap Scan on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Recheck Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+                       ->  Bitmap Index Scan on idx_update_a_en_s1
+                             Index Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on u
+         Output: u.updated
+(20 rows)
+
+-- multi:false selects its single candidate through the same collated index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                           regexp_replace                                                            
+-------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+                 ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+                       namespaceName: coll_q_db.coll_update_explain_idx
+                       indexName: idx_update_a_en_s1
+                       indexKey: {"a": 1}
+                       indexCollation: en-u-ks-level1
+                       isMultiKey: false
+                       indexBounds: ["a": ["CaT", "CaT"]]
+                       ->  Bitmap Heap Scan on documentdb_data.documents_x
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                             Recheck Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+                             ->  Bitmap Index Scan on idx_update_a_en_s1
+                                   Index Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(22 rows)
+
+-- A collated sort orders on the index term rather than the runtime ordering
+-- value, and the selection predicate still resolves through the collated
+-- index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                regexp_replace                                                                                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                 ->  Sort
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                       Sort Key: (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text))
+                       ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_x.ctid
+                             namespaceName: coll_q_db.coll_update_explain_idx
+                             indexName: idx_update_a_en_s1
+                             indexKey: {"a": 1}
+                             indexCollation: en-u-ks-level1
+                             isMultiKey: false
+                             indexBounds: ["a": ["CAT", { })]
+                             ->  Bitmap Heap Scan on documentdb_data.documents_x
+                                   Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                                   Recheck Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+                                   ->  Bitmap Index Scan on idx_update_a_en_s1
+                                         Index Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(25 rows)
+
+-- The descending form orders through the reverse index term variant.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": -1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                    regexp_replace                                                                                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index_reverse(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index_reverse(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                 ->  Sort
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index_reverse(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                       Sort Key: (documentdb_api_internal.bson_orderby_index_reverse(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)) DESC
+                       ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documentdb_api_internal.bson_orderby_index_reverse(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_x.ctid
+                             namespaceName: coll_q_db.coll_update_explain_idx
+                             indexName: idx_update_a_en_s1
+                             indexKey: {"a": 1}
+                             indexCollation: en-u-ks-level1
+                             isMultiKey: false
+                             indexBounds: ["a": ["CAT", { })]
+                             ->  Bitmap Heap Scan on documentdb_data.documents_x
+                                   Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                                   Recheck Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+                                   ->  Bitmap Index Scan on idx_update_a_en_s1
+                                         Index Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(25 rows)
+
+-- With no selection predicate the collated sort is the only thing the update
+-- carries, and it still orders on the index term while the scan falls back to
+-- the shard key bound.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                regexp_replace                                                                                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                 ->  Sort
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                       Sort Key: (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text))
+                       ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_x.ctid
+                             namespaceName: coll_q_db.coll_update_explain_idx
+                             indexName: _id_
+                             ->  Bitmap Heap Scan on documentdb_data.documents_x
+                                   Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                                   Recheck Cond: (documents_x.shard_key_value = '8820'::bigint)
+                                   ->  Bitmap Index Scan on _id_
+                                         Index Cond: (documents_x.shard_key_value = '8820'::bigint)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(21 rows)
+
+-- The same shape without a collation orders on the plain runtime ordering
+-- value instead of the index term.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "a": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                     regexp_replace                                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (bson_orderby(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson)), documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (bson_orderby(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson)), documents_x.ctid
+                 ->  Sort
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (bson_orderby(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson)), documents_x.ctid
+                       Sort Key: (bson_orderby(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson))
+                       ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, bson_orderby(documents_x.document, '{ "a" : { "$numberInt" : "1" } }'::bson), documents_x.ctid
+                             namespaceName: coll_q_db.coll_update_explain_idx
+                             indexName: _id_
+                             ->  Bitmap Heap Scan on documentdb_data.documents_x
+                                   Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                                   Recheck Cond: (documents_x.shard_key_value = '8820'::bigint)
+                                   ->  Bitmap Index Scan on _id_
+                                         Index Cond: (documents_x.shard_key_value = '8820'::bigint)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(21 rows)
+
+-- Sorting on a field the collated index does not cover leaves the selection
+-- predicate to drive index choice.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": false, "sort": { "c": 1 }, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                regexp_replace                                                                                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "c" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "c" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                 ->  Sort
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "c" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_x.ctid
+                       Sort Key: (documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "c" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text))
+                       ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documentdb_api_internal.bson_orderby_index(documents_x.document, '{ "c" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_x.ctid
+                             namespaceName: coll_q_db.coll_update_explain_idx
+                             indexName: idx_update_a_en_s1
+                             indexKey: {"a": 1}
+                             indexCollation: en-u-ks-level1
+                             isMultiKey: false
+                             indexBounds: ["a": ["CaT", "CaT"]]
+                             ->  Bitmap Heap Scan on documentdb_data.documents_x
+                                   Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                                   Recheck Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+                                   ->  Bitmap Index Scan on idx_update_a_en_s1
+                                         Index Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(25 rows)
+
+-- A range predicate resolves its bounds through the collated index.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": { "$gte": "CAT" } }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                                        regexp_replace
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "a" : { "$gte" : "CAT" } }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: idx_update_a_en_s1
+                 indexKey: {"a": 1}
+                 indexCollation: en-u-ks-level1
+                 isMultiKey: false
+                 indexBounds: ["a": ["CAT", { })]
+                 ->  Bitmap Heap Scan on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Recheck Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+                       ->  Bitmap Index Scan on idx_update_a_en_s1
+                             Index Cond: (documents_x.document @>= '{ "a" : "CAT", "collation" : "en-u-ks-level1" }'::bson)
+   ->  CTE Scan on u
+         Output: u.updated
+(20 rows)
+
+-- The binary simple collation keeps the physical _id equality fast path.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "b": 1 } }, "multi": false, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                regexp_replace                                                                 
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+           ->  LockRows
+                 Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+                 ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                       Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid, documents_x.ctid
+                       namespaceName: coll_q_db.coll_update_explain_idx
+                       indexName: _id_
+                       ->  Index Scan using _id_ on documentdb_data.documents_x
+                             Output: documents_x.ctid, documents_x.object_id, documents_x.document, documents_x.tableoid
+                             Index Cond: ((documents_x.shard_key_value = '8820'::bigint) AND (documents_x.object_id = '{ "" : "cat" }'::bson))
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(16 rows)
+
+-- The same physical _id bound is retained for multi-document updates.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                               regexp_replace                                                                                                                                
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "_id" : "cat" }'::bson, NULL::bson, NULL::bson, NULL::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: _id_
+                 ->  Index Scan using _id_ on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Index Cond: ((documents_x.shard_key_value = '8820'::bigint) AND (documents_x.object_id = '{ "" : "cat" }'::bson) AND (documents_x.object_id = '{ "" : "cat" }'::bson))
+   ->  CTE Scan on u
+         Output: u.updated
+(14 rows)
+
+-- Simple collation is binary, so a matching ordinary index remains usable.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "simpleA": "cat" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "simple" } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                              regexp_replace
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "simpleA" : "cat" }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, ''::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: idx_update_simple_a_binary
+                 indexKey: {"simpleA": 1}
+                 isMultiKey: false
+                 indexBounds: ["simpleA": ["cat", "cat"]]
+                 ->  Bitmap Heap Scan on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Recheck Cond: (documents_x.document @= '{ "simpleA" : "cat" }'::bson)
+                       ->  Bitmap Index Scan on idx_update_simple_a_binary
+                             Index Cond: (documents_x.document @= '{ "simpleA" : "cat" }'::bson)
+   ->  CTE Scan on u
+         Output: u.updated
+(19 rows)
+
+-- A different strength does not match the index collation, so the predicate
+-- has to be evaluated at runtime.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 2 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                                  regexp_replace
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "a" : "CaT" }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level2'::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: _id_
+                 ->  Bitmap Heap Scan on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Recheck Cond: (documents_x.shard_key_value = '8820'::bigint)
+                       Filter: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level2" }'::bson)
+                       ->  Bitmap Index Scan on _id_
+                             Index Cond: (documents_x.shard_key_value = '8820'::bigint)
+   ->  CTE Scan on u
+         Output: u.updated
+(17 rows)
+
+-- An uncollated update cannot use the collated index either.
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                           regexp_replace
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, sum(u.updated), 'ok'::text, '1'::double precision)
+   CTE u
+     ->  Update on documentdb_data.documents_x
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x.shard_key_value)
+           ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                 Output: COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "a" : "CaT" }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, ''::text), documents_x.document), documents_x.ctid
+                 namespaceName: coll_q_db.coll_update_explain_idx
+                 indexName: _id_
+                 ->  Bitmap Heap Scan on documentdb_data.documents_x
+                       Output: documents_x.document, documents_x.ctid
+                       Recheck Cond: (documents_x.shard_key_value = '8820'::bigint)
+                       Filter: (documents_x.document @= '{ "a" : "CaT" }'::bson)
+                       ->  Bitmap Index Scan on _id_
+                             Index Cond: (documents_x.shard_key_value = '8820'::bigint)
+   ->  CTE Scan on u
+         Output: u.updated
+(17 rows)
+
+-- Schema validation keeps the matching collated predicate on the same index.
+SET documentdb.enableSchemaValidation TO on;
+SELECT documentdb_api.coll_mod(
+  'coll_q_db',
+  'coll_update_explain_idx',
+  '{ "collMod": "coll_update_explain_idx", "validator": { "$jsonSchema": { "bsonType": "object", "properties": { "b": { "bsonType": "int" } } } }, "validationLevel": "strict", "validationAction": "error" }');
+             coll_mod              
+-----------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT regexp_replace(
+  documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update(
+  'coll_q_db',
+  '{ "update": "coll_update_explain_idx", "updates": [ { "q": { "a": "CaT" }, "u": { "$set": { "b": 1 } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$),
+  'documents_[0-9]+', 'documents_x', 'g');
+                                                                                                                                                                                           regexp_replace
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: (InitPlan 4).col1, sum(u.updated)
+   CTE filtered_documents
+     ->  Custom Scan (DocumentDBApiExplainQueryScan)
+           Output: documents_x.object_id, documents_x.shard_key_value, documents_x.document, COALESCE(documentdb_api_internal.update_bson_document(documents_x.document, '{ "" : { "$set" : { "b" : { "$numberInt" : "1" } } } }'::bson, '{ "a" : "CaT" }'::bson, NULL::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level1'::text), documents_x.document)
+           namespaceName: coll_q_db.coll_update_explain_idx
+           indexName: idx_update_a_en_s1
+           indexKey: {"a": 1}
+           indexCollation: en-u-ks-level1
+           isMultiKey: false
+           indexBounds: ["a": ["CaT", "CaT"]]
+           ->  Bitmap Heap Scan on documentdb_data.documents_x
+                 Output: documents_x.object_id, documents_x.shard_key_value, documents_x.document
+                 Recheck Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+                 ->  Bitmap Index Scan on idx_update_a_en_s1
+                       Index Cond: (documents_x.document @= '{ "a" : "CaT", "collation" : "en-u-ks-level1" }'::bson)
+   CTE v
+     ->  CTE Scan on filtered_documents
+           Output: filtered_documents.object_id, filtered_documents.shard_key_value, filtered_documents.newdocument, documentdb_api_internal.schema_validation_against_update('{ "$jsonSchema" : { "bsonType" : "object", "properties" : { "b" : { "bsonType" : "int" } } } }'::bson, filtered_documents.newdocument, filtered_documents.document, false)
+   CTE u
+     ->  Update on documentdb_data.documents_x documents_x_1
+           Output: documentdb_api_internal.bson_update_returned_value(documents_x_1.shard_key_value)
+           ->  Nested Loop
+                 Output: v.newdocument, documents_x_1.ctid, v.*
+                 ->  CTE Scan on v
+                       Output: v.newdocument, v.*, v.object_id, v.shard_key_value
+                 ->  Index Scan using _id_ on documentdb_data.documents_x documents_x_1
+                       Output: documents_x_1.ctid, documents_x_1.object_id, documents_x_1.shard_key_value
+                       Index Cond: ((documents_x_1.shard_key_value = v.shard_key_value) AND (documents_x_1.object_id = v.object_id))
+   InitPlan 4
+     ->  Aggregate
+           Output: count(*)
+           ->  CTE Scan on filtered_documents filtered_documents_x
+                 Output: filtered_documents_x.object_id, filtered_documents_x.shard_key_value, filtered_documents_x.document, filtered_documents_x.newdocument
+   ->  CTE Scan on u
+         Output: u.updated
+(36 rows)
+
+RESET documentdb.enableSchemaValidation;
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_explain_idx');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- SECTION: binary $expr index pushdown
+-- ======================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'single_field_binary', '{"_id": 1, "a": "apple", "b": "apple"}');
+psql:sql/bson_collation_query_tests_explain_index.sql:1361: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'single_field_binary', '{"_id": 2, "a": "APPLE", "b": "APPLE"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "single_field_binary", "indexes": [
+    { "key": {"a": 1}, "name": "idx_a_binary", "collation": {"locale": "simple"} },
+    { "key": {"b": 1}, "name": "idx_b_binary" }
+  ] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+-- Explicit simple and omitted collation can use an index carrying simple.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_a_binary
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"]]
+   ->  Index Scan using idx_a_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_a_binary
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"]]
+   ->  Index Scan using idx_a_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+-- Explicit simple can also use an index without any collation option.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$b", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_b_binary
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": ["apple", "apple"]]
+   ->  Index Scan using idx_b_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "b" : "apple" }'::bson)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$b", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : "apple", "b" : "apple" }
+(1 row)
+
+-- Non-binary $expr comparison still requires a runtime filter.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                                                                                         run_explain_and_trim                                                                                                         
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.shard_key_value = '8821'::bigint)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "apple" ] }, "collation" : "en-u-ks-level1" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(8 rows)
+
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "sort": {"_id": 1}, "collation": {"locale": "en", "strength": 1} }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : "apple", "b" : "apple" }
+ { "_id" : { "$numberInt" : "2" }, "a" : "APPLE", "b" : "APPLE" }
+(2 rows)
+
+-- The same binary gate permits indexed $lookup without folding case variants.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}], "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                                           run_explain_and_trim                                                                                                           
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)), true)
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         Output: collection.document
+         namespaceName: coll_q_db.single_field_binary
+         indexName: _id_
+         ->  Index Scan using _id_ on documentdb_data.documents_8821 collection
+               Output: collection.document
+               Index Cond: (collection.shard_key_value = '8821'::bigint)
+   ->  Aggregate
+         Output: COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)
+         ->  Custom Scan (DocumentDBApiExplainQueryScan)
+               Output: collection_0_1.document
+               namespaceName: coll_q_db.single_field_binary
+               indexName: idx_b_binary
+               indexKey: {"b": 1}
+               isMultiKey: false
+               ->  Index Scan using idx_b_binary on documentdb_data.documents_8821 collection_0_1
+                     Output: collection_0_1.document
+                     Index Cond: (collection_0_1.document @*= documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "b" : "a" }'::bson))
+                     Filter: documentdb_api_internal.bson_dollar_lookup_join_filter(collection_0_1.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "b" : "a" }'::bson), 'b'::text)
+(21 rows)
+
+SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}, {"$project": {"_id": 1, "matchedIds": "$matches._id"}}, {"$sort": {"_id": 1}}], "collation": {"locale": "simple"} }');
+                                   document                                    
+-------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "matchedIds" : [ { "$numberInt" : "1" } ] }
+ { "_id" : { "$numberInt" : "2" }, "matchedIds" : [ { "$numberInt" : "2" } ] }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}], "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                                                                                                           run_explain_and_trim                                                                                                                           
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)), true)
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         Output: collection.document
+         namespaceName: coll_q_db.single_field_binary
+         indexName: _id_
+         ->  Index Scan using _id_ on documentdb_data.documents_8821 collection
+               Output: collection.document
+               Index Cond: (collection.shard_key_value = '8821'::bigint)
+   ->  Aggregate
+         Output: COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)
+         ->  Custom Scan (DocumentDBApiExplainQueryScan)
+               Output: collection_0_1.document
+               namespaceName: coll_q_db.single_field_binary
+               indexName: _id_
+               ->  Index Scan using _id_ on documentdb_data.documents_8821 collection_0_1
+                     Output: collection_0_1.document
+                     Index Cond: (collection_0_1.shard_key_value = '8821'::bigint)
+                     Filter: documentdb_api_internal.bson_dollar_lookup_join_filter(collection_0_1.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "b" : "a", "collation" : "en-u-ks-level1" }'::bson), 'b'::text)
+(19 rows)
+
+SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "single_field_binary", "pipeline": [{"$lookup": {"from": "single_field_binary", "localField": "a", "foreignField": "b", "as": "matches"}}, {"$project": {"_id": 1, "matchCount": {"$size": "$matches"}}}, {"$sort": {"_id": 1}}], "collation": {"locale": "en", "strength": 1} }');
+                                 document                                  
+---------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "matchCount" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "2" }, "matchCount" : { "$numberInt" : "2" } }
+(2 rows)
+
+-- Simple must not bypass disabled index collation support.
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                               run_explain_and_trim                               
+----------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_b_binary
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": ["apple", "apple"]]
+   ->  Index Scan using idx_b_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "b" : "apple" }'::bson)
+(10 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                               run_explain_and_trim                               
+----------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_a_binary
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"]]
+   ->  Index Scan using idx_a_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(10 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$b", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_b_binary
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": ["apple", "apple"]]
+   ->  Index Scan using idx_b_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "b" : "apple" }'::bson)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$b", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+-- An ordinary query without collation can still use the uncollated index.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"} }')
+$cmd$);
+                               run_explain_and_trim                               
+----------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_b_binary
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": ["apple", "apple"]]
+   ->  Index Scan using idx_b_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "b" : "apple" }'::bson)
+(10 rows)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "single_field_binary", "indexes": [{ "key": {"a": 1, "b": 1}, "name": "gate_disabled_support", "collation": {"locale": "simple"} }] }', TRUE);
+psql:sql/bson_collation_query_tests_explain_index.sql:1415: ERROR:  Error in specification { "key" : { "a" : 1, "b" : 1 }, "name" : "gate_disabled_support", "collation" : { "locale" : "simple" } }:Collation support for indexes is disabled. Enable it to use 'createIndexes.indexes.collation'.
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+-- With collation disabled, a stored collation option remains a pushdown barrier.
+SET documentdb_core.enableCollation TO off;
+SET documentdb.skipFailOnCollation TO off;
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"}, "collation": {"locale": "simple"} }');
+psql:sql/bson_collation_query_tests_explain_index.sql:1421: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.single_field_binary
+   indexName: idx_a_binary
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"]]
+   ->  Index Scan using idx_a_binary on documentdb_data.documents_8821 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+RESET documentdb.skipFailOnCollation;
+SET documentdb_core.enableCollation TO on;
+SELECT documentdb_api.drop_collection('coll_q_db', 'single_field_binary');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+-- Simple must not bypass unsupported single-path, hashed, or wildcard indexes.
+SET documentdb.defaultUseCompositeOpClass TO off;
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_single', '{"_id": 1, "a": "apple"}');
+psql:sql/bson_collation_query_tests_explain_index.sql:1432: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_single', '{"_id": 2, "a": "APPLE"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_single", "indexes": [{ "key": {"a": 1}, "name": "gate_single" }] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_hashed', '{"_id": 1, "a": "apple"}');
+psql:sql/bson_collation_query_tests_explain_index.sql:1436: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_hashed', '{"_id": 2, "a": "APPLE"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_hashed", "indexes": [{ "key": {"a": "hashed"}, "name": "gate_hashed" }] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_wildcard', '{"_id": 1, "a": "apple"}');
+psql:sql/bson_collation_query_tests_explain_index.sql:1440: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_wildcard', '{"_id": 2, "a": "APPLE"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_wildcard", "indexes": [{ "key": {"$**": 1}, "name": "gate_wildcard", "wildcardProjection": {"a": 1} }] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_single", "indexes": [{ "key": {"a": 1}, "name": "gate_single_collation", "collation": {"locale": "simple"} }] }', TRUE);
+psql:sql/bson_collation_query_tests_explain_index.sql:1445: ERROR:  Index already exists with a different name: gate_single
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_hashed", "indexes": [{ "key": {"a": "hashed"}, "name": "gate_hashed_collation", "collation": {"locale": "simple"} }] }', TRUE);
+psql:sql/bson_collation_query_tests_explain_index.sql:1447: ERROR:  Index already exists with a different name: gate_hashed
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
+  '{ "createIndexes": "simple_gate_wildcard", "indexes": [{ "key": {"$**": 1}, "name": "gate_wildcard_collation", "wildcardProjection": {"a": 1}, "collation": {"locale": "simple"} }] }', TRUE);
+psql:sql/bson_collation_query_tests_explain_index.sql:1449: ERROR:  Index already exists with a different name: gate_wildcard
+CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
+SET documentdb.defaultUseCompositeOpClass TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"} }')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_single
+   indexName: gate_single
+   ->  Index Scan using gate_single on documentdb_data.documents_8822 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_single
+   indexName: gate_single
+   ->  Index Scan using gate_single on documentdb_data.documents_8822 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                        run_explain_and_trim                                        
+----------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_single
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_8822 collection
+         Output: document
+         Index Cond: (collection.shard_key_value = '8822'::bigint)
+         Filter: (collection.document @= '{ "a" : "apple", "collation" : "en-u-ks-level1" }'::bson)
+(8 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_single", "filter": {"$expr": {"$eq": ["$a", "apple"]}}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                         run_explain_and_trim                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_single
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_8822 collection
+         Output: document
+         Index Cond: (collection.shard_key_value = '8822'::bigint)
+         Filter: documentdb_api_internal.bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$a", "apple" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(8 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "simple_gate_single", "pipeline": [{"$lookup": {"from": "simple_gate_single", "localField": "a", "foreignField": "a", "as": "matches"}}], "collation": {"locale": "simple"} }')
+$cmd$);
+                                                                                                           run_explain_and_trim                                                                                                           
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Nested Loop
+   Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)), true)
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         Output: collection.document
+         namespaceName: coll_q_db.simple_gate_single
+         indexName: _id_
+         ->  Index Scan using _id_ on documentdb_data.documents_8822 collection
+               Output: collection.document
+               Index Cond: (collection.shard_key_value = '8822'::bigint)
+   ->  Aggregate
+         Output: COALESCE(bson_array_agg(collection_0_1.document, 'matches'::text), '{ "matches" : [  ] }'::bson)
+         ->  Custom Scan (DocumentDBApiExplainQueryScan)
+               Output: collection_0_1.document
+               namespaceName: coll_q_db.simple_gate_single
+               indexName: gate_single
+               ->  Index Scan using gate_single on documentdb_data.documents_8822 collection_0_1
+                     Output: collection_0_1.document
+                     Index Cond: (collection_0_1.document @*= documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "a" : "a" }'::bson))
+                     Filter: documentdb_api_internal.bson_dollar_lookup_join_filter(collection_0_1.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "a" : "a" }'::bson), 'a'::text)
+(19 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"} }')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_hashed
+   indexName: gate_hashed
+   ->  Index Scan using gate_hashed on documentdb_data.documents_8823 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_hashed
+   indexName: gate_hashed
+   ->  Index Scan using gate_hashed on documentdb_data.documents_8823 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_hashed", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                        run_explain_and_trim                                        
+----------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_hashed
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_8823 collection
+         Output: document
+         Index Cond: (collection.shard_key_value = '8823'::bigint)
+         Filter: (collection.document @= '{ "a" : "apple", "collation" : "en-u-ks-level1" }'::bson)
+(8 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"} }')
+$cmd$);
+                               run_explain_and_trim                                
+-----------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_wildcard
+   indexName: gate_wildcard
+   ->  Index Scan using gate_wildcard on documentdb_data.documents_8824 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                               run_explain_and_trim                                
+-----------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_wildcard
+   indexName: gate_wildcard
+   ->  Index Scan using gate_wildcard on documentdb_data.documents_8824 collection
+         Output: document
+         Index Cond: (collection.document @= '{ "a" : "apple" }'::bson)
+(7 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "simple_gate_wildcard", "filter": {"a": "apple"}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                        run_explain_and_trim                                        
+----------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   Output: document
+   namespaceName: coll_q_db.simple_gate_wildcard
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_8824 collection
+         Output: document
+         Index Cond: (collection.shard_key_value = '8824'::bigint)
+         Filter: (collection.document @= '{ "a" : "apple", "collation" : "en-u-ks-level1" }'::bson)
+(8 rows)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_single');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_hashed');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'simple_gate_wildcard');
  drop_collection 
 -----------------
  t

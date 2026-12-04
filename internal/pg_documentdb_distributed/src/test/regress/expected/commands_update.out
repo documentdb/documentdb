@@ -2,6 +2,7 @@ SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documen
 SET citus.next_shard_id TO 650000;
 SET documentdb.next_collection_id TO 6500;
 SET documentdb.next_collection_index_id TO 6500;
+SET documentdb.enable_write_error_code_conversion TO on;
 select 1 from documentdb_api.insert_one('db', 'updateme', '{"a":1,"_id":1,"b":1}');
 NOTICE:  creating collection
  ?column? 
@@ -80,28 +81,28 @@ select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u"
 ERROR:  The BSON field 'update.extra' is not recognized as a valid field
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{}}]}');
 ERROR:  The required field 'update.updates.u' is missing
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"multi":true}]}');
 ERROR:  The required field 'update.updates.u' is missing
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"multi":true}]}');
 ERROR:  The required field 'update.updates.q' is missing
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"u":{"$set":{"b":0}}}]}');
 ERROR:  The required field 'update.updates.q' is missing
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":"text"}]}');
 ERROR:  BSON field 'update.updates.u' is the wrong type 'string', expected type 'object' or 'array'
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":[],"u":{"$set":{"b":0}},"multi":true}]}');
 ERROR:  The BSON field 'update.updates.q' has an incorrect type 'array'; it should be of type 'object'.
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":{"$set":{"b":0}},"multi":1}]}');
 ERROR:  The BSON field 'update.updates.multi' has an incorrect type 'int'; it should be of type 'bool'.
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":{"$set":{"b":0}},"multi":true,"extra":1}]}');
 ERROR:  The field 'update.updates.extra' specified is not recognized as a valid field
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":{"$set":{"b":0}},"multi":true}],"ordered":1}');
 ERROR:  The BSON field 'update.ordered' has an incorrect type 'int'; it should be of type 'bool'.
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":{"$bork":{"b":0}},"multi":true}]}');
@@ -112,7 +113,7 @@ select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u"
 
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u":{"$set":{"b":0}},"upsert":[]}]}');
 ERROR:  The BSON field 'update.updates.upsert' has an incorrect type 'array'; it should be of type 'bool'.
-CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = 6500"
+CONTEXT:  SQL statement " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6500 WHERE shard_key_value = $2"
 -- Disallow writes to system.views
 select documentdb_api.update('db', '{"update":"system.views", "updates":[{"q":{},"u":{"$set":{"b":0}}}]}');
 ERROR:  Unable to write data to specified location db.system.views
@@ -478,7 +479,7 @@ select count(*) from documentdb_api.collection('db', 'updateme') where document 
 
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"_id":33},"u":{"$set":{"b":4}},"multi":false,"upsert":true}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6500_650006 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6500)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('6500'::bigint, '6500'::bigint, '-'::regclass, ('\xb200000003757064617465556e73686172646564009c0000000473706563730049000000033000410000000371000e000000105f6964002100000000037500170000000324736574000c000000106200040000000000086d756c7469000008757073657274000100000869734f726465726564000108627970617373446f63756d656e7456616c69646174696f6e0000037661726961626c65537065630012000000096e6f77006f4b8906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_6500_650006 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '6500'::bigint)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -507,7 +508,7 @@ select count(*) from documentdb_api.collection('db', 'updateme') where document 
 
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"_id":33},"u":{"$set":{"b":1}},"multi":true,"upsert":true}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6500_650006 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6500)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('6500'::bigint, '6500'::bigint, '-'::regclass, ('\xb200000003757064617465556e73686172646564009c0000000473706563730049000000033000410000000371000e000000105f6964002100000000037500170000000324736574000c000000106200010000000000086d756c7469000108757073657274000100000869734f726465726564000108627970617373446f63756d656e7456616c69646174696f6e0000037661726961626c65537065630012000000096e6f77007d4b8906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_6500_650006 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '6500'::bigint)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -559,7 +560,7 @@ rollback;
 begin;
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"a":{"$eq":5}},"u":{"$set":{"b":0}},"multi":true}]}');
-NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650022 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, NULL::text), documents_6500.document) WHERE (((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
+NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650022 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, $5), documents_6500.document) WHERE (((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint) AND documentdb_api_internal.shard_key_qual(documents_6500.document, '{ "a" : "hashed" }'::documentdb_core.bson, documents_6500.shard_key_value)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -582,7 +583,7 @@ rollback;
 begin;
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"$and":[{"a":5},{"a":{"$gt":0}}]},"u":{"$set":{"b":0}},"multi":true}]}');
-NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650022 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, NULL::text), documents_6500.document) WHERE ((((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (documents_6500.document OPERATOR(documentdb_api_catalog.#>) '{ "a" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
+NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650022 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, $5), documents_6500.document) WHERE ((((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "5" } }'::documentdb_core.bsonquery) AND (documents_6500.document OPERATOR(documentdb_api_catalog.#>) '{ "a" : { "$numberInt" : "0" } }'::documentdb_core.bsonquery)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint) AND documentdb_api_internal.shard_key_qual(documents_6500.document, '{ "a" : "hashed" }'::documentdb_core.bson, documents_6500.shard_key_value)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -613,7 +614,7 @@ select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{},"u"
 begin;
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"a":{"$eq":5}},"u":{"$set":{"b":0}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6500_650022 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('6500'::bigint, '1786987034919379147'::bigint, '-'::regclass, ('\xd3000000037570646174654f6e6500c300000003717565727900160000000361000e00000010246571000500000000000373686172644b657942736f6e001300000002610007000000686173686564000003757064617465001e0000000300170000000324736574000c00000010620000000000000000086973557073657274000008627970617373446f63756d656e7456616c69646174696f6e00011072657475726e446f63756d656e740000000000037661726961626c65537065630012000000096e6f77007d4d8906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_6500_650022 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '1786987034919379147'::bigint)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -813,18 +814,18 @@ rollback;
 -- updating shard key is disallowed when using multi:true
 begin;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"b":1},"u":{"$inc":{"a":1}},"multi":true}]}');
-                                                                                                                                                                             update                                                                                                                                                                             
+                                                                                                                                                                           update                                                                                                                                                                           
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",t)
 (1 row)
 
 rollback;
 -- updating shard key is disallowed when using multi:true, even with a shard key filter
 begin;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"a":1},"u":{"$inc":{"a":1}},"multi":true}]}');
-                                                                                                                                                                             update                                                                                                                                                                             
+                                                                                                                                                                           update                                                                                                                                                                           
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",t)
 (1 row)
 
 rollback;
@@ -935,7 +936,7 @@ select count(*) from documentdb_api.collection('db', 'updateme') where document 
 
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"_id":33, "a": 10 },"u":{"$set":{"b":4}},"multi":false,"upsert":true}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6500_650023 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker('6500'::bigint, '5243071450131145979'::bigint, '-'::regclass, ('\xd2000000037570646174654f6e6500c20000000371756572790015000000105f696400210000001061000a000000000373686172644b657942736f6e001300000002610007000000686173686564000003757064617465001e0000000300170000000324736574000c00000010620004000000000000086973557073657274000108627970617373446f63756d656e7456616c69646174696f6e00011072657475726e446f63756d656e740000000000037661726961626c65537065630012000000096e6f7700914e8906a2010000000000'::bytea)::documentdb_core.bson, (NULL::bytea)::documentdb_core.bsonsequence, NULL::text) AS update_worker FROM documentdb_data.documents_6500_650023 documents_6500 WHERE (shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -964,7 +965,7 @@ select count(*) from documentdb_api.collection('db', 'updateme') where document 
 
 set local citus.log_remote_commands to on;
 select documentdb_api.update('db', '{"update":"updateme", "updates":[{"q":{"_id":33, "a": 10 },"u":{"$set":{"b":2}},"multi":true,"upsert":true}]}');
-NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650023 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, NULL::text), documents_6500.document) WHERE (((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "33" } }'::documentdb_core.bsonquery) AND (documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "10" } }'::documentdb_core.bsonquery) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint) AND (documents_6500.object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "33" } }'::documentdb_core.bson)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6) AND (documents_6500.object_id OPERATOR(documentdb_core.=) ($7)::documentdb_core.bson)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
+NOTICE:  executing the command locally: WITH u AS (UPDATE documentdb_data.documents_6500_650023 documents_6500 SET document = COALESCE(documentdb_api_internal.update_bson_document(documents_6500.document, ($1)::documentdb_core.bson, $2::documentdb_core.bson, ($3)::documentdb_core.bson, $4::documentdb_core.bson, $5), documents_6500.document) WHERE (((documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "33" } }'::documentdb_core.bsonquery) AND (documents_6500.document OPERATOR(documentdb_api_catalog.#=) '{ "a" : { "$numberInt" : "10" } }'::documentdb_core.bsonquery) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) '5243071450131145979'::bigint) AND documentdb_api_internal.shard_key_qual(documents_6500.document, '{ "a" : "hashed" }'::documentdb_core.bson, documents_6500.shard_key_value) AND (documents_6500.object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "33" } }'::documentdb_core.bson)) AND (documents_6500.shard_key_value OPERATOR(pg_catalog.=) $6) AND (documents_6500.object_id OPERATOR(documentdb_core.=) ($7)::documentdb_core.bson)) RETURNING documentdb_api_internal.bson_update_returned_value(documents_6500.shard_key_value) AS updated) SELECT count(*) AS count, sum(updated) AS sum FROM u WHERE true
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -1604,91 +1605,91 @@ NOTICE:  creating collection
 
 set local citus.log_remote_commands to on;
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"a":{"$eq":1}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"a":{"$eq":1}, "_id" : 1},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$eq":1}, "a" : 1},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$gt":1}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$lt":1}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$in": []}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$in": [2]}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$in": [2,3,4]}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$all": [1,2]}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$expr":{"$gt": ["$_id",1]}},"u":{"$set":{"b":0 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$and":[{"_id":1},{"_id":2}]},"u":{"$set":{"b":0}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$or":[{"_id":2}, {"a" : 1}]},"u":{"$set":{"b":0}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$or":[{"b":2}]},"u":{"$set":{"b":0}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" } }",t)
@@ -1703,42 +1704,42 @@ NOTICE:  executing the command locally: SELECT document FROM documentdb_data.doc
 
 -- below query will be updating document although we don't have @@ in query match but for below query only object id filter is sufficient.
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$eq":1}},"u":{"$inc":{"b": 1 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$and":[{"_id":1}]},"u":{"$inc":{"b":1}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$or":[{"_id":1}, {"b" : 1}]},"u":{"$inc":{"b":1}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"$or":[{"_id":1}]},"u":{"$inc":{"b":1}},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$all": [1]}},"u":{"$inc":{"b":1 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
 (1 row)
 
 SELECT documentdb_api.update('update', '{"update":"NonID", "updates":[{"q":{"_id":{"$all": [1,1]}},"u":{"$inc":{"b":1 }},"multi":false}]}');
-NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) 6508)
+NOTICE:  executing the command locally: SELECT documentdb_api_internal.update_worker($1, $2, $3, ($4)::documentdb_core.bson, ($5)::documentdb_core.bsonsequence, $6) AS update_worker FROM documentdb_data.documents_6508_650038 documents_6508 WHERE (shard_key_value OPERATOR(pg_catalog.=) $2)
                                                                update                                                               
 ---------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -1826,9 +1827,9 @@ SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q"
 
 -- this will collide and produce a unique conflict.
 SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q": { "value": "1123" }, "u": { "_id": 8010 }, "upsert": true }] }');
-                                                                                                                                                                 update                                                                                                                                                                  
+                                                                                                                                                               update                                                                                                                                                                
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",t)
 (1 row)
 
 ROLLBACK;
@@ -1843,9 +1844,9 @@ SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q"
 
 -- this will collide and produce a unique conflict.
 SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q": { "value": "21020" }, "u": { "$set": { "_id": 8010 } }, "upsert": true, "multi": true }] }');
-                                                                                                                                                                 update                                                                                                                                                                  
+                                                                                                                                                               update                                                                                                                                                                
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",t)
 (1 row)
 
 ROLLBACK;
@@ -1860,9 +1861,9 @@ SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q"
 
 -- this will collide and produce a unique conflict.
 SELECT documentdb_api.update('update', '{ "update": "single", "updates": [ { "q": { "_id": 8010, "a": 5 }, "u": { "$set": { "c": 8010 } }, "upsert": true, "multi": true }] }');
-                                                                                                                                                                 update                                                                                                                                                                  
+                                                                                                                                                               update                                                                                                                                                                
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Duplicate key violation on the requested collection: Index '_id_'"" } ] }",t)
 (1 row)
 
 ROLLBACK;
@@ -2548,9 +2549,9 @@ SELECT document FROM documentdb_api.collection('db', 'coll_update');
 
 -- updateMany: $project
 SELECT documentdb_api.update('db', '{ "update": "coll_update", "updates": [ { "q": {"$expr": {"$gte": ["$_id", "$$varRef"] } }, "u": [{"$project": {"project": "$$varRef"}}], "multi": true}], "let": {"varRef": 2} }');
-                                                                                                                                                                             update                                                                                                                                                                             
+                                                                                                                                                                           update                                                                                                                                                                           
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",t)
 (1 row)
 
 SELECT document FROM documentdb_api.collection('db', 'coll_update');
@@ -2563,9 +2564,9 @@ SELECT document FROM documentdb_api.collection('db', 'coll_update');
 
 -- updateMany: $replaceRoot
 SELECT documentdb_api.update('db', '{ "update": "coll_update", "updates": [ { "q": {"$expr": {"$eq": ["$_id", "$$varRef1"] } }, "u": [{"$replaceRoot": {"newRoot": "$$varRef2"}}], "multi": true}], "let": {"varRef1": 2, "varRef2": {"newRoot": 1 }} }');
-                                                                                                                                                                             update                                                                                                                                                                             
+                                                                                                                                                                           update                                                                                                                                                                           
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",t)
 (1 row)
 
 SELECT document FROM documentdb_api.collection('db', 'coll_update');
@@ -2578,9 +2579,9 @@ SELECT document FROM documentdb_api.collection('db', 'coll_update');
 
 -- updateMany: $replaceWith
 SELECT documentdb_api.update('db', '{ "update": "coll_update", "updates": [ { "q": {"$expr": {"$eq": ["$_id", "$$varRef1"] } }, "u": [{"$replaceWith": "$$varRef2"}], "multi": true}], "let": {"varRef1": 2, "varRef2": {"replaceWith": 1 }} }');
-                                                                                                                                                                             update                                                                                                                                                                             
+                                                                                                                                                                           update                                                                                                                                                                           
 ---------------------------------------------------------------------
- ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""319029277"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",f)
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""11000"" }, ""errmsg"" : ""Invalid write detected. Please validate the collection and/or shard key being written to"" } ] }",t)
 (1 row)
 
 SELECT document FROM documentdb_api.collection('db', 'coll_update');
@@ -2713,7 +2714,7 @@ SELECT documentdb_api.update('db', '{ "update": "coll_update", "updates": [ { "q
 
 ROLLBACK;
 -- Check for index pushdown
-BEGIN;
+-- Keep fixture writes outside the transaction that changes execution mode.
 select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id":1}]}');
 NOTICE:  creating collection
                                          insert                                         
@@ -2727,15 +2728,16 @@ select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
-SET LOCAL citus.log_remote_commands TO ON;
-SET local client_min_messages TO ERROR;
-set LOCAL enable_seqscan TO OFF;
 select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id":3}]}');
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
+BEGIN;
+SET LOCAL citus.log_remote_commands TO ON;
+SET local client_min_messages TO ERROR;
+set LOCAL enable_seqscan TO OFF;
 SET LOCAL documentdb.useLocalExecutionShardQueries to off;
 -- explain plan should show index scan with delete pushdown
 --1. bson_query_match with all ops
@@ -2833,6 +2835,12 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6514_650124 SET
 (4 rows)
 
 ROLLBACK;
+SELECT documentdb_api.drop_collection('db', 'updateIndex');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
 select documentdb_api.shard_collection('db', 'updateIndex', '{"_id": "hashed"}', false);
 NOTICE:  creating collection
  shard_collection 
@@ -2841,7 +2849,6 @@ NOTICE:  creating collection
 (1 row)
 
 --6. Now shard collection and run explain plan again, it should still show index scan
-BEGIN;
 select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id":1}]}');
                                          insert                                         
 ---------------------------------------------------------------------
@@ -2854,25 +2861,26 @@ select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
-SET LOCAL citus.log_remote_commands TO ON;
-SET local client_min_messages TO ERROR;
-set LOCAL enable_seqscan TO OFF;
 select  documentdb_api.insert('db', '{"insert":"updateIndex", "documents":[{"_id":3}]}');
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
+BEGIN;
+SET LOCAL citus.log_remote_commands TO ON;
+SET local client_min_messages TO ERROR;
+set LOCAL enable_seqscan TO OFF;
 SET LOCAL documentdb.useLocalExecutionShardQueries to off;
 --7. bson_query_match with all ops
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  documentdb_api_internal.bson_query_match(document, '{"_id" : 1}', NULL, NULL);
-                                                                                                                                                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
+         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650163 documents_6515
                ->  Index Scan using _id_ on documentdb_data.documents_6515_650163 documents_6515
@@ -2881,13 +2889,13 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 (10 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  documentdb_api_internal.bson_query_match(document, '{"_id" : {"$eq"  : 1}}', NULL, NULL);
-                                                                                                                                                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
+         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650163 documents_6515
                ->  Index Scan using _id_ on documentdb_data.documents_6515_650163 documents_6515
@@ -2896,19 +2904,19 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 (10 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  documentdb_api_internal.bson_query_match(document, '{"_id" : {"$in"  : [1,2,3]}}', NULL, NULL);
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 2
    Tasks Shown: One of 2
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650157 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE (documentdb_api_catalog.bson_dollar_in(document, '{ "_id" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) OR (shard_key_value OPERATOR(pg_catalog.=) '-1389566185330078543'::bigint) OR (shard_key_value OPERATOR(pg_catalog.=) '-4918719581749358852'::bigint)) AND (object_id OPERATOR(documentdb_core.=) ANY (ARRAY['{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "2" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "3" } }'::documentdb_core.bson])))
+         Query: UPDATE documentdb_data.documents_6515_650157 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE (documentdb_api_catalog.bson_dollar_in(document, '{ "_id" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) OR (shard_key_value OPERATOR(pg_catalog.=) '-1389566185330078543'::bigint) OR (shard_key_value OPERATOR(pg_catalog.=) '-4918719581749358852'::bigint)) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) ANY (ARRAY['{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "2" } }'::documentdb_core.bson, '{ "" : { "$numberInt" : "3" } }'::documentdb_core.bson])))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650157 documents_6515
                ->  Bitmap Heap Scan on documentdb_data.documents_6515_650157 documents_6515
                      Output: COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document), ctid
                      Recheck Cond: (documents_6515.document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson)
-                     Filter: ((documents_6515.object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : { \"$numberInt\" : \"1\" } }","{ \"\" : { \"$numberInt\" : \"2\" } }","{ \"\" : { \"$numberInt\" : \"3\" } }"}'::documentdb_core.bson[])) AND ((documents_6515.shard_key_value = '4322365043291501017'::bigint) OR (documents_6515.shard_key_value = '-1389566185330078543'::bigint) OR (documents_6515.shard_key_value = '-4918719581749358852'::bigint)))
+                     Filter: (documents_6515.object_id OPERATOR(documentdb_core.=) ANY ('{"{ \"\" : { \"$numberInt\" : \"1\" } }","{ \"\" : { \"$numberInt\" : \"2\" } }","{ \"\" : { \"$numberInt\" : \"3\" } }"}'::documentdb_core.bson[]))
                      ->  Bitmap Index Scan on _id_
                            Index Cond: (documents_6515.document OPERATOR(documentdb_api_catalog.@*=) '{ "_id" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ] }'::documentdb_core.bson)
 (13 rows)
@@ -2983,13 +2991,13 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 
 --8. bson_query_match with let variable
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  documentdb_api_internal.bson_query_match(document, '{"_id" : "$$varRef1"}', '{ "let": {"varRef1": 2, "varRef2": 2} }', NULL);
-                                                                                                                                                                                                                                                                                                                         QUERY PLAN                                                                                                                                                                                                                                                                                                                          
+                                                                                                                                                                                                                                                                                                                                                                                   QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                    
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650160 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "$$varRef1" }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '3208035191240789468'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "$$varRef1" }'::documentdb_core.bson))
+         Query: UPDATE documentdb_data.documents_6515_650160 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "$$varRef1" }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '3208035191240789468'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "$$varRef1" }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650160 documents_6515
                ->  Index Scan using _id_ on documentdb_data.documents_6515_650160 documents_6515
@@ -2999,13 +3007,13 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 
 --9. simple @@ filter
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  document @@ '{"_id" : 1}';
-                                                                                                                                                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
+         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650163 documents_6515
                ->  Index Scan using _id_ on documentdb_data.documents_6515_650163 documents_6515
@@ -3015,13 +3023,13 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 
 --10. with collation filter
 EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{"$set" : {"a" : 1} }' ,'{"_id" :  1}', NULL, NULL, NULL::TEXT), document)  WHERE  documentdb_api_internal.bson_query_match(document, '{"_id" : 1}', NULL, 'en-u-ks-level1');
-                                                                                                                                                                                                                                                                                                                                    QUERY PLAN                                                                                                                                                                                                                                                                                                                                     
+                                                                                                                                                                                                                                                                                                                                                                                              QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
+         Query: UPDATE documentdb_data.documents_6515_650163 documents_6515 SET document = COALESCE(documentdb_api_internal.update_bson_document(document, '{ "$set" : { "a" : { "$numberInt" : "1" } } }'::documentdb_core.bson, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson, NULL::documentdb_core.bson, NULL::documentdb_core.bson, NULL::text), document) WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bsonquery) AND (shard_key_value OPERATOR(pg_catalog.=) '4322365043291501017'::bigint) AND documentdb_api_internal.shard_key_qual(document, '{ "_id" : "hashed" }'::documentdb_core.bson, shard_key_value) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "1" } }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  Update on documentdb_data.documents_6515_650163 documents_6515
                ->  Index Scan using _id_ on documentdb_data.documents_6515_650163 documents_6515
@@ -3030,3 +3038,427 @@ EXPLAIN (COSTS OFF, VERBOSE ON) UPDATE documentdb_data.documents_6515 SET docume
 (10 rows)
 
 ROLLBACK;
+-- Shared fixture for the plan-cache scenarios below.
+SELECT documentdb_api.create_collection('db', 'shard_batch');
+NOTICE:  creating collection
+ create_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection('db', 'shard_batch', '{ "sk": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM (
+	SELECT documentdb_api.insert_one('db', 'shard_batch',
+		FORMAT('{"_id":%s,"sk":%s,"v":0,"w":0}', g,
+			   ((g - 1) % 8) + 1)::documentdb_core.bson)
+	FROM generate_series(1, 40) g) t;
+ count 
+---------------------------------------------------------------------
+    40
+(1 row)
+
+-- =============================================================================
+-- Plan-cache scenarios: exercise enable_update_worker_plan_cache on the same sharded
+-- collection.  Each scenario runs in BEGIN/ROLLBACK so base data stays intact.
+-- =============================================================================
+-- Scenario PC-0: verify both dispatch modes under DEBUG1.  With the GUC off each
+-- op is dispatched through the plain runner with the shard_key_value inlined as
+-- a literal, so the query text differs per op and is planned per op.  With the
+-- GUC on each op is dispatched through the cached-plan runner with the
+-- shard_key_value bound as $2, so the query text is identical across ops and one
+-- prepared plan is reused.  Both modes must produce identical documents.
+BEGIN;
+SET LOCAL client_min_messages TO DEBUG1;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO off;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"cacheMode":"off"}},"multi":false},
+    {"q":{"sk":2,"_id":2},"u":{"$set":{"cacheMode":"off"}},"multi":false}
+]}');
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6516 WHERE shard_key_value = 4322365043291501017" via SPI
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6516 WHERE shard_key_value = -1389566185330078543" via SPI
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+RESET client_min_messages;
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"cacheMode":"off"}' ORDER BY object_id;
+                                                                      document                                                                      
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "sk" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "cacheMode" : "off" }
+ { "_id" : { "$numberInt" : "2" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "cacheMode" : "off" }
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL client_min_messages TO DEBUG1;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"cacheMode":"on"}},"multi":false},
+    {"q":{"sk":2,"_id":2},"u":{"$set":{"cacheMode":"on"}},"multi":false}
+]}');
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6516 WHERE shard_key_value = $2" via cached SPI plan
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6516 WHERE shard_key_value = $2" via cached SPI plan
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+-- A second command in the same transaction must reuse the same cached plan: the
+-- dispatched query text is identical to the one above even though it targets a
+-- different shard key value and a different update operator.
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":3,"_id":3},"u":{"$inc":{"v":7}},"multi":false}
+]}');
+DEBUG:  Using single update with subtransaction
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6516 WHERE shard_key_value = $2" via cached SPI plan
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+RESET client_min_messages;
+-- The cached plan must apply each op to exactly its own target document.
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"cacheMode":"on"}' ORDER BY object_id;
+                                                                     document                                                                      
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "sk" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "cacheMode" : "on" }
+ { "_id" : { "$numberInt" : "2" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "cacheMode" : "on" }
+(2 rows)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"_id":3}' ORDER BY object_id;
+                                                           document                                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "3" }, "sk" : { "$numberInt" : "3" }, "v" : { "$numberInt" : "7" }, "w" : { "$numberInt" : "0" } }
+(1 row)
+
+-- Documents outside the targeted shard key values must be untouched.
+SELECT count(*) AS untouched_docs FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"v":0}';
+ untouched_docs 
+---------------------------------------------------------------------
+             39
+(1 row)
+
+ROLLBACK;
+-- Scenario PC-0U: unsharded collection with plan cache.  An unsharded update
+-- dispatches the whole batch in one update_worker call keyed by the collection
+-- id, so the cached-plan runner must be used and reused across commands, and the
+-- results must match the uncached mode.
+SELECT documentdb_api.create_collection('db', 'unsharded_plan_cache');
+NOTICE:  creating collection
+ create_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT count(*) FROM (
+    SELECT documentdb_api.insert_one('db', 'unsharded_plan_cache',
+        FORMAT('{"_id":%s,"v":0}', g)::documentdb_core.bson)
+    FROM generate_series(1, 4) g) t;
+ count 
+---------------------------------------------------------------------
+     4
+(1 row)
+
+BEGIN;
+SET LOCAL client_min_messages TO DEBUG1;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO off;
+SELECT documentdb_api.update('db', '{"update":"unsharded_plan_cache","updates":[
+    {"q":{"_id":1},"u":{"$set":{"mode":"off"}},"multi":false}
+]}');
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6517 WHERE shard_key_value = 6517" via SPI
+DEBUG:  Using single update with subtransaction
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+RESET client_min_messages;
+SELECT document FROM documentdb_api.collection('db', 'unsharded_plan_cache')
+    WHERE document @@ '{"_id":1}' ORDER BY object_id;
+                                     document                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "mode" : "off" }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL client_min_messages TO DEBUG1;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"unsharded_plan_cache","updates":[
+    {"q":{"_id":1},"u":{"$set":{"mode":"on"}},"multi":false}
+]}');
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6517 WHERE shard_key_value = $2" via cached SPI plan
+DEBUG:  Using single update with subtransaction
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+-- Second single update on the same unsharded collection reuses the cached plan.
+SELECT documentdb_api.update('db', '{"update":"unsharded_plan_cache","updates":[
+    {"q":{"_id":2},"u":{"$set":{"mode":"on"}},"multi":false}
+]}');
+DEBUG:  executing " SELECT documentdb_api_internal.update_worker($1, $2, $3, $4::documentdb_core.bson, $5::documentdb_core.bsonsequence, $6) FROM documentdb_data.documents_6517 WHERE shard_key_value = $2" via cached SPI plan
+DEBUG:  Using single update with subtransaction
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+RESET client_min_messages;
+SELECT document FROM documentdb_api.collection('db', 'unsharded_plan_cache')
+    WHERE document @@ '{"mode":"on"}' ORDER BY object_id;
+                                    document                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "mode" : "on" }
+ { "_id" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "mode" : "on" }
+(2 rows)
+
+SELECT count(*) AS untouched_docs FROM documentdb_api.collection('db', 'unsharded_plan_cache')
+    WHERE document @@ '{"v":0}';
+ untouched_docs 
+---------------------------------------------------------------------
+              4
+(1 row)
+
+ROLLBACK;
+SELECT documentdb_api.drop_collection('db', 'unsharded_plan_cache');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- Scenario PC-1: upsert with plan cache — the insert path through update_worker
+-- must produce the same result regardless of the cache setting.
+BEGIN;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO off;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","ordered":false,"updates":[
+    {"q":{"sk":100,"_id":100},"u":{"$set":{"sk":100,"v":1}},"multi":false,"upsert":true},
+    {"q":{"sk":101,"_id":101},"u":{"$set":{"sk":101,"v":1}},"multi":false,"upsert":true}
+]}');
+                                                                                                                                                            update                                                                                                                                                             
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""2"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""100"" } }, { ""index"" : { ""$numberInt"" : ""1"" }, ""_id"" : { ""$numberInt"" : ""101"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"$or":[{"_id":100},{"_id":101}]}' ORDER BY object_id;
+                                              document                                               
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "100" }, "sk" : { "$numberInt" : "100" }, "v" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "101" }, "sk" : { "$numberInt" : "101" }, "v" : { "$numberInt" : "1" } }
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","ordered":false,"updates":[
+    {"q":{"sk":100,"_id":100},"u":{"$set":{"sk":100,"v":1}},"multi":false,"upsert":true},
+    {"q":{"sk":101,"_id":101},"u":{"$set":{"sk":101,"v":1}},"multi":false,"upsert":true}
+]}');
+                                                                                                                                                            update                                                                                                                                                             
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""2"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""100"" } }, { ""index"" : { ""$numberInt"" : ""1"" }, ""_id"" : { ""$numberInt"" : ""101"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"$or":[{"_id":100},{"_id":101}]}' ORDER BY object_id;
+                                              document                                               
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "100" }, "sk" : { "$numberInt" : "100" }, "v" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "101" }, "sk" : { "$numberInt" : "101" }, "v" : { "$numberInt" : "1" } }
+(2 rows)
+
+ROLLBACK;
+-- Scenario PC-2: GUC toggled mid-session — switching on/off/on must not corrupt
+-- state.  The cached plan from the first ON block must survive the OFF toggle.
+BEGIN;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"tog":1}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SET LOCAL documentdb.enable_update_worker_plan_cache TO off;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":2,"_id":2},"u":{"$set":{"tog":1}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":3,"_id":3},"u":{"$set":{"tog":1}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"tog":1}' ORDER BY object_id;
+                                                                           document                                                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "sk" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "tog" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "tog" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "3" }, "sk" : { "$numberInt" : "3" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "0" }, "tog" : { "$numberInt" : "1" } }
+(3 rows)
+
+ROLLBACK;
+-- Scenario PC-3: plan invalidation after DDL — drop and recreate a collection,
+-- the cached plan for the old collectionId must not be reused for the new one.
+SELECT documentdb_api.create_collection('db', 'shard_batch_ddl');
+NOTICE:  creating collection
+ create_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection('db', 'shard_batch_ddl', '{ "sk": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM (
+    SELECT documentdb_api.insert_one('db', 'shard_batch_ddl',
+        FORMAT('{"_id":%s,"sk":%s,"v":0}', g, g)::documentdb_core.bson)
+    FROM generate_series(1, 6) g) t;
+ count 
+---------------------------------------------------------------------
+     6
+(1 row)
+
+SET documentdb.enable_update_worker_plan_cache TO on;
+-- Warm the cache
+SELECT documentdb_api.update('db', '{"update":"shard_batch_ddl","updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"pre_drop":1}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+-- Drop + recreate (new collectionId internally)
+SELECT documentdb_api.drop_collection('db', 'shard_batch_ddl');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.create_collection('db', 'shard_batch_ddl');
+NOTICE:  creating collection
+ create_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection('db', 'shard_batch_ddl', '{ "sk": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM (
+    SELECT documentdb_api.insert_one('db', 'shard_batch_ddl',
+        FORMAT('{"_id":%s,"sk":%s,"v":0}', g, g)::documentdb_core.bson)
+    FROM generate_series(1, 6) g) t;
+ count 
+---------------------------------------------------------------------
+     6
+(1 row)
+
+-- Must succeed with a new plan (not crash or route to stale shard)
+SELECT documentdb_api.update('db', '{"update":"shard_batch_ddl","updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"post_drop":1}},"multi":false},
+    {"q":{"sk":2,"_id":2},"u":{"$set":{"post_drop":1}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch_ddl')
+    WHERE document @@ '{"post_drop":1}' ORDER BY object_id;
+                                                               document                                                                
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "sk" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "0" }, "post_drop" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "post_drop" : { "$numberInt" : "1" } }
+(2 rows)
+
+RESET documentdb.enable_update_worker_plan_cache;
+SELECT documentdb_api.drop_collection('db', 'shard_batch_ddl');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+-- Scenario PC-4: no-match ops in an unordered batch with plan cache — the cached
+-- plan must handle n=0 responses correctly without corrupting subsequent ops.
+BEGIN;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","ordered":false,"updates":[
+    {"q":{"sk":1,"_id":1},"u":{"$set":{"v":50}},"multi":false},
+    {"q":{"sk":999,"_id":999},"u":{"$set":{"v":50}},"multi":false},
+    {"q":{"sk":3,"_id":3},"u":{"$set":{"v":50}},"multi":false}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"v":50}' ORDER BY object_id;
+                                                            document                                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "sk" : { "$numberInt" : "1" }, "v" : { "$numberInt" : "50" }, "w" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "3" }, "sk" : { "$numberInt" : "3" }, "v" : { "$numberInt" : "50" }, "w" : { "$numberInt" : "0" } }
+(2 rows)
+
+ROLLBACK;
+-- Scenario PC-5: multi:true with plan cache — multi:true does not use the per-op
+-- worker dispatch, so the cached plan path must not interfere.
+BEGIN;
+SET LOCAL documentdb.enable_update_worker_plan_cache TO on;
+SELECT documentdb_api.update('db', '{"update":"shard_batch","updates":[
+    {"q":{"sk":2},"u":{"$inc":{"w":1}},"multi":true}
+]}');
+                                                               update                                                               
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""5"" }, ""n"" : { ""$numberInt"" : ""5"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('db', 'shard_batch')
+    WHERE document @@ '{"sk":2}' ORDER BY object_id;
+                                                            document                                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "10" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "18" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "26" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "34" }, "sk" : { "$numberInt" : "2" }, "v" : { "$numberInt" : "0" }, "w" : { "$numberInt" : "1" } }
+(5 rows)
+
+ROLLBACK;
+SELECT documentdb_api.drop_collection('db', 'shard_batch');
+ drop_collection 
+---------------------------------------------------------------------
+ t
+(1 row)
+
+RESET documentdb.enable_write_error_code_conversion;

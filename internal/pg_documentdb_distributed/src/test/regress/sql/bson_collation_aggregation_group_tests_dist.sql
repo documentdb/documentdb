@@ -8,7 +8,6 @@ SET citus.next_shard_id TO 257000000;
 SET documentdb.next_collection_id TO 25700000;
 SET documentdb.next_collection_index_id TO 25700000;
 SET documentdb_core.enableCollation TO on;
-SET documentdb.enableNewWithExprAccumulators TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 SET citus.enable_local_execution TO off;
 
@@ -35,6 +34,58 @@ SELECT document FROM bson_aggregation_pipeline('db',
         { "$sort": { "firstId": 1 } }
     ], "collation": { "locale": "en", "strength": 1 } }');
 
+-- A collated constant comparison keeps the group key document-dependent.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$category", null ] },
+            "firstId": { "$min": "$_id" },
+            "count": { "$sum": 1 }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$category", null ] },
+            "firstId": { "$min": "$_id" },
+            "count": { "$sum": 1 }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "simple" } }');
+
+-- A collated constant condition must preserve the document for accumulator input.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "average": { "$avg": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$value", 0 ] } }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "average": { "$avg": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, "$value", 0 ] } }
+        } }
+    ], "collation": { "locale": "simple" } }');
+
+-- The same classification applies to accumulators that evaluate their input expression.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "deviation": { "$stdDevPop": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, { "$mod": ["$value", 20] }, 0 ] } }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$group": {
+            "_id": null,
+            "deviation": { "$stdDevPop": { "$cond": [ { "$eq": ["ALPHA", "alpha"] }, { "$mod": ["$value", 20] }, 0 ] } }
+        } }
+    ], "collation": { "locale": "simple" } }');
+
 -- Each string value in the compound key uses the command collation.
 SELECT document FROM bson_aggregation_pipeline('db',
     '{ "aggregate": "group_collation_dist_test", "pipeline": [
@@ -47,7 +98,6 @@ SELECT document FROM bson_aggregation_pipeline('db',
     ], "collation": { "locale": "en", "strength": 1 } }');
 
 -- Decomposed multi-field grouping uses the command collation for every key field.
-SET local documentdb.enableGroupByCompoundIdIndexPushdown TO on;
 -- This matches the decomposed $sum pipeline used by the true multinode test.
 EXPLAIN (COSTS OFF, VERBOSE ON)
 SELECT document FROM bson_aggregation_pipeline('db',
@@ -148,6 +198,15 @@ SELECT document FROM bson_aggregation_pipeline('db',
         } },
         { "$sort": { "firstId": 1 } }
     ], "collation": { "locale": "en", "strength": 3 } }');
+-- A remote input preserves original values while deduplicating with collation.
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$sort": { "_id": 1 } },
+        { "$group": {
+            "_id": null,
+            "categories": { "$addToSet": "$category" }
+        } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
 ROLLBACK;
 
 -- $push cannot honor a collation, so it is rejected.
@@ -200,9 +259,30 @@ SELECT document FROM bson_aggregation_pipeline('db',
     ] }');
 ROLLBACK;
 
+-- Case variants distributed across shards share a set within each collated group.
+-- Normalize representatives because shard arrival order is unspecified.
+SELECT documentdb_api.shard_collection('db', 'group_collation_dist_test', '{ "_id": "hashed" }', false);
+BEGIN;
+SET local documentdb_core.enableCollation TO on;
+SELECT document FROM bson_aggregation_pipeline('db',
+    '{ "aggregate": "group_collation_dist_test", "pipeline": [
+        { "$sort": { "_id": 1 } },
+        { "$group": {
+            "_id": "$category",
+            "firstId": { "$min": "$_id" },
+            "regions": { "$addToSet": "$region" }
+        } },
+        { "$project": {
+            "_id": { "$toLower": "$_id" },
+            "firstId": 1,
+            "regions": { "$map": { "input": "$regions", "as": "region", "in": { "$toLower": "$$region" } } }
+        } },
+        { "$sort": { "firstId": 1 } }
+    ], "collation": { "locale": "en", "strength": 1 } }');
+ROLLBACK;
+
 SELECT documentdb_api.drop_collection('db', 'group_collation_dist_test');
 
 RESET citus.enable_local_execution;
 RESET documentdb.useLocalExecutionShardQueries;
-RESET documentdb.enableNewWithExprAccumulators;
 RESET documentdb_core.enableCollation;

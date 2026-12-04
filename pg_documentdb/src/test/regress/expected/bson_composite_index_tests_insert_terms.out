@@ -746,6 +746,7 @@ LOG:  Name: documents_rum_index_5611, access method: documentdb_rum, 1st opfamil
    Index Cond: ((collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson) AND (collection.document @>= '{ "b" : { "$minKey" : 1 } }'::bson) AND (collection.document @>= '{ "c" : { "$minKey" : 1 } }'::bson))
 (3 rows)
 
+reset client_min_messages;
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'comp_db', '{ "createIndexes": "comp_collection", "indexes": [ { "name": "a_1_b_1_c_1_comp", "key": { "a": 1, "b": 1, "c": 1} } ] }', TRUE);
                                                                                                    create_indexes_non_concurrently                                                                                                    
@@ -753,6 +754,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently(
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "4" }, "numIndexesAfter" : { "$numberInt" : "5" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
 (1 row)
 
+set client_min_messages to log;
 EXPLAIN VERBOSE SELECT document FROM documentdb_api_catalog.bson_aggregation_find('comp_db', '{ "find": "comp_collection", "filter": { "a": 1, "b": {"$exists": true}, "c": {"$exists": true} } }');
 LOG:  Name: collection_pk_5603, access method: btree, 1st opfamily: integer_ops, numPaths 2
 LOG:  Name: documents_rum_index_5610, access method: documentdb_rum, 1st opfamily: bson_rum_composite_path_ops, numPaths 1
@@ -1417,7 +1419,7 @@ SELECT bson_dollar_unwind(cursorpage, '$cursor.firstBatch') FROM documentdb_api.
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "comp_db.comp_equiv_d3", "firstBatch" : { "v" : { "$numberInt" : "2" }, "key" : { "z" : { "$numberInt" : "1" } }, "name" : "z_idx_nocomp", "storageEngine" : { "enableOrderedIndex" : false } } }, "ok" : { "$numberDouble" : "1.0" } }
 (7 rows)
 
--- D11. Test emitEnableOrderedIndexFalseInResponse GUC
+-- D11. Verify ordered-index options in listIndexes responses.
 -- Create a collection with one composite (True) and one explicitly-false index.
 BEGIN;
 SET LOCAL documentdb.defaultUseCompositeOpClass TO on;
@@ -1432,8 +1434,7 @@ NOTICE:  creating collection
 (1 row)
 
 END;
--- D11a. GUC ON (default): explicitly-false index emits "enableOrderedIndex": false
-SET documentdb.emitEnableOrderedIndexFalseInResponse TO on;
+-- An explicitly unordered index emits "enableOrderedIndex": false.
 SELECT bson_dollar_unwind(cursorpage, '$cursor.firstBatch')
 FROM documentdb_api.list_indexes_cursor_first_page('comp_db', '{ "listIndexes": "comp_emit_guc" }')
 ORDER BY 1;
@@ -1444,17 +1445,3 @@ ORDER BY 1;
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "comp_db.comp_emit_guc", "firstBatch" : { "v" : { "$numberInt" : "2" }, "key" : { "b" : { "$numberInt" : "1" } }, "name" : "b_nocomp", "storageEngine" : { "enableOrderedIndex" : false } } }, "ok" : { "$numberDouble" : "1.0" } }
 (3 rows)
 
--- D11b. GUC OFF: explicitly-false index omits enableOrderedIndex entirely
-SET documentdb.emitEnableOrderedIndexFalseInResponse TO off;
-SELECT bson_dollar_unwind(cursorpage, '$cursor.firstBatch')
-FROM documentdb_api.list_indexes_cursor_first_page('comp_db', '{ "listIndexes": "comp_emit_guc" }')
-ORDER BY 1;
-                                                                                                                                   bson_dollar_unwind                                                                                                                                   
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "comp_db.comp_emit_guc", "firstBatch" : { "v" : { "$numberInt" : "2" }, "key" : { "_id" : { "$numberInt" : "1" } }, "name" : "_id_" } }, "ok" : { "$numberDouble" : "1.0" } }
- { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "comp_db.comp_emit_guc", "firstBatch" : { "v" : { "$numberInt" : "2" }, "key" : { "a" : { "$numberInt" : "1" } }, "name" : "a_comp", "storageEngine" : { "enableOrderedIndex" : true } } }, "ok" : { "$numberDouble" : "1.0" } }
- { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "comp_db.comp_emit_guc", "firstBatch" : { "v" : { "$numberInt" : "2" }, "key" : { "b" : { "$numberInt" : "1" } }, "name" : "b_nocomp" } }, "ok" : { "$numberDouble" : "1.0" } }
-(3 rows)
-
--- Reset to default
-SET documentdb.emitEnableOrderedIndexFalseInResponse TO on;

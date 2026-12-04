@@ -19,24 +19,29 @@ use std::{
 use bson::rawdoc;
 use deadpool_postgres::PoolError;
 use documentdb_gateway_core::{
+    configuration::DocumentDBSetupConfiguration,
     context::{RequestContext, TransactionError},
     error::{DocumentDBError, ErrorCode, ErrorKind},
     postgres::{
         conn_mgmt::{
-            run_request_with_retries, Connection, ConnectionSource, QueryOptions, RequestOptions,
-            StatementError,
+            run_request_with_retries, Connection, ConnectionPool, ConnectionSource, QueryOptions,
+            RequestOptions, StatementError,
         },
         ScopedTransaction, Transaction,
     },
     requests::{request_tracker::RequestTracker, RequestExecutionMode, RequestType, WireRequest},
 };
 use documentdb_tests::test_setup::{
-    config::{
-        failing_setup_configuration, setup_configuration, setup_configuration_with_command_timeout,
+    config::{failing_setup_configuration, setup_configuration},
+    pools::{
+        build_connection_pool, build_connection_pool_with_command_timeout,
+        build_pool_manager_with_command_timeout, TestConfiguration,
     },
-    pools::{build_connection_pool, build_pool_manager},
 };
-use tokio::time::{sleep, Instant};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, Instant},
+};
 use tokio_postgres::IsolationLevel;
 
 fn ping_request() -> WireRequest<'static> {
@@ -48,6 +53,46 @@ fn ping_request() -> WireRequest<'static> {
         None,
     )
     .expect("ping request should parse")
+}
+
+async fn run_dropped_connection_request(command_timeout_ms: Option<u64>) -> DocumentDBError {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(socket);
+    });
+
+    let setup_config = DocumentDBSetupConfiguration {
+        postgres_host_name: Some("127.0.0.1".to_owned()),
+        postgres_port: Some(port),
+        ..setup_configuration()
+    };
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let request_tracker = RequestTracker::new();
+    let ping = ping_request();
+    let request_context = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
+    dynamic_configuration.set_send_shutdown_responses(true);
+
+    let error = run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder()
+            .retry_request(true)
+            .supports_backend_timeout(true)
+            .build(),
+        RequestOptions::new(false, command_timeout_ms),
+        Duration::from_secs(5),
+        &dynamic_configuration,
+        &request_context,
+        |_| async { Ok::<(), StatementError>(()) },
+    )
+    .await
+    .expect_err("connection to a listener that closes during startup should fail");
+
+    accept_task.await.unwrap();
+    error
 }
 
 async fn wait_until_transaction_flag_clears(connection: &Connection) {
@@ -116,8 +161,12 @@ async fn pool_backend_error_converts_to_pool_kind_documentdb_error() {
 
     let error = DocumentDBError::from(pool_error);
 
-    assert_eq!(error.error_code(), ErrorCode::InternalError);
+    assert_eq!(error.error_code(), ErrorCode::HostUnreachable);
     assert_eq!(error.kind(), &ErrorKind::Pool);
+    assert_eq!(
+        error.error_message_user(),
+        "Could not establish a connection to the server."
+    );
     // The Backend arm stores the inner tokio_postgres error as the source, so it
     // downcasts to a postgres error rather than back to a PoolError.
     let pg_error = error
@@ -136,9 +185,14 @@ async fn pool_backend_error_converts_to_pool_kind_documentdb_error() {
 
 #[tokio::test]
 async fn acquire_connection_records_timeout_metric_on_pool_timeout() {
-    let setup_config = setup_configuration_with_command_timeout(0);
-    let pool =
-        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let setup_config = setup_configuration();
+    let pool = build_connection_pool_with_command_timeout(
+        &setup_config,
+        &setup_config.postgres_system_user.clone(),
+        1,
+        0,
+    )
+    .await;
 
     let _held = pool.acquire_connection().await.unwrap();
     let error = pool
@@ -154,20 +208,27 @@ async fn acquire_connection_records_timeout_metric_on_pool_timeout() {
 
 #[tokio::test]
 async fn run_request_with_retries_counts_deadpool_timeouts_once() {
-    let setup_config = setup_configuration_with_command_timeout(0);
-    let pool =
-        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let setup_config = setup_configuration();
+    let pool = build_connection_pool_with_command_timeout(
+        &setup_config,
+        &setup_config.postgres_system_user.clone(),
+        1,
+        0,
+    )
+    .await;
     let _held = pool.acquire_connection().await.unwrap();
     let _ = pool.report_status();
     let request_tracker = RequestTracker::new();
     let ping = ping_request();
     let ctx = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
 
     let error = run_request_with_retries(
         ConnectionSource::Pool(&pool),
         QueryOptions::builder().retry_request(false).build(),
         RequestOptions::new(false, Some(30000)),
         Duration::from_secs(30),
+        &dynamic_configuration,
         &ctx,
         |_| async { Ok::<(), StatementError>(()) },
     )
@@ -184,10 +245,8 @@ async fn run_request_with_retries_counts_deadpool_timeouts_once() {
 
 #[tokio::test]
 async fn pool_manager_system_requests_connection_counts_deadpool_timeouts_once() {
-    let mut setup_config = setup_configuration();
-    setup_config.postgres_command_timeout_secs = Some(0);
-
-    let pool_manager = build_pool_manager(&setup_config);
+    let setup_config = setup_configuration();
+    let pool_manager = build_pool_manager_with_command_timeout(&setup_config, 0);
 
     // Saturate the system requests pool (max = SYSTEM_REQUESTS_MAX_CONNECTIONS = 2).
     let _first = pool_manager.system_requests_connection().await.unwrap();
@@ -212,9 +271,14 @@ async fn pool_manager_system_requests_connection_counts_deadpool_timeouts_once()
 
 #[tokio::test]
 async fn run_request_with_retries_returns_exceeded_time_limit_when_command_timeout_exceeded() {
-    let setup_config = setup_configuration_with_command_timeout(1);
-    let pool =
-        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let setup_config = setup_configuration();
+    let pool = build_connection_pool_with_command_timeout(
+        &setup_config,
+        &setup_config.postgres_system_user.clone(),
+        1,
+        1,
+    )
+    .await;
     // Hold the only connection so the next acquire will time out.
     let _held = pool.acquire_connection().await.unwrap();
     let _ = pool.report_status();
@@ -223,12 +287,14 @@ async fn run_request_with_retries_returns_exceeded_time_limit_when_command_timeo
         let tracker = RequestTracker::new();
         let ping = ping_request();
         let ctx = RequestContext::new("", &ping, &tracker);
+        let dynamic_configuration = TestConfiguration::default();
         run_request_with_retries(
             ConnectionSource::Pool(&pool),
             QueryOptions::builder().build(),
             // command_timeout_ms of 1 means elapsed time will exceed the limit almost instantly.
             RequestOptions::new(false, Some(1)),
             Duration::from_secs(1),
+            &dynamic_configuration,
             &ctx,
             |_| async { Ok::<(), StatementError>(()) },
         )
@@ -237,28 +303,38 @@ async fn run_request_with_retries_returns_exceeded_time_limit_when_command_timeo
     };
 
     assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+    // Pool acquisition timeouts now share this code, so the kind is what proves
+    // the command-timeout check is the branch that fired.
+    assert_ne!(error.kind(), &ErrorKind::Pool);
 }
 
 #[tokio::test]
-async fn run_request_with_retries_returns_original_error_when_no_command_timeout() {
-    let setup_config = setup_configuration_with_command_timeout(1);
-    let pool =
-        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+async fn run_request_with_retries_returns_pool_timeout_when_no_command_timeout() {
+    let setup_config = setup_configuration();
+    let pool = build_connection_pool_with_command_timeout(
+        &setup_config,
+        &setup_config.postgres_system_user.clone(),
+        1,
+        1,
+    )
+    .await;
     // Hold the only connection so the next acquire will time out.
     let _held = pool.acquire_connection().await.unwrap();
     let _ = pool.report_status();
 
-    // command_timeout_ms is None (auth-related flow), so ExceededTimeLimit is
-    // never returned — the original pool error propagates instead.
+    // command_timeout_ms is None for auth-related flows, but the pool's own
+    // acquisition timeout must still surface as ExceededTimeLimit.
     let error = {
         let tracker = RequestTracker::new();
         let ping = ping_request();
         let ctx = RequestContext::new("", &ping, &tracker);
+        let dynamic_configuration = TestConfiguration::default();
         run_request_with_retries(
             ConnectionSource::Pool(&pool),
             QueryOptions::builder().build(),
             RequestOptions::new(false, None),
             Duration::from_secs(1),
+            &dynamic_configuration,
             &ctx,
             |_| async { Ok::<(), StatementError>(()) },
         )
@@ -267,6 +343,7 @@ async fn run_request_with_retries_returns_original_error_when_no_command_timeout
     };
 
     assert_eq!(error.kind(), &ErrorKind::Pool);
+    assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
 }
 
 #[tokio::test]
@@ -277,6 +354,7 @@ async fn gateway_timeout_commit_clears_transaction_flag() {
     let request_tracker = RequestTracker::new();
     let ping = ping_request();
     let ctx = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
     let observed_connection = Arc::new(Mutex::new(None));
     let observed_for_request = Arc::clone(&observed_connection);
 
@@ -289,6 +367,7 @@ async fn gateway_timeout_commit_clears_transaction_flag() {
             .build(),
         RequestOptions::new(false, Some(30000)),
         Duration::from_secs(30),
+        &dynamic_configuration,
         &ctx,
         move |connection| {
             let observed_for_request = Arc::clone(&observed_for_request);
@@ -386,9 +465,9 @@ async fn scoped_transaction_drop_clears_flag_after_rollback() {
 /// A connection released while a transaction is still open must never be handed
 /// to a later caller from inside that transaction.
 ///
-/// The primary pool recycles with `RecyclingMethod::Fast`, so nothing else
-/// resets the session, and the abandoned transaction's snapshot would silently
-/// serve stale reads to unrelated requests.
+/// The pool recycles with `RecyclingMethod::Fast`, and the session reset on
+/// checkout does not end a transaction, so the abandoned transaction's
+/// snapshot would silently serve stale reads to unrelated requests.
 #[tokio::test]
 async fn dropping_connection_in_transaction_rolls_back_before_pool_reuse() {
     let setup_config = setup_configuration();
@@ -458,6 +537,57 @@ async fn batch_execute_enforces_command_deadline() {
         .expect("statement within the deadline should complete");
 }
 
+/// A backend SQL error remains visible while shutdown responses are enabled.
+/// Only connectivity failures are eligible for graceful-shutdown remapping.
+#[tokio::test]
+async fn non_connectivity_error_is_preserved_when_shutdown_responses_are_enabled() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let request_tracker = RequestTracker::new();
+    let ping = ping_request();
+    let request_context = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
+    dynamic_configuration.set_send_shutdown_responses(true);
+
+    let error = run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder().retry_request(false).build(),
+        RequestOptions::new(false, None),
+        Duration::from_secs(30),
+        &dynamic_configuration,
+        &request_context,
+        |connection| async move { connection.batch_execute("SELECT 1 / 0").await },
+    )
+    .await
+    .expect_err("division by zero should fail the request");
+
+    assert_ne!(error.error_code(), ErrorCode::ShutdownInProgress);
+    assert_eq!(
+        error.as_postgres_error().and_then(|error| error.code()),
+        Some(&tokio_postgres::error::SqlState::DIVISION_BY_ZERO)
+    );
+}
+
+/// A request deadline takes precedence over shutdown mapping.
+/// This keeps expired requests from being reported as graceful shutdowns.
+#[tokio::test]
+async fn command_timeout_takes_precedence_when_shutdown_responses_are_enabled() {
+    let error = run_dropped_connection_request(Some(0)).await;
+
+    assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+}
+
+/// A startup connectivity failure maps to the graceful-shutdown response after
+/// retry attempts stop.
+#[tokio::test]
+async fn shutdown_connectivity_error_is_returned_after_retries_stop() {
+    let error = run_dropped_connection_request(None).await;
+
+    assert_eq!(error.error_code(), ErrorCode::ShutdownInProgress);
+    assert_eq!(error.error_message_user(), "Graceful shutdown requested");
+}
+
 /// A gateway ROLLBACK that fails after a request error must leave the connection
 /// marked in-transaction, so the backstop in `Connection::drop` still fires.
 ///
@@ -471,6 +601,7 @@ async fn failed_rollback_after_request_error_keeps_transaction_flag_set() {
     let request_tracker = RequestTracker::new();
     let ping = ping_request();
     let ctx = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
     let observed_connection = Arc::new(Mutex::new(None));
     let observed_for_request = Arc::clone(&observed_connection);
 
@@ -483,6 +614,7 @@ async fn failed_rollback_after_request_error_keeps_transaction_flag_set() {
             .build(),
         RequestOptions::new(false, Some(30000)),
         Duration::from_secs(30),
+        &dynamic_configuration,
         &ctx,
         move |connection| {
             let observed_for_request = Arc::clone(&observed_for_request);
@@ -619,6 +751,7 @@ async fn failed_set_statement_timeout_rolls_back_gateway_transaction_and_clears_
     let request_tracker = RequestTracker::new();
     let ping = ping_request();
     let ctx = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
 
     // 3_000_000_000 ms exceeds PostgreSQL's 32-bit statement_timeout range, so
     // `SET LOCAL statement_timeout` is rejected while the gateway transaction is
@@ -632,6 +765,7 @@ async fn failed_set_statement_timeout_rolls_back_gateway_transaction_and_clears_
             .build(),
         RequestOptions::new(false, Some(3_000_000_000)),
         Duration::from_secs(30),
+        &dynamic_configuration,
         &ctx,
         |_connection| async { Ok::<(), StatementError>(()) },
     )
@@ -679,6 +813,7 @@ async fn gateway_commit_timeout_clears_transaction_flag() {
     let request_tracker = RequestTracker::new();
     let ping = ping_request();
     let ctx = RequestContext::new("", &ping, &request_tracker);
+    let dynamic_configuration = TestConfiguration::default();
 
     let error = run_request_with_retries(
         ConnectionSource::Cursor(Arc::clone(&connection)),
@@ -689,6 +824,7 @@ async fn gateway_commit_timeout_clears_transaction_flag() {
             .build(),
         RequestOptions::new(false, Some(1500)),
         Duration::from_secs(30),
+        &dynamic_configuration,
         &ctx,
         |connection| async move {
             connection
@@ -910,4 +1046,242 @@ async fn statements_after_an_abandoned_one_fail_without_waiting() {
         elapsed < Duration::from_secs(1),
         "it must fail immediately rather than waiting out the new deadline, took {elapsed:?}"
     );
+}
+
+/// Checks a connection out of `pool` outside any request.
+async fn checkout(pool: &ConnectionPool) -> Connection {
+    Connection::new(
+        pool.acquire_connection().await.unwrap(),
+        false,
+        pool.command_deadline(),
+    )
+}
+
+async fn backend_pid(connection: &Connection) -> i32 {
+    connection
+        .query("SELECT pg_backend_pid()", &[], &[])
+        .await
+        .unwrap()[0]
+        .get(0)
+}
+
+async fn statement_timeout(connection: &Connection) -> String {
+    connection
+        .query("SELECT current_setting('statement_timeout')", &[], &[])
+        .await
+        .unwrap()[0]
+        .get(0)
+}
+
+/// A temporary table survives for the life of the session unless the session
+/// is reset, so its presence shows whether a reset ran between two checkouts.
+async fn create_session_marker(connection: &Connection) {
+    connection
+        .batch_execute("CREATE TEMP TABLE session_marker ()")
+        .await
+        .unwrap();
+}
+
+async fn has_session_marker(connection: &Connection) -> bool {
+    connection
+        .query(
+            "SELECT to_regclass('pg_temp.session_marker') IS NOT NULL",
+            &[],
+            &[],
+        )
+        .await
+        .unwrap()[0]
+        .get(0)
+}
+
+/// Issues a session-level `SET statement_timeout` the way requests that cannot
+/// run inside a transaction do, and reports what the request observed.
+async fn run_session_timeout_request(
+    source: ConnectionSource<'_>,
+    timeout_ms: u64,
+) -> (i32, String, bool) {
+    let request_tracker = RequestTracker::new();
+    let ping = ping_request();
+    let ctx = RequestContext::new("", &ping, &request_tracker);
+
+    run_request_with_retries(
+        source,
+        QueryOptions::builder()
+            .retry_request(false)
+            .supports_backend_timeout(false)
+            .supports_transaction_timeout(false)
+            .build(),
+        RequestOptions::new(false, Some(timeout_ms)),
+        Duration::from_secs(30),
+        &TestConfiguration::default(),
+        &ctx,
+        |connection| async move {
+            assert!(!connection.in_transaction());
+            Ok::<_, StatementError>((
+                backend_pid(&connection).await,
+                statement_timeout(&connection).await,
+                connection.session_state_modified(),
+            ))
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// A session-level `statement_timeout` must not reach the next borrower, and
+/// removing it must reset the existing backend rather than replace it.
+#[tokio::test]
+async fn session_level_statement_timeout_is_reset_before_reuse() {
+    let setup_config = setup_configuration();
+    // A single connection guarantees every checkout reuses the same backend
+    // unless the pool discards it.
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+
+    let (pid, default_timeout) = {
+        let connection = checkout(&pool).await;
+        create_session_marker(&connection).await;
+        (
+            backend_pid(&connection).await,
+            statement_timeout(&connection).await,
+        )
+    };
+    assert_ne!(default_timeout, "4321ms");
+
+    let (request_pid, request_timeout, modified) =
+        run_session_timeout_request(ConnectionSource::Pool(&pool), 4321).await;
+    assert_eq!(request_pid, pid);
+    assert_eq!(request_timeout, "4321ms");
+    assert!(modified, "a session-level SET must request a session reset");
+
+    let reused = checkout(&pool).await;
+    assert_eq!(
+        backend_pid(&reused).await,
+        pid,
+        "the reset must reuse the backend rather than reconnect"
+    );
+    assert_eq!(statement_timeout(&reused).await, default_timeout);
+    assert!(
+        !has_session_marker(&reused).await,
+        "the session reset must run before the connection is reused"
+    );
+    assert!(!reused.session_state_modified());
+    assert_eq!(pool.status().connections_created(), 1);
+
+    // The reset runs once per modification, not on every later checkout.
+    create_session_marker(&reused).await;
+    drop(reused);
+    let unmodified = checkout(&pool).await;
+    assert_eq!(backend_pid(&unmodified).await, pid);
+    assert!(
+        has_session_marker(&unmodified).await,
+        "a connection whose session state was not modified must not be reset"
+    );
+}
+
+/// `SET LOCAL` reverts at COMMIT, so a transaction-scoped timeout leaves the
+/// connection on the no-reset fast path.
+#[tokio::test]
+async fn transaction_scoped_statement_timeout_does_not_reset_the_session() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+
+    let default_timeout = {
+        let connection = checkout(&pool).await;
+        create_session_marker(&connection).await;
+        statement_timeout(&connection).await
+    };
+
+    let request_tracker = RequestTracker::new();
+    let ping = ping_request();
+    let ctx = RequestContext::new("", &ping, &request_tracker);
+    let (request_timeout, modified) = run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder()
+            .retry_request(false)
+            .supports_backend_timeout(false)
+            .supports_transaction_timeout(true)
+            .build(),
+        RequestOptions::new(false, Some(4321)),
+        Duration::from_secs(30),
+        &TestConfiguration::default(),
+        &ctx,
+        |connection| async move {
+            assert!(connection.in_transaction());
+            Ok::<_, StatementError>((
+                statement_timeout(&connection).await,
+                connection.session_state_modified(),
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(request_timeout, "4321ms");
+    assert!(
+        !modified,
+        "a transaction-scoped SET must not request a reset"
+    );
+
+    let reused = checkout(&pool).await;
+    assert_eq!(statement_timeout(&reused).await, default_timeout);
+    assert!(
+        has_session_marker(&reused).await,
+        "a transaction-scoped timeout must not trigger a session reset"
+    );
+}
+
+/// A cursor holds its connection across requests, so the reset has to follow
+/// the connection back into the pool rather than the request that set it.
+#[tokio::test]
+async fn session_level_statement_timeout_on_a_held_connection_is_reset_after_release() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+
+    let held = Arc::new(checkout(&pool).await);
+    let pid = backend_pid(&held).await;
+    let default_timeout = statement_timeout(&held).await;
+
+    let (_, request_timeout, modified) =
+        run_session_timeout_request(ConnectionSource::Cursor(Arc::clone(&held)), 4321).await;
+    assert_eq!(request_timeout, "4321ms");
+    assert!(modified);
+    drop(held);
+
+    let reused = checkout(&pool).await;
+    assert_eq!(backend_pid(&reused).await, pid);
+    assert_eq!(statement_timeout(&reused).await, default_timeout);
+}
+
+/// A connection that cannot be reset must be replaced, never handed to the
+/// next borrower in an unknown state.
+#[tokio::test]
+async fn connection_whose_session_reset_fails_is_replaced() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+
+    let pid = {
+        let connection = checkout(&pool).await;
+        let pid = backend_pid(&connection).await;
+        // An aborted transaction the gateway did not track rejects every
+        // statement of the reset until it is rolled back.
+        connection.batch_execute("BEGIN").await.unwrap();
+        connection
+            .batch_execute("SELECT 1 / 0")
+            .await
+            .expect_err("division by zero must abort the transaction");
+        connection.mark_session_state_modified();
+        pid
+    };
+
+    let replacement = checkout(&pool).await;
+    assert_ne!(
+        backend_pid(&replacement).await,
+        pid,
+        "a connection whose reset failed must be discarded"
+    );
+    assert!(!replacement.session_state_modified());
+    assert_eq!(pool.status().connections_created(), 2);
 }

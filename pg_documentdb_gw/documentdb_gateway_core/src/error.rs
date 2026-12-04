@@ -10,7 +10,6 @@ use std::{backtrace::Backtrace, fmt::Display, io};
 
 use bson::raw::ValueAccessError;
 use deadpool_postgres::{BuildError, CreatePoolError, PoolError};
-use documentdb_macros::{documentdb_error_code_enum, documentdb_extensive_log_postgres_errors};
 use openssl::error::ErrorStack;
 use tokio_postgres::error::SqlState;
 
@@ -18,12 +17,15 @@ use crate::{
     postgres::conn_mgmt::StatementError,
     responses::{
         constant::{generic_internal_error_message, pg_returned_invalid_response_message},
-        postgres_sqlstate_to_i32, CustomPgDbError,
+        map_connection_level_sqlstate, postgres_sqlstate_to_i32, CustomPgDbError,
     },
 };
 
-documentdb_error_code_enum!();
-documentdb_extensive_log_postgres_errors!();
+include!(concat!(env!("OUT_DIR"), "/error_code_enum.rs"));
+include!(concat!(
+    env!("OUT_DIR"),
+    "/postgres_error_logging_mapping.rs"
+));
 
 impl ErrorCode {
     /// Returns the HTTP status code for this error code.
@@ -144,6 +146,11 @@ impl DocumentDBError {
     }
 
     #[must_use]
+    pub fn postgres_io_error_kind(&self) -> Option<io::ErrorKind> {
+        self.as_postgres_error().and_then(backend_io_error_kind)
+    }
+
+    #[must_use]
     pub fn as_pool_error(&self) -> Option<&PoolError> {
         self.0
             .source
@@ -151,7 +158,7 @@ impl DocumentDBError {
             .and_then(|source| source.downcast_ref::<PoolError>())
     }
 
-    fn new_documentdb_error(
+    pub(crate) fn new_documentdb_error(
         error_code: ErrorCode,
         error_message_user: String,
         error_message_internal: Option<String>,
@@ -272,6 +279,17 @@ impl DocumentDBError {
             Some(error_message_user),
             None,
             ErrorKind::Gateway,
+        )
+    }
+
+    /// A wire message that is larger than the protocol allows, in either
+    /// direction. The message carries no request content, so it is safe to
+    /// return to the client rather than hiding it behind an internal error.
+    #[must_use]
+    pub fn message_size_exceeded() -> Self {
+        Self::documentdb_error(
+            ErrorCode::InvalidLength,
+            crate::protocol::MESSAGE_SIZE_EXCEEDED_ERROR.to_owned(),
         )
     }
 
@@ -409,6 +427,40 @@ impl From<io::Error> for DocumentDBError {
     }
 }
 
+pub(crate) const fn is_connection_closed_error_kind(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::TimedOut
+    )
+}
+
+pub(crate) const fn is_transient_backend_io_error(kind: io::ErrorKind) -> bool {
+    is_connection_closed_error_kind(kind)
+        || matches!(
+            kind,
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::HostUnreachable
+        )
+}
+
+pub(crate) fn backend_io_error_kind(error: &tokio_postgres::Error) -> Option<io::ErrorKind> {
+    use std::error::Error;
+
+    let mut source = error.source();
+    while let Some(error) = source {
+        if let Some(io_error) = error.downcast_ref::<io::Error>() {
+            return Some(io_error.kind());
+        }
+        source = error.source();
+    }
+
+    None
+}
+
 impl From<tokio_postgres::Error> for DocumentDBError {
     fn from(error: tokio_postgres::Error) -> Self {
         Self::new_documentdb_error(
@@ -445,11 +497,64 @@ impl From<bson::raw::Error> for DocumentDBError {
     }
 }
 
+/// Maps a backend `SqlState` from a `PoolError` to the client-facing
+/// `ErrorCode` and builds the corresponding error. `DISK_FULL` and
+/// `INVALID_PASSWORD` are handled here directly because `pg.rs` intercepts
+/// those two earlier via `from_known_external_error_code` and doesn't apply a
+/// fixed message. The remaining recognized states defer to
+/// `map_connection_level_sqlstate` so they can't drift from query-time
+/// mapping; every other state keeps the generic `InternalError` code and the
+/// provided `error_message`.
+fn map_pool_db_error_code(
+    state: &SqlState,
+    error_message: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+) -> DocumentDBError {
+    let (error_code, internal_message) = match *state {
+        SqlState::DISK_FULL => (
+            ErrorCode::OutOfDiskSpace,
+            "The database disk is full".to_owned(),
+        ),
+        SqlState::TOO_MANY_CONNECTIONS => (
+            ErrorCode::TooManyLogicalSessions,
+            "There are too many open connections.".to_owned(),
+        ),
+        SqlState::CANNOT_CONNECT_NOW
+        | SqlState::ADMIN_SHUTDOWN
+        | SqlState::CRASH_SHUTDOWN
+        | SqlState::DATABASE_DROPPED => (
+            ErrorCode::ShutdownInProgress,
+            "Request terminated due to shutdown on the server.".to_owned(),
+        ),
+        SqlState::CONNECTION_EXCEPTION
+        | SqlState::CONNECTION_DOES_NOT_EXIST
+        | SqlState::CONNECTION_FAILURE
+        | SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+        | SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION => (
+            ErrorCode::HostUnreachable,
+            "Could not establish a connection to the server.".to_owned(),
+        ),
+        SqlState::INVALID_PASSWORD => (ErrorCode::InvalidPassword, "Invalid password.".to_owned()),
+        _ => match map_connection_level_sqlstate(state) {
+            Some((code, message)) => (code, message.to_owned()),
+            None => (ErrorCode::InternalError, error_message),
+        },
+    };
+
+    DocumentDBError::new_documentdb_error(
+        error_code,
+        generic_internal_error_message().to_owned(),
+        Some(internal_message),
+        Some(source),
+        ErrorKind::Pool,
+    )
+}
+
 impl From<PoolError> for DocumentDBError {
     fn from(error: PoolError) -> Self {
         // Backend errors carrying a recognized SqlState (e.g. connection
-        // exhaustion) are remapped to a more specific ErrorCode; all other
-        // pool errors keep the generic InternalError code.
+        // exhaustion) and pool acquisition timeouts are remapped to more
+        // specific ErrorCodes; all other pool errors keep InternalError.
         match error {
             PoolError::Backend(pg_error)
             | PoolError::PostCreateHook(deadpool_postgres::HookError::Backend(pg_error)) => {
@@ -458,9 +563,24 @@ impl From<PoolError> for DocumentDBError {
                     let error_message = format!("Pool error due to database error: {db_error}");
                     map_pool_db_error_code(&state, error_message, Box::new(pg_error))
                 } else {
+                    let is_connectivity_error = pg_error.is_closed()
+                        || backend_io_error_kind(&pg_error)
+                            .is_some_and(is_transient_backend_io_error);
+                    let (error_code, error_message_user) = if is_connectivity_error {
+                        (
+                            ErrorCode::HostUnreachable,
+                            "Could not establish a connection to the server.".to_owned(),
+                        )
+                    } else {
+                        (
+                            ErrorCode::InternalError,
+                            generic_internal_error_message().to_owned(),
+                        )
+                    };
+
                     Self::new_documentdb_error(
-                        ErrorCode::InternalError,
-                        generic_internal_error_message().to_owned(),
+                        error_code,
+                        error_message_user,
                         Some(format!(
                             "Pool error due to generic postgres error: {pg_error}"
                         )),
@@ -468,6 +588,16 @@ impl From<PoolError> for DocumentDBError {
                         ErrorKind::Pool,
                     )
                 }
+            }
+            timeout @ PoolError::Timeout(_) => {
+                let internal_message = format!("Pool error: {timeout}");
+                Self::new_documentdb_error(
+                    ErrorCode::ExceededTimeLimit,
+                    "Timed out while acquiring a database connection.".to_owned(),
+                    Some(internal_message),
+                    Some(Box::new(timeout)),
+                    ErrorKind::Pool,
+                )
             }
             other => Self::new_documentdb_error(
                 ErrorCode::InternalError,
@@ -478,32 +608,6 @@ impl From<PoolError> for DocumentDBError {
             ),
         }
     }
-}
-
-/// Maps a backend `SqlState` from a `PoolError` to the client-facing
-/// `ErrorCode` and builds the corresponding error. Recognized states (e.g.
-/// connection exhaustion) use a fixed override message; every other state
-/// keeps the generic `InternalError` code and the provided `error_message`.
-fn map_pool_db_error_code(
-    state: &SqlState,
-    error_message: String,
-    source: Box<dyn std::error::Error + Send + Sync>,
-) -> DocumentDBError {
-    let (error_code, internal_message) = match *state {
-        SqlState::TOO_MANY_CONNECTIONS => (
-            ErrorCode::TooManyLogicalSessions,
-            "Too many clients.".to_owned(),
-        ),
-        _ => (ErrorCode::InternalError, error_message),
-    };
-
-    DocumentDBError::new_documentdb_error(
-        error_code,
-        generic_internal_error_message().to_owned(),
-        Some(internal_message),
-        Some(source),
-        ErrorKind::Pool,
-    )
 }
 
 impl From<CreatePoolError> for DocumentDBError {
@@ -604,10 +708,10 @@ mod tests {
 
     use super::*;
 
-    /// Every `PoolError` variant that does not carry a backend `tokio_postgres`
-    /// error takes the "other" branch, which must produce a PII-safe generic
-    /// user message, a diagnostic internal message, and preserve the original
-    /// `PoolError` as the source so retry logic can downcast via `as_pool_error`.
+    /// Non-backend `PoolError` variants other than timeouts take the "other"
+    /// branch, which must produce a PII-safe generic user message, a diagnostic
+    /// internal message, and preserve the original `PoolError` as the source so
+    /// retry logic can downcast via `as_pool_error`.
     fn assert_other_branch(pool_error: PoolError) {
         let expected_internal = format!("Pool error: {pool_error}");
         let error = DocumentDBError::from(pool_error);
@@ -615,6 +719,28 @@ mod tests {
         assert_eq!(error.error_code(), ErrorCode::InternalError);
         assert_eq!(*error.kind(), ErrorKind::Pool);
         assert_eq!(error.error_message_user(), generic_internal_error_message());
+        assert_eq!(
+            error.error_message_internal(),
+            Some(expected_internal.as_str())
+        );
+        assert!(
+            error.as_pool_error().is_some(),
+            "source should downcast back to PoolError"
+        );
+    }
+
+    /// Pool acquisition timeouts must surface as `ExceededTimeLimit` while
+    /// preserving the diagnostic and source used by retry classification.
+    fn assert_timeout_branch(pool_error: PoolError) {
+        let expected_internal = format!("Pool error: {pool_error}");
+        let error = DocumentDBError::from(pool_error);
+
+        assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+        assert_eq!(*error.kind(), ErrorKind::Pool);
+        assert_eq!(
+            error.error_message_user(),
+            "Timed out while acquiring a database connection."
+        );
         assert_eq!(
             error.error_message_internal(),
             Some(expected_internal.as_str())
@@ -636,13 +762,18 @@ mod tests {
     }
 
     #[test]
-    fn from_pool_error_wait_timeout_uses_other_branch() {
-        assert_other_branch(PoolError::Timeout(TimeoutType::Wait));
+    fn from_pool_error_wait_timeout_maps_to_exceeded_time_limit() {
+        assert_timeout_branch(PoolError::Timeout(TimeoutType::Wait));
     }
 
     #[test]
-    fn from_pool_error_create_timeout_uses_other_branch() {
-        assert_other_branch(PoolError::Timeout(TimeoutType::Create));
+    fn from_pool_error_create_timeout_maps_to_exceeded_time_limit() {
+        assert_timeout_branch(PoolError::Timeout(TimeoutType::Create));
+    }
+
+    #[test]
+    fn from_pool_error_recycle_timeout_maps_to_exceeded_time_limit() {
+        assert_timeout_branch(PoolError::Timeout(TimeoutType::Recycle));
     }
 
     /// A recognized connection-exhaustion `SqlState` is remapped to
@@ -660,7 +791,94 @@ mod tests {
         assert_eq!(error.error_code(), ErrorCode::TooManyLogicalSessions);
         assert_eq!(*error.kind(), ErrorKind::Pool);
         assert_eq!(error.error_message_user(), generic_internal_error_message());
-        assert_eq!(error.error_message_internal(), Some("Too many clients."));
+        assert_eq!(
+            error.error_message_internal(),
+            Some("There are too many open connections.")
+        );
+    }
+
+    #[test]
+    fn map_pool_db_error_code_maps_known_states() {
+        for (state, expected_code, expected_message) in [
+            (
+                &SqlState::DISK_FULL,
+                ErrorCode::OutOfDiskSpace,
+                "The database disk is full",
+            ),
+            (
+                &SqlState::OUT_OF_MEMORY,
+                ErrorCode::ExceededMemoryLimit,
+                "Exceeded available memory on the server.",
+            ),
+            (
+                &SqlState::INSUFFICIENT_RESOURCES,
+                ErrorCode::ExceededMemoryLimit,
+                "Exceeded available resources on the server.",
+            ),
+            (
+                &SqlState::CANNOT_CONNECT_NOW,
+                ErrorCode::ShutdownInProgress,
+                "Request terminated due to shutdown on the server.",
+            ),
+            (
+                &SqlState::ADMIN_SHUTDOWN,
+                ErrorCode::ShutdownInProgress,
+                "Request terminated due to shutdown on the server.",
+            ),
+            (
+                &SqlState::CRASH_SHUTDOWN,
+                ErrorCode::ShutdownInProgress,
+                "Request terminated due to shutdown on the server.",
+            ),
+            (
+                &SqlState::DATABASE_DROPPED,
+                ErrorCode::ShutdownInProgress,
+                "Request terminated due to shutdown on the server.",
+            ),
+            (
+                &SqlState::CONNECTION_EXCEPTION,
+                ErrorCode::HostUnreachable,
+                "Could not establish a connection to the server.",
+            ),
+            (
+                &SqlState::CONNECTION_DOES_NOT_EXIST,
+                ErrorCode::HostUnreachable,
+                "Could not establish a connection to the server.",
+            ),
+            (
+                &SqlState::CONNECTION_FAILURE,
+                ErrorCode::HostUnreachable,
+                "Could not establish a connection to the server.",
+            ),
+            (
+                &SqlState::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+                ErrorCode::HostUnreachable,
+                "Could not establish a connection to the server.",
+            ),
+            (
+                &SqlState::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION,
+                ErrorCode::HostUnreachable,
+                "Could not establish a connection to the server.",
+            ),
+            (
+                &SqlState::INVALID_PASSWORD,
+                ErrorCode::InvalidPassword,
+                "Invalid password.",
+            ),
+            (
+                &SqlState::INSUFFICIENT_PRIVILEGE,
+                ErrorCode::Unauthorized,
+                "User is not authorized to perform this action",
+            ),
+        ] {
+            let source = Box::new(std::io::Error::other("backend detail"));
+            let error = map_pool_db_error_code(state, "backend detail".to_owned(), source);
+
+            assert_eq!(error.error_code(), expected_code);
+            assert_eq!(*error.kind(), ErrorKind::Pool);
+            assert_eq!(error.error_message_user(), generic_internal_error_message());
+            assert_eq!(error.error_message_internal(), Some(expected_message));
+        }
     }
 
     /// Any other `SqlState` keeps the generic `InternalError` code and passes

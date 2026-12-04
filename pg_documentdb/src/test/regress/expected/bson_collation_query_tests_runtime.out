@@ -168,11 +168,13 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_strings', '{ "_id": 26, "a":
 SET documentdb_core.enableCollation TO off;
 -- enableCollation = off, skipFailOnCollation = off (default): collation is rejected.
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_strings", "pipeline": [ { "$sort": { "_id": 1 } }, { "$match": { "a": { "$eq": "cat" } } } ], "cursor": {}, "collation": { "locale": "en", "strength" : 1}  }');
-psql:sql/bson_collation_query_tests_core.sql:39: ERROR:  collation is not supported in the aggregate command yet.
+psql:sql/bson_collation_query_tests_core.sql:39: ERROR:  Collation support is disabled. Enable it to use 'aggregate.collation'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "b": { "$eq": "cat" } }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:40: ERROR:  collation is not supported in the find command yet.
+psql:sql/bson_collation_query_tests_core.sql:40: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_strings", "key":"a", "collation":{"locale":"en","strength":1}}');
+psql:sql/bson_collation_query_tests_core.sql:41: ERROR:  Collation support is disabled. Enable it to use 'distinct.collation'.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"locale":"en","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:41: ERROR:  collation is not supported in the count command yet.
+psql:sql/bson_collation_query_tests_core.sql:42: ERROR:  Collation support is disabled. Enable it to use 'count.collation'.
 -- enableCollation = off, skipFailOnCollation = on: collation is accepted but ignored (binary match).
 SET documentdb.skipFailOnCollation TO on;
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_strings", "pipeline": [ { "$sort": { "_id": 1 } }, { "$match": { "a": { "$eq": "cat" } } } ], "cursor": {}, "collation": { "locale": "en", "strength" : 1}  }');
@@ -188,6 +190,12 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
                      document                     
 --------------------------------------------------
  { "_id" : { "$numberInt" : "11" }, "b" : "cat" }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_strings", "key":"a", "collation":{"locale":"en","strength":1}}');
+                                                                                          document                                                                                          
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "values" : [ "CAT", "Cat", "Dog", "Goat", "bAt", "cAt", "caT", "cat", "doG", "dog", "goat", "raBbIt", "rabbit", { "b" : "CAT" }, { "b" : "cAt" } ], "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"locale":"en","strength":1}}');
@@ -300,7 +308,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
 -- ==============================================================================
 -- Insert fixtures.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_multi_collation', '{ "_id": 1, "a": "Cat" }');
-psql:sql/bson_collation_query_tests_core.sql:74: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:76: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -430,7 +438,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_c
 -- ==============================================================================
 -- Sort by `b` (mixed-case strings) under varying strength + caseFirst.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_order_tests0', '{"_id": "CaT", "a": "cat", "b": "CaT"}');
-psql:sql/bson_collation_query_tests_core.sql:102: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:104: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -565,7 +573,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_order_t
 
 -- numericOrdering: lexical ("10" < "2") vs numeric ("2" < "10") sort order.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_order_tests1', '{"_id": 1, "a": "cat", "b": "10"}');
-psql:sql/bson_collation_query_tests_core.sql:123: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:125: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -618,15 +626,15 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_order_t
 -- $setWindowFields uses the sortBy collation when ordering.
 SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('coll_q_db',
     '{ "aggregate": "coll_order_tests1", "pipeline":  [{"$setWindowFields": { "sortBy": {"b": -1}, "output": {"res": { "$push": "$b", "window": {"documents": ["unbounded", "unbounded"]}}}}}], "collation": { "locale": "en", "numericOrdering" : false } }');
-psql:sql/bson_collation_query_tests_core.sql:134: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:136: ERROR:  collation is not supported in the $setWindowFields stage yet.
 SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('coll_q_db',
     '{ "aggregate": "coll_order_tests1", "pipeline":  [{"$setWindowFields": { "sortBy": {"b": -1}, "output": {"res": { "$push": "$b", "window": {"documents": ["unbounded", "unbounded"]}}}}}], "collation": { "locale": "en", "numericOrdering" : true } }');
-psql:sql/bson_collation_query_tests_core.sql:136: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:138: ERROR:  collation is not supported in the $setWindowFields stage yet.
 -- ==============================================================================
 -- SECTION 4: find — _id filters under collation
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_string_ids', '{ "_id": "Cat" }');
-psql:sql/bson_collation_query_tests_core.sql:142: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:144: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -725,7 +733,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 -- SECTION 6: aggregation — $expr and ICU locale semantics
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_agg_proj', '{ "_id": 1, "a": "cat" }');
-psql:sql/bson_collation_query_tests_core.sql:169: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:171: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1327,7 +1335,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": 1, "
 
 -- $sortArray — element ordering inside an array uses command collation (and numericOrdering).
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_sortArray', '{"_id":1,"a":"one", "b":["10","1"]}', NULL);
-psql:sql/bson_collation_query_tests_core.sql:283: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:285: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1436,7 +1444,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_pro
 
 -- $redact — $$KEEP / $$PRUNE / $$DESCEND decisions made under collation.
 SELECT documentdb_api.insert_one('coll_q_db','coll_redact','{ "_id": 1, "level": "public", "content": "content 1", "details": { "level": "public", "value": "content 1.1", "moreDetails": { "level": "restricted", "info": "content 1.1.1" } } }', NULL);
-psql:sql/bson_collation_query_tests_core.sql:317: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:319: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1755,7 +1763,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": 1, "
 
 -- Equality filters follow the same rule.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_code_collation', '{ "_id": "string", "v": "cat" }');
-psql:sql/bson_collation_query_tests_core.sql:365: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:367: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2067,7 +2075,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 -- SECTION 9: aggregation — $lookup, $facet, $unionWith, $graphLookup
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db','coll_lookup_src', '{"_id": "DOG", "a" : { "b" : "DOG" }}', NULL);
-psql:sql/bson_collation_query_tests_core.sql:421: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:423: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2191,7 +2199,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 
 -- $graphLookup — traversal across `connectFromField`/`connectToField` uses command collation.
 SELECT documentdb_api.insert_one('coll_q_db','coll_graph_src', '{"_id": "alice", "pet" : "dog" }', NULL);
-psql:sql/bson_collation_query_tests_core.sql:454: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:456: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2204,7 +2212,7 @@ SELECT documentdb_api.insert_one('coll_q_db','coll_graph_src', '{"_id": "bob", "
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db','coll_graph_target', '{"_id": "DOG", "name" : "DOG" }', NULL);
-psql:sql/bson_collation_query_tests_core.sql:457: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:459: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2454,7 +2462,7 @@ SELECT documentdb_api_internal.bson_query_match('{"a": ["cat"]}', '{ "a": {"$in"
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays', '{ "_id": 1, "a": ["dog"] }');
-psql:sql/bson_collation_query_tests_core.sql:537: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:539: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2504,7 +2512,7 @@ SELECT documentdb_api_internal.bson_query_match('{"a": {"b": {"c": "cat"}}}', '{
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_docs', '{ "_id": 1, "a": { "b": "cat" } }');
-psql:sql/bson_collation_query_tests_core.sql:549: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:551: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2559,7 +2567,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "nested_docs"
 
 -- Mix of nested arrays and documents.
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays_docs', '{ "_id": 1, "a": { "b": ["cat"] } }');
-psql:sql/bson_collation_query_tests_core.sql:563: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:565: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2613,7 +2621,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "nested_array
 -- ==============================================================================
 -- find with positional projection (`b.$`) — collation drives both the top-level $eq and the $elemMatch.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_find_positional', '{"_id":1, "a":"cat", "b":[{"a":"cat"},{"a":"caT"}], "c": ["cat"]}', NULL);
-psql:sql/bson_collation_query_tests_core.sql:578: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:580: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2671,7 +2679,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_find_positional');
 -- $in: [] short-circuit through bson_dollar_* helpers.
 -- ----------------------------------------------------------------
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_in_empty', '{"_id": 1, "name": "cat", "sound": "meow"}');
-psql:sql/bson_collation_query_tests_core.sql:609: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:611: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3063,7 +3071,7 @@ SELECT documentdb_api_internal.bson_expression_partition_get(
 -- SECTION 13: write — delete with collation
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete', '{"_id": "dog", "a":"dog"}');
-psql:sql/bson_collation_query_tests_core.sql:810: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:812: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3091,7 +3099,7 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete', '{"_id": "CAT", "a"
 SET documentdb_core.enableCollation TO off;
 BEGIN;
 SELECT documentdb_api.delete('coll_q_db', '{ "delete": "coll_delete", "deletes": [ {"q": {"_id": "DoG" }, "limit": 0, "collation": { "locale": "fr", "strength" : 2}} ]}');
-psql:sql/bson_collation_query_tests_core.sql:819: ERROR:  BSON field 'delete.deletes.collation' is not yet supported
+psql:sql/bson_collation_query_tests_core.sql:821: ERROR:  Collation support is disabled. Enable it to use 'delete.deletes.collation'.
 ROLLBACK;
 -- enableCollation = on for the rest of the section.
 SET documentdb_core.enableCollation TO on;
@@ -3232,7 +3240,7 @@ SELECT document from documentdb_api.collection('coll_q_db', 'coll_delete');
 ROLLBACK;
 -- delete with sort: sort ordering uses collation, so deleteOne picks the right row.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete_sort', '{"_id": "dog", "a": "dog"}');
-psql:sql/bson_collation_query_tests_core.sql:865: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:867: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3347,25 +3355,25 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_delete_sort');
 -- ==============================================================================
 -- Each query exercises a different invalid combination (alternate, locale, caseFirst, strength).
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "none"} }');
-psql:sql/bson_collation_query_tests_core.sql:917: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'none'.
+psql:sql/bson_collation_query_tests_core.sql:919: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'none'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en_DB", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "shifted"} }');
-psql:sql/bson_collation_query_tests_core.sql:918: ERROR:  unable to parse collation :: caused by :: Field 'locale' is invalid in: { locale: "en_DB", strength: 1 }.
+psql:sql/bson_collation_query_tests_core.sql:920: ERROR:  Unsupported collation locale 'en_DB'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:919: ERROR:  unable to parse collation :: caused by :: Enumeration value 'bad' for field 'collation.caseFirst' is not a valid value.
+psql:sql/bson_collation_query_tests_core.sql:921: ERROR:  Collation caseFirst must be 'upper', 'lower', or 'off', got 'bad'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 0, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:920: ERROR:  unable to parse collation :: caused by :: Enumeration value '0' for field 'collation.strength' is not a valid value
+psql:sql/bson_collation_query_tests_core.sql:922: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : -1, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:921: ERROR:  unable to parse collation :: caused by :: BSON field 'strength' value must be >= 0, actual value '-1'
+psql:sql/bson_collation_query_tests_core.sql:923: ERROR:  Collation strength must resolve to a value from 1 to 5, got -1
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 6, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:922: ERROR:  unable to parse collation :: caused by :: BSON field 'strength' value must be <= 5, actual value '6'
+psql:sql/bson_collation_query_tests_core.sql:924: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "abcd", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:923: ERROR:  unable to parse collation :: caused by :: Field 'locale' is invalid in: { locale: "abcd", strength: 1 }.
+psql:sql/bson_collation_query_tests_core.sql:925: ERROR:  Unsupported collation locale 'abcd'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "fr_FR", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:924: ERROR:  unable to parse collation :: caused by :: Field 'locale' is invalid in: { locale: "fr_FR", strength: 1 }.
+psql:sql/bson_collation_query_tests_core.sql:926: ERROR:  Unsupported collation locale 'fr_FR'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "shifted", "backwards" : "0"} }');
-psql:sql/bson_collation_query_tests_core.sql:925: ERROR:  unable to parse collation :: caused by :: BSON field 'collation.backwards' is the wrong type 'string', expected type 'bool'
+psql:sql/bson_collation_query_tests_core.sql:927: ERROR:  Collation backwards must have type bool, got string
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true, "alternate": "non-ignorable", "backwards" : true, "normalization" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:926: ERROR:  unable to parse collation :: caused by :: BSON field 'collation.normalization' is the wrong type 'int', expected type 'bool'
+psql:sql/bson_collation_query_tests_core.sql:928: ERROR:  Collation normalization must have type bool, got int
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true, "alternate": "non-ignorable", "backwards" : true, "normalization" : true} }');
                     document                     
 -------------------------------------------------
@@ -3373,13 +3381,13 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_c
 (1 row)
 
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 0.9 } }');
-psql:sql/bson_collation_query_tests_core.sql:928: ERROR:  unable to parse collation :: caused by :: Enumeration value '0' for field 'collation.strength' is not a valid value
+psql:sql/bson_collation_query_tests_core.sql:930: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0.9
 -- ==============================================================================
 -- SECTION 15: collation parsing
 -- ==============================================================================
 -- Missing locale: must be rejected.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "sort": { "_id": 1 }, "limit": 1, "collation": { "strength": 1 } }');
-psql:sql/bson_collation_query_tests_core.sql:935: ERROR:  Collation specification is missing the required 'locale' field.
+psql:sql/bson_collation_query_tests_core.sql:937: ERROR:  Collation specification is missing the required 'locale' field.
 -- alternate / maxVariable / backwards: parse, validate, and apply.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "a": "cat" }, "sort": { "_id": 1 }, "limit": 1, "collation": { "locale": "en", "alternate": "shifted" } }');
                     document                     
@@ -3408,11 +3416,11 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
 
 -- Invalid enums and wrong types: rejected at parse time.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "alternate": "bogus" } }');
-psql:sql/bson_collation_query_tests_core.sql:946: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'bogus'.
+psql:sql/bson_collation_query_tests_core.sql:948: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'bogus'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "alternate": "shifted", "maxVariable": "bogus" } }');
-psql:sql/bson_collation_query_tests_core.sql:947: ERROR:  Collation field 'maxVariable' must be one of 'punct' or 'space', got 'bogus'.
+psql:sql/bson_collation_query_tests_core.sql:949: ERROR:  Collation field 'maxVariable' must be one of 'punct' or 'space', got 'bogus'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "backwards": "true" } }');
-psql:sql/bson_collation_query_tests_core.sql:948: ERROR:  unable to parse collation :: caused by :: BSON field 'collation.backwards' is the wrong type 'string', expected type 'bool'
+psql:sql/bson_collation_query_tests_core.sql:950: ERROR:  Collation backwards must have type bool, got string
 -- Locale lookup table entries.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "a": "cat" }, "sort": { "_id": 1 }, "limit": 1, "collation": { "locale": "sr_Latn", "strength": 1 } }');
                     document                     
@@ -3434,7 +3442,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
 
 -- @collation= suffix is stripped from the ICU language tag (see explain output).
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_phonebook', '{ "_id": 1, "name": "Mueller" }');
-psql:sql/bson_collation_query_tests_core.sql:956: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:958: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3487,7 +3495,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
     ],
     "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:990: ERROR:  Collation is currently unsupported in the $bucket stage.
+psql:sql/bson_collation_query_tests_core.sql:992: ERROR:  Collation is currently unsupported in the $bucket stage.
 -- $geoNear
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3503,7 +3511,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1006: ERROR:  collation is not supported in the $geoNear stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1008: ERROR:  collation is not supported in the $geoNear stage yet.
 -- $fill
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', 
 '{
@@ -3525,7 +3533,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
     ],
     "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1028: ERROR:  collation is not supported in the $fill stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1030: ERROR:  collation is not supported in the $fill stage yet.
 -- $setWindowFields
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3539,7 +3547,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1042: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1044: ERROR:  collation is not supported in the $setWindowFields stage yet.
 -- $sortByCount
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3555,7 +3563,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1058: ERROR:  collation is not supported in the $sortByCount stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1060: ERROR:  collation is not supported in the $sortByCount stage yet.
 -- ==============================================================================
 -- SECTION 20: count command
 -- ==============================================================================
@@ -3576,6 +3584,298 @@ SELECT document FROM documentdb_api_catalog.bson_aggregation_count('coll_q_db', 
  { "n" : { "$numberInt" : "10" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
+-- ==============================================================================
+-- SECTION 20.2: distinct command
+-- ==============================================================================
+-- Distinct applies collation to filtering and value deduplication.
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":1,"value":"cafe","nested":{"value":"cafe"},"array":["cafe","Tea"],"items":[{"label":"cafe"},{"label":"Tea"}],"object":{"value":"cafe"},"numeric":"2","punct":"ab"}');
+psql:sql/bson_collation_query_tests_core.sql:1079: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":2,"value":"CAF\u00c9","nested":{"value":"CAF\u00c9"},"array":["CAF\u00c9","tea"],"items":[{"label":"CAF\u00c9"},{"label":"tea"}],"object":{"value":"CAF\u00c9"},"numeric":"02","punct":"a-b"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":3,"value":"Cafe","nested":{"value":"Cafe"},"array":["Cafe"],"items":[{"label":"coffee"}],"object":{"value":"Cafe"},"numeric":"10","punct":"a b"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":4,"value":"tea","nested":{"value":"tea"},"array":[null,1],"object":{"value":"tea"},"numeric":"a2","punct":"a_b"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":5,"value":"TEA","nested":{},"array":[],"object":{"value":"TEA"},"numeric":"a10","punct":"ab"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":6,"value":null,"array":[null],"object":null,"numeric":2,"punct":null}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":7,"value":"\ud83d\ude00a","nested":{"value":"\ud83d\ude00a"},"array":["\ud83d\ude00a"],"object":{"value":"\ud83d\ude00a"}}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{"_id":8,"value":"\ud83d\ude00A","nested":{"value":"\ud83d\ude00A"},"array":["\ud83d\ude00A"],"object":{"value":"\ud83d\ude00A"}}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 9, "typed": "cat" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 10, "typed": { "$symbol": "CAT" } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 11, "typed": { "$code": "cat" } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 12, "typed": { "$code": "CAT" } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 13, "typed": { "$code": "return x", "$scope": { "x": "cat" } } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 14, "typed": { "$code": "return x", "$scope": { "x": "CAT" } } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 15, "typed": { "$dbPointer": { "$ref": "cat", "$id": { "$oid": "111111111111111111111111" } } } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 16, "typed": { "$dbPointer": { "$ref": "CAT", "$id": { "$oid": "111111111111111111111111" } } } }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_visible', '{ "_id": 1, "value": "cafe" }');
+psql:sql/bson_collation_query_tests_core.sql:1095: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_visible', '{ "_id": 2, "value": "caf\u00e9" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_visible', '{ "_id": 3, "value": "th\u00e9" }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Binary, empty, null, and simple collations preserve all byte-distinct values.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value"}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "CAFÉ", "Cafe", "TEA", "cafe", "tea", "😀A", "😀a" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{}}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "CAFÉ", "Cafe", "TEA", "cafe", "tea", "😀A", "😀a" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":null}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "CAFÉ", "Cafe", "TEA", "cafe", "tea", "😀A", "😀a" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"simple","strength":1}}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "CAFÉ", "Cafe", "TEA", "cafe", "tea", "😀A", "😀a" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Scalar values in separate equivalence classes have a stable full response.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct_visible","key":"value","collation":{"locale":"fr","strength":2}}');
+                                   document                                   
+------------------------------------------------------------------------------
+ { "values" : [ "cafe", "café", "thé" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Strength, case level, numeric ordering, and alternate handling change equivalence classes.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "4" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":2}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "5" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":3}}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "😀a", "😀A", "cafe", "Cafe", "CAFÉ", "tea", "TEA" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":1,"caseLevel":true}}');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "values" : [ null, "😀a", "😀A", "cafe", "Cafe", "CAFÉ", "tea", "TEA" ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"numeric","collation":{"locale":"en","numericOrdering":true}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "5" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"punct","collation":{"locale":"en","strength":1,"alternate":"shifted","maxVariable":"punct"}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+-- Dotted paths, arrays, documents, supplementary characters, and query filters use the same collation.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"nested.value","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"array","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "5" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"object","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "4" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"items.label","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","query":{"value":"\ud83d\ude00A"},"collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"numeric","query":{"value":"CAFE"},"collation":{"locale":"en","strength":1,"numericOrdering":true}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"numeric","query":{"value":{"$in":["CAFE","TEA"]}},"collation":{"locale":"en","strength":1,"numericOrdering":true}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "4" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","query":{"numeric":{"$gte":"2","$lt":"10"}},"collation":{"locale":"en","strength":1,"numericOrdering":true}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"missing","key":"value","collation":{"locale":"en","strength":1}}');
+                        document                         
+---------------------------------------------------------
+ { "values" : [  ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- UTF-8 strings and Symbol values share collated equivalence. Code,
+-- code-with-scope, and database-pointer values remain byte-distinct.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"typed","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "7" } }
+(1 row)
+
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"typed"}');
+                                                                                                                                                                                                         document                                                                                                                                                                                                          
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "values" : [ { "$symbol" : "CAT" }, "cat", { "$dbPointer" : { "$ref" : "CAT", "$id" : { "$oid" : "111111111111111111111111" } } }, { "$dbPointer" : { "$ref" : "cat", "$id" : { "$oid" : "111111111111111111111111" } } }, { "$code" : "CAT" }, { "$code" : "cat" }, { "$code" : "return x", "$scope" : { "x" : "CAT" } }, { "$code" : "return x", "$scope" : { "x" : "cat" } } ], "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Command-level collation validation.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"strength":1}}');
+psql:sql/bson_collation_query_tests_core.sql:1146: ERROR:  Collation specification is missing the required 'locale' field.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","unknown":true}}');
+psql:sql/bson_collation_query_tests_core.sql:1147: ERROR:  Unknown collation field 'unknown'
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"not-a-real-locale"}}');
+psql:sql/bson_collation_query_tests_core.sql:1148: ERROR:  Unsupported collation locale 'not-a-real-locale'
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":0}}');
+psql:sql/bson_collation_query_tests_core.sql:1149: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":6}}');
+psql:sql/bson_collation_query_tests_core.sql:1150: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":"1"}}');
+psql:sql/bson_collation_query_tests_core.sql:1151: ERROR:  Collation strength must be numeric, got string
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":[]}');
+psql:sql/bson_collation_query_tests_core.sql:1152: ERROR:  The BSON field 'collation' has an incorrect type 'array'; it should be of type 'object'.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":"en"}');
+psql:sql/bson_collation_query_tests_core.sql:1153: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":true}');
+psql:sql/bson_collation_query_tests_core.sql:1154: ERROR:  The BSON field 'collation' has an incorrect type 'bool'; it should be of type 'object'.
+SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":1}');
+psql:sql/bson_collation_query_tests_core.sql:1155: ERROR:  The BSON field 'collation' has an incorrect type 'int'; it should be of type 'object'.
 -- Strength 3 and simple collation retain case-sensitive matching.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"locale":"en","strength":3}}');
                              count_query                              
@@ -3589,7 +3889,7 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query"
  { "n" : { "$numberInt" : "4" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
--- 20.2: Skip, limit, and metadata-count behavior.
+-- 20.3: Skip, limit, and metadata-count behavior.
 -- Skip and positive or negative limits apply after the collated match.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "skip":2, "limit":3, "collation":{"locale":"en","strength":1}}');
                              count_query                              
@@ -3616,7 +3916,7 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "collat
  { "n" : { "$numberInt" : "26" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
--- 20.3: Collation options that change predicate semantics.
+-- 20.4: Collation options that change predicate semantics.
 -- numericOrdering changes range matching for numeric strings.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_order_tests1", "query":{"b":{"$gt":"2"}}, "collation":{"locale":"en","numericOrdering":false}}');
                              count_query                              
@@ -3630,13 +3930,13 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_order_tests1", "q
  { "n" : { "$numberInt" : "2" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
--- 20.4: Command validation.
+-- 20.5: Command validation.
 -- Count uses the shared collation validation.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":"en"}');
-psql:sql/bson_collation_query_tests_core.sql:1093: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1177: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1094: ERROR:  Collation specification is missing the required 'locale' field.
--- 20.5: Locales other than "en".
+psql:sql/bson_collation_query_tests_core.sql:1178: ERROR:  Collation specification is missing the required 'locale' field.
+-- 20.6: Locales other than "en".
 -- Equality under collation is locale dependent, so the same query and strength
 -- return different counts per locale. The values cover Turkish dotted and
 -- dotless i, Swedish treatment of a-umlaut and a-ring as separate letters,
@@ -3644,7 +3944,7 @@ psql:sql/bson_collation_query_tests_core.sql:1094: ERROR:  Collation specificati
 -- string in a nested field and in an array so that dotted paths, $elemMatch,
 -- and $expr can be compared under the same collation.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_locale', '{ "_id": 1, "s": "i", "n": { "s": "i" }, "arr": [ "i" ] }');
-psql:sql/bson_collation_query_tests_core.sql:1103: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1187: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3726,6 +4026,35 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_locale', '{ "_id": 14, "s": 
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Distinct uses locale-specific equivalence for scalar, dotted, and array paths.
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_locale","key":"s","collation":{"locale":"en","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "6" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_locale","key":"s","collation":{"locale":"sv","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "9" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_locale","key":"n.s","query":{"s":{"$in":["i","a"]}},"collation":{"locale":"tr","strength":2}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project(document, '{ "count": { "$size": "$values" } }')
+FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_locale","key":"arr","query":{"s":{"$gte":"a","$lt":"c"}},"collation":{"locale":"cs","strength":1}}');
+         bson_dollar_project          
+--------------------------------------
+ { "count" : { "$numberInt" : "2" } }
 (1 row)
 
 -- English folds "i" and "I" together at strength 2, while Turkish keeps the
@@ -3946,7 +4275,7 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_locale", "query":
 
 -- An unknown locale is rejected.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_locale", "query":{"s":"a"}, "collation":{"locale":"xx","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1170: ERROR:  unable to parse collation :: caused by :: Field 'locale' is invalid in: { locale: "xx", strength: 1 }.
+psql:sql/bson_collation_query_tests_core.sql:1263: ERROR:  Unsupported collation locale 'xx'
 -- ==============================================================================
 -- SECTION 21: aggregation $count and collation-aware index fixtures
 -- ==============================================================================
@@ -3957,7 +4286,7 @@ psql:sql/bson_collation_query_tests_core.sql:1170: ERROR:  unable to parse colla
 SET documentdb_core.enableCollation TO on;
 -- coll_ios: scalar `country` field, exercised by covered $count and range queries.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_ios', '{ "_id": 1, "country": "usa", "provider": "aws" }');
-psql:sql/bson_collation_query_tests_core.sql:1183: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1276: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4043,7 +4372,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_ios", "
 
 -- coll_id_ios: scalar string `_id` values that collate equally but differ byte-wise.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_id_ios', '{ "_id": "cat", "v": 1 }');
-psql:sql/bson_collation_query_tests_core.sql:1204: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1297: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4385,7 +4714,7 @@ SELECT documentdb_api_internal.bson_expression_get(
 -- flows command -> pipeline -> expression parse (the bson_expression_get tests above bypass this).
 -- Binary: $max "apple" / $min "Banana"; collation strength 1: $max "Banana" / $min "apple".
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_minmax_idx', '{ "_id": 1, "grp": "r", "vals": ["apple", "Banana"] }');
-psql:sql/bson_collation_query_tests_core.sql:1332: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1425: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4408,7 +4737,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 -- ==============================================================================
 -- $merge: collation propagation through writes is not supported.
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_lookup_src", "pipeline": [{"$merge" : { "into": "coll_merge_target", "whenMatched" : "replace" }} ], "collation": { "locale": "en", "strength" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:1343: ERROR:  collation is not supported with $merge yet
+psql:sql/bson_collation_query_tests_core.sql:1436: ERROR:  collation is not supported with $merge yet
 -- $bucketAuto
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -4417,19 +4746,820 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1352: ERROR:  collation is not supported in the $bucketAuto stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1445: ERROR:  collation is not supported in the $bucketAuto stage yet.
 -- findAndModify with collation.
 SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "coll_multi_collation", "query": {"a": 1}, "update": {"_id": 1, "b": 1}, "collation" : {"locale" : "en", "strength": 1} }');
-psql:sql/bson_collation_query_tests_core.sql:1355: ERROR:  findAndModify.collation is not implemented yet
--- findAndModify $elemMatch projection with collation (documents current unimplemented state).
-SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "coll_multi_collation", "query": {"a": "Cat"}, "update": {"$set": {"b": 99}}, "fields": {"a": 1}, "collation": {"locale": "en", "strength": 1}}');
-psql:sql/bson_collation_query_tests_core.sql:1358: ERROR:  findAndModify.collation is not implemented yet
+                                                                         find_and_modify
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""0"" }, ""updatedExisting"" : false }, ""value"" : null, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- The returned $elemMatch projection uses the command collation.
+SELECT documentdb_api.find_and_modify('coll_q_db', '{"findAndModify": "coll_multi_collation", "query": {"_id": 1, "a": "CAT"}, "update": {"$set": {"items": [{"label": "cat"}, {"label": "dog"}]}}, "new": true, "fields": {"_id": 1, "a": 1, "items": {"$elemMatch": {"label": "CAT"}}}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                       find_and_modify                                                                                                                        
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""a"" : ""Cat"", ""items"" : [ { ""label"" : ""cat"" } ] }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
 -- update with collation + arrayFilters.
-SELECT documentdb_api.update('update', '{"update":"coll_multi_collation", "updates":[{"q":{"_id": 134111, "b": [ 5, 2, 4 ] },"u":{"$set" : {"b.$[a]":3} },"upsert":true,"collation" : {"locale" : "en", "strength": 1}, "arrayFilters": [ { "a": 2 } ]}]}');
-psql:sql/bson_collation_query_tests_core.sql:1361: ERROR:  BSON field 'update.updates.collation' is not yet supported
--- distinct with collation.
-SELECT documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_strings", "key":"a", "query":{}, "collation":{"locale":"en","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1364: ERROR:  collation is not supported in the distinct command yet.
+SELECT documentdb_api.update('coll_q_db', '{"update":"coll_multi_collation", "updates":[{"q":{"_id": 134111, "b": [ 5, 2, 4 ] },"u":{"$set" : {"b.$[a]":3} },"upsert":true,"collation" : {"locale" : "en", "strength": 1}, "arrayFilters": [ { "a": 2 } ]}]}');
+                                                                                                                    update                                                                                                                    
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""134111"" } } ] }",t)
+(1 row)
+
+-- ==============================================================================
+-- SECTION 26: update document selection with collation
+-- ==============================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_select', '{"_id": "cat", "name": "cat", "group": "pet", "tags": ["cat"], "values": ["cat"]}');
+psql:sql/bson_collation_query_tests_core.sql:1460: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_select', '{"_id": "CAT", "name": "CAT", "group": "PET", "tags": ["CAT"], "values": ["CAT"]}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_select', '{"_id": "dog", "name": "dog", "group": "pet", "tags": ["dog"], "values": ["dog"]}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_select', '{"_id": "DOG", "name": "DOG", "group": "PET", "tags": ["DOG"], "values": ["DOG"]}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- The command remains gated by enableCollation.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO off;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "DoG" }, "u": { "$set": { "disabled": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1468: ERROR:  Collation support is disabled. Enable it to use 'update.updates.collation'.
+ROLLBACK;
+-- Collation applies when selecting documents by string _id and non-_id fields.
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "DoG" }, "u": { "$set": { "selectedById": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "group": "PeT" }, "u": { "$set": { "selectedByField": true } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                                        document                                                        
+------------------------------------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "CAT" ] }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG" ], "values" : [ "DOG" ], "selectedById" : true }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "cat" ], "selectedByField" : true }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog" ], "values" : [ "dog" ], "selectedById" : true }
+(4 rows)
+
+ROLLBACK;
+-- A let-only updateOne keeps an explicit empty collation argument when its
+-- candidate-selection query uses a generic plan.
+BEGIN;
+SET LOCAL plan_cache_mode TO force_generic_plan;
+SELECT documentdb_api.update(
+    'coll_q_db',
+    '{ "update": "coll_update_select", "updates": [ { "q": { "$expr": { "$eq": [ "$name", "$$target" ] } }, "u": { "$set": { "letSelected": true } }, "multi": false } ], "let": { "target": "cat" } }');
+psql:sql/bson_collation_query_tests_core.sql:1484: NOTICE:  using bson_query_match implementation
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                                      document                                                      
+--------------------------------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "CAT" ] }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG" ], "values" : [ "DOG" ] }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "cat" ], "letSelected" : true }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog" ], "values" : [ "dog" ] }
+(4 rows)
+
+ROLLBACK;
+-- A let-only update-many primes the shared function-filter plan before a
+-- collated update-many. Both plan shapes must pass the fifth argument so the
+-- second operation applies collation to its update effects.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_select", "let": { "expected": "cat" }, "updates": [ { "q": { "$expr": { "$eq": [ "$name", "$$expected" ] } }, "u": { "$set": { "name": "cat" } }, "multi": true } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "group": "PeT" }, "u": { "$addToSet": { "tags": "cAt" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""4"" } }",t)
+(1 row)
+
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "name": "CaT" }, "u": [ { "$set": { "collationEqual": { "$eq": [ "$name", "CAT" ] } } } ], "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                                       document
+-----------------------------------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "CAT" ], "collationEqual" : true }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG", "cAt" ], "values" : [ "DOG" ] }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "cat" ], "collationEqual" : true }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog", "cAt" ], "values" : [ "dog" ] }
+(4 rows)
+
+ROLLBACK;
+-- Let variables and collation are both retained in cached update state.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_select", "let": { "expected": "CAT" }, "updates": [ { "q": { "group": "PeT" }, "u": [ { "$set": { "variableEqual": { "$eq": [ "$name", "$$expected" ] } } } ], "multi": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""4"" }, ""n"" : { ""$numberInt"" : ""4"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                                       document
+-----------------------------------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "CAT" ], "variableEqual" : true }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG" ], "values" : [ "DOG" ], "variableEqual" : false }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "cat" ], "variableEqual" : true }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog" ], "values" : [ "dog" ], "variableEqual" : false }
+(4 rows)
+
+ROLLBACK;
+-- Array filters and positional matching receive the operation collation.
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "CaT" }, "u": { "$set": { "values.$[item]": "matched" } }, "arrayFilters": [ { "item": "cAt" } ], "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                             document
+--------------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "matched" ] }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG" ], "values" : [ "DOG" ] }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "matched" ] }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog" ], "values" : [ "dog" ] }
+(4 rows)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "CaT", "values": "cAt" }, "u": { "$set": { "values.$": "matched" } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT COUNT(*) = 1 AS selected_one_document
+FROM documentdb_api.collection('coll_q_db', 'coll_update_select')
+WHERE document OPERATOR(documentdb_api_catalog.@@) '{ "values": "matched" }';
+ selected_one_document
+-----------------------
+ t
+(1 row)
+
+ROLLBACK;
+-- ==============================================================================
+-- SECTION 27: collation-aware update effects
+-- ==============================================================================
+SELECT documentdb_api.insert_one(
+  'coll_q_db',
+  'coll_update_effects',
+  '{ "_id": 1, "minValue": "10", "maxValue": "CAT", "maxDocument": { "label": "CAT" }, "setValues": [ "cat", { "label": "dog" }, "resume" ], "pullValues": [ "cat", "CAT", "dog" ], "pullDocuments": [ { "label": "dog" }, { "label": "cat" } ], "pullPredicateDocuments": [ { "label": "dog" }, { "label": "cat" } ], "pushValues": [ "10", "2" ], "pushDocuments": [ { "name": "10" }, { "name": "2" } ], "positionalValues": [ "cat", "DOG" ], "filteredValues": [ { "name": "cat", "matched": false }, { "name": "DOG", "matched": false } ], "pipelineValue": "cat" }');
+psql:sql/bson_collation_query_tests_core.sql:1528: NOTICE:  creating collection
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.coll_mod(
+  'coll_q_db',
+  'coll_update_effects',
+  '{ "collMod": "coll_update_effects", "enableUpdateDescription": true }');
+             coll_mod
+-----------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+  'coll_q_db',
+  'coll_update_operator_matrix',
+  '{ "_id": 1, "setValue": "cat", "incValue": 2, "unsetValue": true, "appendValues": [ "cat" ], "popFront": [ 1, 2, 3 ], "popBack": [ 1, 2, 3 ], "oldName": "value", "mulValue": 3, "bitValue": 5, "ascending": [ "10", "2" ], "descending": [ "10", "2" ], "compound": [ { "group": "b", "name": "10", "sequence": 0 }, { "group": "A", "name": "2", "sequence": 1 }, { "group": "a", "name": "10", "sequence": 2 } ], "stableTies": [ "cat", "CAT" ], "positioned": [ "a", "d" ], "negativeSlice": [ "a", "b", "c" ], "combinedModifiers": [ "10", "2" ], "allValues": [ { "matched": false }, { "matched": false } ], "groups": [ { "name": "CAT", "values": [ "10", "2" ] }, { "name": "dog", "values": [ "1", "20" ] } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1537: NOTICE:  creating collection
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- The SQL UDF applies collation directly and preserves binary behavior when
+-- the argument is null.
+SELECT documentdb_api_internal.update_bson_document(
+  '{ "_id": 1, "tags": [ "cat" ] }',
+  '{ "": { "$addToSet": { "tags": "CAT" } } }',
+  '{}',
+  NULL,
+  NULL,
+  'en-u-ks-level2');
+ update_bson_document
+----------------------
+
+(1 row)
+
+SELECT documentdb_api_internal.update_bson_document(
+  '{ "_id": 1, "tags": [ "cat" ] }',
+  '{ "": { "$addToSet": { "tags": "CAT" } } }',
+  '{}',
+  NULL,
+  NULL,
+  NULL);
+                     update_bson_document
+---------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tags" : [ "cat", "CAT" ] }
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO off;
+SELECT documentdb_api_internal.update_bson_document(
+  '{ "_id": 1, "tags": [ "cat" ] }',
+  '{ "": { "$addToSet": { "tags": "CAT" } } }',
+  '{}',
+  NULL,
+  NULL,
+  'en-u-ks-level2');
+                     update_bson_document
+---------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "tags" : [ "cat", "CAT" ] }
+(1 row)
+
+ROLLBACK;
+-- Operators that do not compare values retain their normal behavior when the
+-- operation has a collation.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "setValue": "CAT" }, "$inc": { "incValue": 3 }, "$unset": { "unsetValue": "" }, "$push": { "appendValues": "CAT" }, "$pop": { "popFront": -1, "popBack": 1 }, "$rename": { "oldName": "newName" }, "$mul": { "mulValue": 4 }, "$bit": { "bitValue": { "or": 2 } } }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      document
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "setValue" : "CAT", "incValue" : { "$numberInt" : "5" }, "appendValues" : [ "cat", "CAT" ], "popFront" : [ { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "popBack" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ], "mulValue" : { "$numberInt" : "12" }, "bitValue" : { "$numberInt" : "7" }, "ascending" : [ "10", "2" ], "descending" : [ "10", "2" ], "compound" : [ { "group" : "b", "name" : "10", "sequence" : { "$numberInt" : "0" } }, { "group" : "A", "name" : "2", "sequence" : { "$numberInt" : "1" } }, { "group" : "a", "name" : "10", "sequence" : { "$numberInt" : "2" } } ], "stableTies" : [ "cat", "CAT" ], "positioned" : [ "a", "d" ], "negativeSlice" : [ "a", "b", "c" ], "combinedModifiers" : [ "10", "2" ], "allValues" : [ { "matched" : false }, { "matched" : false } ], "groups" : [ { "name" : "CAT", "values" : [ "10", "2" ] }, { "name" : "dog", "values" : [ "1", "20" ] } ], "newName" : "value" }
+(1 row)
+
+ROLLBACK;
+-- $currentDate remains structural under collation. Check its types without
+-- exposing nondeterministic values in the expected output.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "$currentDate": { "dateValue": true, "timestampValue": { "$type": "timestamp" } } }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT bson_dollar_project(
+  document,
+  '{ "dateType": { "$type": "$dateValue" }, "timestampType": { "$type": "$timestampValue" } }')
+FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix');
+                                  bson_dollar_project
+----------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "dateType" : "date", "timestampType" : "timestamp" }
+(1 row)
+
+ROLLBACK;
+-- Replacement updates and $setOnInsert are unaffected by collation.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "replacement": "CAT" }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix');
+                         document
+-----------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "replacement" : "CAT" }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "$setOnInsert": { "insertOnly": "CAT" } }, "multi": false, "upsert": true, "collation": { "locale": "en", "strength": 2 } }, { "q": { "_id": 2, "seed": "cat" }, "u": { "$setOnInsert": { "insertOnly": "CAT" } }, "multi": false, "upsert": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                                                                                 update
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""2"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""1"" }, ""_id"" : { ""$numberInt"" : ""2"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix') ORDER BY object_id;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    document
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "setValue" : "cat", "incValue" : { "$numberInt" : "2" }, "unsetValue" : true, "appendValues" : [ "cat" ], "popFront" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "popBack" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "oldName" : "value", "mulValue" : { "$numberInt" : "3" }, "bitValue" : { "$numberInt" : "5" }, "ascending" : [ "10", "2" ], "descending" : [ "10", "2" ], "compound" : [ { "group" : "b", "name" : "10", "sequence" : { "$numberInt" : "0" } }, { "group" : "A", "name" : "2", "sequence" : { "$numberInt" : "1" } }, { "group" : "a", "name" : "10", "sequence" : { "$numberInt" : "2" } } ], "stableTies" : [ "cat", "CAT" ], "positioned" : [ "a", "d" ], "negativeSlice" : [ "a", "b", "c" ], "combinedModifiers" : [ "10", "2" ], "allValues" : [ { "matched" : false }, { "matched" : false } ], "groups" : [ { "name" : "CAT", "values" : [ "10", "2" ] }, { "name" : "dog", "values" : [ "1", "20" ] } ] }
+ { "_id" : { "$numberInt" : "2" }, "seed" : "cat", "insertOnly" : "CAT" }
+(2 rows)
+
+ROLLBACK;
+-- $push covers scalar and compound document sorting in both directions,
+-- collation-equal ties, position, and positive and negative slices.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "$push": { "ascending": { "$each": [ "3" ], "$sort": 1 }, "descending": { "$each": [ "3" ], "$sort": -1 }, "compound": { "$each": [ { "group": "B", "name": "2", "sequence": 3 } ], "$sort": { "group": 1, "name": -1 } }, "stableTies": { "$each": [ "cAt" ], "$sort": 1 }, "positioned": { "$each": [ "b", "c" ], "$position": 1, "$slice": 3 }, "negativeSlice": { "$each": [ "d" ], "$slice": -2 }, "combinedModifiers": { "$each": [ "3" ], "$position": 0, "$sort": 1, "$slice": -2 } } }, "multi": false, "collation": { "locale": "en", "strength": 2, "numericOrdering": true } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                document
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "setValue" : "cat", "incValue" : { "$numberInt" : "2" }, "unsetValue" : true, "appendValues" : [ "cat" ], "popFront" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "popBack" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "oldName" : "value", "mulValue" : { "$numberInt" : "3" }, "bitValue" : { "$numberInt" : "5" }, "ascending" : [ "2", "3", "10" ], "descending" : [ "10", "3", "2" ], "compound" : [ { "group" : "a", "name" : "10", "sequence" : { "$numberInt" : "2" } }, { "group" : "A", "name" : "2", "sequence" : { "$numberInt" : "1" } }, { "group" : "b", "name" : "10", "sequence" : { "$numberInt" : "0" } }, { "group" : "B", "name" : "2", "sequence" : { "$numberInt" : "3" } } ], "stableTies" : [ "cat", "CAT", "cAt" ], "positioned" : [ "a", "b", "c" ], "negativeSlice" : [ "c", "d" ], "combinedModifiers" : [ "3", "10" ], "allValues" : [ { "matched" : false }, { "matched" : false } ], "groups" : [ { "name" : "CAT", "values" : [ "10", "2" ] }, { "name" : "dog", "values" : [ "1", "20" ] } ] }
+(1 row)
+
+ROLLBACK;
+-- All-positional and nested filtered-positional updates preserve one collation
+-- through every array-filter identifier.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_operator_matrix", "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "allValues.$[].matched": true, "groups.$[group].values.$[value]": "matched" } }, "arrayFilters": [ { "group.name": "cat" }, { "value": { "$lt": "3" } } ], "multi": false, "collation": { "locale": "en", "strength": 2, "numericOrdering": true } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_operator_matrix');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      document
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "setValue" : "cat", "incValue" : { "$numberInt" : "2" }, "unsetValue" : true, "appendValues" : [ "cat" ], "popFront" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "popBack" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "oldName" : "value", "mulValue" : { "$numberInt" : "3" }, "bitValue" : { "$numberInt" : "5" }, "ascending" : [ "10", "2" ], "descending" : [ "10", "2" ], "compound" : [ { "group" : "b", "name" : "10", "sequence" : { "$numberInt" : "0" } }, { "group" : "A", "name" : "2", "sequence" : { "$numberInt" : "1" } }, { "group" : "a", "name" : "10", "sequence" : { "$numberInt" : "2" } } ], "stableTies" : [ "cat", "CAT" ], "positioned" : [ "a", "d" ], "negativeSlice" : [ "a", "b", "c" ], "combinedModifiers" : [ "10", "2" ], "allValues" : [ { "matched" : true }, { "matched" : true } ], "groups" : [ { "name" : "CAT", "values" : [ "10", "matched" ] }, { "name" : "dog", "values" : [ "1", "20" ] } ] }
+(1 row)
+
+ROLLBACK;
+-- Comparison, set, and removal operators share one normalized collation.
+-- Nested documents compare their string values with collation while retaining
+-- byte-exact field-name comparison.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$min": { "minValue": "2" }, "$max": { "maxValue": "cat", "maxDocument": { "label": "cat" } }, "$addToSet": { "setValues": { "$each": [ { "$symbol": "CAT" }, { "label": "DOG" }, { "Label": "dog" }, "résumé", "bird" ] } }, "$pullAll": { "pullValues": [ "CaT" ], "pullDocuments": [ { "label": "DOG" } ] } }, "multi": false, "collation": { "locale": "en", "strength": 2, "numericOrdering": true } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                         document
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "2", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume", { "Label" : "dog" }, "résumé", "bird" ], "pullValues" : [ "dog" ], "pullDocuments" : [ { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- Strength 1 ignores accents and case, strength 2 ignores case, and explicit
+-- simple retains binary comparison.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$addToSet": { "setValues": "résumé" } }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$addToSet": { "setValues": "CAT" } }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$addToSet": { "setValues": "CAT" } }, "multi": false, "collation": { "locale": "simple" } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                           document
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume", "CAT" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- Strength 3 retains case differences while still using ICU comparison.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$addToSet": { "setValues": "CAT" } }, "multi": false, "collation": { "locale": "en", "strength": 3 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                           document
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume", "CAT" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- $pull predicates and $push sorting use the operation collation.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$pull": { "pullValues": { "$in": [ "cAt" ] }, "pullPredicateDocuments": { "label": "DOG" } }, "$push": { "pushValues": { "$each": [ "3" ], "$sort": 1 }, "pushDocuments": { "$each": [ { "name": "3" } ], "$sort": { "name": 1 } } } }, "multi": false, "collation": { "locale": "en", "strength": 2, "numericOrdering": true } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                 document
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "cat" } ], "pushValues" : [ "2", "3", "10" ], "pushDocuments" : [ { "name" : "2" }, { "name" : "3" }, { "name" : "10" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- Logical array filters apply collation to scalar values nested in documents.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "filteredValues.$[item].matched": true } }, "arrayFilters": [ { "$or": [ { "item.name": "CAT" }, { "item.name": "dog" } ] } ], "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                      document
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : true }, { "name" : "DOG", "matched" : true } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- The positional query is re-evaluated with the operation collation.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1, "positionalValues": "cAt" }, "u": { "$set": { "positionalValues.$": "matched" } }, "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                         document
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "matched", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+(1 row)
+
+ROLLBACK;
+-- Pipeline expressions receive collation for comparisons and array searches.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": [ { "$set": { "pipelineEqual": { "$eq": [ "$pipelineValue", "CAT" ] }, "pipelineIndex": { "$indexOfArray": [ "$positionalValues", "dog" ] } } } ], "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                                                                        document
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat", "pipelineEqual" : true, "pipelineIndex" : { "$numberInt" : "1" } }
+(1 row)
+
+ROLLBACK;
+-- $addFields is an alias for $set, while $unset remains structural.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": [ { "$addFields": { "addFieldsEqual": { "$eq": [ "$pipelineValue", "CAT" ] } } }, { "$unset": [ "maxValue", "pipelineValue" ] } ], "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                                                                                                                                                                                                                                                                             document
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "addFieldsEqual" : true }
+(1 row)
+
+ROLLBACK;
+-- Every expression-bearing pipeline stage receives collation.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": [ { "$project": { "_id": 1, "pipelineValue": 1, "projectEqual": { "$eq": [ "$pipelineValue", "CAT" ] } } } ], "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                      document
+------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "pipelineValue" : "cat", "projectEqual" : true }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 1 }, "u": [ { "$replaceRoot": { "newRoot": { "pipelineValue": "$pipelineValue", "rootEqual": { "$eq": [ "$pipelineValue", "CAT" ] } } } }, { "$replaceWith": { "pipelineValue": "$pipelineValue", "rootEqual": "$rootEqual", "withEqual": { "$eq": [ "$pipelineValue", "CAT" ] } } } ], "multi": false, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                               update
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects');
+                                              document
+-----------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "pipelineValue" : "cat", "rootEqual" : true, "withEqual" : true }
+(1 row)
+
+ROLLBACK;
+-- Pipeline expressions also receive collation while constructing an upsert.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 2, "seed": "cat" }, "u": [ { "$set": { "pipelineEqual": { "$eq": [ "$seed", "CAT" ] } } } ], "multi": false, "upsert": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                                                                                 update
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""2"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects') ORDER BY object_id;
+                                                                                                                                                                                                                                                                                                       document
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+ { "_id" : { "$numberInt" : "2" }, "seed" : "cat", "pipelineEqual" : true }
+(2 rows)
+
+ROLLBACK;
+-- Operator comparisons receive collation while constructing an upsert.
+BEGIN;
+SELECT documentdb_api.update(
+  'coll_q_db',
+  '{ "update": "coll_update_effects", "updates": [ { "q": { "_id": 3, "seed": "CAT" }, "u": { "$max": { "seed": "cat" }, "$setOnInsert": { "inserted": true } }, "multi": false, "upsert": true, "collation": { "locale": "en", "strength": 2 } } ] }');
+                                                                                                                 update
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : { ""$numberInt"" : ""3"" } } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_effects') ORDER BY object_id;
+                                                                                                                                                                                                                                                                                                       document
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "minValue" : "10", "maxValue" : "CAT", "maxDocument" : { "label" : "CAT" }, "setValues" : [ "cat", { "label" : "dog" }, "resume" ], "pullValues" : [ "cat", "CAT", "dog" ], "pullDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pullPredicateDocuments" : [ { "label" : "dog" }, { "label" : "cat" } ], "pushValues" : [ "10", "2" ], "pushDocuments" : [ { "name" : "10" }, { "name" : "2" } ], "positionalValues" : [ "cat", "DOG" ], "filteredValues" : [ { "name" : "cat", "matched" : false }, { "name" : "DOG", "matched" : false } ], "pipelineValue" : "cat" }
+ { "_id" : { "$numberInt" : "3" }, "seed" : "CAT", "inserted" : true }
+(2 rows)
+
+ROLLBACK;
+-- Sort uses the command collation when choosing a single update candidate.
+-- Binary ordering puts "Banana" first; English collation puts "apple" first.
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_sort', '{"_id": 1, "name": "apple", "group": "fruit"}');
+psql:sql/bson_collation_query_tests_core.sql:1726: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_sort', '{"_id": 2, "name": "Banana", "group": "FRUIT"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_sort", "updates": [ { "q": { "group": "FrUiT" }, "u": { "$set": { "selected": true } }, "sort": { "name": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_sort') ORDER BY object_id;
+                                          document                                          
+--------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "apple", "group" : "fruit", "selected" : true }
+ { "_id" : { "$numberInt" : "2" }, "name" : "Banana", "group" : "FRUIT" }
+(2 rows)
+
+ROLLBACK;
+-- Descending sort selects the other document under the same collation.
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_sort", "updates": [ { "q": { "group": "FrUiT" }, "u": { "$set": { "selected": true } }, "sort": { "name": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_sort') ORDER BY object_id;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "apple", "group" : "fruit" }
+ { "_id" : { "$numberInt" : "2" }, "name" : "Banana", "group" : "FRUIT", "selected" : true }
+(2 rows)
+
+ROLLBACK;
+-- Validator-aware update-many execution applies the command collation before
+-- both successful validation and a rejected update. The command collation
+-- does not affect the collection validator.
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_validator', '{"_id": 1, "name": "cat", "score": 1, "status": "approved", "tags": ["cat"]}');
+psql:sql/bson_collation_query_tests_core.sql:1743: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_validator', '{"_id": 2, "name": "CAT", "score": 2, "status": "approved", "tags": ["CAT"]}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SET documentdb.enableSchemaValidation TO on;
+SELECT documentdb_api.coll_mod(
+  'coll_q_db',
+  'coll_update_validator',
+  '{"collMod": "coll_update_validator", "validator": {"status": "approved", "$jsonSchema": {"bsonType": "object", "properties": {"score": {"bsonType": "int"}}}}, "validationLevel": "strict", "validationAction": "error", "enableUpdateDescription": true}');
+             coll_mod              
+-----------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_validator", "updates": [ { "q": { "name": "CaT" }, "u": { "$inc": { "score": 1 }, "$addToSet": { "tags": "cAt" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""2"" }, ""n"" : { ""$numberInt"" : ""2"" } }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_validator') ORDER BY object_id;
+                                                            document
+---------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "cat", "score" : { "$numberInt" : "2" }, "status" : "approved", "tags" : [ "cat" ] }
+ { "_id" : { "$numberInt" : "2" }, "name" : "CAT", "score" : { "$numberInt" : "3" }, "status" : "approved", "tags" : [ "CAT" ] }
+(2 rows)
+
+ROLLBACK;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_validator", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "score": "invalid" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                                                                                                              update                                                                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""525074461"" }, ""errmsg"" : ""Document failed validation"" } ] }",f)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_validator') ORDER BY object_id;
+                                                            document
+---------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "cat", "score" : { "$numberInt" : "1" }, "status" : "approved", "tags" : [ "cat" ] }
+ { "_id" : { "$numberInt" : "2" }, "name" : "CAT", "score" : { "$numberInt" : "2" }, "status" : "approved", "tags" : [ "CAT" ] }
+(2 rows)
+
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_validator", "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "status": "APPROVED" } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                                                                                                              update
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""525074461"" }, ""errmsg"" : ""Document failed validation"" } ] }",f)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_validator') ORDER BY object_id;
+                                                            document
+---------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "cat", "score" : { "$numberInt" : "1" }, "status" : "approved", "tags" : [ "cat" ] }
+ { "_id" : { "$numberInt" : "2" }, "name" : "CAT", "score" : { "$numberInt" : "2" }, "status" : "approved", "tags" : [ "CAT" ] }
+(2 rows)
+
+RESET documentdb.enableSchemaValidation;
+-- Upsert still inserts when no document matches under the specified collation.
+BEGIN;
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "fox" }, "u": { "$set": { "name": "fox" } }, "upsert": true, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                                                                        update                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""0"" }, ""n"" : { ""$numberInt"" : ""1"" }, ""upserted"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""_id"" : ""fox"" } ] }",t)
+(1 row)
+
+SELECT document FROM documentdb_api.collection('coll_q_db', 'coll_update_select') ORDER BY object_id;
+                                           document                                           
+----------------------------------------------------------------------------------------------
+ { "_id" : "CAT", "name" : "CAT", "group" : "PET", "tags" : [ "CAT" ], "values" : [ "CAT" ] }
+ { "_id" : "DOG", "name" : "DOG", "group" : "PET", "tags" : [ "DOG" ], "values" : [ "DOG" ] }
+ { "_id" : "cat", "name" : "cat", "group" : "pet", "tags" : [ "cat" ], "values" : [ "cat" ] }
+ { "_id" : "dog", "name" : "dog", "group" : "pet", "tags" : [ "dog" ], "values" : [ "dog" ] }
+ { "_id" : "fox", "name" : "fox" }
+(5 rows)
+
+ROLLBACK;
+-- Invalid collation fails the entire unordered command without applying
+-- either the preceding or following updates.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "beforeErrors": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "CAT" }, "u": { "$set": { "missingLocale": true } }, "multi": false, "collation": { "strength": 1 } }, { "q": { "_id": "DOG" }, "u": { "$set": { "afterErrors": true } }, "multi": false } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1771: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+-- An invalid collation also fails the entire ordered command.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": true, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "beforeError": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "DOG" }, "u": { "$set": { "afterError": true } }, "multi": false } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1774: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+-- A non-document collation remains a command-level type error, so no write
+-- operation starts.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "shouldNotRun": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidType": true } }, "multi": false, "collation": "en" } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1778: ERROR:  The BSON field 'update.updates.collation' has an incorrect type 'string'; it should be of type 'object'.
+-- Collation parsing fails the command even when the collection does not exist.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_missing", "ordered": false, "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "dog" }, "u": { "$set": { "validNoop": true } }, "multi": false } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1781: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+-- Update-many also fails the entire unordered command on invalid collation.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "group": "PeT" }, "u": { "$set": { "multiBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiMissingLocale": true } }, "multi": true, "collation": { "strength": 1 } }, { "q": { "group": "pet" }, "u": { "$set": { "multiAfterErrors": true } }, "multi": true } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1784: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+-- An invalid collation also fails the entire ordered update-many command.
+SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": true, "updates": [ { "q": { "group": "PeT" }, "u": { "$set": { "multiBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "group": "pet" }, "u": { "$set": { "multiAfterError": true } }, "multi": true } ] }');
+psql:sql/bson_collation_query_tests_core.sql:1787: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+-- ==============================================================================
+-- SECTION 28: shard-key targeting under explicit simple
+-- ==============================================================================
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete_simple', '{"_id": 1, "a": "cat"}');
+psql:sql/bson_collation_query_tests_core.sql:1792: NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete_simple', '{"_id": 2, "a": "CAT"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.shard_collection('coll_q_db', 'coll_delete_simple', '{"a":"hashed"}', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+-- Explicit simple and omitted collation must both target the binary shard key.
+BEGIN;
+SELECT documentdb_api.delete('coll_q_db', '{ "delete": "coll_delete_simple", "deletes": [ { "q": {"a": "cat"}, "limit": 1, "collation": {"locale": "simple"} } ] }');
+                                         delete                                         
+----------------------------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_delete_simple", "filter": {}, "sort": {"_id": 1} }');
+                    document                     
+-------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : "CAT" }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.delete('coll_q_db', '{ "delete": "coll_delete_simple", "deletes": [ { "q": {"a": "cat"}, "limit": 1 } ] }');
+                                         delete                                         
+----------------------------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_delete_simple", "filter": {}, "sort": {"_id": 1} }');
+                    document                     
+-------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : "CAT" }
+(1 row)
+
+ROLLBACK;
+-- Non-binary comparison must not target a binary string shard key.
+SELECT documentdb_api.delete('coll_q_db', '{ "delete": "coll_delete_simple", "deletes": [ { "q": {"a": "cat"}, "limit": 1, "collation": {"locale": "en", "strength": 2} } ] }');
+                                                                                                                                                      delete                                                                                                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""0"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""writeErrors"" : [ { ""index"" : { ""$numberInt"" : ""0"" }, ""code"" : { ""$numberInt"" : ""1088"" }, ""errmsg"" : ""delete query with limit 1 must include either _id or collation-insensitive shard key filter"" } ] }",f)
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_delete_simple');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
 -- ======================================================================
 -- CLEANUP
 -- ======================================================================
@@ -4455,6 +5585,18 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_delete_sort');
  drop_collection 
 -----------------
  f
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_distinct');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_distinct_visible');
+ drop_collection 
+-----------------
+ t
 (1 row)
 
 SELECT documentdb_api.drop_collection('coll_q_db', 'coll_find_positional');
@@ -4553,6 +5695,36 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_strings');
  t
 (1 row)
 
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_effects');
+ drop_collection
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_operator_matrix');
+ drop_collection
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_select');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_sort');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_validator');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
 SELECT documentdb_api.drop_collection('coll_q_db', 'nested_arrays');
  drop_collection 
 -----------------
@@ -4573,6 +5745,128 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'nested_docs');
 
 SELECT documentdb_api.drop_collection('coll_q_db', 'coll_sortArray');
  drop_collection 
+-----------------
+ t
+(1 row)
+
+-- ==============================================================================
+-- findAndModify with collation
+-- ==============================================================================
+-- findAndModify applies collation to selection, sort, update effects, and projection.
+SELECT documentdb_api.insert_one(
+  'coll_q_db', 'coll_find_modify',
+  '{"_id": 1, "group": "pet", "name": "Zulu", "state": "old", "tags": ["cat"], "items": [{"label": "dog"}]}');
+psql:sql/bson_collation_query_tests_core.sql:1853: NOTICE:  creating collection
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+  'coll_q_db', 'coll_find_modify',
+  '{"_id": 2, "group": "PET", "name": "alpha", "state": "old", "tags": ["cat"], "items": [{"label": "dog"}, {"label": "cat"}]}');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one(
+  'coll_q_db', 'coll_find_modify',
+  '{"_id": 3, "group": "other", "name": "Beta", "state": "old", "tags": [], "items": []}');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- The command remains gated by enableCollation.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO off;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "update": {"$set": {"state": "disabled"}}, "collation": {"locale": "en", "strength": 1}}');
+psql:sql/bson_collation_query_tests_core.sql:1866: ERROR:  Collation support is disabled. Enable it to use 'findAndModify.collation'.
+ROLLBACK;
+-- Compatibility mode preserves the existing binary behavior while the feature is disabled.
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO off;
+SET LOCAL documentdb.skipFailOnCollation TO on;
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "update": {"$set": {"state": "ignored"}}, "collation": {"locale": "en", "strength": 1}}');
+                                                                         find_and_modify
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""0"" }, ""updatedExisting"" : false }, ""value"" : null, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+-- Validate command collation before document selection.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "pet"}, "update": {"$set": {"state": "invalid"}}, "collation": 1}');
+psql:sql/bson_collation_query_tests_core.sql:1881: ERROR:  The BSON field 'findAndModify.collation' has an incorrect type 'int'; it should be of type 'object'.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "pet"}, "update": {"$set": {"state": "invalid"}}, "collation": {"strength": 1}}');
+psql:sql/bson_collation_query_tests_core.sql:1884: ERROR:  Collation specification is missing the required 'locale' field.
+BEGIN;
+-- Without a collation, mixed-case matching remains binary.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "update": {"$set": {"state": "binary"}}, "new": true}');
+                                                                         find_and_modify
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""0"" }, ""updatedExisting"" : false }, ""value"" : null, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- Collated sorting selects "alpha" before "Zulu". The same collation applies
+-- to $addToSet and the $elemMatch returned-document projection.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "sort": {"name": 1}, "update": {"$set": {"state": "updated"}, "$addToSet": {"tags": "CAT"}}, "new": true, "fields": {"_id": 1, "name": 1, "state": 1, "tags": 1, "items": {"$elemMatch": {"label": "CAT"}}}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                                                  find_and_modify
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""name"" : ""alpha"", ""state"" : ""updated"", ""tags"" : [ ""cat"" ], ""items"" : [ { ""label"" : ""cat"" } ] }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- Returning the old document preserves its pre-update value.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "sort": {"name": -1}, "update": {"$set": {"state": "changed"}}, "new": false, "fields": {"_id": 1, "name": 1, "state": 1}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                               find_and_modify
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""name"" : ""Zulu"", ""state"" : ""old"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- Explicit simple collation uses binary matching.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "pet"}, "sort": {"name": 1}, "update": {"$set": {"simple": true}}, "new": true, "fields": {"_id": 1, "group": 1, "name": 1, "simple": 1}, "collation": {"locale": "simple"}}');
+                                                                                                                         find_and_modify
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""group"" : ""pet"", ""name"" : ""Zulu"", ""simple"" : true }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- Remove returns the collated, sorted document selected for deletion.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "sort": {"name": -1}, "remove": true, "fields": {"_id": 1, "name": 1, "state": 1, "items": {"$elemMatch": {"label": "DOG"}}}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                        find_and_modify
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" } }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""name"" : ""Zulu"", ""state"" : ""changed"", ""items"" : [ { ""label"" : ""dog"" } ] }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+-- Upsert retains the command collation and returns the inserted document.
+SELECT documentdb_api.find_and_modify(
+  'coll_q_db',
+  '{"findAndModify": "coll_find_modify", "query": {"group": "new", "name": "kitten"}, "update": {"$setOnInsert": {"_id": 4}, "$set": {"state": "upserted"}}, "upsert": true, "new": true, "fields": {"_id": 1, "group": 1, "name": 1, "state": 1}, "collation": {"locale": "en", "strength": 1}}');
+                                                                                                                                                   find_and_modify
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : false, ""upserted"" : { ""$numberInt"" : ""4"" } }, ""value"" : { ""_id"" : { ""$numberInt"" : ""4"" }, ""group"" : ""new"", ""name"" : ""kitten"", ""state"" : ""upserted"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+ROLLBACK;
+SELECT documentdb_api.drop_collection('coll_q_db', 'coll_find_modify');
+ drop_collection
 -----------------
  t
 (1 row)

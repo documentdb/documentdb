@@ -1,5 +1,7 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License.
+ * SPDX-License-Identifier: MIT
  *
  * src/commands/insert.c
  *
@@ -21,7 +23,10 @@
 #include <utils/snapmgr.h>
 #include <catalog/pg_class.h>
 #include <parser/parse_relation.h>
+#include <storage/lmgr.h>
 #include <utils/lsyscache.h>
+#include <access/heaptoast.h>
+#include <access/toast_internals.h>
 
 #include "access/xact.h"
 #include "executor/spi.h"
@@ -31,6 +36,7 @@
 #include "io/bson_core.h"
 #include "commands/commands_common.h"
 #include "commands/insert.h"
+#include "commands/insert_on_conflict_scan.h"
 #include "commands/parse_error.h"
 #include "metadata/collection.h"
 #include "infrastructure/documentdb_plan_cache.h"
@@ -50,6 +56,7 @@
 #include "planner/documentdb_planner.h"
 #include "optimizer/plancat.h"
 #include "utils/index_utils.h"
+#include "rbac_hooks.h"
 
 
 /*
@@ -62,6 +69,9 @@ typedef struct BatchInsertionSpec
 
 	/* list of documents to insert */
 	List *documents;
+
+	/* original document sequence, when every document remains eligible */
+	pgbsonsequence *documentSequence;
 
 	/* if ordered, stop after the first failure */
 	bool isOrdered;
@@ -90,7 +100,16 @@ typedef struct BatchInsertionResult
 
 	/* Memory context to write results/errors to */
 	MemoryContext resultMemoryContext;
+
+	/* Logical index names resolved while processing this request */
+	HTAB *indexNameCache;
 } BatchInsertionResult;
+
+typedef struct InsertWorkerResult
+{
+	pgbson *wireResult;
+	bool isResponseReady;
+} InsertWorkerResult;
 
 
 PG_FUNCTION_INFO_V1(command_insert);
@@ -98,6 +117,7 @@ PG_FUNCTION_INFO_V1(command_insert_one);
 PG_FUNCTION_INFO_V1(command_insert_worker);
 PG_FUNCTION_INFO_V1(command_insert_bulk);
 PG_FUNCTION_INFO_V1(command_insert_txn_proc);
+PG_FUNCTION_INFO_V1(test_compress_bson_if_needed);
 
 
 static BatchInsertionSpec * BuildBatchInsertionSpec(bson_iter_t *insertCommandIter,
@@ -114,12 +134,19 @@ static void DoBatchInsertNoTransactionId(MongoCollection *collection,
 										 BatchInsertionSpec *batchSpec,
 										 BatchInsertionResult *batchResult,
 										 ExprEvalState *evalState,
-										 WriteMode writeMode);
+										 WriteMode writeMode,
+										 MemoryContext insertAttemptContext);
 
 static uint64 ProcessInsertion(MongoCollection *collection, Oid insertShardOid, const
 							   bson_value_t *document,
-							   text *transactionId, ExprEvalState *evalState);
-static pgbson * BuildResponseMessage(BatchInsertionResult *batchResult);
+							   text *transactionId, ExprEvalState *evalState,
+							   InsertConflictState *conflictState);
+static pgbson * BuildResponseMessage(BatchInsertionResult *batchResult,
+									 bool *isResponseReady,
+									 bool convertToWireErrorCodes);
+static pgbson * SerializeBatchInsertionResult(BatchInsertionResult *batchResult,
+											  bool convertToWireErrorCodes);
+static InsertWorkerResult DeserializeInsertWorkerResult(pgbson *workerResult);
 static uint64_t RunInsertQuery(Query *insertQuery, ParamListInfo paramListInfo);
 static Query * CreateInsertQuery(MongoCollection *collection, Oid shardOid,
 								 List *valuesLists);
@@ -134,6 +161,11 @@ static uint64 InsertOneWithTransactionCore(uint64 collectionId, const
 static uint64 CallInsertWorkerForInsertOne(MongoCollection *collection, int64
 										   shardKeyHash,
 										   pgbson *document, text *transactionId);
+static pgbson * CallInsertWorkerForInsert(MongoCollection *collection, int64 shardKeyHash,
+										  pgbson *document, text *transactionId,
+										  pgbsonsequence *documentsequence);
+static pgbson * CallInsertWorkerForBatch(MongoCollection *collection,
+										 BatchInsertionSpec *batchSpec);
 static Datum CommandInsertCore(PG_FUNCTION_ARGS, WriteMode writeMode, MemoryContext
 							   allocContext);
 static inline List * CreateValuesListForInsert(Const *shardKey, Expr *objectId,
@@ -158,8 +190,47 @@ static inline void ReportInsertFeatureUsage(int batchSize);
 bool EnableCreateCollectionOnInsert = true;
 extern bool UseLocalExecutionShardQueries;
 extern bool EnableBypassDocumentValidation;
+extern bool SkipFailOnCollation;
 extern int BatchUpdateLockTimeoutMs;
-extern bool EnableInsertDuplicateInlineHandling;
+extern bool EnableInsertOnConflictOptimization;
+extern int32_t DocumentToastCompressionThreshold;
+extern bool DefaultInlineWriteOperations;
+extern bool EnableInsertWorkerPushdown;
+extern bool EnableBatchInsertRetryEndIndexFix;
+
+
+static inline bool
+ShouldRunWithInsertConflictHandling(const InsertConflictState *conflictState)
+{
+	return EnableInsertOnConflictOptimization && conflictState != NULL &&
+		   conflictState->isValid;
+}
+
+
+inline static bool
+ShouldDispatchInsertSubBatch(MongoCollection *collection,
+							 text *transactionId,
+							 ExprEvalState *evalState)
+{
+	return (EnableInsertWorkerPushdown || DocumentToastCompressionThreshold > 0) &&
+		   transactionId == NULL &&
+		   evalState == NULL &&
+		   collection->shardKey == NULL &&
+		   collection->isShardRemote;
+}
+
+
+inline static bool
+ShouldDispatchFullInsertBatch(MongoCollection *collection,
+							  BatchInsertionSpec *batchSpec, WriteMode writeMode)
+{
+	return (EnableInsertWorkerPushdown || DocumentToastCompressionThreshold > 0) &&
+		   collection->shardKey == NULL &&
+		   collection->isShardRemote &&
+		   list_length(batchSpec->documents) > 1 &&
+		   writeMode != WriteMode_Bulk_Proc;
+}
+
 
 /*
  * command_insert handles the insert command invocation through a PostgreSQL function.
@@ -263,7 +334,8 @@ CreateCollectionForInsert(Datum databaseNameDatum, Datum collectionNameDatum)
 	 * calls in an idempotent manner, which means that if a concurrent insert raced
 	 * to create the collection before us, this will be a noop.
 	 */
-	CreateCollection(databaseNameDatum, collectionNameDatum);
+	bool canUseLibPq = true;
+	CreateCollection(databaseNameDatum, collectionNameDatum, canUseLibPq);
 
 	MongoCollection *collection = GetMongoCollectionByNameDatum(databaseNameDatum,
 																collectionNameDatum,
@@ -363,6 +435,15 @@ BuildBatchInsertionSpec(bson_iter_t *insertCommandIter, pgbsonsequence *insertDo
 		{
 			ValidateOrExtractDatabaseNameFromSpec(insertCommandIter, databaseNameDatum);
 		}
+		else if (strcmp(field, "collation") == 0)
+		{
+			if (!SkipFailOnCollation)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_UNKNOWNBSONFIELD),
+								errmsg("BSON field 'insert.%s' is an unknown field.",
+									   field)));
+			}
+		}
 		else if (IsCommonSpecIgnoredField(field))
 		{
 			elog(DEBUG1, "Command field not recognized: insert.%s", field);
@@ -423,6 +504,8 @@ BuildBatchInsertionSpec(bson_iter_t *insertCommandIter, pgbsonsequence *insertDo
 
 	batchSpec->collectionName = (char *) collectionName;
 	batchSpec->documents = documents;
+	batchSpec->documentSequence =
+		insertDocs != NULL && !hasSkippedDocuments ? insertDocs : NULL;
 	batchSpec->isOrdered = isOrdered;
 	batchSpec->bypassDocumentValidation = bypassDocumentValidation;
 
@@ -569,6 +652,24 @@ CreateBsonParam(int paramIndex, ParamListInfo paramListInfo, pgbson *bsonValue)
 
 
 /*
+ * SetCompressedDocumentParam compresses the document in the given parameter if
+ * needed. A compressed document is left as a runtime Param instead of a
+ * constant, since constant folding during planning flattens varlena values and
+ * would decompress it before it is written.
+ */
+static void
+SetCompressedDocumentParam(ParamExternData *documentParam)
+{
+	Datum compressedValue = CompressBsonIfNeeded(documentParam->value);
+	if (compressedValue != documentParam->value)
+	{
+		documentParam->value = compressedValue;
+		documentParam->pflags = 0;
+	}
+}
+
+
+/*
  * Applies a set of inserts in a single transaction.
  * This applies without the case of retriable writes. In this case we just
  * directly call INSERT from the coordinator on a batch of documents.
@@ -579,24 +680,152 @@ CreateBsonParam(int paramIndex, ParamListInfo paramListInfo, pgbson *bsonValue)
  * TODO: While we can optimize this by treating the sub-batch that succeeded first
  * and moving forward, this is left as an optimization for the future.
  */
-static bool
-DoMultiInsertWithoutTransactionId(MongoCollection *collection, List *inserts, Oid
-								  shardOid,
-								  BatchInsertionResult *batchResult, int insertIndex,
-								  int *insertCountResult, int *insertIncrIndex,
-								  ExprEvalState *evalState, WriteMode writeMode)
+static void
+DoMultiInsertWithoutTransactionIdCore(MongoCollection *collection, List *inserts,
+									  Oid shardOid, int batchStartIndex,
+									  int *batchRowsInserted, int *batchEndIndex,
+									  ExprEvalState *evalState)
 {
-	/* declared volatile because of the longjmp in PG_CATCH */
-	volatile int insertInnerIndex = insertIndex;
-	volatile int insertCount = 0;
+	int nextInsertIndex = batchStartIndex;
+	int batchInputCount = 0;
+	List *valuesList = NIL;
+	ListCell *insertCell;
 
+	/* Make params for all the BSONs - we have 2 per insert - objectId/insertDoc */
+	int expectedNumParams = Min(list_length(inserts), BatchWriteSubTransactionCount);
+	ParamListInfo paramListInfo = makeParamList(expectedNumParams * 2);
+	int paramIndex = 0;
+	while (nextInsertIndex < list_length(inserts) &&
+		   batchInputCount < BatchWriteSubTransactionCount)
+	{
+		insertCell = list_nth_cell(inserts, nextInsertIndex);
+		const bson_value_t *documentValue = lfirst(insertCell);
+
+		int64_t shardKeyValue;
+		pgbson *objectId;
+		pgbson *insertDoc =
+			PreprocessInsertionDoc(documentValue, collection, &shardKeyValue,
+								   &objectId, evalState);
+
+		/* Generate a values lists for the insert as
+		 * VALUES(shard_key_value, object_id, document, creationTime)
+		 */
+		Const *shardKeyConst = makeConst(INT8OID, -1, InvalidOid, 8,
+										 Int64GetDatum(shardKeyValue), false, true);
+		Expr *objectidParam = CreateBsonParam(paramIndex, paramListInfo, objectId);
+		paramIndex++;
+
+		Expr *documentParam = CreateBsonParam(paramIndex, paramListInfo, insertDoc);
+		SetCompressedDocumentParam(&paramListInfo->params[paramIndex]);
+
+		paramIndex++;
+
+		List *values = CreateValuesListForInsert(shardKeyConst, objectidParam,
+												 documentParam,
+												 collection->
+												 mongoDataCreationTimeVarAttrNumber);
+
+		valuesList = lappend(valuesList, values);
+		batchInputCount++;
+		nextInsertIndex++;
+	}
+
+	*batchEndIndex = nextInsertIndex;
+	paramListInfo->numParams = paramIndex;
+
+	uint64_t rowsProcessed = 0;
+	if (shardOid == InvalidOid)
+	{
+		Query *query = CreateInsertQuery(collection, shardOid,
+										 valuesList);
+		rowsProcessed = RunInsertQuery(query, paramListInfo);
+	}
+	else
+	{
+		ThrowIfWriteCommandNotAllowed();
+
+		PlannedStmt *queryPlan = CreateLocalShardInsertPlan(collection,
+															shardOid, valuesList);
+		rowsProcessed = ExecuteLocalShardInsertPlan(queryPlan, paramListInfo);
+	}
+
+	/* Merge inner batchResult with outer batchResult */
+	*batchRowsInserted = rowsProcessed;
+	list_free_deep(valuesList);
+	pfree(paramListInfo);
+}
+
+
+static void
+DoMultiInsertWithoutTransactionViaInsertWorker(MongoCollection *collection, List *inserts,
+											   int batchStartIndex,
+											   int *batchRowsInserted,
+											   int *batchEndIndex)
+{
+	/* Serialize the batch to a worker spec */
+	Assert(collection->shardKey == NULL);
+	int batchCount = Min(BatchWriteSubTransactionCount, list_length(inserts) -
+						 batchStartIndex);
+	*batchEndIndex = batchStartIndex + batchCount;
+	pgbsonsequence *batchSequence = PgbsonSequenceBuildFromBsonValuesList(inserts,
+																		  batchStartIndex,
+																		  batchCount);
+	text *transactionId = NULL;
+	int64 shardKeyHash = collection->collectionId;
+
+	pgbsonelement element = { 0 };
+	element.path = "insertMany";
+	element.pathLength = 10;
+	element.bsonValue.value_type = BSON_TYPE_INT64;
+	element.bsonValue.value.v_int64 = (int64_t) collection->collectionId;
+	pgbson *specDocument = PgbsonElementToPgbson(&element);
+	pgbson *result = CallInsertWorkerForInsert(collection, shardKeyHash, specDocument,
+											   transactionId,
+											   batchSequence);
+	pgbsonelement resultElement;
+	PgbsonToSinglePgbsonElement(result, &resultElement);
+	if (strcmp(resultElement.path, "n") != 0 ||
+		resultElement.bsonValue.value_type != BSON_TYPE_INT32 ||
+		resultElement.bsonValue.value.v_int32 != batchCount)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"insert_worker returned an unexpected batch insert count")));
+	}
+
+	*batchRowsInserted = resultElement.bsonValue.value.v_int32;
+	pfree(result);
+	pfree(batchSequence);
+	pfree(specDocument);
+}
+
+
+static bool
+DoMultiInsertWithoutTransactionId(MongoCollection *collection, List *inserts,
+								  Oid shardOid,
+								  BatchInsertionResult *batchResult, int batchStartIndex,
+								  int *batchRowsInserted, int *batchEndIndex,
+								  ExprEvalState *evalState, WriteMode writeMode,
+								  InsertConflictState *conflictState,
+								  MemoryContext insertAttemptContext)
+{
+	*batchRowsInserted = 0;
+	volatile bool batchExecutionSucceeded = false;
+	volatile bool attemptedRemoteInsert = false;
 	MemoryContext oldContext = CurrentMemoryContext;
 	ResourceOwner oldOwner = CurrentResourceOwner;
+
+	/* Before attempting a batch, reset conflict state if any */
+	if (conflictState != NULL)
+	{
+		memset(conflictState, 0, sizeof(InsertConflictState));
+	}
 
 	BeginInternalSubTransaction(NULL);
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(insertAttemptContext);
 		if (writeMode == WriteMode_Bulk_Proc)
 		{
 			/* Set lock timeout inside the subtransaction so it is
@@ -605,76 +834,30 @@ DoMultiInsertWithoutTransactionId(MongoCollection *collection, List *inserts, Oi
 			SetGUCLocally("lock_timeout", batchLockTimeoutStr);
 		}
 
-		List *valuesList = NIL;
-		ListCell *insertCell;
-
-		/* Make params for all the BSONs - we have 2 per insert - objectId/insertDoc */
-		int expectedNumParams = Min(list_length(inserts), BatchWriteSubTransactionCount);
-		ParamListInfo paramListInfo = makeParamList(expectedNumParams * 2);
-		int paramIndex = 0;
-		while (insertInnerIndex < list_length(inserts) &&
-			   insertCount < BatchWriteSubTransactionCount)
+		text *transactionId = NULL;
+		if (ShouldDispatchInsertSubBatch(collection, transactionId, evalState))
 		{
-			insertCell = list_nth_cell(inserts, insertInnerIndex);
-			const bson_value_t *documentValue = lfirst(insertCell);
-
-			int64_t shardKeyValue;
-			pgbson *objectId;
-			pgbson *insertDoc =
-				PreprocessInsertionDoc(documentValue, collection, &shardKeyValue,
-									   &objectId, evalState);
-
-			/* Generate a values lists for the insert as
-			 * VALUES(shard_key_value, object_id, document, creationTime)
-			 */
-			Const *shardKeyConst = makeConst(INT8OID, -1, InvalidOid, 8,
-											 Int64GetDatum(shardKeyValue), false, true);
-			Expr *objectidParam = CreateBsonParam(paramIndex, paramListInfo, objectId);
-			paramIndex++;
-
-			Expr *documentParam = CreateBsonParam(paramIndex, paramListInfo, insertDoc);
-			paramIndex++;
-
-			List *values = CreateValuesListForInsert(shardKeyConst, objectidParam,
-													 documentParam,
-													 collection->
-													 mongoDataCreationTimeVarAttrNumber);
-
-			valuesList = lappend(valuesList, values);
-			insertCount++;
-			insertInnerIndex++;
-		}
-
-		*insertIncrIndex = insertInnerIndex;
-		paramListInfo->numParams = paramIndex;
-
-		uint64_t rowsProcessed = 0;
-		if (shardOid == InvalidOid)
-		{
-			Query *query = CreateInsertQuery(collection, shardOid,
-											 valuesList);
-			rowsProcessed = RunInsertQuery(query, paramListInfo);
+			attemptedRemoteInsert = true;
+			DoMultiInsertWithoutTransactionViaInsertWorker(collection, inserts,
+														   batchStartIndex,
+														   batchRowsInserted,
+														   batchEndIndex);
 		}
 		else
 		{
-			ThrowIfWriteCommandNotAllowed();
-
-			PlannedStmt *queryPlan = CreateLocalShardInsertPlan(collection,
-																shardOid, valuesList);
-			rowsProcessed = ExecuteLocalShardInsertPlan(queryPlan, paramListInfo);
+			DoMultiInsertWithoutTransactionIdCore(collection, inserts, shardOid,
+												  batchStartIndex, batchRowsInserted,
+												  batchEndIndex, evalState);
 		}
 
-		/* Merge inner batchResult with outer batchResult */
-		batchResult->rowsInserted += rowsProcessed;
-		*insertCountResult = rowsProcessed;
-		insertCount = rowsProcessed;
-		list_free_deep(valuesList);
-		pfree(paramListInfo);
+		batchExecutionSucceeded = true;
 
 		/* Commit the inner transaction, return to outer xact context */
+		batchResult->rowsInserted += *batchRowsInserted;
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(insertAttemptContext);
 	}
 	PG_CATCH();
 	{
@@ -685,11 +868,20 @@ DoMultiInsertWithoutTransactionId(MongoCollection *collection, List *inserts, Oi
 		RollbackAndReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
-		insertCount = 0;
+		MemoryContextReset(insertAttemptContext);
+		*batchRowsInserted = 0;
 
 		if (IsOperatorInterventionError(errorData))
 		{
 			ReThrowError(errorData);
+		}
+
+		if (EnableInsertOnConflictOptimization && conflictState != NULL &&
+			!attemptedRemoteInsert)
+		{
+			TrySetInsertConflictState(conflictState, errorData, shardOid,
+									  batchResult->resultMemoryContext,
+									  &batchResult->indexNameCache);
 		}
 
 		int errorCode = errorData->sqlerrcode;
@@ -700,19 +892,20 @@ DoMultiInsertWithoutTransactionId(MongoCollection *collection, List *inserts, Oi
 			 * we can't deduce the mongo specific error code.
 			 */
 			elog_unredacted(
-				"Optimistic Batch Insert failed. Retrying with single insert. documentDB errorCode %d",
-				errorCode);
+				"Batch insert failed; retrying sub-batch individually. Batch size: %d, start index: %d, DocumentDB error code: %d",
+				list_length(inserts), batchStartIndex, errorCode);
 		}
 		else
 		{
 			elog_unredacted(
-				"Optimistic Batch Insert failed. Retrying with single insert. SQL Error %d",
-				errorCode);
+				"Batch insert failed; retrying sub-batch individually. Batch size: %d, start index: %d, SQL error code: %d",
+				list_length(inserts), batchStartIndex, errorCode);
 		}
+		FreeErrorData(errorData);
 	}
 	PG_END_TRY();
 
-	return insertCount != 0;
+	return batchExecutionSucceeded;
 }
 
 
@@ -737,8 +930,9 @@ DoSingleInsert(MongoCollection *collection,
 
 	PG_TRY();
 	{
+		InsertConflictState *ignoreConflictState = NULL;
 		numDocsInserted = ProcessInsertion(collection, insertShardOid, document,
-										   transactionId, evalState);
+										   transactionId, evalState, ignoreConflictState);
 		batchResult->rowsInserted += numDocsInserted;
 		isSuccess = true;
 	}
@@ -761,7 +955,11 @@ DoSingleInsert(MongoCollection *collection,
 		oldContext = MemoryContextSwitchTo(batchResult->resultMemoryContext);
 		batchResult->writeErrors = lappend(batchResult->writeErrors,
 										   GetWriteErrorFromErrorData(errorData,
-																	  insertIndex));
+																	  insertIndex,
+																	  batchResult->
+																	  resultMemoryContext,
+																	  &batchResult->
+																	  indexNameCache));
 		MemoryContextSwitchTo(oldContext);
 		FreeErrorData(errorData);
 		isSuccess = false;
@@ -780,7 +978,9 @@ DoSingleInsertWithSubTxn(MongoCollection *collection,
 						 const bson_value_t *document,
 						 text *transactionId,
 						 BatchInsertionResult *batchResult, int insertIndex,
-						 ExprEvalState *evalState)
+						 ExprEvalState *evalState,
+						 InsertConflictState *conflictState,
+						 MemoryContext insertAttemptContext)
 {
 	/* declared volatile because of the longjmp in PG_CATCH */
 	volatile bool isSuccess = false;
@@ -793,15 +993,30 @@ DoSingleInsertWithSubTxn(MongoCollection *collection,
 
 	PG_TRY();
 	{
+		MemoryContextSwitchTo(insertAttemptContext);
 		numDocsInserted = ProcessInsertion(collection, insertShardOid, document,
-										   transactionId, evalState);
+										   transactionId, evalState, conflictState);
 
 		/* Commit the inner transaction, return to outer xact context */
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(oldContext);
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(insertAttemptContext);
 		batchResult->rowsInserted += numDocsInserted;
-		isSuccess = true;
+
+		if (ShouldRunWithInsertConflictHandling(conflictState) && numDocsInserted == 0)
+		{
+			MemoryContextSwitchTo(batchResult->resultMemoryContext);
+			batchResult->writeErrors = lappend(
+				batchResult->writeErrors,
+				BuildInsertConflictWriteError(insertIndex, conflictState));
+			MemoryContextSwitchTo(oldContext);
+			isSuccess = false;
+		}
+		else
+		{
+			isSuccess = true;
+		}
 	}
 	PG_CATCH();
 	{
@@ -811,6 +1026,7 @@ DoSingleInsertWithSubTxn(MongoCollection *collection,
 		/* Abort inner transaction */
 		RollbackAndReleaseCurrentSubTransaction();
 		CurrentResourceOwner = oldOwner;
+		MemoryContextReset(insertAttemptContext);
 		if (IsOperatorInterventionError(errorData))
 		{
 			ReThrowError(errorData);
@@ -819,7 +1035,11 @@ DoSingleInsertWithSubTxn(MongoCollection *collection,
 		MemoryContextSwitchTo(batchResult->resultMemoryContext);
 		batchResult->writeErrors = lappend(batchResult->writeErrors,
 										   GetWriteErrorFromErrorData(errorData,
-																	  insertIndex));
+																	  insertIndex,
+																	  batchResult->
+																	  resultMemoryContext,
+																	  &batchResult->
+																	  indexNameCache));
 		MemoryContextSwitchTo(oldContext);
 		FreeErrorData(errorData);
 		isSuccess = false;
@@ -851,14 +1071,21 @@ ProcessBatchInsertion(MongoCollection *collection, BatchInsertionSpec *batchSpec
 
 	ExprEvalState *evalState = NULL;
 
+	/* Successful subtransactions retain their allocations until the outer request ends. */
+	MemoryContext insertAttemptContext =
+		AllocSetContextCreate(batchResult->resultMemoryContext,
+							  "DocumentDBInsertAttempt",
+							  ALLOCSET_DEFAULT_SIZES);
+
 	/* Document validation occurs regardless of whether the validation action is set to error or warn.
 	 * If validation fails and the action is error, an error is thrown; if the action is warn, a warning is logged.
 	 * Since we do not need to log a warning in this context, we will avoid calling ValidateSchemaOnDocumentInsert when the validation action is set to warn.
 	 */
 	if (CheckSchemaValidationEnabled(collection, batchSpec->bypassDocumentValidation))
 	{
-		evalState = PrepareForSchemaValidation(collection->schemaValidator.validator,
-											   batchResult->resultMemoryContext);
+		evalState = PrepareForSchemaValidation(
+			collection->schemaValidator.validator, batchResult->resultMemoryContext,
+			collection->options.collationString);
 	}
 
 	/*
@@ -879,9 +1106,11 @@ ProcessBatchInsertion(MongoCollection *collection, BatchInsertionSpec *batchSpec
 		else
 		{
 			ereport(DEBUG1, (errmsg("Using single insert with subtransaction")));
+			InsertConflictState *ignoreConflictState = NULL;
 			DoSingleInsertWithSubTxn(collection, batchSpec->insertShardOid,
 									 linitial(batchSpec->documents), transactionId,
-									 batchResult, insertIndex, evalState);
+									 batchResult, insertIndex, evalState,
+									 ignoreConflictState, insertAttemptContext);
 		}
 	}
 	else
@@ -890,13 +1119,14 @@ ProcessBatchInsertion(MongoCollection *collection, BatchInsertionSpec *batchSpec
 		 * and/or we have more than 1 document. Do a batch insert directly.
 		 */
 		DoBatchInsertNoTransactionId(collection, batchSpec, batchResult, evalState,
-									 writeMode);
+									 writeMode, insertAttemptContext);
 	}
 
 	if (evalState != NULL)
 	{
 		FreeExprEvalState(evalState, batchResult->resultMemoryContext);
 	}
+	MemoryContextDelete(insertAttemptContext);
 }
 
 
@@ -906,21 +1136,29 @@ ProcessBatchInsertion(MongoCollection *collection, BatchInsertionSpec *batchSpec
 static void
 DoBatchInsertNoTransactionId(MongoCollection *collection, BatchInsertionSpec *batchSpec,
 							 BatchInsertionResult *batchResult, ExprEvalState *evalState,
-							 WriteMode writeMode)
+							 WriteMode writeMode,
+							 MemoryContext insertAttemptContext)
 {
 	List *insertions = batchSpec->documents;
 	bool isOrdered = batchSpec->isOrdered;
 
-	int insertIndex = 0;
-	int insertIncrIndex = -1;
+	int nextInsertIndex = 0;
+	int singleInsertFailureCount = 0;
+	int retryBatchEndIndex = -1;
 	bool hasBatchedInsertFailed = false;
 
+	/* Arbiter OIDs are cached only when the command stays in one transaction. */
+	InsertConflictState conflictState = { 0 };
+	InsertConflictState *conflictHandlingState =
+		EnableInsertOnConflictOptimization &&
+		writeMode != WriteMode_Bulk_Proc ? &conflictState : NULL;
+
 	ListCell *insertCell = NULL;
-	while (insertIndex < list_length(insertions))
+	while (nextInsertIndex < list_length(insertions))
 	{
 		CHECK_FOR_INTERRUPTS();
 
-		if (writeMode == WriteMode_Bulk_Proc && insertIndex > 0)
+		if (writeMode == WriteMode_Bulk_Proc && nextInsertIndex > 0)
 		{
 			/* For each iteration of the loop, commit prior work */
 			bool setSnapshot = true;
@@ -932,56 +1170,255 @@ DoBatchInsertNoTransactionId(MongoCollection *collection, BatchInsertionSpec *ba
 		if (list_length(insertions) > 1 && !hasBatchedInsertFailed)
 		{
 			/* Optimistically try to do multiple updates together, if it fails, try again one by one to figure out which one failed */
-			int incrementCount = 0;
-			int failedBatchIndexEnd = -1;
+			int batchRowsInserted = 0;
+			int batchEndIndex = -1;
 			bool performedBatchInsert = DoMultiInsertWithoutTransactionId(collection,
 																		  insertions,
 																		  batchSpec->
 																		  insertShardOid,
 																		  batchResult,
-																		  insertIndex,
-																		  &incrementCount,
+																		  nextInsertIndex,
 																		  &
-																		  failedBatchIndexEnd,
+																		  batchRowsInserted,
+																		  &batchEndIndex,
 																		  evalState,
-																		  writeMode);
+																		  writeMode,
+																		  conflictHandlingState,
+																		  insertAttemptContext);
 
-			Assert(!performedBatchInsert || incrementCount > 0);
+			Assert(!performedBatchInsert || batchRowsInserted > 0);
 			if (!performedBatchInsert)
 			{
 				/* Has a failure, set hasFailures and retry */
 				hasBatchedInsertFailed = true;
-				insertIncrIndex = failedBatchIndexEnd;
+
+				/* batchEndIndex is unset if the group failed during preprocessing. */
+				retryBatchEndIndex = EnableBatchInsertRetryEndIndexFix ?
+									 nextInsertIndex + BatchWriteSubTransactionCount :
+									 batchEndIndex;
 			}
 			else
 			{
-				insertIndex += incrementCount;
+				nextInsertIndex += batchRowsInserted;
 				continue;
 			}
 		}
 
-		insertCell = list_nth_cell(insertions, insertIndex);
+		insertCell = list_nth_cell(insertions, nextInsertIndex);
 		const bson_value_t *document = lfirst(insertCell);
 		text *transactionId = NULL;
 		bool isSuccess = DoSingleInsertWithSubTxn(collection, batchSpec->insertShardOid,
 												  document,
 												  transactionId, batchResult,
-												  insertIndex, evalState);
-		insertIndex++;
+												  nextInsertIndex, evalState,
+												  conflictHandlingState,
+												  insertAttemptContext);
+		nextInsertIndex++;
 
-		if (!isSuccess && isOrdered)
+		if (!isSuccess)
 		{
-			/* stop trying insert operations after a failure if using ordered:true */
-			break;
+			singleInsertFailureCount++;
+			if (isOrdered)
+			{
+				/* stop trying insert operations after a failure if using ordered:true */
+				break;
+			}
 		}
 
-		if (EnableInsertDuplicateInlineHandling &&
-			hasBatchedInsertFailed && insertIndex > insertIncrIndex)
+		if (hasBatchedInsertFailed && nextInsertIndex >= retryBatchEndIndex)
 		{
-			insertIncrIndex = -1;
+			elog_unredacted(
+				"Single-insert retries for the current sub-batch encountered %d failures",
+				singleInsertFailureCount);
+
+			retryBatchEndIndex = -1;
 			hasBatchedInsertFailed = false;
+			singleInsertFailureCount = 0;
 		}
 	}
+
+	if (hasBatchedInsertFailed)
+	{
+		elog_unredacted(
+			"Single-insert retries for the current sub-batch encountered %d failures",
+			singleInsertFailureCount);
+	}
+}
+
+
+inline static bool
+DocumentDatumNeedsCompression(Datum inputDatum)
+{
+	Size varSize = VARSIZE(DatumGetPointer(inputDatum));
+	return DocumentToastCompressionThreshold > 0 &&
+		   varSize > (Size) DocumentToastCompressionThreshold &&
+		   varSize < TOAST_TUPLE_THRESHOLD;
+}
+
+
+/*
+ * CompressBsonIfNeeded returns an inline compressed copy of the document if it
+ * exceeds the configured compression threshold but is small enough that the
+ * heap would not compress it on its own. Returns the input otherwise, including
+ * when compression does not reduce the size.
+ */
+Datum
+CompressBsonIfNeeded(Datum inputDatum)
+{
+	if (DocumentDatumNeedsCompression(inputDatum))
+	{
+		Datum compressedDatum = toast_compress_datum(inputDatum,
+													 default_toast_compression);
+		if (DatumGetPointer(compressedDatum) != NULL)
+		{
+			return compressedDatum;
+		}
+	}
+
+	return inputDatum;
+}
+
+
+/*
+ * test_compress_bson_if_needed is a test only function that returns the input
+ * document compressed with CompressBsonIfNeeded. It is not part of the
+ * extension schema and is created by tests that need it.
+ */
+Datum
+test_compress_bson_if_needed(PG_FUNCTION_ARGS)
+{
+	pgbson *document = PG_GETARG_PGBSON(0);
+	PG_RETURN_DATUM(CompressBsonIfNeeded(PointerGetDatum(document)));
+}
+
+
+/*
+ * IsDocumentCompressionEligible returns true if writes to the given target can
+ * pass the document as a compressed bson parameter. The bson type is only used
+ * as a parameter type when the write executes locally.
+ */
+bool
+IsDocumentCompressionEligible(const char *shardTableName)
+{
+	if (DocumentToastCompressionThreshold <= 0)
+	{
+		return false;
+	}
+
+	return (shardTableName != NULL && shardTableName[0] != '\0') ||
+		   DefaultInlineWriteOperations;
+}
+
+
+/*
+ * ExecuteSPIPlanWithCompressedDocument executes the plan with the document
+ * argument at documentArgIndex compressed if needed. Parameters flagged
+ * PARAM_FLAG_CONST are folded into Const nodes when the plan cache builds a
+ * custom plan, and makeConst flattens varlena values, which decompresses the
+ * document. The document is therefore left as a runtime Param so that the
+ * compressed datum reaches the heap as is. None of the arguments can be null.
+ */
+int
+ExecuteSPIPlanWithCompressedDocument(SPIPlanPtr plan, Datum *argValues, Oid *argTypes,
+									 int argCount, int documentArgIndex, bool readOnly,
+									 long maxTupleCount)
+{
+	Assert(documentArgIndex >= 0 && documentArgIndex < argCount);
+
+	ParamListInfo paramList = makeParamList(argCount);
+	paramList->numParams = argCount;
+	for (int i = 0; i < argCount; i++)
+	{
+		paramList->params[i].value = argValues[i];
+		paramList->params[i].isnull = false;
+		paramList->params[i].ptype = argTypes[i];
+		paramList->params[i].pflags = PARAM_FLAG_CONST;
+	}
+
+	if (DocumentToastCompressionThreshold > 0)
+	{
+		paramList->params[documentArgIndex].value =
+			CompressBsonIfNeeded(argValues[documentArgIndex]);
+		paramList->params[documentArgIndex].pflags = 0;
+	}
+	else
+	{
+		paramList->params[documentArgIndex].value = argValues[documentArgIndex];
+		paramList->params[documentArgIndex].pflags = PARAM_FLAG_CONST;
+	}
+
+	int spiStatus = SPI_execute_plan_with_paramlist(plan, paramList, readOnly,
+													maxTupleCount);
+	pfree(paramList);
+	return spiStatus;
+}
+
+
+static uint64
+ProcessInsertionCore(MongoCollection *collection,
+					 Oid optionalInsertShardOid,
+					 int64 shardKeyHash,
+					 pgbson *objectIdPtr,
+					 pgbson *insertDoc,
+					 ExprEvalState *evalState,
+					 InsertConflictState *conflictState)
+{
+	/*
+	 * If retry is NULL then we don't really need to call insert_one on the worker, and then
+	 * have that call INSERT - we can just do that directly from the coordinator (which probably
+	 * saves one query parsing and planning per document).
+	 */
+	Const *shardKeyConst = makeConst(INT8OID, -1, InvalidOid, 8,
+									 Int64GetDatum(shardKeyHash), false, true);
+
+	List *singleInsertList = NULL;
+	uint64_t insertResult = 0;
+
+	ParamListInfo paramListInfo = makeParamList(2);
+	paramListInfo->numParams = 2;
+	Expr *objectidParam = CreateBsonParam(0, paramListInfo, objectIdPtr);
+	Expr *documentParam = CreateBsonParam(1, paramListInfo, insertDoc);
+
+	SetCompressedDocumentParam(&paramListInfo->params[1]);
+
+	singleInsertList = CreateValuesListForInsert(shardKeyConst, objectidParam,
+												 documentParam,
+												 collection->
+												 mongoDataCreationTimeVarAttrNumber);
+
+	if (optionalInsertShardOid == InvalidOid)
+	{
+		Query *query = CreateInsertQuery(collection, optionalInsertShardOid,
+										 list_make1(
+											 singleInsertList));
+		insertResult = RunInsertQuery(query, paramListInfo);
+	}
+	else if (ShouldRunWithInsertConflictHandling(conflictState))
+	{
+		ThrowIfWriteCommandNotAllowed();
+
+		PlannedStmt *queryPlan = CreateLocalShardInsertPlan(collection,
+															optionalInsertShardOid,
+															list_make1(
+																singleInsertList));
+		bool captureSkippedIndexes = false;
+		ModifyInsertPlanWithOnConflict(queryPlan, conflictState->arbiterIndexOid,
+									   captureSkippedIndexes);
+		insertResult = ExecuteLocalShardInsertPlan(queryPlan, paramListInfo);
+	}
+	else
+	{
+		ThrowIfWriteCommandNotAllowed();
+
+		PlannedStmt *queryPlan = CreateLocalShardInsertPlan(collection,
+															optionalInsertShardOid,
+															list_make1(
+																singleInsertList));
+		insertResult = ExecuteLocalShardInsertPlan(queryPlan, paramListInfo);
+	}
+	pfree(paramListInfo);
+	list_free_deep(singleInsertList);
+	return insertResult;
 }
 
 
@@ -992,7 +1429,8 @@ static uint64
 ProcessInsertion(MongoCollection *collection,
 				 Oid optionalInsertShardOid,
 				 const bson_value_t *documentValue,
-				 text *transactionId, ExprEvalState *evalState)
+				 text *transactionId, ExprEvalState *evalState,
+				 InsertConflictState *conflictState)
 {
 	if (transactionId != NULL &&
 		collection->shardKey != NULL &&
@@ -1022,49 +1460,24 @@ ProcessInsertion(MongoCollection *collection,
 											   &objectIdPtr, evalState);
 
 	/* make sure the document has an _id and it is in the right place */
+
+	/* If pushdown is enabled, or compression is required, and it's a remote *unsharded*
+	 * collection, use the insertOne path to let the insert go to the local shard so we
+	 * can compress before passing it on to PG.
+	 */
+	if (ShouldDispatchInsertSubBatch(collection, transactionId, evalState) &&
+		(EnableInsertWorkerPushdown ||
+		 DocumentDatumNeedsCompression(PointerGetDatum(insertDoc))))
+	{
+		return CallInsertWorkerForInsertOne(collection, shardKeyHash, insertDoc,
+											transactionId);
+	}
+
 	if (transactionId == NULL)
 	{
-		/*
-		 * If retry is NULL then we don't really need to call insert_one on the worker, and then
-		 * have that call INSERT - we can just do that directly from the coordinator (which probably
-		 * saves one query parsing and planning per document).
-		 */
-		Const *shardKeyConst = makeConst(INT8OID, -1, InvalidOid, 8,
-										 Int64GetDatum(shardKeyHash), false, true);
-
-		List *singleInsertList = NULL;
-		uint64_t insertResult = 0;
-
-		ParamListInfo paramListInfo = makeParamList(2);
-		paramListInfo->numParams = 2;
-		Expr *objectidParam = CreateBsonParam(0, paramListInfo, objectIdPtr);
-		Expr *documentParam = CreateBsonParam(1, paramListInfo, insertDoc);
-
-		singleInsertList = CreateValuesListForInsert(shardKeyConst, objectidParam,
-													 documentParam,
-													 collection->
-													 mongoDataCreationTimeVarAttrNumber);
-
-		if (optionalInsertShardOid == InvalidOid)
-		{
-			Query *query = CreateInsertQuery(collection, optionalInsertShardOid,
-											 list_make1(
-												 singleInsertList));
-			insertResult = RunInsertQuery(query, paramListInfo);
-		}
-		else
-		{
-			ThrowIfWriteCommandNotAllowed();
-
-			PlannedStmt *queryPlan = CreateLocalShardInsertPlan(collection,
-																optionalInsertShardOid,
-																list_make1(
-																	singleInsertList));
-			insertResult = ExecuteLocalShardInsertPlan(queryPlan, paramListInfo);
-		}
-		pfree(paramListInfo);
-		list_free_deep(singleInsertList);
-		return insertResult;
+		return ProcessInsertionCore(collection, optionalInsertShardOid,
+									shardKeyHash, objectIdPtr,
+									insertDoc, evalState, conflictState);
 	}
 	else
 	{
@@ -1117,8 +1530,11 @@ CommandInsertCore(PG_FUNCTION_ARGS, WriteMode writeMode, MemoryContext allocCont
 															&databaseNameDatum);
 
 	ReportInsertFeatureUsage(list_length(batchSpec->documents));
-	BatchInsertionResult batchResult;
-	batchResult.resultMemoryContext = allocContext;
+	BatchInsertionResult batchResult = {
+		.resultMemoryContext = allocContext
+	};
+	pgbson *response = NULL;
+	bool isResponseReady = false;
 	MemoryContextSwitchTo(oldContext);
 	if (list_length(batchSpec->documents) == 0)
 	{
@@ -1145,34 +1561,54 @@ CommandInsertCore(PG_FUNCTION_ARGS, WriteMode writeMode, MemoryContext allocCont
 			batchSpec->insertShardOid = TryGetCollectionShardTable(collection,
 																   RowExclusiveLock);
 		}
-
-		/* execute data inserts */
-		ProcessBatchInsertion(collection, batchSpec, transactionId, &batchResult,
-							  writeMode);
+		if (ShouldDispatchFullInsertBatch(collection, batchSpec, writeMode))
+		{
+			pgbson *serializedWorkerResult =
+				CallInsertWorkerForBatch(collection, batchSpec);
+			InsertWorkerResult workerResult =
+				DeserializeInsertWorkerResult(serializedWorkerResult);
+			response = workerResult.wireResult;
+			isResponseReady = workerResult.isResponseReady;
+			pfree(serializedWorkerResult);
+		}
+		else
+		{
+			/* execute data inserts */
+			ProcessBatchInsertion(collection, batchSpec, transactionId, &batchResult,
+								  writeMode);
+		}
 	}
 
 	Datum values[2];
 	bool isNulls[2] = { false, false };
 
-	values[0] = PointerGetDatum(BuildResponseMessage(&batchResult));
-	values[1] = BoolGetDatum(batchResult.writeErrors == NIL);
+	if (response == NULL)
+	{
+		const bool convertToWireErrorCodes = true;
+		response = BuildResponseMessage(&batchResult, &isResponseReady,
+										convertToWireErrorCodes);
+	}
+
+	values[0] = PointerGetDatum(response);
+	values[1] = BoolGetDatum(isResponseReady);
 	HeapTuple resultTuple = heap_form_tuple(resultTupDesc, values, isNulls);
 	return HeapTupleGetDatum(resultTuple);
 }
 
 
-static uint64
-CallInsertWorkerForInsertOne(MongoCollection *collection, int64 shardKeyHash,
-							 pgbson *document, text *transactionId)
+static pgbson *
+CallInsertWorkerForInsert(MongoCollection *collection, int64 shardKeyHash,
+						  pgbson *specDocument, text *transactionId,
+						  pgbsonsequence *documentsequence)
 {
 	int argCount = 6;
 	Datum argValues[6];
 
 	/* whitespace means not null, n means null */
-	char argNulls[6] = { ' ', ' ', ' ', ' ', 'n', ' ' };
+	char argNulls[6] = { ' ', ' ', ' ', ' ', 'n', 'n' };
 	Oid argTypes[6] = { INT8OID, INT8OID, REGCLASSOID, BYTEAOID, BYTEAOID, TEXTOID };
 
-	const char *updateQuery = FormatSqlQuery(
+	const char *insertQuery = FormatSqlQuery(
 		" SELECT %s.insert_worker($1, $2, $3, $4::%s.bson, $5::%s.bsonsequence, $6) FROM %s.documents_"
 		UINT64_FORMAT " WHERE shard_key_value = %ld",
 		DocumentDBApiInternalSchemaName, CoreSchemaNameV2, CoreSchemaNameV2,
@@ -1187,15 +1623,20 @@ CallInsertWorkerForInsertOne(MongoCollection *collection, int64 shardKeyHash,
 	/* p_shard_oid */
 	argValues[2] = ObjectIdGetDatum(InvalidOid);
 
-	/* We just send the document for now */
-	pgbsonelement element = { 0 };
-	element.path = "insertOne";
-	element.pathLength = 9;
-	element.bsonValue = ConvertPgbsonToBsonValue(document);
-	argValues[3] = PointerGetDatum(PgbsonElementToPgbson(&element));
+	/* p_spec_document */
+	argValues[3] = PointerGetDatum(specDocument);
 
-	argValues[5] = PointerGetDatum(transactionId);
-	argNulls[5] = ' ';
+	if (documentsequence != NULL)
+	{
+		argValues[4] = PointerGetDatum(documentsequence);
+		argNulls[4] = ' ';
+	}
+
+	if (transactionId != NULL)
+	{
+		argValues[5] = PointerGetDatum(transactionId);
+		argNulls[5] = ' ';
+	}
 
 	bool readOnly = false;
 
@@ -1204,7 +1645,7 @@ CallInsertWorkerForInsertOne(MongoCollection *collection, int64 shardKeyHash,
 	int numResults = 1;
 
 	/* forceDelegation assumes nested distribution */
-	RunMultiValueQueryWithNestedDistribution(updateQuery, argCount, argTypes, argValues,
+	RunMultiValueQueryWithNestedDistribution(insertQuery, argCount, argTypes, argValues,
 											 argNulls,
 											 readOnly, SPI_OK_SELECT, resultDatum,
 											 isNulls, numResults);
@@ -1216,7 +1657,64 @@ CallInsertWorkerForInsertOne(MongoCollection *collection, int64 shardKeyHash,
 	}
 
 	/* If we got here, then it succeeded and inserted */
+	return DatumGetPgBson(resultDatum[0]);
+}
+
+
+static uint64
+CallInsertWorkerForInsertOne(MongoCollection *collection, int64 shardKeyHash,
+							 pgbson *document, text *transactionId)
+{
+	pgbsonsequence *documentsequence = NULL;
+
+	/* We just send the document for now */
+	pgbsonelement element = { 0 };
+	element.path = "insertOne";
+	element.pathLength = 9;
+	element.bsonValue = ConvertPgbsonToBsonValue(document);
+	pgbson *specDocument = PgbsonElementToPgbson(&element);
+	pgbson *bson = CallInsertWorkerForInsert(collection, shardKeyHash, specDocument,
+											 transactionId, documentsequence);
+	pfree(specDocument);
+	pfree(bson);
 	return 1;
+}
+
+
+static pgbson *
+CallInsertWorkerForBatch(MongoCollection *collection, BatchInsertionSpec *batchSpec)
+{
+	pgbsonsequence *documents = batchSpec->documentSequence;
+	const bool ownsDocumentSequence = documents == NULL;
+	if (ownsDocumentSequence)
+	{
+		documents = PgbsonSequenceBuildFromBsonValuesList(
+			batchSpec->documents, 0, list_length(batchSpec->documents));
+	}
+
+	pgbson_writer writer;
+	pgbson_writer batchWriter;
+	PgbsonWriterInit(&writer);
+	PgbsonWriterStartDocument(&writer, "insertBatch", 11, &batchWriter);
+	PgbsonWriterAppendBool(&batchWriter, "ordered", 7, batchSpec->isOrdered);
+	bool validateDocuments = CheckSchemaValidationEnabled(collection,
+														  batchSpec->
+														  bypassDocumentValidation);
+	PgbsonWriterAppendBool(&batchWriter, "validateDocuments", 17, validateDocuments);
+	PgbsonWriterEndDocument(&writer, &batchWriter);
+	pgbson *workerSpec = PgbsonWriterGetPgbson(&writer);
+	text *transactionId = NULL;
+	int64 shardKeyHash = collection->collectionId;
+
+	pgbson *response = CallInsertWorkerForInsert(collection, shardKeyHash, workerSpec,
+												 transactionId, documents);
+	pfree(workerSpec);
+	if (ownsDocumentSequence)
+	{
+		pfree(documents);
+	}
+
+	return response;
 }
 
 
@@ -1259,6 +1757,56 @@ InsertOneWithTransactionCore(uint64 collectionId, const char *shardTableName,
 }
 
 
+static void
+DoInsertWorkerInsertOne(Oid shardOid, text *transactionId, pgbsonelement element,
+						int64_t shardKeyValue, uint64_t collectionId)
+{
+	const char *localShardTable = NULL;
+	if (UseLocalExecutionShardQueries)
+	{
+		localShardTable = get_rel_name(shardOid);
+	}
+
+	if (transactionId != NULL)
+	{
+		pgbson *document = PgbsonInitFromDocumentBsonValue(&element.bsonValue);
+		pgbson *objectId = PgbsonGetDocumentId(document);
+		InsertOneWithTransactionCore(collectionId, localShardTable, shardKeyValue,
+									 transactionId, objectId,
+									 document);
+	}
+	else
+	{
+		/* The direct insert plan bypasses the planner's write-lock acquisition. */
+		LockRelationOid(shardOid, RowExclusiveLock);
+		MongoCollection *mongoCollection = GetMongoCollectionByColId(collectionId,
+																	 NoLock);
+
+		if (mongoCollection == NULL)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Collection not found for collectionId %lu on command_insert_worker. This could be a metadata sync issue",
+								collectionId),
+							errdetail_log(
+								"Collection not found for collectionId %lu on command_insert_worker. This could be a metadata sync issue.",
+								collectionId)));
+		}
+
+		UpdateMongoCollectionUsingIds(mongoCollection, collectionId, shardOid);
+
+		/* Call the core insertion function for nested distribution */
+		pgbson *document = PgbsonInitFromDocumentBsonValue(&element.bsonValue);
+		pgbson *objectId = PgbsonGetDocumentId(document);
+		ExprEvalState *evalState = NULL;
+		InsertConflictState *conflictState = NULL;
+		ProcessInsertionCore(mongoCollection, shardOid,
+							 shardKeyValue, objectId,
+							 document, evalState, conflictState);
+	}
+}
+
+
 Datum
 command_insert_worker(PG_FUNCTION_ARGS)
 {
@@ -1267,7 +1815,7 @@ command_insert_worker(PG_FUNCTION_ARGS)
 	Oid shardOid = PG_GETARG_OID(2);
 
 	pgbson *insertInternalSpec = PG_GETARG_PGBSON_PACKED(3);
-	text *transactionId = PG_GETARG_TEXT_P(5);
+	text *transactionId = PG_ARGISNULL(5) ? NULL : PG_GETARG_TEXT_P(5);
 
 	if (shardOid == InvalidOid)
 	{
@@ -1283,25 +1831,171 @@ command_insert_worker(PG_FUNCTION_ARGS)
 	pgbsonelement element = { 0 };
 	PgbsonToSinglePgbsonElement(insertInternalSpec, &element);
 
-	if (strcmp(element.path, "insertOne") != 0 ||
-		element.bsonValue.value_type != BSON_TYPE_DOCUMENT)
+	if (strcmp(element.path, "insertOne") == 0)
+	{
+		if (element.bsonValue.value_type != BSON_TYPE_DOCUMENT)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Only insertOne with a single document on the worker is supported currently")));
+		}
+
+		DoInsertWorkerInsertOne(shardOid, transactionId, element, shardKeyValue,
+								collectionId);
+		PG_RETURN_POINTER(PgbsonInitEmpty());
+	}
+	else if (strcmp(element.path, "insertMany") == 0)
+	{
+		if (PG_ARGISNULL(4) || transactionId != NULL ||
+			element.bsonValue.value_type != BSON_TYPE_INT64 ||
+			element.bsonValue.value.v_int64 != (int64) collectionId)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Invalid insertMany worker specification")));
+		}
+
+		LockRelationOid(shardOid, RowExclusiveLock);
+		MongoCollection *collection = GetMongoCollectionByColId(collectionId, NoLock);
+		if (collection == NULL)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"Collection not found for collectionId %lu on command_insert_worker",
+								collectionId)));
+		}
+
+		pgbsonsequence *insertSequence = PG_GETARG_PGBSON_SEQUENCE(4);
+		List *inserts = PgbsonSequenceGetDocumentBsonValues(insertSequence);
+		if (inserts == NIL)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"insertMany worker requires a nonempty document sequence")));
+		}
+
+		int nextInsertIndex = 0;
+		int rowsInserted = 0;
+		ExprEvalState *evalState = NULL;
+
+		/* Consume the whole sequence even if this session uses a smaller batch limit. */
+		while (nextInsertIndex < list_length(inserts))
+		{
+			CHECK_FOR_INTERRUPTS();
+			int batchRowsInserted = 0;
+			int batchEndIndex = nextInsertIndex;
+			DoMultiInsertWithoutTransactionIdCore(collection, inserts, shardOid,
+												  nextInsertIndex,
+												  &batchRowsInserted, &batchEndIndex,
+												  evalState);
+			rowsInserted += batchRowsInserted;
+			nextInsertIndex = batchEndIndex;
+		}
+
+		pgbson_writer resultWriter;
+		PgbsonWriterInit(&resultWriter);
+		PgbsonWriterAppendInt32(&resultWriter, "n", 1, rowsInserted);
+		PG_RETURN_POINTER(PgbsonWriterGetPgbson(&resultWriter));
+	}
+	else if (strcmp(element.path, "insertBatch") == 0)
+	{
+		if (PG_ARGISNULL(4) || transactionId != NULL ||
+			element.bsonValue.value_type != BSON_TYPE_DOCUMENT)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Invalid insertBatch worker specification")));
+		}
+
+		bson_iter_t batchIter;
+		BsonValueInitIterator(&element.bsonValue, &batchIter);
+		if (!bson_iter_next(&batchIter) ||
+			strcmp(bson_iter_key(&batchIter), "ordered") != 0 ||
+			!BSON_ITER_HOLDS_BOOL(&batchIter))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("insertBatch worker requires an ordered flag")));
+		}
+
+		BatchInsertionSpec batchSpec = { 0 };
+		batchSpec.isOrdered = bson_iter_bool(&batchIter);
+		batchSpec.insertShardOid = shardOid;
+		if (!bson_iter_next(&batchIter) ||
+			strcmp(bson_iter_key(&batchIter), "validateDocuments") != 0 ||
+			!BSON_ITER_HOLDS_BOOL(&batchIter))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("insertBatch worker requires a validation flag")));
+		}
+
+		bool validateDocuments = bson_iter_bool(&batchIter);
+		if (bson_iter_next(&batchIter))
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Unexpected insertBatch worker specification field")));
+		}
+
+		pgbsonsequence *documents = PG_GETARG_PGBSON_SEQUENCE(4);
+		batchSpec.documents = PgbsonSequenceGetDocumentBsonValues(documents);
+		if (batchSpec.documents == NIL)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg(
+								"insertBatch worker requires a nonempty document sequence")));
+		}
+
+		LockRelationOid(shardOid, RowExclusiveLock);
+		MongoCollection *collection = GetMongoCollectionByColId(collectionId, NoLock);
+		if (collection == NULL)
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+							errmsg("Collection not found for insertBatch worker")));
+		}
+
+		/* Keep all batching and individual retries on the already selected shard. */
+		MongoCollection localCollection = *collection;
+		UpdateMongoCollectionUsingIds(&localCollection, collectionId, shardOid);
+		localCollection.isShardRemote = false;
+		BatchInsertionResult batchResult = {
+			.ok = 1,
+			.resultMemoryContext = CurrentMemoryContext
+		};
+		ExprEvalState *evalState = NULL;
+		if (validateDocuments)
+		{
+			if (localCollection.schemaValidator.validator == NULL)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg(
+									"Schema validator not found for insertBatch worker")));
+			}
+
+			evalState = PrepareForSchemaValidation(
+				localCollection.schemaValidator.validator,
+				batchResult.resultMemoryContext, localCollection.options.collationString);
+		}
+
+		MemoryContext insertAttemptContext =
+			AllocSetContextCreate(batchResult.resultMemoryContext,
+								  "DocumentDBInsertAttempt",
+								  ALLOCSET_DEFAULT_SIZES);
+		DoBatchInsertNoTransactionId(&localCollection, &batchSpec, &batchResult,
+									 evalState, WriteMode_Txn_Func,
+									 insertAttemptContext);
+		if (evalState != NULL)
+		{
+			FreeExprEvalState(evalState, batchResult.resultMemoryContext);
+		}
+		MemoryContextDelete(insertAttemptContext);
+
+		const bool convertToWireErrorCodes = true;
+		PG_RETURN_POINTER(SerializeBatchInsertionResult(&batchResult,
+														convertToWireErrorCodes));
+	}
+	else
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
-						errmsg(
-							"Only insertOne with a single document on the worker is supported currently")));
+						errmsg("Unsupported insert worker specification")));
 	}
 
-	const char *localShardTable = NULL;
-	if (UseLocalExecutionShardQueries)
-	{
-		localShardTable = get_rel_name(shardOid);
-	}
-
-	pgbson *document = PgbsonInitFromDocumentBsonValue(&element.bsonValue);
-	pgbson *objectId = PgbsonGetDocumentId(document);
-	InsertOneWithTransactionCore(collectionId, localShardTable, shardKeyValue,
-								 transactionId, objectId,
-								 document);
 	PG_RETURN_POINTER(PgbsonInitEmpty());
 }
 
@@ -1334,23 +2028,43 @@ InsertDocument(uint64 collectionId, const char *shardTableName,
 		appendStringInfo(&query, "documents_" UINT64_FORMAT, collectionId);
 	}
 
-	appendStringInfo(&query, " (shard_key_value, object_id, document) "
-							 " VALUES ($1, %s.bson_from_bytea($2), "
-							 "%s.bson_from_bytea($3))",
-					 CoreSchemaName, CoreSchemaName);
+	bool compressDocument = IsDocumentCompressionEligible(shardTableName);
+	if (compressDocument)
+	{
+		appendStringInfo(&query, " (shard_key_value, object_id, document) "
+								 " VALUES ($1, %s.bson_from_bytea($2), $3)",
+						 CoreSchemaName);
+	}
+	else
+	{
+		appendStringInfo(&query, " (shard_key_value, object_id, document) "
+								 " VALUES ($1, %s.bson_from_bytea($2), "
+								 "%s.bson_from_bytea($3))",
+						 CoreSchemaName, CoreSchemaName);
+	}
 
 	argTypes[0] = INT8OID;
 	argValues[0] = Int64GetDatum(shardKeyValue);
 	argTypes[1] = BYTEAOID;
 	argValues[1] = PointerGetDatum(CastPgbsonToBytea(objectId));
-	argTypes[2] = BYTEAOID;
+	argTypes[2] = compressDocument ? BsonTypeId() : BYTEAOID;
 	argValues[2] = PointerGetDatum(CastPgbsonToBytea(document));
 
 	SPIPlanPtr plan = GetSPIQueryPlanWithLocalShard(collectionId, shardTableName,
-													QUERY_ID_INSERT, query.data, argTypes,
-													argCount);
+													compressDocument ?
+													QUERY_ID_INSERT_COMPRESSED :
+													QUERY_ID_INSERT, query.data,
+													argTypes, argCount);
 
-	spiStatus = SPI_execute_plan(plan, argValues, NULL, false, 1);
+	if (compressDocument)
+	{
+		spiStatus = ExecuteSPIPlanWithCompressedDocument(plan, argValues, argTypes,
+														 argCount, 2, false, 1);
+	}
+	else
+	{
+		spiStatus = SPI_execute_plan(plan, argValues, NULL, false, 1);
+	}
 	pfree(query.data);
 
 	SPI_finish();
@@ -1392,12 +2106,22 @@ InsertOrReplaceDocument(MongoCollection *collection, const char *shardTableName,
 		appendStringInfo(&query, "documents_" UINT64_FORMAT, collection->collectionId);
 	}
 
-	appendStringInfo(&query, " (shard_key_value, object_id, document) "
-							 " VALUES ($1, %s.bson_from_bytea($2), "
-							 "%s.bson_from_bytea($3))",
-					 CoreSchemaName, CoreSchemaName);
-
-	planId = QUERY_ID_INSERT_OR_REPLACE;
+	bool compressDocument = IsDocumentCompressionEligible(shardTableName);
+	if (compressDocument)
+	{
+		appendStringInfo(&query, " (shard_key_value, object_id, document) "
+								 " VALUES ($1, %s.bson_from_bytea($2), $3)",
+						 CoreSchemaName);
+		planId = QUERY_ID_INSERT_OR_REPLACE_COMPRESSED;
+	}
+	else
+	{
+		appendStringInfo(&query, " (shard_key_value, object_id, document) "
+								 " VALUES ($1, %s.bson_from_bytea($2), "
+								 "%s.bson_from_bytea($3))",
+						 CoreSchemaName, CoreSchemaName);
+		planId = QUERY_ID_INSERT_OR_REPLACE;
+	}
 
 	const char *additionalArgs = "";
 	if (IsClusterVersionAtleast(DocDB_V0, 111, 0) &&
@@ -1441,7 +2165,7 @@ InsertOrReplaceDocument(MongoCollection *collection, const char *shardTableName,
 	argValues[0] = Int64GetDatum(shardKeyValue);
 	argTypes[1] = BYTEAOID;
 	argValues[1] = PointerGetDatum(CastPgbsonToBytea(objectId));
-	argTypes[2] = BYTEAOID;
+	argTypes[2] = compressDocument ? BsonTypeId() : BYTEAOID;
 	argValues[2] = PointerGetDatum(CastPgbsonToBytea(document));
 	argTypes[3] = BYTEAOID;
 	argValues[3] = PointerGetDatum(CastPgbsonToBytea(updateSpecDoc));
@@ -1451,7 +2175,15 @@ InsertOrReplaceDocument(MongoCollection *collection, const char *shardTableName,
 													planId, query.data, argTypes,
 													argCount);
 
-	spiStatus = SPI_execute_plan(plan, argValues, NULL, false, 1);
+	if (compressDocument)
+	{
+		spiStatus = ExecuteSPIPlanWithCompressedDocument(plan, argValues, argTypes,
+														 argCount, 2, false, 1);
+	}
+	else
+	{
+		spiStatus = SPI_execute_plan(plan, argValues, NULL, false, 1);
+	}
 	pfree(query.data);
 
 	SPI_finish();
@@ -1460,12 +2192,80 @@ InsertOrReplaceDocument(MongoCollection *collection, const char *shardTableName,
 }
 
 
+static pgbson *
+SerializeBatchInsertionResult(BatchInsertionResult *batchResult,
+							  bool convertToWireErrorCodes)
+{
+	bool isResponseReady;
+	pgbson *wireResult = BuildResponseMessage(batchResult, &isResponseReady,
+											  convertToWireErrorCodes);
+
+	pgbson_writer writer;
+	PgbsonWriterInit(&writer);
+	PgbsonWriterAppendDocument(&writer, "wireResult", 10, wireResult);
+	PgbsonWriterAppendBool(&writer, "isResponseReady", 15, isResponseReady);
+	return PgbsonWriterGetPgbson(&writer);
+}
+
+
+static InsertWorkerResult
+DeserializeInsertWorkerResult(pgbson *workerResult)
+{
+	InsertWorkerResult result = { 0 };
+	bool foundWireResult = false;
+	bool foundIsResponseReady = false;
+	bson_iter_t workerResultIter;
+	PgbsonInitIterator(workerResult, &workerResultIter);
+	while (bson_iter_next(&workerResultIter))
+	{
+		const char *key = bson_iter_key(&workerResultIter);
+		if (strcmp(key, "wireResult") == 0)
+		{
+			const bson_value_t *wireResultValue = bson_iter_value(&workerResultIter);
+			if (wireResultValue->value_type != BSON_TYPE_DOCUMENT)
+			{
+				ereport(ERROR, (errmsg("Insert worker wireResult must be a document")));
+			}
+
+			result.wireResult = PgbsonInitFromDocumentBsonValue(wireResultValue);
+			foundWireResult = true;
+		}
+		else if (strcmp(key, "isResponseReady") == 0)
+		{
+			if (!BSON_ITER_HOLDS_BOOL(&workerResultIter))
+			{
+				ereport(ERROR, (errmsg(
+									"Insert worker isResponseReady must be a boolean")));
+			}
+
+			result.isResponseReady = bson_iter_bool(&workerResultIter);
+			foundIsResponseReady = true;
+		}
+		else
+		{
+			ereport(ERROR, (errmsg("Unknown insert worker result field %s", key)));
+		}
+	}
+
+	if (!foundWireResult || !foundIsResponseReady)
+	{
+		ereport(ERROR, (errmsg(
+							"Insert worker result must have wireResult and isResponseReady fields")));
+	}
+
+	return result;
+}
+
+
 /*
  * BuildResponseMessage builds the response BSON for an insert command.
  */
 static pgbson *
-BuildResponseMessage(BatchInsertionResult *batchResult)
+BuildResponseMessage(BatchInsertionResult *batchResult, bool *isResponseReady,
+					 bool convertToWireErrorCodes)
 {
+	*isResponseReady = true;
+
 	pgbson_writer resultWriter;
 	PgbsonWriterInit(&resultWriter);
 	PgbsonWriterAppendInt32(&resultWriter, "n", 1, batchResult->rowsInserted);
@@ -1473,18 +2273,43 @@ BuildResponseMessage(BatchInsertionResult *batchResult)
 
 	if (batchResult->writeErrors != NIL)
 	{
+		ListCell *writeErrorCell = NULL;
+		if (convertToWireErrorCodes)
+		{
+			foreach(writeErrorCell, batchResult->writeErrors)
+			{
+				WriteError *writeError = lfirst(writeErrorCell);
+				int wireErrorCode;
+				if (!TryGetWireErrorCode(writeError->code, &wireErrorCode))
+				{
+					*isResponseReady = false;
+					break;
+				}
+			}
+		}
+		else
+		{
+			*isResponseReady = false;
+		}
+
 		pgbson_array_writer writeErrorsArrayWriter;
 		PgbsonWriterStartArray(&resultWriter, "writeErrors", 11, &writeErrorsArrayWriter);
 
-		ListCell *writeErrorCell = NULL;
 		foreach(writeErrorCell, batchResult->writeErrors)
 		{
 			WriteError *writeError = lfirst(writeErrorCell);
+			int responseErrorCode = writeError->code;
+			if (*isResponseReady && convertToWireErrorCodes)
+			{
+				bool hasWireErrorCode PG_USED_FOR_ASSERTS_ONLY =
+					TryGetWireErrorCode(writeError->code, &responseErrorCode);
+				Assert(hasWireErrorCode);
+			}
 
 			pgbson_writer writeErrorWriter;
 			PgbsonArrayWriterStartDocument(&writeErrorsArrayWriter, &writeErrorWriter);
 			PgbsonWriterAppendInt32(&writeErrorWriter, "index", 5, writeError->index);
-			PgbsonWriterAppendInt32(&writeErrorWriter, "code", 4, writeError->code);
+			PgbsonWriterAppendInt32(&writeErrorWriter, "code", 4, responseErrorCode);
 			PgbsonWriterAppendUtf8(&writeErrorWriter, "errmsg", 6, writeError->errmsg);
 			PgbsonArrayWriterEndDocument(&writeErrorsArrayWriter, &writeErrorWriter);
 		}
@@ -1650,6 +2475,17 @@ CreateLocalShardInsertPlan(MongoCollection *collection, Oid shardOid,
 #else
 	RangeTblEntry *relationRte = CreateBaseTableRteForInsert(collection, shardOid, NULL);
 #endif
+
+	/*
+	 * This plan is returned without running the planner, so the permission
+	 * record it carries has not been evaluated.
+	 *
+	 * Only this plan needs it. A range table entry built for a Query reaches
+	 * the planner, which settles the record itself, so doing it there too
+	 * would run the decision twice for the same relation.
+	 */
+	ApplyCollectionAccessIdentityToPlan(relationRte, stmt);
+
 	RangeTblEntry *valuesRte = CreateValueRteForInsert(collection, valuesLists);
 	List *targetList = CreateTargetListForInsert(collection);
 
@@ -1696,8 +2532,8 @@ CreateLocalShardInsertPlan(MongoCollection *collection, Oid shardOid,
 
 
 /*
- * Executes a local insert plan for a sharded table using the provided PlannedStmt.
- * Returns the number of rows processed.
+ * Executes a local-shard insert plan and returns inserted rows and, when
+ * requested, the input positions skipped by conflict handling.
  */
 static uint64_t
 ExecuteLocalShardInsertPlan(PlannedStmt *queryPlan, ParamListInfo paramListInfo)

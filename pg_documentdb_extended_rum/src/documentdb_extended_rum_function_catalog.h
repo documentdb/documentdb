@@ -28,12 +28,18 @@ typedef struct CoreFunctionCatalog
 	PGFunction DocumentDBRumOrderedCostEstimate;
 	PGFunction documentdb_rum_get_meta_page_info;
 	PGFunction documentdb_rum_prune_empty_entries_on_index;
+	PGFunction documentdb_rum_repair_incomplete_split_on_index;
 	PGFunction documentdb_rum_page_get_stats;
 	PGFunction documentdb_rum_page_get_entries;
 	PGFunction documentdb_rum_page_get_data_items;
 	PGFunction documentdb_rum_repair_revive_all_pages_and_tuples;
+	PGFunction documentdb_rum_repair_unset_multi_key_status;
 	PGFunction documentdb_rum_test_set_incomplete_split_on_page;
 	PGFunction documentdb_rum_get_stats;
+	PGFunction documentdb_rum_get_meta_page_info_index;
+	PGFunction documentdb_rum_page_get_stats_index;
+	PGFunction documentdb_rum_page_get_entries_index;
+	PGFunction documentdb_rum_page_get_data_items_index;
 } CoreFunctionCatalog;
 
 

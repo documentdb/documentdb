@@ -37,6 +37,8 @@
 #include <executor/spi.h>
 
 #include "io/bson_core.h"
+#include "api_hooks.h"
+#include "configs/config_initialization.h"
 #include "metadata/metadata_cache.h"
 #include "query/query_operator.h"
 #include "query/bson_compare.h"
@@ -103,6 +105,13 @@ typedef struct MergeArgs
 	WhenNotMatchedAction whenNotMatched;
 } MergeArgs;
 
+typedef struct MergeQueryValidationContext
+{
+	char *stageName;
+	bool allowEmptySources;
+	bool hasCollectionSource;
+} MergeQueryValidationContext;
+
 
 /*
  * Struct having parsed view of the arguments to $out stage.
@@ -120,15 +129,26 @@ typedef struct OutArgs
 /* GUC to enable schema validation */
 extern bool EnableSchemaValidation;
 
+/* GUC to enable single generated-object-id reuse consistency in $merge/$out */
+extern bool EnableMergeGeneratedIdConsistency;
+
 static void ParseMergeStage(const bson_value_t *existingValue, const
 							char *currentNameSpace, MergeArgs *args);
 static void ParseOutStage(const bson_value_t *existingValue, const char *currentNameSpace,
 						  OutArgs *args);
+static inline AclMode GetMergeTargetRequiredPermissions(WhenMatchedAction whenMatched,
+														WhenNotMatchedAction
+														whenNotMatched);
 static void VaildateMergeOnFieldValues(const bson_value_t *onArray, uint64
 									   collectionId);
 static void RearrangeTargetListForMerge(Query *query, MongoCollection *targetCollection,
 										bool isSourceAndTargetAreSame, const
 										bson_value_t *onFields);
+static Query * WrapMergeSourceForOnFieldPushdown(Query *query,
+												 AggregationPipelineBuildContext *
+												 context,
+												 const bson_value_t *onValues,
+												 MongoCollection *targetCollection);
 static void WriteJoinConditionToQueryDollarMerge(Query *query,
 												 Var *sourceDocVar,
 												 Var *targetDocVar,
@@ -159,14 +179,20 @@ static void ValidateAndAddObjectIdToWriter(pgbson_writer *writer,
 static inline bool IsSingleUniqueIndexPresent(const char *onValue,
 											  bson_iter_t *indexKeyDocumentIter);
 static inline void AddTargetCollectionRTEDollarMerge(Query *query,
-													 MongoCollection *targetCollection);
+													 MongoCollection *targetCollection,
+													 AclMode requiredPermissions);
 static HTAB * InitHashTableFromStringArray(const bson_value_t *onValues, int
 										   onValuesArraySize);
-static inline void ValidatePreOutputStages(Query *query, char *stageName);
+static inline bool ValidatePreOutputStages(Query *query, char *stageName,
+										   bool allowEmptySources);
 static Query * MigrateQueryToFilteredOutputSubQuery(Query *query,
 													AggregationPipelineBuildContext *
 													context);
 static bool MergeQueryCTEWalker(Node *node, void *context);
+static void InspectMergeQuerySources(Query *query,
+									 MergeQueryValidationContext *validationContext);
+static Query * AddEmptyMergeSource(Query *query, MongoCollection *targetCollection,
+								   AggregationPipelineBuildContext *context);
 static inline void ValidateFinalPgbsonBeforeWriting(const pgbson *finalBson, const
 													pgbson *targetDocument,
 													ExprEvalState *
@@ -588,6 +614,48 @@ bson_dollar_merge_fail_when_not_matched(PG_FUNCTION_ARGS)
 }
 
 
+static inline AclMode
+GetMergeTargetRequiredPermissions(WhenMatchedAction whenMatched,
+								  WhenNotMatchedAction whenNotMatched)
+{
+	switch (whenMatched)
+	{
+		case WhenMatched_MERGE:
+		case WhenMatched_REPLACE:
+		{
+			return ACL_UPDATE | (whenNotMatched == WhenNotMatched_INSERT ?
+								 ACL_INSERT : ACL_NO_RIGHTS);
+		}
+
+		case WhenMatched_KEEPEXISTING:
+		{
+			if (whenNotMatched == WhenNotMatched_INSERT)
+			{
+				return ACL_INSERT | ACL_UPDATE;
+			}
+			break;
+		}
+
+		case WhenMatched_FAIL:
+		{
+			if (whenNotMatched == WhenNotMatched_INSERT)
+			{
+				return ACL_INSERT;
+			}
+			break;
+		}
+
+		default:
+		{
+			break;
+		}
+	}
+
+	/* Keep existing permission checks for unsupported mode pairs. */
+	return ACL_SELECT | ACL_INSERT | ACL_UPDATE;
+}
+
+
 /*
  * Mutates the query for the $merge stage
  *
@@ -597,22 +665,28 @@ bson_dollar_merge_fail_when_not_matched(PG_FUNCTION_ARGS)
  *
  * MERGE INTO ONLY ApiDataSchemaName.documents_2 documents_2
  * USING (
- *          SELECT collection.document AS document,
+ *          SELECT agg_stage_0.document,
  *                 '2'::bigint AS target_shard_key_value,  -- (2 is collection_id of target collection)
- *                  bson_dollar_merge_generate_object_id(collection.document) AS generated_object_id
- *			FROM ApiDataSchemaName.documents_1 collection
- *			WHERE collection.shard_key_value = '1'::bigint
- *		 ) agg_stage_0
- * ON documents_2.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value
- * AND bson_dollar_merge_join(documents_2.document, agg_stage_0.document, '_id'::text)
+ *                 agg_stage_0.generated_object_id,
+ *                 bson_dollar_extract_merge_filter(agg_stage_0.document, '_id'::text) AS extracted_4
+ *          FROM (
+ *                  SELECT collection.document,
+ *                         bson_dollar_merge_generate_object_id(collection.document) AS generated_object_id
+ *                  FROM ApiDataSchemaName.documents_1 collection
+ *                  WHERE collection.shard_key_value = '1'::bigint
+ *                  OFFSET 0  -- forces generated_object_id to be evaluated only once
+ *               ) agg_stage_0
+ *		 ) agg_stage_1
+ * ON documents_2.shard_key_value OPERATOR(pg_catalog.=) agg_stage_1.target_shard_key_value
+ * AND bson_dollar_merge_join(documents_2.document, agg_stage_1.extracted_4, '_id'::text)
  * WHEN MATCHED
  * THEN
- *      UPDATE SET document = bson_dollar_merge_handle_when_matched(agg_stage_0.document, documents_2.document, 1, '{ "a" : { "$type" : "int" } }'::bson, 1)
+ *      UPDATE SET document = bson_dollar_merge_handle_when_matched(agg_stage_1.document, documents_2.document, 1, '{ "a" : { "$type" : "int" } }'::bson, 1)
  * WHEN NOT MATCHED
  * THEN
  *      INSERT (shard_key_value, object_id, document, creation_time)
- *      VALUES (agg_stage_0.target_shard_key_value,
- * COALESCE(bson_get_value(agg_stage_0.document, '_id'::text), agg_stage_0.generated_object_id), bson_dollar_merge_add_object_id(agg_stage_0.document, agg_stage_0.generated_object_id, '{ "a" : { "$type" : "int" } }'::bson), '2024-12-16 10:00:57.196789+00'::timestamp with time zone);
+ *      VALUES (agg_stage_1.target_shard_key_value,
+ * COALESCE(bson_get_value(agg_stage_1.document, '_id'::text), agg_stage_1.generated_object_id), bson_dollar_merge_add_object_id(agg_stage_1.document, agg_stage_1.generated_object_id, '{ "a" : { "$type" : "int" } }'::bson), '2024-12-16 10:00:57.196789+00'::timestamp with time zone);
  *
  */
 Query *
@@ -635,13 +709,15 @@ HandleMerge(const bson_value_t *existingValue, Query *query,
 							"$merge is not permitted within an active transaction")));
 	}
 
-	/* if source table does not exist do not modify query */
-	if (context->mongoCollection == NULL)
+	/* Independent input can supply a missing source when the feature is enabled. */
+	if (context->mongoCollection == NULL &&
+		(!EnableDollarMergeOnAgnosticSources || !context->hasIndependentSource))
 	{
 		return query;
 	}
 
-	ValidatePreOutputStages(query, "$merge");
+	bool hasCollectionSource = ValidatePreOutputStages(query, "$merge",
+													   context->hasIndependentSource);
 
 	MergeArgs mergeArgs;
 	memset(&mergeArgs, 0, sizeof(mergeArgs));
@@ -697,8 +773,14 @@ HandleMerge(const bson_value_t *existingValue, Query *query,
 		VaildateMergeOnFieldValues(&mergeArgs.on, targetCollection->collectionId);
 	}
 
-	bool isSourceAndTargetAreSame = (targetCollection->collectionId ==
-									 context->mongoCollection->collectionId);
+	if (!hasCollectionSource)
+	{
+		query = AddEmptyMergeSource(query, targetCollection, context);
+	}
+
+	bool isSourceAndTargetAreSame = context->mongoCollection != NULL &&
+									targetCollection->collectionId ==
+									context->mongoCollection->collectionId;
 
 	/* constant for target collection */
 	const int targetCollectionVarNo = 1;     /* In merge query target table is 1st table */
@@ -718,11 +800,18 @@ HandleMerge(const bson_value_t *existingValue, Query *query,
 		RearrangeTargetListForMerge(query, targetCollection,
 									isSourceAndTargetAreSame,
 									&mergeArgs.on);
+		if (EnableMergeGeneratedIdConsistency)
+		{
+			query = WrapMergeSourceForOnFieldPushdown(query, context, &mergeArgs.on,
+													  targetCollection);
+		}
 	}
 
 	query = MigrateQueryToFilteredOutputSubQuery(query, context);
 	query->commandType = CMD_MERGE;
-	AddTargetCollectionRTEDollarMerge(query, targetCollection);
+	AclMode requiredPermissions = GetMergeTargetRequiredPermissions(
+		mergeArgs.whenMatched, mergeArgs.whenNotMatched);
+	AddTargetCollectionRTEDollarMerge(query, targetCollection, requiredPermissions);
 
 	Var *sourceDocVar = makeVar(sourceCollectionVarNo, sourceDocAttrNo,
 								BsonTypeId(), -1,
@@ -1233,6 +1322,7 @@ ParseMergeStage(const bson_value_t *existingValue, const char *currentNameSpace,
  *         bson_dollar_merge_generate_object_id(collection.document) AS generated_object_id
  * FROM   ApiDataSchemaName.documents_1 collection
  * WHERE collection.shard_key_value = '1'::bigint
+ * OFFSET 0  -- forces generated_object_id to be evaluated only once
  *
  * TODO : if source and target collection are same we need to add actual shard_key_value column to the query but need to be careful when there are nested stages
  *        this optimization will help when both collection are sharded so we should do when we support target sharded collection.
@@ -1285,11 +1375,12 @@ RearrangeTargetListForMerge(Query *query, MongoCollection *targetCollection,
 
 	newTargetList = lappend(newTargetList, generatedObjectIdTE);
 
-	/* 4. append bson_dollar_extract_merge_filter function so all on fields so that we can use extracted source in join condition.
-	 *    For the $out stage, we will have 'on' values, so this step will be skipped for $out.
+	/*
+	 * The per-'on'-field extraction columns are added by the caller in
+	 * WrapMergeSourceForOnFieldPushdown, outside the OFFSET 0 below, so
+	 * they stay eligible for pushdown into a supporting index on the target.
 	 */
-
-	if (onValues)
+	if (!EnableMergeGeneratedIdConsistency && onValues)
 	{
 		if (onValues->value_type == BSON_TYPE_UTF8)
 		{
@@ -1318,7 +1409,7 @@ RearrangeTargetListForMerge(Query *query, MongoCollection *targetCollection,
 		}
 	}
 
-	/* 5. Move all Remaining entries from the existing target list to the new target list. */
+	/* 4. Move all Remaining entries from the existing target list to the new target list. */
 	int targetEntryIndex = 0;
 	ListCell *cell;
 
@@ -1337,6 +1428,131 @@ RearrangeTargetListForMerge(Query *query, MongoCollection *targetCollection,
 	}
 
 	query->targetList = newTargetList;
+
+	/*
+	 * Citus requires generated_object_id to be IMMUTABLE despite producing a
+	 * new value each call, so Postgres could otherwise pull up this subquery
+	 * and evaluate it twice (once for object_id, once for document._id),
+	 * yielding mismatched IDs. OFFSET 0 is a no-op on the rows but blocks
+	 * that pull-up, forcing a single shared evaluation.
+	 */
+	if (EnableMergeGeneratedIdConsistency &&
+		query->limitOffset == NULL && query->limitCount == NULL)
+	{
+		query->limitOffset = (Node *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64_t),
+												Int64GetDatum(0), false, true);
+	}
+}
+
+
+/*
+ * Wraps the source query (which uses OFFSET 0 to force a single evaluation
+ * of generated_object_id) in a new outer subquery and recomputes, outside
+ * that OFFSET, the columns the merge's ON-condition needs: target_shard_key_value
+ * and the per-'on'-field bson_dollar_extract_merge_filter values. Both are pure
+ * functions with no evaluation-count sensitivity, so computing them here keeps
+ * them pull-up eligible - letting Postgres fold target_shard_key_value into a
+ * plain constant (instead of an opaque reference behind the OFFSET) and use a
+ * supporting index on the target for the 'on' fields (see
+ * bson_dollar_merge_filter_support).
+ *
+ * No-op (returns query unchanged) when there are no 'on' fields, e.g. $out.
+ */
+static Query *
+WrapMergeSourceForOnFieldPushdown(Query *query,
+								  AggregationPipelineBuildContext *context,
+								  const bson_value_t *onValues,
+								  MongoCollection *targetCollection)
+{
+	if (onValues == NULL)
+	{
+		return query;
+	}
+
+	context->expandTargetList = true;
+	Query *wrapperQuery = MigrateQueryToSubQuery(query, context);
+
+	TargetEntry *documentEntry = linitial(wrapperQuery->targetList);
+
+	int resNumber = 0;
+	RangeTblEntry *sourceRte = linitial(wrapperQuery->rtable);
+	ListCell *cell;
+	foreach(cell, sourceRte->subquery->targetList)
+	{
+		TargetEntry *sourceEntry = lfirst(cell);
+		if (sourceEntry->resjunk)
+		{
+			continue;
+		}
+
+		resNumber = Max(resNumber, sourceEntry->resno);
+
+		if (sourceEntry->resno == documentEntry->resno)
+		{
+			continue;
+		}
+
+		if (strcmp(sourceEntry->resname, "target_shard_key_value") == 0)
+		{
+			/*
+			 * Recompute as a fresh constant here instead of passing through a
+			 * Var into the OFFSET-fenced subquery below. A Var reference stays
+			 * opaque to Postgres across that fence, but this same constant
+			 * folds into the target's shard_key_value check constraint,
+			 * letting the merge's ON-condition eliminate that comparison and
+			 * be evaluated with a plain Nested Loop.
+			 */
+			Const *targetShardKeyValueConst = makeConst(INT8OID, -1, InvalidOid,
+														sizeof(int64),
+														Int64GetDatum(
+															targetCollection->
+															collectionId),
+														false, true);
+			wrapperQuery->targetList = lappend(
+				wrapperQuery->targetList,
+				makeTargetEntry((Expr *) targetShardKeyValueConst, sourceEntry->resno,
+								sourceEntry->resname, false));
+			continue;
+		}
+
+		Var *sourceVar = makeVar(1, sourceEntry->resno,
+								 exprType((Node *) sourceEntry->expr),
+								 exprTypmod((Node *) sourceEntry->expr),
+								 exprCollation((Node *) sourceEntry->expr), 0);
+		wrapperQuery->targetList = lappend(
+			wrapperQuery->targetList,
+			makeTargetEntry((Expr *) sourceVar, sourceEntry->resno,
+							sourceEntry->resname, false));
+	}
+
+	Var *documentVar = (Var *) documentEntry->expr;
+	if (onValues->value_type == BSON_TYPE_UTF8)
+	{
+		wrapperQuery->targetList = lappend(wrapperQuery->targetList,
+										   MakeExtractFuncExprForMergeTE(
+											   onValues->value.v_utf8.str,
+											   onValues->value.v_utf8.len,
+											   documentVar,
+											   ++resNumber));
+	}
+	else if (onValues->value_type == BSON_TYPE_ARRAY)
+	{
+		bson_iter_t onValuesIter;
+		BsonValueInitIterator(onValues, &onValuesIter);
+
+		while (bson_iter_next(&onValuesIter))
+		{
+			const bson_value_t *innerValue = bson_iter_value(&onValuesIter);
+			wrapperQuery->targetList = lappend(wrapperQuery->targetList,
+											   MakeExtractFuncExprForMergeTE(
+												   innerValue->value.v_utf8.str,
+												   innerValue->value.v_utf8.len,
+												   documentVar,
+												   ++resNumber));
+		}
+	}
+
+	return wrapperQuery;
 }
 
 
@@ -1367,7 +1583,8 @@ MakeExtractFuncExprForMergeTE(const char *onField, uint32 length, Var *sourceDoc
  * Add target collection to the query for $merge aggregation stage.
  */
 static inline void
-AddTargetCollectionRTEDollarMerge(Query *query, MongoCollection *targetCollection)
+AddTargetCollectionRTEDollarMerge(Query *query, MongoCollection *targetCollection,
+								  AclMode requiredPermissions)
 {
 	RangeTblEntry *rte = makeNode(RangeTblEntry);
 	List *colNames = list_make3(makeString("shard_key_value"), makeString("object_id"),
@@ -1385,9 +1602,9 @@ AddTargetCollectionRTEDollarMerge(Query *query, MongoCollection *targetCollectio
 
 #if PG_VERSION_NUM >= 160000
 	RTEPermissionInfo *permInfo = addRTEPermissionInfo(&query->rteperminfos, rte);
-	permInfo->requiredPerms = ACL_SELECT;
+	permInfo->requiredPerms = requiredPermissions;
 #else
-	rte->requiredPerms = ACL_SELECT;
+	rte->requiredPerms = requiredPermissions;
 #endif
 	RangeTblEntry *existingrte = list_nth(query->rtable, 0);
 	query->rtable = list_make2(rte, existingrte);
@@ -1423,7 +1640,7 @@ WriteJoinConditionToQueryDollarMerge(Query *query,
 									 const int sourceCollectionVarNo,
 									 MergeArgs mergeArgs)
 {
-	Expr *opexpr = make_opclause(PostgresInt4EqualOperatorOid(),
+	Expr *opexpr = make_opclause(BigintEqualOperatorId(),
 								 BOOLOID, false,
 								 (Expr *) targetShardKeyValueVar,
 								 (Expr *) sourceShardKeyValueVar,
@@ -1770,11 +1987,16 @@ InitHashTableFromStringArray(const bson_value_t *inputKeyArray, int arraySize)
 /*
  * ValidatePreOutputStages traverse query tree to fail early if $merge/$out is used with $graphLookup or contains any mutable function.
  */
-static inline void
-ValidatePreOutputStages(Query *query, char *stageName)
+static inline bool
+ValidatePreOutputStages(Query *query, char *stageName, bool allowEmptySources)
 {
+	MergeQueryValidationContext validationContext = {
+		.stageName = stageName,
+		.allowEmptySources = allowEmptySources,
+	};
+
 	/* First, walk the query tree to detect any constructs that disqualify merge support */
-	query_tree_walker(query, MergeQueryCTEWalker, stageName, 0);
+	MergeQueryCTEWalker((Node *) query, &validationContext);
 
 	/* Already checked for known mutable functions; perform a recheck to ensure none were missed */
 	if (contain_mutable_functions((Node *) query))
@@ -1786,6 +2008,108 @@ ValidatePreOutputStages(Query *query, char *stageName)
 						errdetail_log(
 							"MUTABLE functions are not yet in MERGE command by citus")));
 	}
+
+	return validationContext.hasCollectionSource;
+}
+
+
+static Query *
+AddEmptyMergeSource(Query *query, MongoCollection *targetCollection,
+					AggregationPipelineBuildContext *context)
+{
+	MongoCollection *emptyCollection = GetEmptyMergeSourceCollection(targetCollection);
+	if (emptyCollection == NULL)
+	{
+		return query;
+	}
+
+	Query *emptyQuery = makeNode(Query);
+	emptyQuery->commandType = CMD_SELECT;
+	emptyQuery->querySource = QSRC_ORIGINAL;
+	emptyQuery->canSetTag = true;
+	RangeTblEntry *rte = makeNode(RangeTblEntry);
+	bool allowShardBaseTable = false;
+	FillRteForMongoCollection(emptyQuery, rte, "merge_source_anchor",
+							  &allowShardBaseTable, emptyCollection);
+	emptyQuery->rtable = list_make1(rte);
+
+	RangeTblRef *reference = makeNode(RangeTblRef);
+	reference->rtindex = 1;
+
+	/* Allow the empty branch to be pruned before dispatching source reads. */
+	const bool hasRows = false;
+	const bool isNull = false;
+	emptyQuery->jointree = makeFromExpr(list_make1(reference),
+										(Node *) makeBoolConst(hasRows, isNull));
+	Var *document = makeVar(1, DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER,
+							BsonTypeId(), -1, InvalidOid, 0);
+	const bool resjunk = false;
+	emptyQuery->targetList = list_make1(makeTargetEntry((Expr *) document, 1, "document",
+														resjunk));
+	return UnionQueries(query, emptyQuery, context);
+}
+
+
+/* Track real collection inputs and normalize known-empty placeholders in one walk. */
+static void
+InspectMergeQuerySources(Query *query,
+						 MergeQueryValidationContext *validationContext)
+{
+	ListCell *cell;
+	foreach(cell, query->rtable)
+	{
+		RangeTblEntry *rte = lfirst(cell);
+		if (!validationContext->hasCollectionSource && rte->rtekind == RTE_RELATION)
+		{
+			uint64 collectionId = 0;
+			const bool requireShardTable = false;
+			validationContext->hasCollectionSource =
+				TryGetCollectionIdByRelationOid(rte->relid, &collectionId,
+												requireShardTable);
+		}
+
+		if (!validationContext->allowEmptySources ||
+			rte->rtekind != RTE_FUNCTION || list_length(rte->functions) != 1)
+		{
+			continue;
+		}
+
+		RangeTblFunction *function = linitial(rte->functions);
+		if (!IsA(function->funcexpr, FuncExpr) ||
+			((FuncExpr *) function->funcexpr)->funcid != BsonEmptyDataTableFunctionId())
+		{
+			continue;
+		}
+
+		Query *emptyQuery = makeNode(Query);
+		emptyQuery->commandType = CMD_SELECT;
+		emptyQuery->querySource = QSRC_ORIGINAL;
+		Oid columnTypes[] = { INT8OID, BsonTypeId(), BsonTypeId() };
+		const bool resjunk = false;
+		const bool hasRows = false;
+		for (size_t i = 0; i < lengthof(columnTypes); i++)
+		{
+			emptyQuery->targetList = lappend(emptyQuery->targetList,
+											 makeTargetEntry(
+												 (Expr *) makeNullConst(columnTypes[i],
+																		-1, InvalidOid),
+												 i + 1, strVal(list_nth(
+																   rte->eref->colnames,
+																   i)),
+												 resjunk));
+		}
+		emptyQuery->jointree = makeFromExpr(NIL,
+											(Node *) MakeBoolValueConst(hasRows));
+
+		RangeTblEntry *emptyRte = makeNode(RangeTblEntry);
+		emptyRte->rtekind = RTE_SUBQUERY;
+		emptyRte->subquery = emptyQuery;
+		emptyRte->alias = rte->alias;
+		emptyRte->eref = rte->eref;
+		emptyRte->lateral = rte->lateral;
+		emptyRte->inFromCl = rte->inFromCl;
+		lfirst(cell) = emptyRte;
+	}
 }
 
 
@@ -1795,6 +2119,7 @@ ValidatePreOutputStages(Query *query, char *stageName)
 static bool
 MergeQueryCTEWalker(Node *node, void *context)
 {
+	MergeQueryValidationContext *validationContext = context;
 	if (node == NULL)
 	{
 		return false;
@@ -1803,7 +2128,7 @@ MergeQueryCTEWalker(Node *node, void *context)
 	if (IsA(node, Query))
 	{
 		Query *query = (Query *) node;
-		char *stageName = (char *) context;
+		char *stageName = validationContext->stageName;
 
 		if (query->hasRecursive)
 		{
@@ -1815,6 +2140,8 @@ MergeQueryCTEWalker(Node *node, void *context)
 								"$graphLookup is not supported with $merge/$out stage yet.")));
 		}
 
+		InspectMergeQuerySources(query, validationContext);
+
 		query_tree_walker(query, MergeQueryCTEWalker, context, 0);
 
 		/* we're done, no need to recurse anymore for this query */
@@ -1823,7 +2150,7 @@ MergeQueryCTEWalker(Node *node, void *context)
 	else if (IsA(node, FuncExpr))
 	{
 		FuncExpr *fexpr = (FuncExpr *) node;
-		char *stageName = (char *) context;
+		char *stageName = validationContext->stageName;
 
 		if (fexpr->funcid == ExtensionTableSampleSystemRowsFunctionId() ||
 			fexpr->funcid == PgRandomFunctionOid())
@@ -1949,7 +2276,8 @@ ValidateAndAddObjectIdToWriter(pgbson_writer *writer,
  *            '3'::bigint AS target_shard_key_value,
  *            ApiInternalSchemaName.bson_dollar_merge_generate_object_id(collection.document) AS generated_object_id
  *           FROM ApiDataSchemaName.documents_2 collection
- *          WHERE collection.shard_key_value = '2'::bigint) agg_stage_0
+ *          WHERE collection.shard_key_value = '2'::bigint
+ *          OFFSET 0) agg_stage_0
  *   ON documents_3.shard_key_value OPERATOR(pg_catalog.=) agg_stage_0.target_shard_key_value AND FALSE
  *   WHEN NOT MATCHED
  *    THEN INSERT (shard_key_value, object_id, document, creation_time)
@@ -1969,7 +2297,8 @@ HandleOut(const bson_value_t *existingValue, Query *query,
 										   outArgs.targetDB.length);
 	ValidateNamespaceStringForEmbeddedNull(outArgs.targetCollection.string,
 										   outArgs.targetCollection.length);
-	ValidatePreOutputStages(query, "$out");
+	const bool allowEmptySources = false;
+	ValidatePreOutputStages(query, "$out", allowEmptySources);
 
 	MongoCollection *targetCollection =
 		GetMongoCollectionOrViewByNameDatum(StringViewGetTextDatum(&outArgs.targetDB),
@@ -2024,7 +2353,8 @@ HandleOut(const bson_value_t *existingValue, Query *query,
 	RearrangeTargetListForMerge(query, targetCollection, false, NULL);
 	query = MigrateQueryToFilteredOutputSubQuery(query, context);
 	query->commandType = CMD_MERGE;
-	AddTargetCollectionRTEDollarMerge(query, targetCollection);
+	AddTargetCollectionRTEDollarMerge(query, targetCollection,
+									  ACL_SELECT | ACL_INSERT);
 
 	/* If targetCollection enables schema validation, apply to target document*/
 	bool bypassDocumentValidation = false;
@@ -2070,14 +2400,14 @@ HandleOut(const bson_value_t *existingValue, Query *query,
 	query->jointree = makeFromExpr(list_make1(rtr), NULL);
 
 #if PG_VERSION_NUM >= 170000
-	query->mergeJoinCondition = (Node *) make_opclause(PostgresInt4EqualOperatorOid(),
+	query->mergeJoinCondition = (Node *) make_opclause(BigintEqualOperatorId(),
 													   BOOLOID, false,
 													   (Expr *) targetShardKeyValueVar,
 													   (Expr *) sourceShardKeyValueVar,
 													   InvalidOid,
 													   InvalidOid);
 #else
-	query->jointree->quals = (Node *) make_opclause(PostgresInt4EqualOperatorOid(),
+	query->jointree->quals = (Node *) make_opclause(BigintEqualOperatorId(),
 													BOOLOID, false,
 													(Expr *) targetShardKeyValueVar,
 													(Expr *) sourceShardKeyValueVar,

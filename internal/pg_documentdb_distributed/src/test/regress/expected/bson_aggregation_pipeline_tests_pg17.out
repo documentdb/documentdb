@@ -1,12 +1,13 @@
 \i sql/bson_aggregation_pipeline_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 SET citus.next_shard_id TO 411000;
 SET documentdb.next_collection_id TO 4110;
 SET documentdb.next_collection_index_id TO 4110;
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 SELECT documentdb_api.insert_one('db','aggregation_pipeline','{"_id":"1", "int": 10, "a" : { "b" : [ "x", 1, 2.0, true ] } }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:10: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:12: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -67,7 +68,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)
+         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Bitmap Heap Scan on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -84,7 +85,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)
+         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Bitmap Heap Scan on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -110,7 +111,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)
+         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Bitmap Heap Scan on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -152,7 +153,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) OFFSET '1'::bigint
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) OFFSET '1'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
@@ -179,7 +180,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) LIMIT '2'::bigint
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) LIMIT '2'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_project(document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
@@ -204,7 +205,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) LIMIT '1'::bigint) agg_stage_2 OFFSET '1'::bigint
+         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) LIMIT '1'::bigint) agg_stage_2 OFFSET '1'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
@@ -228,7 +229,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) OFFSET '1'::bigint) agg_stage_2 LIMIT '1'::bigint
+         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) OFFSET '1'::bigint) agg_stage_2 LIMIT '1'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_project(collection.document, '{ "_id" : { "$numberInt" : "1" }, "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
@@ -257,7 +258,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint))
+         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
                Output: document
@@ -280,7 +281,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint))
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -295,20 +296,22 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 (1 row)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$match": { "_id": { "$gt": "1" } } }, { "$project": { "a.b": 1, "c": "$_id", "_id": 0 } }, { "$match": { "c": { "$gt": "2" } } }], "cursor": {} }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+                                                                                                                                                                                                                                                                                                                                                                                                                                            QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                            
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) OPERATOR(documentdb_api_catalog.#>) '{ "c" : "2" }'::documentdb_core.bsonquery) AND ((document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)))
+         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_project(collection.document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((collection.object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) OFFSET '0'::bigint) agg_stage_2 WHERE (document OPERATOR(documentdb_api_catalog.#>) '{ "c" : "2" }'::documentdb_core.bsonquery)
          Node: host=localhost port=58070 dbname=regression
-         ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
-               Output: documentdb_api_internal.bson_dollar_project(document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
-               Index Cond: ((collection.shard_key_value = '4110'::bigint) AND (collection.object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson))
-               Filter: (documentdb_api_internal.bson_dollar_project(collection.document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) OPERATOR(documentdb_api_catalog.@>) '{ "c" : "2" }'::documentdb_core.bson)
-(11 rows)
+         ->  Subquery Scan on agg_stage_2
+               Output: agg_stage_2.document
+               Filter: (agg_stage_2.document OPERATOR(documentdb_api_catalog.#>) '{ "c" : "2" }'::documentdb_core.bsonquery)
+               ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
+                     Output: documentdb_api_internal.bson_dollar_project(collection.document, '{ "a.b" : { "$numberInt" : "1" }, "c" : "$_id", "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
+                     Index Cond: ((collection.shard_key_value = '4110'::bigint) AND (collection.object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson))
+(13 rows)
 
 -- unwind
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unwind": "$a.b" } ], "cursor": {} }');
@@ -367,7 +370,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON ) SELECT document FROM bson_aggregation_pipeline(
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" }, "xyz" : { "$numberInt" : "3" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "xyz" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)
+         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" }, "xyz" : { "$numberInt" : "3" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "xyz" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Bitmap Heap Scan on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_add_fields(documentdb_api_internal.bson_dollar_add_fields(document, '{ "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" }, "xyz" : { "$numberInt" : "3" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '{ "xyz" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -393,7 +396,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON ) SELECT document FROM bson_aggregation_pipeline(
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(document, '{ "a" : { "$numberInt" : "1" }, "xyz" : "$_id", "boolean" : "$$REMOVE" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)
+         Query: SELECT documentdb_api_internal.bson_dollar_add_fields(document, '{ "a" : { "$numberInt" : "1" }, "xyz" : "$_id", "boolean" : "$$REMOVE" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Bitmap Heap Scan on documentdb_data.documents_4110_411001 collection
                Output: documentdb_api_internal.bson_dollar_add_fields(document, '{ "a" : { "$numberInt" : "1" }, "xyz" : "$_id", "boolean" : "$$REMOVE" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -404,7 +407,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON ) SELECT document FROM bson_aggregation_pipeline(
 
 -- error scenarios for $project
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$project": { "a": 0, "boolean": 1 } }, { "$addFields": { "a": 1, "xyz": "$_id" } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:88: ERROR:  exclusion cannot be applied to field boolean within the inclusion projection.
+psql:sql/bson_aggregation_pipeline_tests.sql:90: ERROR:  exclusion cannot be applied to field boolean within the inclusion projection.
 -- replaceRoot
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$addFields": { "e": {  "f": "$a.b" } } }, { "$replaceRoot": { "newRoot": "$e" } } ], "cursor": {} }');
                                    document                                   
@@ -477,7 +480,6 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
  { "_id" : { "$numberInt" : "1" }, "d" : "3", "e" : { "$numberInt" : "2" } }
 (2 rows)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
                                   document                                   
 ---------------------------------------------------------------------
@@ -485,16 +487,11 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
  { "_id" : { "$numberInt" : "1" }, "d" : "3", "e" : { "$numberInt" : "2" } }
 (2 rows)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 -- $group with keys having dotted path
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d.e": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:122: ERROR:  The specified field name d.e is not allowed to include the '.' character.
-SET documentdb.enableNewWithExprAccumulators TO on;
+psql:sql/bson_aggregation_pipeline_tests.sql:121: ERROR:  The specified field name d.e is not allowed to include the '.' character.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d.e": { "$max": "$_id" }, "e": { "$count": {} } } }], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:125: ERROR:  The specified field name d.e is not allowed to include the '.' character.
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
+psql:sql/bson_aggregation_pipeline_tests.sql:123: ERROR:  The specified field name d.e is not allowed to include the '.' character.
 -- $group with first/last
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$first": "$_id" }, "e": { "$last":  "$_id" } } }], "cursor": {} }');
                          document                         
@@ -504,17 +501,17 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 (2 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": { "_id": { "$mod": [ { "$toInt": "$_id" }, 2 ] }, "d": { "$first": "$_id" }, "e": { "$last":  "$_id" } } }], "cursor": {} }');
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'd'::text, documentdb_api_catalog.bsonfirstonsorted(documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'e'::text, documentdb_api_catalog.bsonlastonsorted(documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+         Query: SELECT documentdb_core.bson_repath_and_build('_id'::text, documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'd'::text, documentdb_api_internal.bsonfirstwithexpr(document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'e'::text, documentdb_api_internal.bsonlastwithexpr(document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
          Node: host=localhost port=58070 dbname=regression
          ->  GroupAggregate
-               Output: documentdb_core.bson_repath_and_build('_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'd'::text, documentdb_api_catalog.bsonfirstonsorted(documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'e'::text, documentdb_api_catalog.bsonlastonsorted(documentdb_api_internal.bson_expression_get(document, '{ "" : "$_id" }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))), (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
+               Output: documentdb_core.bson_repath_and_build('_id'::text, (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), 'd'::text, documentdb_api_internal.bsonfirstwithexpr(document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text), 'e'::text, documentdb_api_internal.bsonlastwithexpr(document, '{ "" : "$_id" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)), (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                Group Key: (documentdb_api_internal.bson_expression_get(collection.document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson))
                ->  Sort
                      Output: (documentdb_api_internal.bson_expression_get(document, '{ "" : { "$mod" : [ { "$toInt" : "$_id" }, { "$numberInt" : "2" } ] } }'::documentdb_core.bson, true, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), document
@@ -543,7 +540,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('2'::bigint) WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) ORDER BY (random()) LIMIT '2'::bigint) agg_stage_1
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('2'::bigint) WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) ORDER BY (random()) LIMIT '2'::bigint) agg_stage_1
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_1
                Output: documentdb_api_internal.bson_dollar_project(agg_stage_1.document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -566,7 +563,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('2'::bigint) WHERE (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) ORDER BY (random()) LIMIT '2'::bigint
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('2'::bigint) WHERE ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)) ORDER BY (random()) LIMIT '2'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_project(document, '{ "_id" : "1" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)), (random())
@@ -587,7 +584,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('3'::bigint) WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) ORDER BY (random()) LIMIT '3'::bigint) agg_stage_1 ORDER BY (random()) LIMIT '2'::bigint
+         Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection TABLESAMPLE public.system_rows ('3'::bigint) WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) ORDER BY (random()) LIMIT '3'::bigint) agg_stage_1 ORDER BY (random()) LIMIT '2'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: agg_stage_1.document, (random())
@@ -615,7 +612,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(collection.document, '$a.b'::text) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) agg_stage_1 ORDER BY (random()) LIMIT '2'::bigint
+         Query: SELECT document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(collection.document, '$a.b'::text) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_1 ORDER BY (random()) LIMIT '2'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: agg_stage_1.document, (random())
@@ -650,7 +647,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: WITH internalinhibitoptimization AS MATERIALIZED (SELECT documentdb_api_internal.bson_dollar_add_fields(collection.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) SELECT documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM internalinhibitoptimization inhibit_stage_1
+         Query: WITH internalinhibitoptimization AS MATERIALIZED (SELECT documentdb_api_internal.bson_dollar_add_fields(collection.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) SELECT documentdb_api_internal.bson_dollar_add_fields(document, '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM internalinhibitoptimization inhibit_stage_1
          Node: host=localhost port=58070 dbname=regression
          ->  CTE Scan on internalinhibitoptimization inhibit_stage_1
                Output: documentdb_api_internal.bson_dollar_add_fields(inhibit_stage_1.document, '{ "newField2" : "someOtherField" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -701,7 +698,7 @@ EXPlAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: WITH facet_base_0_0 AS (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM facet_base_0_0 facetsub_stage_1) agg_stage_sub_1_1 UNION ALL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'b'::text), '{ "b" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('d'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT facetsub_stage_2.document FROM facet_base_0_0 facetsub_stage_2) agg_stage_sub_1_0) agg_stage_sub_1_1 UNION ALL SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'c'::text), '{ "c" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(facetsub_stage_3.document, '$a.b'::text) AS document FROM facet_base_0_0 facetsub_stage_3) agg_stage_sub_1_1)) agg_stage_0
+         Query: WITH facet_base_0_0 AS (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM facet_base_0_0 facetsub_stage_1) agg_stage_sub_1_1 UNION ALL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'b'::text), '{ "b" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('d'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT facetsub_stage_2.document FROM facet_base_0_0 facetsub_stage_2) agg_stage_sub_1_0) agg_stage_sub_1_1 UNION ALL SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'c'::text), '{ "c" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(facetsub_stage_3.document, '$a.b'::text) AS document FROM facet_base_0_0 facetsub_stage_3) agg_stage_sub_1_1)) agg_stage_0
          Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_object_agg((COALESCE(documentdb_api_catalog.bson_array_agg(documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson)))
@@ -738,7 +735,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_1.document FROM (SELECT agg_stage_1_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_0.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_0.document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) facetsub_stage_0 WHERE (facetsub_stage_0.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1_1) agg_stage_0) agg_stage_1_1) facetsub_stage_1 WHERE (facetsub_stage_1.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1) agg_stage_1
+         Query: SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_1.document FROM (SELECT agg_stage_1_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_0.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_0.document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) facetsub_stage_0 WHERE (facetsub_stage_0.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1_1) agg_stage_0) agg_stage_1_1) facetsub_stage_1 WHERE (facetsub_stage_1.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1) agg_stage_1
          Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_object_agg((COALESCE(documentdb_api_catalog.bson_array_agg((documentdb_api_catalog.bson_object_agg((COALESCE(documentdb_api_catalog.bson_array_agg(collection.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson)))), 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson)))
@@ -765,7 +762,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: WITH facet_base_2_0 AS (SELECT agg_stage_2_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_1.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_1.document FROM (SELECT agg_stage_1_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_0.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_0.document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) facetsub_stage_0 WHERE (facetsub_stage_0.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1_1) agg_stage_0) agg_stage_1_1) facetsub_stage_1 WHERE (facetsub_stage_1.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1) agg_stage_1) agg_stage_2_1) SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM facet_base_2_0 facetsub_stage_1) agg_stage_sub_1_1 UNION ALL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'b'::text), '{ "b" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('d'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT facetsub_stage_2.document FROM facet_base_2_0 facetsub_stage_2) agg_stage_sub_1_0) agg_stage_sub_1_1 UNION ALL SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'c'::text), '{ "c" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(facetsub_stage_3.document, '$a.b'::text) AS document FROM facet_base_2_0 facetsub_stage_3) agg_stage_sub_1_1)) agg_stage_2
+         Query: WITH facet_base_2_0 AS (SELECT agg_stage_2_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_1.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_1.document FROM (SELECT agg_stage_1_1.document FROM (SELECT documentdb_api_catalog.bson_object_agg(agg_stage_0.document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1_1.document, 'results'::text), '{ "results" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT facetsub_stage_0.document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) facetsub_stage_0 WHERE (facetsub_stage_0.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1_1) agg_stage_0) agg_stage_1_1) facetsub_stage_1 WHERE (facetsub_stage_1.document OPERATOR(documentdb_api_catalog.#=) '{ "result" : true }'::documentdb_core.bsonquery)) agg_stage_sub_1_1) agg_stage_1) agg_stage_2_1) SELECT documentdb_api_catalog.bson_object_agg(document) AS document FROM (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM facet_base_2_0 facetsub_stage_1) agg_stage_sub_1_1 UNION ALL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'b'::text), '{ "b" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('d'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT facetsub_stage_2.document FROM facet_base_2_0 facetsub_stage_2) agg_stage_sub_1_0) agg_stage_sub_1_1 UNION ALL SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'c'::text), '{ "c" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(facetsub_stage_3.document, '$a.b'::text) AS document FROM facet_base_2_0 facetsub_stage_3) agg_stage_sub_1_1)) agg_stage_2
          Node: host=localhost port=58070 dbname=regression
          ->  Aggregate
                Output: documentdb_api_catalog.bson_object_agg((COALESCE(documentdb_api_catalog.bson_array_agg(documentdb_api_internal.bson_dollar_add_fields(facetsub_stage_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), 'a'::text), '{ "a" : [  ] }'::documentdb_core.bson)))
@@ -814,11 +811,11 @@ SELECT document FROM bson_aggregation_pipeline('db',
 
 -- facet negative tests
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$facet": { "a" : [ "hello" ] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:175: ERROR:  Pipeline stage for facet a must be a document
+psql:sql/bson_aggregation_pipeline_tests.sql:171: ERROR:  Pipeline stage for facet a must be a document
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$facet": { "a" : [ { } ] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:176: ERROR:  Pipeline stage must have a single field.
+psql:sql/bson_aggregation_pipeline_tests.sql:172: ERROR:  Pipeline stage must have a single field.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$facet": { "a" : [ { "$count": "d", "$unset": "b" } ] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:177: ERROR:  A pipeline stage specification object is required to have one and only one field.
+psql:sql/bson_aggregation_pipeline_tests.sql:173: ERROR:  A pipeline stage specification object is required to have one and only one field.
 -- FIND
 SELECT document FROM bson_aggregation_find('db', '{ "find": "aggregation_pipeline", "filter": { "_id": { "$gt": "1" } }, "projection": { "a.b": 1 }, "sort": { "_id": 1 }, "skip": 1, "limit": 2 }');
     document     
@@ -835,7 +832,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "_id" : { "$gt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((collection.object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST OFFSET '1'::bigint LIMIT '2'::bigint) agg_stage_4
+         Query: SELECT documentdb_api_internal.bson_dollar_project_find(document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "_id" : { "$gt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#>) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND ((collection.object_id OPERATOR(documentdb_core.>) '{ "" : "1" }'::documentdb_core.bson) AND (collection.object_id OPERATOR(documentdb_core.<) '{ "" : {  } }'::documentdb_core.bson)) AND ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) AND documentdb_api_internal.bson_dollar_fullscan(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) ORDER BY (documentdb_api_catalog.bson_orderby(collection.document, '{ "_id" : { "$numberInt" : "1" } }'::documentdb_core.bson)) NULLS FIRST OFFSET '1'::bigint LIMIT '2'::bigint) agg_stage_4
          Node: host=localhost port=58070 dbname=regression
          ->  Subquery Scan on agg_stage_4
                Output: documentdb_api_internal.bson_dollar_project_find(agg_stage_4.document, '{ "a.b" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "_id" : { "$gt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -854,6 +851,10 @@ SELECT document FROM bson_aggregation_find('db', '{ "find": "aggregation_pipelin
 (1 row)
 
 -- count
+-- These assertions require exact small-collection counts, not asynchronous
+-- live-tuple statistics that may still reflect only part of the fixture.
+SET documentdb.use_pg_stats_live_tuples_for_count TO off;
+SELECT documentdb_distributed_test_helpers.refresh_pg_stat_snapshot() AS stats_snapshot \gset
 SELECT document FROM bson_aggregation_count('db', '{ "count": "aggregation_pipeline" }');
                                document                               
 ---------------------------------------------------------------------
@@ -917,6 +918,7 @@ SELECT document FROM documentdb_api.count_query('db', '{ "count": "aggregation_p
 psql:sql/bson_aggregation_pipeline_tests.sql:213: ERROR:  The BSON field 'skip' requires a value greater than or equal to 0, but the given value is '-3'.
 SELECT document FROM documentdb_api.count_query('db', '{ "count": "aggregation_pipeline", "query": {}, "skip": -9223372036854775808 }');
 psql:sql/bson_aggregation_pipeline_tests.sql:215: ERROR:  The BSON field 'skip' requires a value greater than or equal to 0, but the given value is '-9223372036854775808'.
+RESET documentdb.use_pg_stats_live_tuples_for_count;
 -- handling of skip as an aggregation stage; this is different from skip in a count query
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [{ "$match": {}}, { "$skip": 0 }], "cursor": {}}');
                                                                document                                                               
@@ -934,11 +936,11 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 (2 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [{ "$match": {}}, { "$skip": null }], "cursor": {}}');
-psql:sql/bson_aggregation_pipeline_tests.sql:222: ERROR:  Invalid argument to $skip stage: Expected a non-negative integer argument
+psql:sql/bson_aggregation_pipeline_tests.sql:224: ERROR:  Invalid argument to $skip stage: Expected a non-negative integer argument
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [{ "$match": {}}, { "$skip": -3.14159 }], "cursor": {}}');
-psql:sql/bson_aggregation_pipeline_tests.sql:224: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: -3.141590
+psql:sql/bson_aggregation_pipeline_tests.sql:226: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: -3.141590
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [{ "$match": {}}, { "$skip": -9223372036854775808 }], "cursor": {}}');
-psql:sql/bson_aggregation_pipeline_tests.sql:226: ERROR:  Invalid argument provided to $skip stage: A non-negative numerical value was expected in $skip, but received -9223372036854775808.
+psql:sql/bson_aggregation_pipeline_tests.sql:228: ERROR:  Invalid argument provided to $skip stage: A non-negative numerical value was expected in $skip, but received -9223372036854775808.
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_count('db', '{ "count": "aggregation_pipeline" }');
                      QUERY PLAN                     
 ---------------------------------------------------------------------
@@ -1002,7 +1004,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('db',
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "1" }'::documentdb_core.bson) AND (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint))
+         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "1" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "1" }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document)))
          Node: host=localhost port=58070 dbname=regression
          ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
                Output: document
@@ -1011,26 +1013,30 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('db',
 
 -- with _id query and limit 1 we should see custom scan with primary key lookup.
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('db', '{ "find": "aggregation_pipeline", "filter": { "_id": "2" }, "limit": 1 }');
-                                                                                                                                                                       QUERY PLAN                                                                                                                                                                        
+                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                 
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Output: remote_scan.document
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "2" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "2" }'::documentdb_core.bson) AND (shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) LIMIT '1'::bigint
+         Query: SELECT document FROM documentdb_data.documents_4110_411001 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "_id" : "2" }'::documentdb_core.bsonquery) AND (object_id OPERATOR(documentdb_core.=) '{ "" : "2" }'::documentdb_core.bson) AND ((shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document) AND documentdb_api_internal.cursor_tracker(document, '{ "allowOffsetLimitNode" : false }'::documentdb_core.bson))) LIMIT '1'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: document
-               ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
+               ->  Custom Scan (DocumentDBApiCursorScan)
                      Output: document
-                     Index Cond: ((collection.shard_key_value = '4110'::bigint) AND (collection.object_id OPERATOR(documentdb_core.=) '{ "" : "2" }'::documentdb_core.bson))
-(12 rows)
+                     cursorScanType: Primary Key Scan
+                     indexName: _id_
+                     ->  Index Scan using _id_ on documentdb_data.documents_4110_411001 collection
+                           Output: shard_key_value, object_id, document
+                           Index Cond: ((collection.shard_key_value = '4110'::bigint) AND (collection.object_id OPERATOR(documentdb_core.=) '{ "" : "2" }'::documentdb_core.bson))
+(16 rows)
 
 ROLLBACK;
 -- $lookup
 SELECT documentdb_api.insert_one('db','agg_pipeline_movie_screenings',' { "_id" : 1, "movie_title" : "Interstellar", "ticket_price" : 15, "tickets_sold" : 120 }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:257: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:259: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1073,7 +1079,7 @@ SELECT documentdb_api.insert_one('db','agg_pipeline_movie_screenings',' { "_id" 
 (1 row)
 
 SELECT documentdb_api.insert_one('db','agg_pipeline_movie_catalog',' { "_id" : 11, "title" : "Interstellar", "genre": "Sci-Fi", "available_seats" : 50 }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:265: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:267: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1128,7 +1134,7 @@ SELECT documentdb_api.insert_one('db','agg_pipeline_movie_catalog','{ "_id" : 19
 (1 row)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                                         document                                                                                                                                                                        
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
@@ -1141,7 +1147,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
@@ -1154,7 +1160,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
@@ -1175,7 +1181,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document FROM documentdb_data.documents_4111_411020 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4111'::bigint)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('efe'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4112_411038 collection_0_1 WHERE (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4112'::bigint)) agg_stage_sub_1_0) agg_stage_sub_1_1) "lookupRight_stage_1" ON (true))) agg_stage_1 ORDER BY (random()) LIMIT '3'::bigint
+         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT collection.document FROM documentdb_data.documents_4111_411020 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4111'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1.document, 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT documentdb_core.bson_repath_and_build('efe'::text, documentdb_api_internal.bsoncount(1)) AS document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4112_411038 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4112'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) agg_stage_sub_1_0) agg_stage_sub_1_1) "lookupRight_stage_1" ON (true))) agg_stage_1 ORDER BY (random()) LIMIT '3'::bigint
          Node: host=localhost port=58070 dbname=regression
          ->  Limit
                Output: (documentdb_api_internal.bson_dollar_merge_documents(collection.document, (COALESCE(documentdb_api_catalog.bson_array_agg((documentdb_core.bson_repath_and_build('efe'::text, documentdb_api_internal.bsoncount(1))), 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson)), true)), (random())
@@ -1208,7 +1214,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_merge_documents("left", (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1."funcName", 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS "funcName" FROM (SELECT documentdb_core.bson_repath_and_build('efe'::text, documentdb_api_internal.bsoncount(1)) AS "funcName" FROM (SELECT lookup_subpipeline_substage_0.lookup_unwind AS "funcName" FROM documentdb_api_catalog.bson_lookup_unwind(lookup_non_inlined_stage_1."right", 'matched_docs'::text) lookup_subpipeline_substage_0(lookup_unwind)) agg_stage_sub_1_0) agg_stage_sub_1_1), true) AS document FROM (SELECT lookup_stage_1.document AS "left", "lookupRight_stage_1".document AS "right" FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "title" : "title" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_4111_411020 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4111'::bigint)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4112_411038 collection_0_1 WHERE (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4112'::bigint)) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'title'::text)) "lookupRight_stage_1" ON (true))) lookup_non_inlined_stage_1
+         Query: SELECT documentdb_api_internal.bson_dollar_merge_documents("left", (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(agg_stage_sub_1_1."funcName", 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS "funcName" FROM (SELECT documentdb_core.bson_repath_and_build('efe'::text, documentdb_api_internal.bsoncount(1)) AS "funcName" FROM (SELECT lookup_subpipeline_substage_0.lookup_unwind AS "funcName" FROM documentdb_api_catalog.bson_lookup_unwind(lookup_non_inlined_stage_1."right", 'matched_docs'::text) lookup_subpipeline_substage_0(lookup_unwind)) agg_stage_sub_1_0) agg_stage_sub_1_1), true) AS document FROM (SELECT lookup_stage_1.document AS "left", "lookupRight_stage_1".document AS "right" FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "title" : "title" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_4111_411020 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4111'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'matched_docs'::text), '{ "matched_docs" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4112_411038 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4112'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'title'::text)) "lookupRight_stage_1" ON (true))) lookup_non_inlined_stage_1
          Node: host=localhost port=58070 dbname=regression
          ->  Nested Loop
                Output: documentdb_api_internal.bson_dollar_merge_documents(collection.document, (SubPlan 1), true)
@@ -1236,7 +1242,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 (30 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "coll_dne", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "coll_dne", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
@@ -1249,7 +1255,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [], "as": "c" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [], "as": "c" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                         document                                                                                                         
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "c" : [  ] }
@@ -1264,7 +1270,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 BEGIN;
 set local citus.enable_local_execution to off;
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                                         document                                                                                                                                                                        
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
@@ -1277,7 +1283,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
@@ -1290,7 +1296,7 @@ SELECT document FROM bson_aggregation_pipeline('db',
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
  { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
@@ -1310,83 +1316,83 @@ SELECT documentdb_api.shard_collection('db', 'agg_pipeline_movie_screenings', '{
 (1 row)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                                         document                                                                                                                                                                        
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
 (7 rows)
 
 BEGIN;
 set local citus.enable_local_execution to off;
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                                         document                                                                                                                                                                        
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
 (7 rows)
 
 ROLLBACK;
@@ -1397,117 +1403,117 @@ SELECT documentdb_api.shard_collection('db', 'agg_pipeline_movie_catalog', '{ "_
 (1 row)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                                         document                                                                                                                                                                        
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "_id" : { "$numberInt" : "16" }, "title" : null, "genre" : "Unknown", "available_seats" : { "$numberInt" : "0" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "9" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "agg_pipeline_movie_catalog", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "1" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "coll_dne", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "coll_dne", "as": "matched_docs", "localField": "title", "foreignField": "title", "pipeline": [ { "$count": "efe" } ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                document                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "efe" : { "$numberInt" : "0" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [], "as": "c" } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [], "as": "c" } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                         document                                                                                                         
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "c" : [  ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "c" : [  ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "c" : [  ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "c" : [  ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "c" : [  ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "c" : [  ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "c" : [  ] }
  { "_id" : { "$numberInt" : "5" }, "c" : [  ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "c" : [  ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "c" : [  ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "c" : [  ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "as": "matched_docs", "pipeline": [ { "$documents": [ { "a": 1}, { "a": 2 } ] }  ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "as": "matched_docs", "pipeline": [ { "$documents": [ { "a": 1}, { "a": 2 } ] }  ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                                                                document                                                                                                                                               
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [ { "a" : { "$numberInt" : "1" } }, { "a" : { "$numberInt" : "2" } } ] }
 (7 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', 
-    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "as": "matched_docs",  "foreignField": "foo", "localField": "_id", "pipeline": [ { "$documents": [ { "a": 1}, { "a": 2 } ] }  ] } } ], "cursor": {} }');
+    '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "as": "matched_docs",  "foreignField": "foo", "localField": "_id", "pipeline": [ { "$documents": [ { "a": 1}, { "a": 2 } ] }  ] } }, { "$sort": { "_id": 1 } } ], "cursor": {} }');
                                                                                                               document                                                                                                              
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [  ] }
- { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [  ] }
+ { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [  ] }
  { "_id" : { "$numberInt" : "2" }, "movie_title" : "Inception", "ticket_price" : { "$numberInt" : "13" }, "tickets_sold" : { "$numberInt" : "100" }, "matched_docs" : [  ] }
  { "_id" : { "$numberInt" : "3" }, "movie_title" : "Dune", "ticket_price" : { "$numberInt" : "18" }, "tickets_sold" : { "$numberInt" : "95" }, "matched_docs" : [  ] }
- { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [  ] }
+ { "_id" : { "$numberInt" : "4" }, "movie_title" : [ "Interstellar", "Dune", "Inception" ], "ticket_price" : { "$numberInt" : "14" }, "tickets_sold" : { "$numberInt" : "250" }, "matched_docs" : [  ] }
  { "_id" : { "$numberInt" : "5" }, "matched_docs" : [  ] }
- { "_id" : { "$numberInt" : "1" }, "movie_title" : "Interstellar", "ticket_price" : { "$numberInt" : "15" }, "tickets_sold" : { "$numberInt" : "120" }, "matched_docs" : [  ] }
+ { "_id" : { "$numberInt" : "6" }, "movie_title" : { "a" : "v", "b" : { "$numberInt" : "2" }, "c" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ] }, "matched_docs" : [  ] }
+ { "_id" : { "$numberInt" : "7" }, "movie_title" : [ { "a" : { "b" : { "$numberInt" : "2" } } }, [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], { "$numberInt" : "9" }, "z" ], "matched_docs" : [  ] }
 (7 rows)
 
 -- $lookup.pipeline Negative tests
 SELECT document FROM bson_aggregation_pipeline('db', 
     '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": { "$count": "efe" }, "as": "c" } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:359: ERROR:  The BSON field '$lookup.pipeline' has an incorrect type 'object'; it should be of type 'array'.
+psql:sql/bson_aggregation_pipeline_tests.sql:361: ERROR:  The BSON field '$lookup.pipeline' has an incorrect type 'object'; it should be of type 'array'.
 SELECT document FROM bson_aggregation_pipeline('db', 
     '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [ "$count" ], "as": "c" } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:362: ERROR:  Pipeline stage for lookup pipeline must be a document
+psql:sql/bson_aggregation_pipeline_tests.sql:364: ERROR:  Pipeline stage for lookup pipeline must be a document
 SELECT document FROM bson_aggregation_pipeline('db', 
     '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [ { } ], "as": "c" } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:365: ERROR:  Pipeline stage must have a single field.
+psql:sql/bson_aggregation_pipeline_tests.sql:367: ERROR:  Pipeline stage must have a single field.
 SELECT document FROM bson_aggregation_pipeline('db', 
     '{ "aggregate": "agg_pipeline_movie_screenings", "pipeline": [ { "$lookup": { "from": "colldne", "pipeline": [ { "$count": "efe", "$match": { "year": 2018 } } ], "as": "c" } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:368: ERROR:  A pipeline stage specification object is required to have one and only one field.
+psql:sql/bson_aggregation_pipeline_tests.sql:370: ERROR:  A pipeline stage specification object is required to have one and only one field.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$addFields": { "newField" : "1", "a.y": ["p", "q"] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:371: ERROR:  The value '{aggregate: 1}' is invalid for the '$addFields'; a collection input is necessary.
+psql:sql/bson_aggregation_pipeline_tests.sql:373: ERROR:  The value '{aggregate: 1}' is invalid for the '$addFields'; a collection input is necessary.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$match": { "newField" : "1", "a.y": ["p", "q"] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:372: ERROR:  The value '{aggregate: 1}' is invalid for the '$match'; a collection input is necessary.
+psql:sql/bson_aggregation_pipeline_tests.sql:374: ERROR:  The value '{aggregate: 1}' is invalid for the '$match'; a collection input is necessary.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$project": { "newField" : "1", "a.y": ["p", "q"] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:373: ERROR:  The value '{aggregate: 1}' is invalid for the '$project'; a collection input is necessary.
+psql:sql/bson_aggregation_pipeline_tests.sql:375: ERROR:  The value '{aggregate: 1}' is invalid for the '$project'; a collection input is necessary.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": 1, "pipeline": [ { "$skip": 1 } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:374: ERROR:  The value '{aggregate: 1}' is invalid for the '$skip'; a collection input is necessary.
+psql:sql/bson_aggregation_pipeline_tests.sql:376: ERROR:  The value '{aggregate: 1}' is invalid for the '$skip'; a collection input is necessary.
 -- test sort behavior on sharded/unsharded
 SELECT documentdb_distributed_test_helpers.mask_plan_id_from_distributed_subplan($Q$
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate" : "agg_pipeline_movie_catalog", "pipeline" : [ { "$match" : { "$or" : [ { "_id" : { "$lt" : 9999.0 }, "some_other_field" : { "$ne" : 3.0 } }, { "this_predicate_matches_nothing" : true } ] } }, { "$sort" : { "_id" : -1.0 } }, { "$limit" : 1.0 }, { "$project" : { "_id" : 1.0, "b" : { "$round" : "$a" } } } ], "cursor" : {  }, "lsid" : { "id" : { "$binary" : { "base64": "VJmzOaS5R46C4aFkQzrFaQ==", "subType" : "04" } } }, "$db" : "db" }');
@@ -1638,7 +1644,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) UNION ALL SELECT documentdb_api_internal.bson_dollar_add_fields(collection_0_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection_0_1 WHERE (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint)) agg_stage_0
+         Query: SELECT document FROM (SELECT collection.document FROM documentdb_data.documents_4110_411001 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document)) UNION ALL SELECT documentdb_api_internal.bson_dollar_add_fields(collection_0_1.document, '{ "newField" : "1", "a.y" : [ "p", "q" ] }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4110_411001 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4110'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) agg_stage_0
          Node: host=localhost port=58070 dbname=regression
          ->  Append
                ->  Seq Scan on documentdb_data.documents_4110_411001 collection
@@ -1679,11 +1685,11 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 (9 rows)
 
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:401: ERROR:  A $unionWith stage without specifying a target collection must begin its pipeline with a $documents stage.
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { "pipeline": [ ] } } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:402: ERROR:  A $unionWith stage without specifying a target collection must begin its pipeline with a $documents stage.
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { "pipeline": [ { "$match" : { "$or" : [ { "_id" : { "$lt" : 9999.0 }, "some_other_field" : { "$ne" : 3.0 } } ] } } ] } } ], "cursor": {} }');
 psql:sql/bson_aggregation_pipeline_tests.sql:403: ERROR:  A $unionWith stage without specifying a target collection must begin its pipeline with a $documents stage.
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { "pipeline": [ ] } } ], "cursor": {} }');
+psql:sql/bson_aggregation_pipeline_tests.sql:404: ERROR:  A $unionWith stage without specifying a target collection must begin its pipeline with a $documents stage.
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { "pipeline": [ { "$match" : { "$or" : [ { "_id" : { "$lt" : 9999.0 }, "some_other_field" : { "$ne" : 3.0 } } ] } } ] } } ], "cursor": {} }');
+psql:sql/bson_aggregation_pipeline_tests.sql:405: ERROR:  A $unionWith stage without specifying a target collection must begin its pipeline with a $documents stage.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$unionWith": { "pipeline": [ { "$documents": [ { "a": 1 }, { "a": 2 } ]}] } } ], "cursor": {} }');
                                                                document                                                               
 ---------------------------------------------------------------------
@@ -1716,11 +1722,11 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
 
 -- NumberDouble Range+1 and Range-1 Negative test $skip
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$skip": {"$numberDouble" : "-9223372036854776833"} } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:413: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: -9223372036854777856.000000
+psql:sql/bson_aggregation_pipeline_tests.sql:415: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: -9223372036854777856.000000
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$skip": {"$numberDouble" : "9223372036854775296"} } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:414: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: 9223372036854775808.000000
+psql:sql/bson_aggregation_pipeline_tests.sql:416: ERROR:  Invalid parameter provided to $skip stage: value cannot be expressed as a 64-bit integer $skip: 9223372036854775808.000000
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$skip": {"$numberDouble" : "-9223372036854776832"} } ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:415: ERROR:  Invalid argument provided to $skip stage: A non-negative numerical value was expected in $skip, but received -9223372036854775808.
+psql:sql/bson_aggregation_pipeline_tests.sql:417: ERROR:  Invalid argument provided to $skip stage: A non-negative numerical value was expected in $skip, but received -9223372036854775808.
 -- samplerate
 /* insert 100 documents */
 /* test unshard case */
@@ -1732,7 +1738,7 @@ PERFORM documentdb_api.insert_one('db', 'agg_pipeline_samplerate', FORMAT('{ "_i
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_pipeline_tests.sql:426: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:428: NOTICE:  creating collection
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": 1 } }, {"$count": "count"} ], "cursor": {} }');
                 document                
 ---------------------------------------------------------------------
@@ -1857,21 +1863,21 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeli
 
 -- negative samplerate
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": -1.23 } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:446: ERROR:  numeric argument to $sampleRate must be in [0, 1]
+psql:sql/bson_aggregation_pipeline_tests.sql:448: ERROR:  numeric argument to $sampleRate must be in [0, 1]
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": null } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:448: ERROR:  The operator $sampleRate requires an argument of numeric data type.
+psql:sql/bson_aggregation_pipeline_tests.sql:450: ERROR:  The operator $sampleRate requires an argument of numeric data type.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": NaN } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:450: ERROR:  numeric argument to $sampleRate must be in [0, 1]
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": Infinity } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
 psql:sql/bson_aggregation_pipeline_tests.sql:452: ERROR:  numeric argument to $sampleRate must be in [0, 1]
-SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": -Infinity } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": Infinity } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
 psql:sql/bson_aggregation_pipeline_tests.sql:454: ERROR:  numeric argument to $sampleRate must be in [0, 1]
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": -Infinity } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
+psql:sql/bson_aggregation_pipeline_tests.sql:456: ERROR:  numeric argument to $sampleRate must be in [0, 1]
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": "0.65" } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:456: ERROR:  The operator $sampleRate requires an argument of numeric data type.
+psql:sql/bson_aggregation_pipeline_tests.sql:458: ERROR:  The operator $sampleRate requires an argument of numeric data type.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": 10 } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:458: ERROR:  numeric argument to $sampleRate must be in [0, 1]
+psql:sql/bson_aggregation_pipeline_tests.sql:460: ERROR:  numeric argument to $sampleRate must be in [0, 1]
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": false } }, { "$limit": 1 }, {"$count": "count"} ], "cursor": {} }');
-psql:sql/bson_aggregation_pipeline_tests.sql:460: ERROR:  The operator $sampleRate requires an argument of numeric data type.
+psql:sql/bson_aggregation_pipeline_tests.sql:462: ERROR:  The operator $sampleRate requires an argument of numeric data type.
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "agg_pipeline_samplerate", "pipeline": [ { "$match": { "$sampleRate": 1 } }, {"$count": "count"} ], "cursor": {} }');
                 document                
 ---------------------------------------------------------------------
@@ -1902,7 +1908,6 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
  { "_id" : null, "count" : { "$numberInt" : "0" } }
 (1 row)
 
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregation_pipeline", "pipeline": [ { "$group": {"_id": null, "count": { "$sum": 1 } } }], "cursor": {} }');
                       document                      
 ---------------------------------------------------------------------
@@ -1915,11 +1920,9 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "aggregatio
  { "_id" : null, "count" : { "$numberInt" : "0" } }
 (1 row)
 
-SET documentdb.enableNewMinMaxAccumulators TO off;
-SET documentdb.enableNewWithExprAccumulators TO off;
 -- Pipeline directly push to shards if all stages refer to same collection and that is not sharded and is present on the same node as coordinator.
 SELECT documentdb_api.insert_one('pipelineDB','agg_pipeline_optimizations','{ "_id": 1, "a": "RANDOM_A", "b": {"c": ["SAMPLE1", "SAMPLE2"], "d": [[1,2], [3, 4]]} }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:479: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:478: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1966,7 +1969,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
 (5 rows)
 
 EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$merge": "agg_pipeline_optimizations" } ] }');
-                                                                        QUERY PLAN                                                                        
+                                                                         QUERY PLAN                                                                          
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
@@ -1975,27 +1978,29 @@ EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline(
          Node: host=localhost port=58070 dbname=regression
          ->  Merge on documents_4115_411090 documents_4115
                ->  Nested Loop Left Join
-                     Join Filter: (documents_4115.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(collection.document, '_id'::text))
-                     ->  Bitmap Heap Scan on documents_4115_411090 collection
-                           Recheck Cond: (shard_key_value = '4115'::bigint)
-                           ->  Bitmap Index Scan on _id_
-                                 Index Cond: (shard_key_value = '4115'::bigint)
+                     Join Filter: (documents_4115.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(agg_stage_0_2.document, '_id'::text))
+                     ->  Subquery Scan on agg_stage_0_2
+                           Filter: (agg_stage_0_2.document IS NOT NULL)
+                           ->  Bitmap Heap Scan on documents_4115_411090 collection
+                                 Recheck Cond: (shard_key_value = '4115'::bigint)
+                                 ->  Bitmap Index Scan on _id_
+                                       Index Cond: (shard_key_value = '4115'::bigint)
                      ->  Materialize
                            ->  Bitmap Heap Scan on documents_4115_411090 documents_4115
                                  Recheck Cond: (shard_key_value = '4115'::bigint)
                                  ->  Bitmap Index Scan on _id_
                                        Index Cond: (shard_key_value = '4115'::bigint)
-(17 rows)
+(19 rows)
 
 SELECT documentdb_api.create_collection('pipelineDB', 'agg_pipeline_optimizations_new');
-psql:sql/bson_aggregation_pipeline_tests.sql:490: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:489: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$merge": "agg_pipeline_optimizations_new" } ] }');
-                                                                        QUERY PLAN                                                                        
+                                                                         QUERY PLAN                                                                          
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
@@ -2004,20 +2009,22 @@ EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline(
          Node: host=localhost port=58070 dbname=regression
          ->  Merge on documents_4116_411092 documents_4116
                ->  Nested Loop Left Join
-                     Join Filter: (documents_4116.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(collection.document, '_id'::text))
-                     ->  Bitmap Heap Scan on documents_4115_411090 collection
-                           Recheck Cond: (shard_key_value = '4115'::bigint)
-                           ->  Bitmap Index Scan on _id_
-                                 Index Cond: (shard_key_value = '4115'::bigint)
+                     Join Filter: (documents_4116.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(agg_stage_0_2.document, '_id'::text))
+                     ->  Subquery Scan on agg_stage_0_2
+                           Filter: (agg_stage_0_2.document IS NOT NULL)
+                           ->  Bitmap Heap Scan on documents_4115_411090 collection
+                                 Recheck Cond: (shard_key_value = '4115'::bigint)
+                                 ->  Bitmap Index Scan on _id_
+                                       Index Cond: (shard_key_value = '4115'::bigint)
                      ->  Materialize
                            ->  Bitmap Heap Scan on documents_4116_411092 documents_4116
                                  Recheck Cond: (shard_key_value = '4116'::bigint)
                                  ->  Bitmap Index Scan on _id_
                                        Index Cond: (shard_key_value = '4116'::bigint)
-(17 rows)
+(19 rows)
 
 EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$merge": "agg_pipeline_optimizations" } ] }');
-                                                                        QUERY PLAN                                                                        
+                                                                         QUERY PLAN                                                                          
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
    Task Count: 1
@@ -2026,17 +2033,19 @@ EXPLAIN (VERBOSE OFF, COSTS OFF) SELECT document FROM bson_aggregation_pipeline(
          Node: host=localhost port=58070 dbname=regression
          ->  Merge on documents_4115_411090 documents_4115
                ->  Nested Loop Left Join
-                     Join Filter: (documents_4115.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(collection.document, '_id'::text))
-                     ->  Bitmap Heap Scan on documents_4115_411090 collection
-                           Recheck Cond: (shard_key_value = '4115'::bigint)
-                           ->  Bitmap Index Scan on _id_
-                                 Index Cond: (shard_key_value = '4115'::bigint)
+                     Join Filter: (documents_4115.object_id OPERATOR(documentdb_core.=) documentdb_core.bson_get_value(agg_stage_0_2.document, '_id'::text))
+                     ->  Subquery Scan on agg_stage_0_2
+                           Filter: (agg_stage_0_2.document IS NOT NULL)
+                           ->  Bitmap Heap Scan on documents_4115_411090 collection
+                                 Recheck Cond: (shard_key_value = '4115'::bigint)
+                                 ->  Bitmap Index Scan on _id_
+                                       Index Cond: (shard_key_value = '4115'::bigint)
                      ->  Materialize
                            ->  Bitmap Heap Scan on documents_4115_411090 documents_4115
                                  Recheck Cond: (shard_key_value = '4115'::bigint)
                                  ->  Bitmap Index Scan on _id_
                                        Index Cond: (shard_key_value = '4115'::bigint)
-(17 rows)
+(19 rows)
 
 -- Shard the collection now
 SELECT documentdb_api.shard_collection('pipelineDB', 'agg_pipeline_optimizations', '{ "_id": "hashed" }', false);
@@ -2059,7 +2068,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 8
    Tasks Shown: One of 8
    ->  Task
-         Query: SELECT document FROM documentdb_data.documents_4115_411094 collection WHERE (document OPERATOR(documentdb_api_catalog.#=) '{ "a" : "RANDOM_A" }'::documentdb_core.bsonquery)
+         Query: SELECT document FROM documentdb_data.documents_4115_411094 collection WHERE ((document OPERATOR(documentdb_api_catalog.#=) '{ "a" : "RANDOM_A" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documentdb_data.documents_4115_411094 collection
                Output: document
@@ -2081,7 +2090,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 8
    Tasks Shown: One of 8
    ->  Task
-         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4115_411094 collection WHERE true
+         Query: SELECT documentdb_api_internal.bson_dollar_project(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM documentdb_data.documents_4115_411094 collection WHERE documentdb_api_internal.bson_indexopt_scan(document)
          Node: host=localhost port=58070 dbname=regression
          ->  Seq Scan on documentdb_data.documents_4115_411094 collection
                Output: documentdb_api_internal.bson_dollar_project(document, '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
@@ -2141,7 +2150,7 @@ SELECT check_aggregation_stages_limit(1000);
 (1 row)
 
 SELECT check_aggregation_stages_limit(1001);
-psql:sql/bson_aggregation_pipeline_tests.sql:550: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
+psql:sql/bson_aggregation_pipeline_tests.sql:549: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
 CONTEXT:  SQL statement "SELECT document FROM bson_aggregation_pipeline('db', aggregate_spec::text::documentdb_core.bson)"
 PL/pgSQL function check_aggregation_stages_limit(integer) line 12 at PERFORM
 SELECT check_lookup_stages_limit(1, 1);
@@ -2169,11 +2178,11 @@ SELECT check_lookup_stages_limit(500, 500);
 (1 row)
 
 SELECT check_lookup_stages_limit(1000, 1);
-psql:sql/bson_aggregation_pipeline_tests.sql:556: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
+psql:sql/bson_aggregation_pipeline_tests.sql:555: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
 CONTEXT:  SQL statement "SELECT document FROM bson_aggregation_pipeline('db', aggregate_spec::text::documentdb_core.bson)"
 PL/pgSQL function check_lookup_stages_limit(integer,integer) line 18 at PERFORM
 SELECT check_lookup_stages_limit(1, 1000);
-psql:sql/bson_aggregation_pipeline_tests.sql:557: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
+psql:sql/bson_aggregation_pipeline_tests.sql:556: ERROR:  The pipeline length cannot exceed a maximum of 1000 stages.
 CONTEXT:  SQL statement "SELECT document FROM bson_aggregation_pipeline('db', aggregate_spec::text::documentdb_core.bson)"
 PL/pgSQL function check_lookup_stages_limit(integer,integer) line 18 at PERFORM
 SET documentdb.aggregation_stages_limit = 1005;
@@ -2198,7 +2207,7 @@ SELECT check_lookup_stages_limit(1, 1000);
 RESET documentdb.aggregation_stages_limit;
 -- $lookup and $unwind stage combined when null results need to be preserved
 SELECT documentdb_api.insert_one('db','lookup_directors','{ "_id": 1, "name": "Alex Veridian" }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:566: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:565: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2211,7 +2220,7 @@ SELECT documentdb_api.insert_one('db','lookup_directors','{ "_id": 2, "name": "M
 (1 row)
 
 SELECT documentdb_api.insert_one('db','lookup_movies','{ "_id": 1, "title": "Shadow Horizon", "director": "Alex Veridian" }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:568: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:567: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2243,7 +2252,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    Task Count: 1
    Tasks Shown: All
    ->  Task
-         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents_at_path(lookup_stage_1.document, COALESCE("lookupRight_stage_1".document, '{ }'::documentdb_core.bson), 'director_info'::text) AS document FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "name" : "director" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_4118_411123 collection WHERE (collection.shard_key_value OPERATOR(pg_catalog.=) '4118'::bigint)) lookup_stage_1 LEFT JOIN LATERAL (SELECT lookup_right_query_stage_0.document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4117_411107 collection_0_1 WHERE (collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4117'::bigint)) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'name'::text)) "lookupRight_stage_1" ON (true))) agg_stage_1 WHERE (document OPERATOR(documentdb_api_catalog.#=) '{ "title" : "Celestial Rift" }'::documentdb_core.bsonquery)
+         Query: SELECT document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents_at_path(lookup_stage_1.document, COALESCE("lookupRight_stage_1".document, '{ }'::documentdb_core.bson), 'director_info'::text) AS document FROM ((SELECT collection.document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(collection.document, '{ "name" : "director" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_4118_411123 collection WHERE ((collection.shard_key_value OPERATOR(pg_catalog.=) '4118'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) lookup_stage_1 LEFT JOIN LATERAL (SELECT lookup_right_query_stage_0.document FROM (SELECT collection_0_1.document FROM documentdb_data.documents_4117_411107 collection_0_1 WHERE ((collection_0_1.shard_key_value OPERATOR(pg_catalog.=) '4117'::bigint) AND documentdb_api_internal.bson_indexopt_scan(collection_0_1.document))) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'name'::text)) "lookupRight_stage_1" ON (true))) agg_stage_1 WHERE (document OPERATOR(documentdb_api_catalog.#=) '{ "title" : "Celestial Rift" }'::documentdb_core.bsonquery)
          Node: host=localhost port=58070 dbname=regression
          ->  Nested Loop Left Join
                Output: documentdb_api_internal.bson_dollar_merge_documents_at_path(collection.document, COALESCE(collection_0_1.document, '{ }'::documentdb_core.bson), 'director_info'::text)
@@ -2265,7 +2274,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 -- $in: [] with bson_dollar_project_find
 SELECT documentdb_api.insert_one('db', 'collTestEmptyIn', '{"_id": 1, "name": "sheep", "sound": "baa"}');
-psql:sql/bson_aggregation_pipeline_tests.sql:576: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:575: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2370,7 +2379,7 @@ SELECT documentdb_api.drop_collection('db', 'collTestEmptyIn');
 
 /* primary Index pushdown test for select*/
 SELECT documentdb_api.insert_one('db','indexPushDownTest','{ "_id": 1, "name": "Alex Veridian" }', NULL);
-psql:sql/bson_aggregation_pipeline_tests.sql:641: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests.sql:640: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

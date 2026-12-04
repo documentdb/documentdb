@@ -24,6 +24,7 @@ pub use custom_error_mapping::{
 pub use custom_pg_db_error::CustomPgDbError;
 pub(crate) use error::enhance_internal_error_message;
 pub use error::error_to_raw_document_buf;
+pub(crate) use pg::map_connection_level_sqlstate;
 pub use pg::{
     from_known_external_error_code, i32_to_postgres_sqlstate, map_pg_db_error, map_pg_error,
     postgres_sqlstate_to_i32, PgResponse, PostgresErrorMappedResult,
@@ -69,14 +70,13 @@ impl Response {
         }))
     }
 
-    /// Returns `true` if this response was produced by a write operation
-    /// whose `PostgreSQL` UDF signalled failure (`p_success = false`) and
-    /// the BSON contains `writeErrors`.
+    /// Returns `true` if a write response contains errors, whether translated
+    /// by the backend or transformed by the gateway.
     #[must_use]
     pub const fn has_write_errors(&self) -> bool {
         match self {
             Self::Raw(raw) => raw.has_write_errors(),
-            Self::Pg(_) => false,
+            Self::Pg(pg) => pg.has_write_errors(),
         }
     }
 }

@@ -19,6 +19,151 @@ below, which is the authoritative statement of the CI scope); other OS/PG
 combinations are exposed by the build scripts below for community packagers and
 validation runs.
 
+## Clean-host installer
+
+`packaging/install.sh` bootstraps a new installation from the signed package
+repositories, or from one verified GitHub release, on these hosts:
+
+| Distribution | Architectures | PostgreSQL |
+|---|---|---|
+| Ubuntu 24.04 LTS | amd64, arm64 | 17, 18 |
+| EL9 family, including RHEL, Rocky Linux, AlmaLinux, and CentOS Stream | amd64 (x86_64), arm64 (aarch64) | 17, 18 |
+
+Full setup requires a running systemd environment and root or `sudo` access.
+This includes clean systemd-enabled containers. `--packages-only` does not
+require systemd because it does not configure or start an instance. "Clean"
+means no conflicting DocumentDB packages, repository configuration, setup
+state, or residual data; it does not require a dedicated physical or virtual
+machine.
+
+Download the installer before executing it:
+
+```sh
+curl -fsSLo documentdb-install.sh \
+  https://documentdb.io/install.sh &&
+sh documentdb-install.sh
+```
+
+Direct piping is also compatible:
+
+```sh
+curl -fsSL \
+  https://documentdb.io/install.sh |
+sh
+```
+
+PostgreSQL 18 is the default. An interactive PostgreSQL 17 install is:
+
+```sh
+sh documentdb-install.sh --pg-major 17
+```
+
+The installer installs one of:
+
+- The `latest` channel, the default on a host that follows no channel yet: it
+  configures the `latest` DocumentDB package repository, which carries the
+  newest GA release, and installs from it. `apt upgrade` or `dnf upgrade` then
+  follows `latest`.
+- The `stable` channel, with `--stable`: the same for the `stable`
+  repository, which can lag `latest`. Its definition is the one the 1.0
+  installer wrote, so hosts set up by that installer keep it.
+- A pinned GA release, with `--version X.Y.Z` (1.0.0 or later): its packages
+  come from its GitHub release and no DocumentDB repository is configured, so
+  the package manager never upgrades it. `1.2-0`, `v1.2-0`, and `1.2` select
+  the same release as `1.2.0`.
+
+```sh
+sh documentdb-install.sh --stable
+sh documentdb-install.sh --version 1.2.0
+```
+
+`--version latest` and `--version stable` name the channels too. With no
+selection, a host whose repository definition already names a channel keeps
+it, so hosts set up by the 1.0 installer rerun unchanged. A selected channel
+is refused, not rewritten, when that file holds the installer's definition of
+the other one: rerun with the host's channel, or remove `/etc/apt/sources.list.d/documentdb.list` or
+`/etc/yum.repos.d/documentdb.repo` to switch. Once DocumentDB is installed, the
+installer configures no repository, so switch by editing that file yourself:
+the APT suite is `latest` or `stable`, the DNF `baseurl` is
+`https://documentdb.io/rpm/latest/rhel9` or `https://documentdb.io/rpm/rhel9`.
+A pinned release refuses a host with a DocumentDB repository, and a host where
+the shared DocumentDB packages or those for the selected PostgreSQL major are
+at another version; at the same version they are reused.
+
+To test a release candidate on a clean, disposable host, select its tag
+explicitly:
+
+```sh
+sh documentdb-install.sh --version 1.0-rc2
+```
+
+Pinned releases and RCs select the host's five packages from that release's
+`SHA256SUMS`, downloaded over HTTPS, and verify each before installation.
+Rebuilt packages work when their published checksums are updated; no package
+name or digest is hardcoded in the installer. RCs are not maintained and have
+no supported upgrade path; existing DocumentDB packages, configuration, or data
+are refused. The RC path does not configure a DocumentDB repository and
+refuses an existing one. Before installing RC packages, it records
+`/etc/documentdb/installer-release-candidate`; later installer runs refuse
+this host, whatever they select. This also covers partial package installs.
+Invalid selections and failed downloads never fall back to a repository.
+The original installer attached to the RC1 release lacks this option; use
+the website installer above.
+
+For unattended setup, provide a protected password file and acknowledge the
+listener behavior:
+
+```sh
+sh documentdb-install.sh \
+  --yes \
+  --pg-major 18 \
+  --admin-user admin \
+  --admin-password-file /secure/path/admin-password \
+  --listen-port 10260 \
+  --accept-external-listen
+```
+
+Use `--dry-run` to preview operations, `--packages-only` to install packages
+without configuring an instance, and `--no-enable` to configure the new
+instance without starting or enabling its gateway.
+
+The installer selects the repositories required for the detected operating
+system and verifies trusted signing keys before installing from them; pinned
+and RC packages are checked against their release's `SHA256SUMS` instead. It does
+not replace conflicting repository or key configuration. An already configured
+setup is not overwritten, and brownfield or otherwise conflicting package,
+configuration, or data state is refused. This bootstrap makes no upgrade or
+repair promise.
+
+### Temporary getParameter workaround
+
+The OSS gateway calls a `get_parameter` function that the extension does not
+provide. After creating/updating the extension, `documentdb-setup` installs the
+same temporary rejection stub used by `documentdb-local`, in the selected
+instance's `postgres` database. Existing functions are preserved. Setup fails
+if the helper cannot install the stub.
+
+This returns `CommandNotSupported` (115), not `InternalError`, for valid
+`getParameter` requests. It does not implement server parameters or advertise
+a compatibility version. The helper ships in `documentdb-common` for both DEB
+and RPM; no gateway binary change is required. An existing installation needs
+the helper applied once; upgrading the package alone does not modify databases.
+
+For a default package-private PostgreSQL 18 instance, an administrator can apply
+the workaround without rerunning the full setup or restarting services:
+
+```sh
+sudo -u documentdb-local env \
+  PGHOST=/run/documentdb-local/18/postgresql PGUSER=documentdb-local \
+  bash /usr/share/documentdb/scripts/documentdb_install_getparameter_stub.sh \
+  9718 /usr/lib/postgresql/18/bin/psql
+```
+
+On RPM systems, use `/usr/pgsql-18/bin/psql`. For PostgreSQL 17, custom ports,
+or adopted instances, use that instance's actual owner, socket, port, and
+`psql` path. The stub persists across restarts and must be reconsidered when
+the gateway/extension gains real `getParameter` support.
+
 ## What CI builds (package-production tiers)
 
 First-party CI does **not** build the full distro × PG-major cartesian product.
@@ -33,7 +178,10 @@ majors), the build is tiered:
   and **RHEL/Rocky 9** (RPM), for **amd64 + arm64**. The install/start E2E
   (install → `documentdb-setup` → wire protocol) runs on **every cell of that
   matrix**, not just the paved-road default — a combination we ship is a
-  combination we installed and started at least once.
+  combination we installed and started at least once. The package workflows
+  also invoke `install.sh` against signed temporary repositories in clean
+  systemd containers on native amd64 and arm64 runners. Pull requests gate on
+  both architectures, and full/release runs cover both PostgreSQL majors.
 - **Tier 2 / 3 — build on demand (not built by CI).** Every other supported
   combination — **PostgreSQL 15/16**, **Debian 11/12/13**, **Ubuntu 22.04**,
   **RHEL/Rocky 8** — is produced by running the version-parametric build scripts
@@ -53,6 +201,11 @@ majors), the build is tiered:
 
 The full lists below enumerate everything the scripts *accept*; Tier 1 is the
 subset CI produces automatically.
+
+Extension builds require the system Zstandard development package:
+`libzstd-dev` on Debian/Ubuntu or `libzstd-devel` on EL8/EL9. These provide
+`zstd.h`, the linker library, and `libzstd.pc`. DEB and RPM dependency scanning
+records the dynamically linked Zstandard runtime dependency automatically.
 
 ## Package version formats
 
@@ -91,9 +244,19 @@ install paths, all served by the four packages above:
 
 - **Workflow A — Extension only into a managed PostgreSQL instance
   (advanced):** `apt install postgresql-18-documentdb documentdb-postgresql-tools`
-  then `sudo documentdb-tune --pg-version 18 --cluster main --yes`.
-  No gateway runtime, no wire-protocol endpoint — useful for ops /
-  migration tooling that talks SQL directly.
+  then `sudo documentdb-tune --pg-version 18 --cluster main --yes`,
+  restart PostgreSQL, then run the `CREATE EXTENSION` statements
+  `documentdb-tune` prints — both of them, since
+  `CREATE EXTENSION documentdb CASCADE` does not pull in
+  `documentdb_extended_rum`, and without it no new index can be built.
+  On Debian/Ubuntu, after the packages are installed,
+  `sudo documentdb-createcluster 18 <cluster> --start` does the rest —
+  create, tune, start, and create the extensions — in one step. It wraps
+  `pg_createcluster`, so it needs a cluster name that does not exist yet:
+  not the `main` cluster the `postgresql-18` package auto-creates on
+  install, which `pg_createcluster` refuses to recreate. No gateway
+  runtime, no wire-protocol endpoint — useful for ops / migration tooling
+  that talks SQL directly.
 
 - **Workflow B — Extension + gateway with BYO local PostgreSQL
   (advanced):** Workflow A plus `apt install documentdb-gateway` and
@@ -109,24 +272,49 @@ each workflow.
 > The DocumentDB RPMs depend on PGDG-provided PostgreSQL extension packages
 > (`pgvector_N`, `pg_cron_N`, `postgis36_N`), which live in the PGDG, EPEL, and
 > CodeReady Builder (CRB) repositories. On a stock RHEL-family host `dnf install
-> documentdb` fails dependency resolution until those repos are enabled. Enable
-> them once (adjust the EL major/arch for your host; use `powertools` instead of
-> `crb` on EL8):
+> documentdb` fails dependency resolution until those repos are enabled. **CRB
+> is disabled by default and required**: `postgis36_N` pulls in `gdal*-libs`,
+> which needs `libqhull_r.so.7`, and only CRB ships it. `packaging/install.sh`
+> does this itself; the block below is for hand installs. Adjust the EL
+> major/arch for your host:
 >
 > ```bash
 > sudo dnf install -y dnf-plugins-core
 > sudo dnf install -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
-> sudo dnf install -y epel-release
-> sudo dnf config-manager --set-enabled crb
+> sudo dnf install -y epel-release || sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+> sudo dnf config-manager --set-enabled crb || sudo subscription-manager repos --enable codeready-builder-for-rhel-9-x86_64-rpms
 > sudo dnf -qy module disable postgresql
 > ```
 >
-> On EL8 replace `EL-9` with `EL-8` in the PGDG URL and use `--set-enabled
-> powertools` instead of `crb`; on arm64 replace `x86_64` with `aarch64`.
+> The `||` lines fall back to the subscribed-RHEL form, which has no `crb`
+> repo id and no `epel-release` package. RHUI cloud images have neither:
+> enable the `codeready-builder-for-rhel-9-<arch>-rhui-rpms` id that
+> `dnf repolist --all` lists. On EL8 replace `EL-9` with `EL-8` in the PGDG
+> URL, `crb` with `powertools`, and `rhel-9` / `latest-9` with `rhel-8` /
+> `latest-8`; on arm64 replace `x86_64` with `aarch64`.
 > Then the RHEL install commands mirror the Debian workflows above with `dnf`
 > (for example `sudo dnf install documentdb` for Workflow C). This guidance is
 > also embedded in the `%description` of the extension and meta RPMs, so it is
 > visible via `dnf info` before install.
+
+> **Troubleshooting: `nothing provides libqhull_r.so.7()(64bit)`.**
+> A `dnf install` that ends in ~20 near-identical lines like
+>
+> ```text
+> - nothing provides libqhull_r.so.7()(64bit) needed by gdal313-libs-...PGDG.rhel9.x86_64 from pgdg-common
+> ```
+>
+> means the **CRB repository is not enabled**. The message never names the
+> repository that provides `libqhull_r`, and the GDAL candidates are noise from
+> the `postgis36_N` -> `gdal*-libs` -> `libqhull_r` chain. Fix it with the
+> prerequisite block above — the missing line is usually:
+>
+> ```bash
+> sudo dnf config-manager --set-enabled crb   # EL8: --set-enabled powertools
+> ```
+>
+> Confirm with `dnf provides "libqhull_r.so.7()(64bit)"`, which should report a
+> `libqhull_r` package from `Repo : crb` (`powertools` on EL8).
 
 > **Multi-major side-by-side on Debian/Ubuntu (advanced capability).**
 > The major-agnostic files (`documentdb-setup`, the `@`-templated units, helper
@@ -139,6 +327,80 @@ each workflow.
 > underlying PostgreSQL instance and one gateway, so side-by-side installs
 > require the administrator to assign distinct public gateway ports for the
 > non-default instances (manual configuration, not automatic allocation).
+
+## After upgrading
+
+A package upgrade replaces the extension library and SQL
+scripts, but maintainer scripts never restart PostgreSQL or run SQL. The
+running server keeps the old library, and the installed extensions keep their
+old version, until you finish the upgrade. `documentdb-N` prints both steps
+when it upgrades:
+
+1. Restart PostgreSQL: `sudo systemctl restart documentdb-local@18.target`
+   (Workflow C with its private instance; if it was set up with
+   `--no-enable`, restart `documentdb-postgresql@18.service` instead so the
+   gateway stays down), or the PostgreSQL service DocumentDB is attached to
+   (Workflows A and B, or an adopted instance).
+2. Update the extensions: re-run `sudo documentdb-setup --pg-version 18`,
+   plus any `--data-dir` / `--pg-port` / `--no-enable` it was set up with
+   (Workflow C with its private instance). Without `--admin-user` it needs no
+   password and keeps the admin users and their passwords; if PostgreSQL
+   still runs the old build it restarts it first. Otherwise (Workflows A
+   and B, or an adopted instance) run
+   `ALTER EXTENSION documentdb_core UPDATE;` then
+   `ALTER EXTENSION documentdb UPDATE;` (and `documentdb_extended_rum`, if
+   installed) in the `postgres` database, in one transaction.
+
+If you edited a packaged configuration file such as
+`/etc/documentdb/gateway/SetupConfiguration.json`, dpkg asks what to do with
+it during the upgrade. Without a terminal it fails with "end of file on stdin
+at conffile prompt" and leaves the packages unconfigured. For unattended
+upgrades, keep your version explicitly:
+
+```sh
+sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+  -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+```
+
+The packaged default is then left beside it as `.dpkg-dist`. To recover an
+upgrade that already stopped there, run
+`sudo dpkg --force-confold --configure -a`.
+
+For the documentdb-local image, start the newer image on the same data
+volume, for example `docker compose pull && docker compose up -d`. At start
+the container updates the extensions on the volume and logs
+`Updating the DocumentDB extensions on this data volume: ...`. If the update
+fails, it is rolled back, the volume is left unchanged, and the container
+exits.
+
+Downgrading is not supported, for the packages or the image. An older
+release starts on a newer catalog, but some commands then fail with
+`InternalError`. Images from this release on warn about this at start;
+earlier ones do not. To be able to go back,
+back up the data directory or volume before upgrading.
+
+## After removing or purging
+
+On systemd hosts, `apt remove documentdb-18` stops the instance but keeps
+its configuration and data; reinstalling it re-enables the instance if it was
+enabled. Purge, `dnf remove`, `documentdb-setup --restore` and
+`documentdb-local-reset` differ in what they leave:
+
+| Path | Setup state | Data under `/var/lib/documentdb-local/18` |
+|------|-------------|---------------------------------------------|
+| `documentdb-setup --restore` | removed | kept |
+| `apt purge` / `dnf remove` | removed | kept |
+| `documentdb-local-reset --pg-version 18 --confirm-destroy` | removed | removed |
+
+The `documentdb-gateway` system account is kept on purge, so retained gateway
+state keeps a valid owner. To use data that was kept, install the packages
+and run `documentdb-setup --pg-version 18` again (the major the data belongs
+to): it reuses the existing data directory and sets the admin password you
+give it. A custom data directory is not
+remembered, so pass the same `--data-dir` (`--restore` prints it). To start
+empty instead, run `documentdb-local-reset` first (or, once the packages are
+purged, delete `/var/lib/documentdb-local/18`); delete a custom data
+directory yourself.
 
 ## Building Debian/Ubuntu Packages
 
@@ -195,6 +457,37 @@ This script checks:
 # Build with testing enabled
 ./packaging/build_packages.sh --os rhel8 --pg 17 --test-clean-install
 ```
+
+### Test failure diagnostics
+
+The `--test-clean-install` container runs with `docker run --rm`, so on failure
+it copies its diagnostics (`regression.diffs`, `regression.out`, server logs)
+into a directory bind-mounted from the host. Set `TEST_ARTIFACTS_DIR` to keep
+those files somewhere specific; otherwise a temporary directory is used, which
+is archived to a `test-diagnostics-*.tar.gz` next to it on failure and removed
+on success. On Azure Pipelines the tarball is additionally published as a
+pipeline artifact; anywhere else it simply stays on disk at the path printed in
+the log.
+
+A failed run also reads the host kernel ring buffer, which is where a backend
+SIGSEGV leaves its faulting instruction pointer. That buffer is host-wide, so
+it is never archived as-is: it is captured outside the artifacts directory and
+narrowed to records that match a crash pattern and that fall inside this run's
+time window. The window is the container's start time, taken from
+`/proc/uptime` just before it launches and given a few seconds of margin to
+absorb the skew between that clock and the one printk stamps records with.
+Only those lines are written to `dmesg-crash-records.txt`, and the file is
+created only when something matched; matches outside the window are reported
+as a count instead, so an all-clear is never confused with an out-of-window
+crash. When the window cannot be established at all, matching lines are
+printed to the log, clearly labelled, but are neither archived nor raised as
+errors for the run.
+
+A time window is a heuristic, not proof of ownership. On a hosted agent that
+runs one job per VM it is sufficient, but on a shared or self-hosted agent a
+concurrent workload's records can fall inside the window too, so treat the
+`out of memory` and `killed process` matches in particular as leads rather
+than verdicts.
 
 ## Output
 
@@ -307,3 +600,83 @@ To build the DEB:
 `documentdb-gateway` runtime package) and exits with a clear prerequisite
 error otherwise. This keeps the boundary explicit: tools mutate
 PostgreSQL on behalf of an already-installed gateway.
+
+## Where the DocumentDB defaults live
+
+Each value has one owner. Where a copy is unavoidable, the last column names
+the test that holds it equal to the owner, so a change to the owner that misses
+a copy fails CI instead of drifting.
+
+### How a value travels
+
+There are two surfaces, and they share values only through
+`documentdb-local/scripts/documentdb-tools-lib.sh`.
+
+**Container image.** `documentdb_local_settings.sh` declares each setting the
+entrypoint takes as a flag once (flag, env var, default, type);
+`--skip-init-data`, the deprecated no-op `--disable-extended-rum`, and the
+operator-only env knobs (`DOCUMENTDB_PG_READY_*`,
+`DOCUMENTDB_FORCE_OWNERSHIP_REPAIR`,
+`DOCUMENTDB_FORCE_REMOVE_STALE_POSTMASTER_PID`,
+`DOCUMENTDB_ALLOW_DEFAULT_PASSWORD`) are handled by the entrypoint and its
+data-directory claim helper. The Dockerfile `ENV` block mirrors the defaults.
+`emulator_entrypoint.sh` (its steps live in `documentdb-local/scripts/lib/`) parses flags into the same env vars,
+applies defaults and validates from the table, then hands values on: the
+PostgreSQL port and data directory to `scripts/start_oss_server.sh` as
+arguments (no credentials; the entrypoint creates the admin user), the resolved
+ports to a state file that `healthcheck.sh` reads, seed-data arguments to
+`init_documentdb_data.sh`, and the gateway port, PostgreSQL port, certificate
+paths and `EnforceTls` into a jq-edited copy of `SetupConfiguration.json` that
+the gateway binary reads. The image's PostgreSQL settings block is written by
+`scripts/utils.sh` at initdb time, not by the library.
+
+`documentdb_claim_data_directory.sh` takes the directory lock and checks for an
+existing `postmaster.pid` before ownership or permission repair. If the runtime
+user cannot access the directory, a privileged bootstrap performs the claim
+first, repairs access, then returns to the original user while retaining the
+same locked file descriptor.
+
+**Host packages.** `documentdb-setup` owns the wizard defaults and reads the
+shared ones from the library. It persists what it chose to
+`/etc/documentdb/local/N/setup.conf`, renders the PostgreSQL block through
+`documentdb-tune` (which calls the library's renderer), and registers the
+gateway through `documentdb-register-gateway`, which writes the gateway env
+file and the `pg-url` file that the systemd unit hands to the gateway binary.
+`documentdb-gateway-admin`, the PostgreSQL service script and `reset` read the
+persisted files back.
+
+**Gateway binary.** Reads the JSON file, then env vars on top (env wins), then
+its compiled defaults. It has no per-setting command-line flag.
+
+### Owners
+
+| Value | Default | Owner | Copies, and what pins them |
+| --- | --- | --- | --- |
+| Image settings the entrypoint takes as flags: gateway port, PostgreSQL port `9712`, username, password, data path, seed-data path, init-data, create-user, start-pg, allow-external-connections, log level, TLS mode, cert/key path, TOAST compression | see the table | `documentdb-local/scripts/documentdb_local_settings.sh` | The Dockerfile `ENV` block mirrors every default except the password and the TOAST value (`ImageDefaultPinTests`); its `OWNER`, `PG_VERSION_USED` and `PATH` lines are image facts, not table rows. `emulator_entrypoint.sh`, `healthcheck.sh`, `init_documentdb_data.sh` and `documentdb_prepare_data_directory.sh` source the table (same test). The shipped `SetupConfiguration.json` and the gateway's compiled defaults also spell `10260` and `9712`; the entrypoint always overwrites both in the JSON it hands the gateway |
+| Gateway port | `10260` | `DOCUMENTDB_DEFAULT_GATEWAY_PORT` in `documentdb-tools-lib.sh` | The image table's row (`ImageDefaultPinTests`); `standalone/build-meta-deb.sh` reads it from the library at build time for its post-install hint |
+| TOAST compression default | `lz4` | `DOCUMENTDB_DEFAULT_TOAST_COMPRESSION` in `documentdb-tools-lib.sh` | The image table's row (`ImageDefaultPinTests`, `test_container_entrypoint_shares_the_same_default`) |
+| PostgreSQL settings block (`cron.*`, `documentdb.*`, `default_toast_compression`, the extended-RUM overlay) | see the renderer | `render_documentdb_pg_conf` in `documentdb-tools-lib.sh` | `documentdb-setup` and `documentdb-tune` call it; `documentdb.conf.sample` is generated from it by `generate-conf-sample.sh` (`test_generated_sample_matches_its_generator`); the wizard's live-value restart check reads its output (`RenderedValueTests`) |
+| Required `shared_preload_libraries` | `pg_cron, pg_documentdb_core, pg_documentdb` (+ `pg_documentdb_extended_rum`) | `GetDocumentDBBasePreloadLibraries` in `scripts/preload_libraries.sh`, reached through `documentdb_required_preload_libraries` | None. The tools packages install the file beside the library (`test_the_shared_files_the_library_needs_are_actually_packaged`; the deb build fails on its own if the file is missing) |
+| Per-major PostgreSQL port | `9700 + major` | `DOCUMENTDB_PG_PORT_BASE_PER_MAJOR` in `documentdb-tools-lib.sh` | None. `documentdb-setup --help` and its port-in-use error interpolate it |
+| Distro PostgreSQL defaults for an adopted instance: port, OS user, socket directory | `5432`, `postgres`, `/var/run/postgresql` else `/run/postgresql` | `DOCUMENTDB_DISTRO_PG_PORT`, `DOCUMENTDB_DISTRO_PG_OWNER`, `documentdb_distro_pg_socket_dir` in `documentdb-tools-lib.sh` | None in `documentdb-setup`, `documentdb-register-gateway` and `documentdb-gateway-admin`. `documentdb-tune` keeps its own socket rule (by distro, not by what exists) because its value lands in the managed block and a change would force a restart |
+| Gateway JSON connection fields stripped on hosts | six field names | none: three pinned copies | `documentdb-setup`'s per-major cleanup and the jq and python branches of `gateway/strip-setup-config.sh` cannot read one another (the gateway package build stages no library), so `GatewayJsonStripFieldsTests` holds all three equal |
+| Managed-block markers | | `DOCUMENTDB_MANAGED_BLOCK_START` / `_END` in `documentdb-tools-lib.sh` | The postrm cleanup in `standalone/build-standalone-deb.sh` and `rpm/spec/documentdb-local.spec` spells them again, unpinned: postrm runs after the library may already be removed, and the marker is on-disk ABI (renaming it orphans every existing block), so it never changes |
+| Paved-road PostgreSQL major | `18` | `PUBLIC_ALIAS_PG_MAJOR` in `documentdb-setup.sh` | `standalone/build-meta-deb.sh`, `build_extra_packages.sh` and `rpm/spec/documentdb-local-meta.spec` (`test_public_alias_major_agrees_with_meta_build_defaults`) |
+| Image PostgreSQL settings block | | `SetupPostgresConfigurations` in `scripts/utils.sh` (extension-owned) | None. It differs from the host block on purpose (no `cron.use_background_workers`, `ssl = off`) and is not rendered by the library |
+
+Two defaults differ between the surfaces on purpose. The image allows plain
+connections (`EnforceTls` false unless `--tlsMode requireTLS`); the packages
+never write `EnforceTls`, so the gateway's compiled default enforces TLS. The
+image runs one cluster on `9712`; the packages run one per major on
+`9700 + major`.
+
+Not in this table: OS account names, the `/etc`, `/var/lib`, `/run` and
+`/var/log` roots, the persisted state-file keys and the systemd unit names.
+Those are not defaults but a contract between installed files, written where
+they are used, because changing one is a migration of every existing install.
+
+To change a default: edit the owner, run
+`documentdb_local_tests/test_configuration_registry.py`, and fix whichever copy
+it names. To add an image setting: add a row to `documentdb_local_settings.sh`
+and its mirror line to the Dockerfile `ENV` block. To add a value the host
+tools share: add it to `documentdb-tools-lib.sh` and add a row here.

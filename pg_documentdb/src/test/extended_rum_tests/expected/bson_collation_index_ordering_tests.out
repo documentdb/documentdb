@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- SPDX-License-Identifier: MIT
 SET documentdb.next_collection_id TO 8100;
 SET documentdb.next_collection_index_id TO 8100;
 SET documentdb_core.enableCollation TO on;
@@ -67,7 +69,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_numord_true', '{"_i
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8101" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8102" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8102" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8101'::bigint)
 
@@ -93,6 +95,82 @@ FROM documentdb_api_internal.documentdb_rum_page_get_entries(
  5      | { "$" : "item20", "$flags" : { "$numberInt" : "5" } }
 (5 rows)
 
+-- Collation-aware sorted limits: an index whose collation matches the requested
+-- one genuinely provides the sort order, so it streams with the remaining limit
+-- tracked. A mismatching collation does not satisfy the requested ordering, so it
+-- must fall back to a persistent cursor rather than stream rows in the wrong
+-- order.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_with_skiplimit TO on;
+CREATE TEMP TABLE matching_collation_limit AS
+SELECT cursorpage, continuation, persistconnection
+FROM find_cursor_first_page(
+    'ord_coll_ordered_db',
+    '{ "find": "ord_numord_true", "sort": { "item": 1 }, "hint": "item_numord_true_idx", "collation": { "locale": "en", "numericOrdering": true }, "limit": 4, "batchSize": 2 }',
+    81001);
+SELECT persistconnection,
+       bson_dollar_project(continuation, '{ "dc.type": 1, "lim": 1 }') AS continuation_flags
+FROM matching_collation_limit;
+ persistconnection |                               continuation_flags                                
+-------------------+---------------------------------------------------------------------------------
+ f                 | { "dc" : { "type" : { "$numberInt" : "3" } }, "lim" : { "$numberLong" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1 }')
+FROM cursor_get_more(
+    'ord_coll_ordered_db',
+    '{ "getMore": { "$numberLong": "81001" }, "collection": "ord_numord_true", "batchSize": 2 }',
+    (SELECT continuation FROM matching_collation_limit));
+                                             bson_dollar_project                                             
+-------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "5" } }, { "_id" : { "$numberInt" : "2" } } ] } }
+(1 row)
+
+DROP TABLE matching_collation_limit;
+-- If collation ordering is disabled between pages, the unchanged index still
+-- resolves by OID but no longer provides the required pathkeys.
+CREATE TEMP TABLE changed_collation_limit AS
+SELECT continuation
+FROM find_cursor_first_page(
+    'ord_coll_ordered_db',
+    '{ "find": "ord_numord_true", "sort": { "item": 1 }, "hint": "item_numord_true_idx", "collation": { "locale": "en", "numericOrdering": true }, "limit": 4, "batchSize": 2 }',
+    81003);
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
+SELECT cursorpage
+FROM cursor_get_more(
+    'ord_coll_ordered_db',
+    '{ "getMore": { "$numberLong": "81003" }, "collection": "ord_numord_true", "batchSize": 2 }',
+    (SELECT continuation FROM changed_collation_limit));
+ERROR:  Cannot resume secondary index scan with the required ordering.
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+DROP TABLE changed_collation_limit;
+CREATE TEMP TABLE mismatching_collation_limit AS
+SELECT cursorpage, continuation, persistconnection
+FROM find_cursor_first_page(
+    'ord_coll_ordered_db',
+    '{ "find": "ord_numord_true", "sort": { "item": 1 }, "hint": "item_numord_true_idx", "collation": { "locale": "en", "numericOrdering": false }, "limit": 4, "batchSize": 2 }',
+    81002);
+SELECT persistconnection,
+       bson_dollar_project(continuation, '{ "dc.type": 1, "lim": 1 }') AS continuation_flags
+FROM mismatching_collation_limit;
+ persistconnection | continuation_flags 
+-------------------+--------------------
+ f                 | { }
+(1 row)
+
+SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1 }')
+FROM cursor_get_more(
+    'ord_coll_ordered_db',
+    '{ "getMore": { "$numberLong": "81002" }, "collection": "ord_numord_true", "batchSize": 2 }',
+    (SELECT continuation FROM mismatching_collation_limit));
+                                             bson_dollar_project                                             
+-------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "3" } }, { "_id" : { "$numberInt" : "4" } } ] } }
+(1 row)
+
+DROP TABLE mismatching_collation_limit;
+RESET documentdb.enable_dynamic_cursor_with_skiplimit;
+RESET documentdb.enableDynamicCursors;
 -- ===== Section 2: Single-key ordered index with numericOrdering=false ======
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
   'ord_coll_ordered_db',
@@ -151,7 +229,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_numord_false', '{"_
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8102" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8104" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item" ]', tl='2691', cl='en-u-ks-level3'))
+    "documents_rum_index_8104" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item" ]', tl='2691', mkp='true', cl='en-u-ks-level3'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8102'::bigint)
 
@@ -235,7 +313,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_compound_numord_tru
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8103" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8106" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "qty" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8106" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "qty" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8103'::bigint)
 
@@ -319,7 +397,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_compound_numord_fal
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8104" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8108" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "qty" ]', tl='2691', cl='en-u-ks-level3'))
+    "documents_rum_index_8108" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "qty" ]', tl='2691', mkp='true', cl='en-u-ks-level3'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8104'::bigint)
 
@@ -409,7 +487,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_single_s1', '{"_id"
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8105" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8110" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name" ]', tl='2691', cl='en-u-ks-level1'))
+    "documents_rum_index_8110" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name" ]', tl='2691', mkp='true', cl='en-u-ks-level1'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8105'::bigint)
 
@@ -497,7 +575,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_compound_s1_numord'
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8106" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8112" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name", "age" ]', tl='2691', cl='en-u-ks-level1-kn-true'))
+    "documents_rum_index_8112" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name", "age" ]', tl='2691', mkp='true', cl='en-u-ks-level1-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8106'::bigint)
 
@@ -582,7 +660,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_compound_s3', '{"_i
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8107" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8114" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name", "age" ]', tl='2691', cl='en-u-ks-level3'))
+    "documents_rum_index_8114" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "name", "age" ]', tl='2691', mkp='true', cl='en-u-ks-level3'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8107'::bigint)
 
@@ -660,7 +738,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_array_numord', '{"_
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8108" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8116" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "codes" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8116" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "codes" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8108'::bigint)
 
@@ -679,14 +757,13 @@ FROM documentdb_api_internal.documentdb_rum_page_get_entries(
 ) entry;
  offset |                       index_term                       
 --------+--------------------------------------------------------
- 1      | { "" : [  ], "$flags" : { "$numberInt" : "2" } }
- 2      | { "$" : "code1", "$flags" : { "$numberInt" : "5" } }
- 3      | { "$" : "code2", "$flags" : { "$numberInt" : "5" } }
- 4      | { "$" : "code3", "$flags" : { "$numberInt" : "5" } }
- 5      | { "$" : "code10", "$flags" : { "$numberInt" : "5" } }
- 6      | { "$" : "code20", "$flags" : { "$numberInt" : "5" } }
- 7      | { "$" : "code100", "$flags" : { "$numberInt" : "5" } }
-(7 rows)
+ 1      | { "$" : "code1", "$flags" : { "$numberInt" : "5" } }
+ 2      | { "$" : "code2", "$flags" : { "$numberInt" : "5" } }
+ 3      | { "$" : "code3", "$flags" : { "$numberInt" : "5" } }
+ 4      | { "$" : "code10", "$flags" : { "$numberInt" : "5" } }
+ 5      | { "$" : "code20", "$flags" : { "$numberInt" : "5" } }
+ 6      | { "$" : "code100", "$flags" : { "$numberInt" : "5" } }
+(6 rows)
 
 -- ===== Section 9: Arrays in compound ordered index with numericOrdering=false ======
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
@@ -734,7 +811,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_compound_array', '{
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8109" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8118" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "codes", "priority" ]', tl='2691', cl='en-u-ks-level3'))
+    "documents_rum_index_8118" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "codes", "priority" ]', tl='2691', mkp='true', cl='en-u-ks-level3'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8109'::bigint)
 
@@ -753,13 +830,12 @@ FROM documentdb_api_internal.documentdb_rum_page_get_entries(
 ) entry;
  offset |                                                                  index_term                                                                   
 --------+-----------------------------------------------------------------------------------------------------------------------------------------------
- 1      | { "" : [  ], "$flags" : { "$numberInt" : "2" } }
- 2      | { "$$COMP" : [ { "$" : "code1", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "1" }, "$flags" : { "$numberInt" : "5" } } ] }
- 3      | { "$$COMP" : [ { "$" : "code10", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "1" }, "$flags" : { "$numberInt" : "5" } } ] }
- 4      | { "$$COMP" : [ { "$" : "code2", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "2" }, "$flags" : { "$numberInt" : "5" } } ] }
- 5      | { "$$COMP" : [ { "$" : "code20", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "2" }, "$flags" : { "$numberInt" : "5" } } ] }
- 6      | { "$$COMP" : [ { "$" : "code3", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "3" }, "$flags" : { "$numberInt" : "5" } } ] }
-(6 rows)
+ 1      | { "$$COMP" : [ { "$" : "code1", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "1" }, "$flags" : { "$numberInt" : "5" } } ] }
+ 2      | { "$$COMP" : [ { "$" : "code10", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "1" }, "$flags" : { "$numberInt" : "5" } } ] }
+ 3      | { "$$COMP" : [ { "$" : "code2", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "2" }, "$flags" : { "$numberInt" : "5" } } ] }
+ 4      | { "$$COMP" : [ { "$" : "code20", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "2" }, "$flags" : { "$numberInt" : "5" } } ] }
+ 5      | { "$$COMP" : [ { "$" : "code3", "$flags" : { "$numberInt" : "5" } }, { "$" : { "$numberInt" : "3" }, "$flags" : { "$numberInt" : "5" } } ] }
+(5 rows)
 
 -- ===== Section 10: Index build — documents before index creation, numericOrdering=true ======
 SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_build_numord', '{"_id": 1, "item": "item1", "tag": "A"}', NULL);
@@ -820,7 +896,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently(
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8110" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8120" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "tag" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8120" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "tag" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8110'::bigint)
 
@@ -910,7 +986,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_missing', '{"_id": 
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8111" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8122" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "x", "y" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8122" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "x", "y" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8111'::bigint)
 
@@ -1000,8 +1076,8 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_multi_coll', '{"_id
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8112" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8124" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "value" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
-    "documents_rum_index_8125" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "value" ]', tl='2691', cl='en-u-ks-level3'))
+    "documents_rum_index_8124" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "value" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8125" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "item", "value" ]', tl='2691', mkp='true', cl='en-u-ks-level3'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8112'::bigint)
 
@@ -1091,7 +1167,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_three_key', '{"_id"
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8113" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8127" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "region", "code", "seq" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8127" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "region", "code", "seq" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8113'::bigint)
 
@@ -1117,6 +1193,7 @@ FROM documentdb_api_internal.documentdb_rum_page_get_entries(
 (4 rows)
 
 -- ===== Section 14: Truncated long strings with numericOrdering=true ======
+SET documentdb.fail_on_collated_index_term_truncation TO off;
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
   'ord_coll_ordered_db',
   '{
@@ -1165,7 +1242,7 @@ SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_truncated',
  document        | bson   |           | not null | 
 Indexes:
     "collection_pk_8114" PRIMARY KEY, btree (shard_key_value, object_id)
-    "documents_rum_index_8129" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "longfield", "tag" ]', tl='2691', cl='en-u-ks-level3-kn-true'))
+    "documents_rum_index_8129" documentdb_extended_rum (document documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops (pathspec='[ "longfield", "tag" ]', tl='2691', mkp='true', cl='en-u-ks-level3-kn-true'))
 Check constraints:
     "shard_key_value_check" CHECK (shard_key_value = '8114'::bigint)
 
@@ -1184,12 +1261,12 @@ FROM documentdb_api_internal.documentdb_rum_page_get_entries(
 ) entry;
  offset |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              index_term                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              
 --------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- 1      | { "" : { "$maxKey" : 1 }, "$flags" : { "$numberInt" : "1" } }
- 2      | { "$$COMP" : [ { "$" : "item1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "$flags" : { "$numberInt" : "6" } }, { "$" : "A", "$flags" : { "$numberInt" : "5" } } ] }
- 3      | { "$$COMP" : [ { "$" : "item2yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "$flags" : { "$numberInt" : "6" } }, { "$" : "C", "$flags" : { "$numberInt" : "5" } } ] }
- 4      | { "$$COMP" : [ { "$" : "item10xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "$flags" : { "$numberInt" : "6" } }, { "$" : "B", "$flags" : { "$numberInt" : "5" } } ] }
-(4 rows)
+ 1      | { "$$COMP" : [ { "$" : "item1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "$flags" : { "$numberInt" : "6" } }, { "$" : "A", "$flags" : { "$numberInt" : "5" } } ] }
+ 2      | { "$$COMP" : [ { "$" : "item2yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "$flags" : { "$numberInt" : "6" } }, { "$" : "C", "$flags" : { "$numberInt" : "5" } } ] }
+ 3      | { "$$COMP" : [ { "$" : "item10xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "$flags" : { "$numberInt" : "6" } }, { "$" : "B", "$flags" : { "$numberInt" : "5" } } ] }
+(3 rows)
 
+RESET documentdb.fail_on_collated_index_term_truncation;
 -- ===== Section 15: Ordered scans with collation — $not comparison operators ======
 -- Category A: Overlapping intervals, bound precision, edge cases
 SET documentdb.enableExtendedExplainPlans TO on;
@@ -3370,7 +3447,8 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "cherry"]]
          rawBounds: ["a": [MinKey, "cherry"], ({ }, MaxKey]]
          innerScanLoops: 21 loops
@@ -3378,7 +3456,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 28)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=28 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21b: $not $gt "avocado" — early boundary, HUGE excluded middle
@@ -3433,7 +3511,8 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "avocado"]]
          rawBounds: ["a": [MinKey, "avocado"], ({ }, MaxKey]]
          innerScanLoops: 17 loops
@@ -3441,7 +3520,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 21)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=21 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "avocado", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21c: $not $gt "aardvark" — boundary at first value, nearly ALL excluded
@@ -3484,7 +3563,8 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "aardvark"]]
          rawBounds: ["a": [MinKey, "aardvark"], ({ }, MaxKey]]
          innerScanLoops: 14 loops
@@ -3492,7 +3572,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 16)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=16 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "aardvark", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21d: $not $lt "lemon" — late boundary, flips which bound is large
@@ -3545,7 +3625,8 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "")]
          rawBounds: ["a": [MinKey, ""), ["lemon", MaxKey]]
          innerScanLoops: 18 loops
@@ -3553,7 +3634,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 20)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=20 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!<) '{ "a" : "lemon", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21e: $not $lt "zucchini" — boundary at last value, tiny excluded set
@@ -3653,14 +3734,15 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [MinKey, MaxKey]]
          innerScanLoops: 32 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 37)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=37 loops=1)
                Index Cond: (document @!= '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
-(15 rows)
+(16 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21g: $ne "cherry" at strength-3 — only lowercase "cherry" excluded
@@ -3765,15 +3847,17 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
-         startBounds: ["a": [MinKey, "")]
-         rawBounds: ["a": [MinKey, "grape"], ({ }, MaxKey]], ["a": [MinKey, ""), ["cantaloupe", MaxKey]]
-         innerScanLoops: 21 loops
+         isMultiKey: true
+         multiKeyPaths: a
+         startBounds: ["a": [MinKey, "grape"]]
+         rawBounds: ["a": [MinKey, "grape"], ({ }, MaxKey]]
+         innerScanLoops: 26 loops
          scanType: ordered
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 24)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 33)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=24 loops=1)
                Index Cond: ((document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "grape", "collation" : "en-u-ks-level1" }'::bson) AND (document OPERATOR(documentdb_api_internal.@!<) '{ "a" : "cantaloupe", "collation" : "en-u-ks-level1" }'::bson))
-(16 rows)
+               Rows Removed by Index Recheck: 9
+(18 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21i: Impossible band — excluded range consumes everything
@@ -3814,15 +3898,17 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
-         startBounds: ["a": [MinKey, "")]
-         rawBounds: ["a": [MinKey, "avocado"], ({ }, MaxKey]], ["a": [MinKey, ""), ["lemon", MaxKey]]
-         innerScanLoops: 13 loops
+         isMultiKey: true
+         multiKeyPaths: a
+         startBounds: ["a": [MinKey, "avocado"]]
+         rawBounds: ["a": [MinKey, "avocado"], ({ }, MaxKey]]
+         innerScanLoops: 17 loops
          scanType: ordered
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 15)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 21)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=15 loops=1)
                Index Cond: ((document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "avocado", "collation" : "en-u-ks-level1" }'::bson) AND (document OPERATOR(documentdb_api_internal.@!<) '{ "a" : "lemon", "collation" : "en-u-ks-level1" }'::bson))
-(16 rows)
+               Rows Removed by Index Recheck: 6
+(18 rows)
 
 -- ---------------------------------------------------------------------------
 -- 21j: $not $gte "cherry" — exclusive boundary (< cherry)
@@ -3878,7 +3964,8 @@ $cmd$);
          indexName: idx_disjoint_en_strength1
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "cherry")]
          rawBounds: ["a": [MinKey, "cherry"), ({ }, MaxKey]]
          innerScanLoops: 21 loops
@@ -3886,7 +3973,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 25)]
          ->  Index Scan using idx_disjoint_en_strength1 on documents_8117 collection (actual rows=25 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>=) '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 RESET documentdb.max_non_ordered_term_scan_threshold;
 RESET documentdb.enableExtendedExplainPlans;
@@ -3974,11 +4061,10 @@ $cmd$);
          indexBounds: ["a": [MinKey, MaxKey]]
          innerScanLoops: 20 loops
          scanType: ordered
-         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 27)]
+         scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 25)]
          ->  Index Scan using idx_intervals_en_strength1 on documents_8115 collection (actual rows=25 loops=1)
                Index Cond: (document @!= '{ "a" : null, "collation" : "en-u-ks-level1" }'::bson)
-               Rows Removed by Index Recheck: 2
-(16 rows)
+(15 rows)
 
 -- G3: Duplicate collation-equivalent values — count verification
 -- At strength-1: "apple"="Apple"="APPLE" (3 docs), "cherry"="Cherry"="CHERRY" (3 docs)
@@ -4833,7 +4919,8 @@ $cmd$);
          indexName: idx_disjoint_desc_s1
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": DESC({ }, MaxKey]]
          rawBounds: ["a": DESC({ }, MaxKey], DESC[MinKey, "cherry"]]
          innerScanLoops: 21 loops
@@ -4841,7 +4928,7 @@ $cmd$);
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 28)]
          ->  Index Scan using idx_disjoint_desc_s1 on documents_8117 collection (actual rows=28 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 26b: $not $lt "lemon" on DESCENDING index — 20 docs (same as 21d)
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_disjoint_dense", "filter": { "a": { "$not": { "$lt": "lemon" } } }, "sort": { "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -4925,14 +5012,15 @@ $cmd$);
          indexName: idx_disjoint_desc_s1
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
-         isMultiKey: false
+         isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC[MinKey, MaxKey]]
          innerScanLoops: 32 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 37)]
          ->  Index Scan using idx_disjoint_desc_s1 on documents_8117 collection (actual rows=37 loops=1)
                Index Cond: (document @!= '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
-(15 rows)
+(16 rows)
 
 -- 26d: Descending sort on DESCENDING index — natural order for descending
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_disjoint_dense", "filter": { "a": { "$not": { "$gt": "avocado" } } }, "sort": { "a": -1, "_id": -1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5194,6 +5282,7 @@ $cmd$);
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          startBounds: ["a": [MinKey, "cherry"]]
          rawBounds: ["a": [MinKey, "cherry"], ({ }, MaxKey]]
          numDuplicates: 2 entries
@@ -5203,7 +5292,7 @@ $cmd$);
          ->  Index Scan using idx_array_en_s1 on documents_8120 collection (actual rows=7 loops=1)
                Index Cond: (document OPERATOR(documentdb_api_internal.@!>) '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Index Recheck: 1
-(18 rows)
+(19 rows)
 
 -- 27b: $ne "cherry" with array docs
 -- $ne excludes docs where ANY element equals "cherry" at s1.
@@ -5234,6 +5323,7 @@ $cmd$);
          indexKey: {"a": 1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": [MinKey, MaxKey]]
          numDuplicates: 2 entries
          innerScanLoops: 8 loops
@@ -5242,7 +5332,7 @@ $cmd$);
          ->  Index Scan using idx_array_en_s1 on documents_8120 collection (actual rows=6 loops=1)
                Index Cond: (document @!= '{ "a" : "cherry", "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Index Recheck: 2
-(17 rows)
+(18 rows)
 
 -- 27c: Overlapping negations with arrays
 -- $not $gt "cherry" AND $not $lt "banana"  →  banana ≤ a ≤ cherry
@@ -5364,23 +5454,22 @@ SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "or
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_not_intervals", "filter": { "a": { "$nin": ["apple", "cherry"] } }, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } }')
 $cmd$);
-                                                  run_explain_and_trim                                                  
-------------------------------------------------------------------------------------------------------------------------
+                                            run_explain_and_trim                                             
+-------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=21 loops=1)
    namespaceName: ord_coll_ordered_db.ord_not_intervals
    indexName: idx_intervals_en_strength1
    indexKey: {"a": 1}
    indexCollation: en-u-ks-level1
    isMultiKey: false
-   indexBounds: ["a": [MinKey, MaxKey]], ["a": [MinKey, MaxKey]]
+   indexBounds: ["a": [MinKey, MaxKey]]
    innerScanLoops: 20 loops
    scanType: ordered
-   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 27), (isInequality: true, estimatedEntryCount: 0)]
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 21)]
    ->  Index Scan using idx_intervals_en_strength1 on documents_8115 collection (actual rows=21 loops=1)
          Index Cond: (document @!*= '{ "a" : [ "apple", "cherry" ], "collation" : "en-u-ks-level1" }'::bson)
-         Rows Removed by Index Recheck: 6
          Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "a" : { "$numberInt" : "1" } }'::bson)
-(14 rows)
+(13 rows)
 
 -- 28.4: $nin with sort on collated field descending — no ordered scan
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_not_intervals", "filter": { "a": { "$nin": ["banana"] } }, "sort": { "a": -1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5636,6 +5725,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["apple", "apple"]]
          innerScanLoops: 4 loops
          scanType: regular
@@ -5644,7 +5734,7 @@ $cmd$);
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "apple", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$eq" : "apple" }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 1
-(17 rows)
+(18 rows)
 
 -- 28b: $elemMatch $eq "apple" + sort by collated field {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$eq": "apple" } } }, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5669,6 +5759,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["apple", "apple"]]
          innerScanLoops: 4 loops
          scanType: regular
@@ -5677,7 +5768,7 @@ $cmd$);
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "apple", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$eq" : "apple" }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 1
-(17 rows)
+(18 rows)
 
 -- 28c: $elemMatch range + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$gte": "banana", "$lte": "cherry" } } }, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5703,6 +5794,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["banana", "cherry"]]
          numDuplicates: 2 entries
          innerScanLoops: 3 loops
@@ -5711,7 +5803,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=4 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "3" }, "value" : "banana", "isTopLevel" : true }, { "op" : { "$numberInt" : "5" }, "value" : "cherry", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$gte" : "banana", "$lte" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
-(17 rows)
+(18 rows)
 
 -- 28d: $elemMatch $eq + descending sort {a: -1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$eq": "cherry" } } }, "sort": { "a": -1, "_id": -1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5736,6 +5828,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["cherry", "cherry"]]
          innerScanLoops: 3 loops
          scanType: regular
@@ -5743,7 +5836,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=3 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "cherry", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$eq" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 28e: $elemMatch $gt (open upper bound) + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$gt": "cherry" } } }, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5767,6 +5860,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC("cherry", { })]
          numDuplicates: 2 entries
          innerScanLoops: 6 loops
@@ -5775,7 +5869,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=2 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "2" }, "value" : "cherry", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$gt" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
-(17 rows)
+(18 rows)
 
 -- 28f: $elemMatch $lt (open lower bound) + sort {a: -1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$lt": "banana" } } }, "sort": { "a": -1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5800,6 +5894,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["", "banana")]
          innerScanLoops: 3 loops
          scanType: ordered
@@ -5808,7 +5903,7 @@ $cmd$);
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "4" }, "value" : "banana", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$lt" : "banana" }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 1
-(17 rows)
+(18 rows)
 
 -- 28g: $elemMatch with $not $gt + sort {_id: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$not": { "$gt": "cherry" } } } }, "sort": { "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5862,10 +5957,11 @@ $cmd$);
    indexKey: {"a": -1}
    indexCollation: en-u-ks-level1
    isMultiKey: true
+   multiKeyPaths: a
    indexBounds: ["a": DESC(MinKey, MaxKey)]
    numDuplicates: 9 entries
    isBackwardScan: true
-   innerScanLoops: 11 loops
+   innerScanLoops: 10 loops
    scanType: ordered
    scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 19)]
    ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=7 loops=1)
@@ -5873,7 +5969,7 @@ $cmd$);
          Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "a" : { "$numberInt" : "1" } }'::bson)
          Filter: (document @#? '{ "a" : { "$ne" : "apple" }, "collation" : "en-u-ks-level1" }'::bson)
          Rows Removed by Filter: 3
-(17 rows)
+(18 rows)
 
 -- 28i: $elemMatch with mismatched collation + sort
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -5914,6 +6010,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC[42, 42]]
          innerScanLoops: 1 loops
          scanType: regular
@@ -5921,7 +6018,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=1 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : { "$numberInt" : "42" }, "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$eq" : { "$numberInt" : "42" } }, "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 28k: $elemMatch on all-case-variants + sort to verify tie ordering
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$eq": "cherry" } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5946,6 +6043,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["cherry", "cherry"]]
          innerScanLoops: 3 loops
          scanType: regular
@@ -5953,7 +6051,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=3 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "1" }, "value" : "cherry", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$eq" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 28l: $elemMatch $exists: true + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$exists": true } } }, "sort": { "a": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -5979,10 +6077,11 @@ $cmd$);
    indexKey: {"a": -1}
    indexCollation: en-u-ks-level1
    isMultiKey: true
+   multiKeyPaths: a
    indexBounds: ["a": DESC[MinKey, MaxKey]]
    numDuplicates: 9 entries
    isBackwardScan: true
-   innerScanLoops: 11 loops
+   innerScanLoops: 10 loops
    scanType: ordered
    scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 18)]
    ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=7 loops=1)
@@ -5990,7 +6089,7 @@ $cmd$);
          Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "a" : { "$numberInt" : "1" } }'::bson)
          Filter: (document @#? '{ "a" : { "$exists" : true }, "collation" : "en-u-ks-level1" }'::bson)
          Rows Removed by Filter: 2
-(17 rows)
+(18 rows)
 
 -- 28m: $elemMatch $type: "string" + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$type": "string" } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6019,6 +6118,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["", { })]
          numDuplicates: 6 entries
          innerScanLoops: 8 loops
@@ -6028,7 +6128,7 @@ $cmd$);
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "12" }, "value" : "string", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$type" : "string" }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 1
-(18 rows)
+(19 rows)
 
 -- 28n: $elemMatch $not: {$eq: "apple"} + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$not": { "$eq": "apple" } } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6057,10 +6157,11 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC(MinKey, MaxKey)]
          numDuplicates: 9 entries
          isBackwardScan: true
-         innerScanLoops: 11 loops
+         innerScanLoops: 10 loops
          scanType: ordered
          scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 19)]
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=7 loops=1)
@@ -6068,7 +6169,7 @@ $cmd$);
                Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "a" : { "$numberInt" : "1" } }'::bson)
                Filter: (document @#? '{ "a" : { "$not" : { "$eq" : "apple" } }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 3
-(20 rows)
+(21 rows)
 
 -- 28o: $elemMatch three-way ($gt + $lt + $ne) + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$gt": "apple", "$lt": "fox", "$ne": "cherry" } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6094,6 +6195,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC("apple", "fox")]
          numDuplicates: 3 entries
          innerScanLoops: 7 loops
@@ -6103,7 +6205,7 @@ $cmd$);
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "2" }, "value" : "apple", "isTopLevel" : true }, { "op" : { "$numberInt" : "4" }, "value" : "fox", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$gt" : "apple", "$lt" : "fox", "$ne" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
                Rows Removed by Filter: 1
-(18 rows)
+(19 rows)
 
 -- 28p: $elemMatch empty range + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$gte": "banana", "$lt": "banana" } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6125,6 +6227,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["banana", "banana")]
          innerScanLoops: 2 loops
          scanType: ordered
@@ -6132,7 +6235,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=0 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "3" }, "value" : "banana", "isTopLevel" : true }, { "op" : { "$numberInt" : "4" }, "value" : "banana", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$gte" : "banana", "$lt" : "banana" }, "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 28q: $elemMatch point range + sort {a: -1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$gte": "banana", "$lte": "banana" } } }, "sort": { "a": -1, "_id": -1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6157,6 +6260,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["banana", "banana"]]
          innerScanLoops: 3 loops
          scanType: regular
@@ -6164,7 +6268,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=3 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "3" }, "value" : "banana", "isTopLevel" : true }, { "op" : { "$numberInt" : "5" }, "value" : "banana", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$gte" : "banana", "$lte" : "banana" }, "collation" : "en-u-ks-level1" }'::bson)
-(16 rows)
+(17 rows)
 
 -- 28r: $elemMatch $type + $gte + sort {a: 1}
 SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_elemmatch_coll", "filter": { "a": { "$elemMatch": { "$type": "string", "$gte": "cherry" } } }, "sort": { "a": 1, "_id": 1 }, "collation": { "locale": "en", "strength": 1 } }');
@@ -6191,6 +6295,7 @@ $cmd$);
          indexKey: {"a": -1}
          indexCollation: en-u-ks-level1
          isMultiKey: true
+         multiKeyPaths: a
          indexBounds: ["a": DESC["cherry", { })]
          numDuplicates: 2 entries
          innerScanLoops: 6 loops
@@ -6199,7 +6304,7 @@ $cmd$);
          ->  Index Scan using idx_ord_em_desc_s1 on documents_8121 collection (actual rows=5 loops=1)
                Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "12" }, "value" : "string", "isTopLevel" : true }, { "op" : { "$numberInt" : "3" }, "value" : "cherry", "isTopLevel" : true } ] } }'::bson)
                Filter: (document @#? '{ "a" : { "$type" : "string", "$gte" : "cherry" }, "collation" : "en-u-ks-level1" }'::bson)
-(17 rows)
+(18 rows)
 
 RESET documentdb.max_non_ordered_term_scan_threshold;
 -- ===== Section 29: ORDER BY pushdown with numericOrdering ======
@@ -7385,7 +7490,6 @@ $cmd$);
 -- 29ag: a collated group cannot stream from a simple index. "item02" and
 -- "item2" compare equal with numericOrdering but are separated in binary index
 -- order, so omitting the Sort would split one logical group into two.
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT documentdb_api.insert_one(
   'ord_coll_ordered_db',
   'ord_orderby_samefield',
@@ -7449,9 +7553,8 @@ $cmd$);
                            scanType: ordered
                            scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 7)]
                            ->  Index Only Scan using idx_orderby_samefield_simple on documents_8127 collection (actual rows=7 loops=1)
-                                 Index Cond: (document @<> '{ "a" : { "fullScan" : true } }'::bson)
                                  Heap Fetches: 7
-(21 rows)
+(20 rows)
 
 -- 29ah: the matching collated index can provide the group ordering directly.
 SELECT document FROM bson_aggregation_pipeline(
@@ -7509,7 +7612,6 @@ $cmd$);
                            Order By: (document |-<> '{ "a" : { "$numberInt" : "1" } }'::bson)
 (19 rows)
 
-RESET documentdb.enableNewWithExprAccumulators;
 -- ============================================================
 -- Section 30: index-only scan under collation on collation-aware
 -- ordered indexes led by _id and by country.
@@ -7957,7 +8059,6 @@ SELECT document FROM bson_aggregation_find('ord_coll_ios_db', '{ "find": "ios_co
 (3 rows)
 
 -- Field-consuming aggregate targets also require the stored row values.
-SET documentdb.enableNewWithExprAccumulators TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($$ EXPLAIN (ANALYZE ON, COSTS OFF, BUFFERS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_pipeline('ord_coll_ios_db', '{ "aggregate": "ios_coll", "pipeline": [ { "$match": { "country": "usa" } }, { "$group": { "_id": null, "value": { "$first": "$country" } } } ], "hint": "ios_country_id_en_s1", "collation": { "locale": "en", "strength": 1 } }') $$, p_ignore_heap_fetches => true);
                                                                                                                                                                          run_explain_and_trim                                                                                                                                                                         
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -8025,7 +8126,6 @@ SELECT documentdb_test_helpers.run_explain_and_trim($$ EXPLAIN (ANALYZE ON, COST
                Order By: (collection.document |-<> '{ "country" : { "$numberInt" : "1" } }'::bson)
 (18 rows)
 
-RESET documentdb.enableNewWithExprAccumulators;
 -- The index, rather than the query, determines whether values can be reconstructed.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('ord_coll_ios_db', '{ "createIndexes": "ios_coll", "indexes": [ { "key": { "seq": 1, "country": 1 }, "storageEngine": { "enableOrderedIndex": true }, "collation": { "locale": "en", "strength": 1 }, "name": "ios_seq_country_en_s1" }, { "key": { "seq": 1, "country": 1 }, "storageEngine": { "enableOrderedIndex": true }, "name": "ios_seq_country_simple" } ] }', true);
                                                                                                    create_indexes_non_concurrently                                                                                                    
@@ -8074,6 +8174,330 @@ SELECT documentdb_test_helpers.run_explain_and_trim($$ EXPLAIN (ANALYZE ON, COST
          Heap Fetches: xxx
 (14 rows)
 
+-- ===== Section 31: explicit simple uses binary index paths ======
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'simple_coll', '{"_id": "apple", "a": "apple", "b": 2}');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'simple_coll', '{"_id": "banana", "a": "banana", "b": 1}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'simple_coll', '{"_id": "APPLE", "a": "APPLE", "b": 3}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('ord_coll_ordered_db',
+  '{ "createIndexes": "simple_coll", "indexes": [
+    { "key": {"a": 1, "b": 1}, "name": "simpleidx", "collation": {"locale": "simple"} }
+  ] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                      run_explain_and_trim                       
+-----------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   namespaceName: ord_coll_ordered_db.simple_coll
+   indexName: simpleidx
+   indexKey: {"a": 1,"b": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"], "b": (MinKey, MaxKey)]
+   ->  Index Scan using simpleidx on documents_8130 collection
+         Index Cond: (document @= '{ "a" : "apple" }'::bson)
+(8 rows)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": "apple"}, "collation": {"locale": "simple"} }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : "apple", "a" : "apple", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+-- Binary $in prefixes may merge per-value ordered scans for a suffix sort.
+SET documentdb.enable_merge_sort_for_in_prefix TO on;
+SET enable_sort TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": {"$in": ["apple", "banana"]}}, "sort": {"b": 1}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                         run_explain_and_trim                                                         
+--------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   namespaceName: ord_coll_ordered_db.simple_coll
+   indexName: simpleidx
+   indexKey: {"a": 1,"b": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"], "b": (MinKey, MaxKey)]
+   indexName: simpleidx
+   indexKey: {"a": 1,"b": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["banana", "banana"], "b": (MinKey, MaxKey)]
+   ->  Result
+         ->  Merge Append
+               Sort Key: (documentdb_api_internal.bson_orderby_index(document, '{ "b" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+               ->  Index Scan using simpleidx on documents_8130 collection
+                     Index Cond: (document @= '{ "a" : "apple" }'::bson)
+                     Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "b" : { "$numberInt" : "1" } }'::bson)
+               ->  Index Scan using simpleidx on documents_8130 collection
+                     Index Cond: (document @= '{ "a" : "banana" }'::bson)
+                     Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "b" : { "$numberInt" : "1" } }'::bson)
+(19 rows)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": {"$in": ["apple", "banana"]}}, "sort": {"b": 1}, "collation": {"locale": "simple"} }');
+                              document                              
+--------------------------------------------------------------------
+ { "_id" : "banana", "a" : "banana", "b" : { "$numberInt" : "1" } }
+ { "_id" : "apple", "a" : "apple", "b" : { "$numberInt" : "2" } }
+(2 rows)
+
+-- simple is discarded from both the query and the index spec, so this is an
+-- ordinary uncollated query and the index gate permits the index.
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": {"$in": ["apple", "banana"]}}, "sort": {"b": 1}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                                         run_explain_and_trim                                                         
+--------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan)
+   namespaceName: ord_coll_ordered_db.simple_coll
+   indexName: simpleidx
+   indexKey: {"a": 1,"b": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["apple", "apple"], "b": (MinKey, MaxKey)]
+   indexName: simpleidx
+   indexKey: {"a": 1,"b": 1}
+   isMultiKey: false
+   indexBounds: ["a": ["banana", "banana"], "b": (MinKey, MaxKey)]
+   ->  Result
+         ->  Merge Append
+               Sort Key: (documentdb_api_internal.bson_orderby_index(document, '{ "b" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+               ->  Index Scan using simpleidx on documents_8130 collection
+                     Index Cond: (document @= '{ "a" : "apple" }'::bson)
+                     Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "b" : { "$numberInt" : "1" } }'::bson)
+               ->  Index Scan using simpleidx on documents_8130 collection
+                     Index Cond: (document @= '{ "a" : "banana" }'::bson)
+                     Order By: (document OPERATOR(documentdb_api_internal.|<>) '{ "b" : { "$numberInt" : "1" } }'::bson)
+(19 rows)
+
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+-- A non-binary $in must retain the runtime sort and case-insensitive matches.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": {"$in": ["apple", "banana"]}}, "sort": {"b": 1}, "collation": {"locale": "en", "strength": 1} }')
+$cmd$);
+                                                               run_explain_and_trim                                                               
+--------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: (documentdb_api_internal.bson_orderby_index(document, '{ "b" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)) NULLS FIRST
+   ->  Custom Scan (DocumentDBApiExplainQueryScan)
+         namespaceName: ord_coll_ordered_db.simple_coll
+         indexName: _id_
+         ->  Index Scan using _id_ on documents_8130 collection
+               Index Cond: (shard_key_value = '8130'::bigint)
+               Filter: (document @*= '{ "a" : [ "apple", "banana" ], "collation" : "en-u-ks-level1" }'::bson)
+(8 rows)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"a": {"$in": ["apple", "banana"]}}, "sort": {"b": 1}, "collation": {"locale": "en", "strength": 1} }');
+                              document                              
+--------------------------------------------------------------------
+ { "_id" : "banana", "a" : "banana", "b" : { "$numberInt" : "1" } }
+ { "_id" : "apple", "a" : "apple", "b" : { "$numberInt" : "2" } }
+ { "_id" : "APPLE", "a" : "APPLE", "b" : { "$numberInt" : "3" } }
+(3 rows)
+
+RESET enable_sort;
+RESET documentdb.enable_merge_sort_for_in_prefix;
+-- The _id point-lookup optimization applies, since simple leaves no collation.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"_id": "apple"}, "collation": {"locale": "simple"} }')
+$cmd$);
+                                     run_explain_and_trim                                      
+-----------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_8130 collection
+   Index Cond: ((shard_key_value = '8130'::bigint) AND (object_id = '{ "" : "apple" }'::bson))
+(2 rows)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "simple_coll", "filter": {"_id": "apple"}, "collation": {"locale": "simple"} }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : "apple", "a" : "apple", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT documentdb_api.drop_collection('ord_coll_ordered_db', 'simple_coll');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+RESET enable_bitmapscan;
+-- ===== Section: update candidate selection order by pushdown ==========
+-- Filler rows make the ordered index scan the cheaper plan.
+RESET documentdb.max_non_ordered_term_scan_threshold;
+RESET documentdb.forceUseIndexIfAvailable;
+SET enable_seqscan TO off;
+SET enable_bitmapscan TO off;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('ord_coll_upd_db',
+  '{ "createIndexes": "upd_coll", "indexes": [ { "key": { "name": 1 }, "name": "upd_name_en_s1", "collation": { "locale": "en", "strength": 1 } } ] }', TRUE);
+NOTICE:  creating collection
+                                                                                                   create_indexes_non_concurrently                                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('ord_coll_upd_db', 'upd_coll', '{"_id": 1, "name": "apple"}', NULL);
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('ord_coll_upd_db', 'upd_coll', '{"_id": 2, "name": "Banana"}', NULL);
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT COUNT(*) FROM (SELECT documentdb_api.insert_one('ord_coll_upd_db', 'upd_coll', FORMAT('{"_id": %s, "name": "filler%s"}', i, i)::documentdb_core.bson, NULL) FROM generate_series(3, 200) i) filler;
+ count 
+-------
+   198
+(1 row)
+
+SELECT collection_id AS upd_coll_id, format('ANALYZE documentdb_data.documents_%s;', collection_id) AS upd_analyze FROM documentdb_api_catalog.collections WHERE database_name = 'ord_coll_upd_db' AND collection_name = 'upd_coll' \gset
+:upd_analyze
+-- Ascending: Order By on the index scan, no Sort node.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update('ord_coll_upd_db',
+  '{ "update": "upd_coll", "updates": [ { "q": { "name": { "$gte": "a" } }, "u": { "$set": { "picked": true } }, "sort": { "name": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$);
+                                                                                                                                     run_explain_and_trim                                                                                                                                     
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, (documentdb_api_internal.bson_orderby_index(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_8132.ctid
+           ->  LockRows
+                 Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, (documentdb_api_internal.bson_orderby_index(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_8132.ctid
+                 ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                       Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, documentdb_api_internal.bson_orderby_index(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_8132.ctid
+                       namespaceName: ord_coll_upd_db.upd_coll
+                       indexName: upd_name_en_s1
+                       indexKey: {"name": 1}
+                       indexCollation: en-u-ks-level1
+                       isMultiKey: false
+                       indexBounds: ["name": ["a", { })]
+                       ->  Index Scan using upd_name_en_s1 on documentdb_data.documents_8132
+                             Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid
+                             Index Cond: (documents_8132.document @>= '{ "name" : "a", "collation" : "en-u-ks-level1" }'::bson)
+                             Order By: (documents_8132.document OPERATOR(documentdb_api_internal.|<>) '{ "name" : { "$numberInt" : "1" } }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(21 rows)
+
+-- Descending: same, through the reverse index term function.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON)
+SELECT document FROM bson_aggregation_update('ord_coll_upd_db',
+  '{ "update": "upd_coll", "updates": [ { "q": { "name": { "$gte": "a" } }, "u": { "$set": { "picked": true } }, "sort": { "name": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }')
+$cmd$);
+                                                                                                                                         run_explain_and_trim                                                                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   Output: bson_build_document('n'::text, count(*), 'nModified'::text, '0'::bigint, 'ok'::text, '1'::double precision)
+   CTE base
+     ->  Limit
+           Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, (documentdb_api_internal.bson_orderby_index_reverse(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_8132.ctid
+           ->  LockRows
+                 Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, (documentdb_api_internal.bson_orderby_index_reverse(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), documents_8132.ctid
+                 ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                       Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid, documentdb_api_internal.bson_orderby_index_reverse(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), documents_8132.ctid
+                       namespaceName: ord_coll_upd_db.upd_coll
+                       indexName: upd_name_en_s1
+                       indexKey: {"name": 1}
+                       indexCollation: en-u-ks-level1
+                       isMultiKey: false
+                       indexBounds: ["name": ["a", { })]
+                       ->  Index Scan using upd_name_en_s1 on documentdb_data.documents_8132
+                             Output: documents_8132.ctid, documents_8132.object_id, documents_8132.document, documents_8132.tableoid
+                             Index Cond: (documents_8132.document @>= '{ "name" : "a", "collation" : "en-u-ks-level1" }'::bson)
+                             Order By: (documents_8132.document OPERATOR(documentdb_api_internal.|<>) '{ "name" : { "$numberInt" : "-1" } }'::bson)
+   ->  CTE Scan on base
+         Output: base.ctid, base.object_id, base.document, base.tableoid
+(21 rows)
+
+-- Control: the prior form, without the index term ordering and the full scan
+-- qual, still sorts at runtime.
+SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT ctid, object_id, document, tableoid FROM documentdb_data.documents_%1$s WHERE shard_key_value = %1$s AND documentdb_api_internal.bson_query_match(document, '{ "name": { "$gte": "a" } }'::documentdb_core.bson, '{}'::documentdb_core.bson, 'en-u-ks-level1'::text) ORDER BY documentdb_api_internal.bson_orderby(document, '{ "name": 1 }'::documentdb_core.bson, 'en-u-ks-level1'::text) USING OPERATOR(documentdb_api_internal.<<<) LIMIT 1 FOR UPDATE
+$cmd$, :upd_coll_id));
+                                                                                    run_explain_and_trim                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit
+   Output: ctid, object_id, document, tableoid, (documentdb_api_internal.bson_orderby(document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), ctid
+   ->  LockRows
+         Output: ctid, object_id, document, tableoid, (documentdb_api_internal.bson_orderby(document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), ctid
+         ->  Sort
+               Output: ctid, object_id, document, tableoid, (documentdb_api_internal.bson_orderby(document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)), ctid
+               Sort Key: (documentdb_api_internal.bson_orderby(documents_8132.document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text)) USING <<<
+               ->  Custom Scan (DocumentDBApiExplainQueryScan)
+                     Output: ctid, object_id, document, tableoid, documentdb_api_internal.bson_orderby(document, '{ "name" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level1'::text), ctid
+                     namespaceName: ord_coll_upd_db.upd_coll
+                     indexName: upd_name_en_s1
+                     indexKey: {"name": 1}
+                     indexCollation: en-u-ks-level1
+                     isMultiKey: false
+                     indexBounds: ["name": ["a", { })]
+                     ->  Index Scan using upd_name_en_s1 on documentdb_data.documents_8132
+                           Output: ctid, object_id, document, tableoid
+                           Index Cond: (documents_8132.document @>= '{ "name" : "a", "collation" : "en-u-ks-level1" }'::bson)
+                           Filter: (documents_8132.shard_key_value = 8132)
+(19 rows)
+
+-- The update command picks the same document the ordering implies.
+BEGIN;
+SELECT documentdb_api.update('ord_coll_upd_db', '{ "update": "upd_coll", "updates": [ { "q": { "name": { "$gte": "a" } }, "u": { "$set": { "picked": true } }, "sort": { "name": 1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('ord_coll_upd_db', '{ "find": "upd_coll", "filter": { "picked": true } }');
+                               document                                
+-----------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "name" : "apple", "picked" : true }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_api.update('ord_coll_upd_db', '{ "update": "upd_coll", "updates": [ { "q": { "name": { "$gte": "a" } }, "u": { "$set": { "picked": true } }, "sort": { "name": -1 }, "multi": false, "collation": { "locale": "en", "strength": 1 } } ] }');
+                                                               update                                                               
+------------------------------------------------------------------------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('ord_coll_upd_db', '{ "find": "upd_coll", "filter": { "picked": true } }');
+                                 document                                  
+---------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "99" }, "name" : "filler99", "picked" : true }
+(1 row)
+
+ROLLBACK;
+SELECT documentdb_api.drop_collection('ord_coll_upd_db', 'upd_coll');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
 RESET enable_bitmapscan;
 RESET documentdb.max_non_ordered_term_scan_threshold;
 RESET documentdb.enableOrderByIndexTerm;
@@ -8082,6 +8506,829 @@ RESET documentdb.enableExtendedExplainPlans;
 RESET enable_seqscan;
 DROP SCHEMA collation_ordered_test_schema CASCADE;
 NOTICE:  drop cascades to function collation_ordered_test_schema.gin_bson_index_term_to_bson(bytea)
+-- ===== Section: inherited collation dynamic cursor continuation ======
+-- Seed the immutable default directly in the catalog because collection
+-- creation does not yet accept it. The dynamic continuation must retain and
+-- apply that collation.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_with_skiplimit TO on;
+UPDATE documentdb_api_catalog.collections
+SET options = '{ "collation": { "locale": "en", "numericOrdering": true } }'
+WHERE database_name = 'ord_coll_ordered_db'
+  AND collection_name = 'ord_numord_true';
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+CREATE TEMP TABLE inherited_collation_limit AS
+SELECT cursorpage, continuation, persistconnection
+FROM find_cursor_first_page(
+    'ord_coll_ordered_db',
+    '{ "find": "ord_numord_true", "sort": { "item": 1 }, "hint": "item_numord_true_idx", "limit": 4, "batchSize": 2 }',
+    81004);
+SELECT bson_dollar_project(
+           cursorpage, '{ "cursor.firstBatch._id": 1 }') AS first_page,
+       persistconnection,
+       continuation::text::jsonb ? 'cl' AS has_collation,
+       continuation::text::jsonb ? 'qd' AS dynamic_streaming,
+       bson_dollar_project(
+           continuation, '{ "dc.type": 1, "lim": 1 }') AS continuation_flags
+FROM inherited_collation_limit;
+                                                  first_page                                                  | persistconnection | has_collation | dynamic_streaming |                               continuation_flags                                
+--------------------------------------------------------------------------------------------------------------+-------------------+---------------+-------------------+---------------------------------------------------------------------------------
+ { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "1" } }, { "_id" : { "$numberInt" : "3" } } ] } } | f                 | t             | t                 | { "dc" : { "type" : { "$numberInt" : "3" } }, "lim" : { "$numberLong" : "2" } }
+(1 row)
+
+-- Supported commands cannot remove the immutable default. This catalog-only
+-- fault makes metadata re-resolution binary so continuation must use cl.
+UPDATE documentdb_api_catalog.collections
+SET options = '{}'
+WHERE database_name = 'ord_coll_ordered_db'
+  AND collection_name = 'ord_numord_true';
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+SELECT bson_dollar_project(
+           cursorpage, '{ "cursor.nextBatch._id": 1 }') AS second_page,
+       continuation IS NULL AS exhausted
+FROM cursor_get_more(
+    'ord_coll_ordered_db',
+    '{ "getMore": { "$numberLong": "81004" }, "collection": "ord_numord_true", "batchSize": 2 }',
+    (SELECT continuation FROM inherited_collation_limit));
+                                                 second_page                                                 | exhausted 
+-------------------------------------------------------------------------------------------------------------+-----------
+ { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "5" } }, { "_id" : { "$numberInt" : "2" } } ] } } | t
+(1 row)
+
+DROP TABLE inherited_collation_limit;
+-- Restore the catalog state that preceded this test-only setup.
+UPDATE documentdb_api_catalog.collections
+SET options = '{}'
+WHERE database_name = 'ord_coll_ordered_db'
+  AND collection_name = 'ord_numord_true';
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+RESET documentdb.enable_dynamic_cursor_with_skiplimit;
+RESET documentdb.enableDynamicCursors;
+-- Collated $in point bounds must follow index order without a command sort.
+-- The outer SQL ordering only stabilizes regression output.
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_membership', value::bson, NULL)
+FROM (VALUES
+    ('{ "_id": 40, "a": "short", "b": 0 }'),
+    ('{ "_id": 41, "a": "SHORT", "b": 1 }'),
+    ('{ "_id": 42, "a": "zzz", "b": 2 }'),
+    ('{ "_id": 43, "b": 3 }'),
+    ('{ "_id": 44, "a": ["short", "zzz"], "b": 4 }'),
+    ('{ "_id": 45, "a": "abc", "b": 5 }')
+) AS documents(value);
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(6 rows)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'ord_coll_ordered_db',
+    '{
+        "createIndexes": "ord_membership",
+        "indexes": [{
+            "key": { "a": 1, "b": 1 },
+            "name": "membership_ascending",
+            "collation": { "locale": "en", "strength": 1 },
+            "enableCompositeTerm": true
+        }, {
+            "key": { "a": -1, "b": 1 },
+            "name": "membership_descending",
+            "collation": { "locale": "en", "strength": 1 },
+            "enableCompositeTerm": true
+        }, {
+            "key": { "a": 1, "b": 1 },
+            "name": "membership_simple",
+            "collation": { "locale": "simple" },
+            "enableCompositeTerm": true
+        }]
+    }',
+    TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "4" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SET enable_seqscan TO off;
+SET enable_indexscan TO on;
+SET enable_bitmapscan TO on;
+SET documentdb.enableExtendedExplainPlans TO on;
+SET documentdb.max_non_ordered_term_scan_threshold TO 500;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(4 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(4 rows)
+
+SET documentdb.max_non_ordered_term_scan_threshold TO 1;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(4 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_ascending", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+                                          run_explain_and_trim                                           
+---------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=4 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership
+   indexName: membership_ascending
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level1
+   isMultiKey: true
+   multiKeyPaths: a
+   startBounds: ["a": ["́short", "́short"], "b": (MinKey, MaxKey)]
+   rawBounds: ["a": ["́short", "́short"], ["zzz", "zzz"]]
+   numDuplicates: 1 entries
+   innerScanLoops: 5 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5)]
+   ->  Index Scan using membership_ascending on documents_8133 collection (actual rows=4 loops=1)
+         Index Cond: (document @*= '{ "a" : [ "́short", "zzz" ], "collation" : "en-u-ks-level1" }'::bson)
+(15 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(4 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_descending", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+                                          run_explain_and_trim                                           
+---------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=4 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership
+   indexName: membership_descending
+   indexKey: {"a": -1,"b": 1}
+   indexCollation: en-u-ks-level1
+   isMultiKey: true
+   multiKeyPaths: a
+   startBounds: ["a": DESC["zzz", "zzz"], "b": (MinKey, MaxKey)]
+   rawBounds: ["a": DESC["zzz", "zzz"], DESC["́short", "́short"]]
+   numDuplicates: 1 entries
+   innerScanLoops: 6 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 5)]
+   ->  Index Scan using membership_descending on documents_8133 collection (actual rows=4 loops=1)
+         Index Cond: (document @*= '{ "a" : [ "́short", "zzz" ], "collation" : "en-u-ks-level1" }'::bson)
+(15 rows)
+
+-- The ordered simple-collation path must retain binary $in bound ordering.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "hint": "membership_simple" }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(2 rows)
+
+-- Two absent values still select the ordered path without producing a match.
+SELECT count(*) AS matching_documents
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["no-match", "never"] } }, "hint": "membership_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result;
+ matching_documents 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS matching_documents
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["no-match", "never"] } }, "hint": "membership_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result;
+ matching_documents 
+--------------------
+                  0
+(1 row)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": "short" } }, "hint": "membership_ascending", "collation": { "locale": "en", "strength": 1 } }');
+ERROR:  Expected 'array' type for $in
+-- Scalar-only data keeps the same-field range intersection on the index path.
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_membership_scalar', value::bson, NULL)
+FROM (VALUES
+    ('{ "_id": 40, "a": "short", "b": 0 }'),
+    ('{ "_id": 41, "a": "SHORT", "b": 1 }'),
+    ('{ "_id": 42, "a": "zzz", "b": 2 }'),
+    ('{ "_id": 43, "b": 3 }'),
+    ('{ "_id": 45, "a": "abc", "b": 5 }')
+) AS documents(value);
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(5 rows)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'ord_coll_ordered_db',
+    '{
+        "createIndexes": "ord_membership_scalar",
+        "indexes": [{
+            "key": { "a": 1, "b": 1 },
+            "name": "membership_scalar_ascending",
+            "collation": { "locale": "en", "strength": 1 },
+            "enableCompositeTerm": true
+        }, {
+            "key": { "a": -1, "b": 1 },
+            "name": "membership_scalar_descending",
+            "collation": { "locale": "en", "strength": 1 },
+            "enableCompositeTerm": true
+        }]
+    }',
+    TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "hint": "membership_scalar_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                     document                                     
+----------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "hint": "membership_scalar_ascending", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+                                                                                run_explain_and_trim                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: membership_scalar_ascending
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level1
+   isMultiKey: false
+   startBounds: ["a": ["́short", "́short"], "b": (MinKey, MaxKey)]
+   rawBounds: ["a": ["", "w"]], ["a": ["́short", "́short"], ["zzz", "zzz"]]
+   innerScanLoops: 3 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using membership_scalar_ascending on documents_8134 collection (actual rows=2 loops=1)
+         Index Cond: ((document @*= '{ "a" : [ "́short", "zzz" ], "collation" : "en-u-ks-level1" }'::bson) AND (document @<= '{ "a" : "w", "collation" : "en-u-ks-level1" }'::bson))
+(13 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "hint": "membership_scalar_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                     document                                     
+----------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "hint": "membership_scalar_descending", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$);
+                                                                                run_explain_and_trim                                                                                
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: membership_scalar_descending
+   indexKey: {"a": -1,"b": 1}
+   indexCollation: en-u-ks-level1
+   isMultiKey: false
+   startBounds: ["a": DESC["zzz", "w"], "b": (MinKey, MaxKey)]
+   rawBounds: ["a": DESC["", "w"]], ["a": DESC["zzz", "zzz"], DESC["́short", "́short"]]
+   innerScanLoops: 3 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using membership_scalar_descending on documents_8134 collection (actual rows=2 loops=1)
+         Index Cond: ((document @*= '{ "a" : [ "́short", "zzz" ], "collation" : "en-u-ks-level1" }'::bson) AND (document @<= '{ "a" : "w", "collation" : "en-u-ks-level1" }'::bson))
+(13 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$gte": "w" } }] }, "hint": "membership_scalar_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$gte": "w" } }] }, "hint": "membership_scalar_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+-- Disabling multi-range skip advancement must preserve the same intersection.
+SET documentdb.enable_ordered_saop_multi_range_skip_advance TO off;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$gte": "w" } }] }, "hint": "membership_scalar_ascending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "hint": "membership_scalar_descending", "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                     document                                     
+----------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+RESET documentdb.enable_ordered_saop_multi_range_skip_advance;
+-- Standard permutations must intersect the point and range in index order.
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_membership_scalar', value::bson, NULL)
+FROM (VALUES
+    ('{ "_id": 46, "a": "a", "b": 6 }'),
+    ('{ "_id": 47, "a": "b", "b": 7 }'),
+    ('{ "_id": 48, "a": "Z", "b": 8 }'),
+    ('{ "_id": 49, "a": "z", "b": 9 }')
+) AS documents(value);
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(4 rows)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'ord_coll_ordered_db',
+    '{
+        "createIndexes": "ord_membership_scalar",
+        "indexes": [{
+            "key": { "a": 1, "b": 1 },
+            "name": "raw_bounds_collated",
+            "collation": { "locale": "en", "strength": 2 },
+            "enableCompositeTerm": true
+        }, {
+            "key": { "a": 1, "b": 1 },
+            "name": "raw_bounds_simple",
+            "collation": { "locale": "simple" },
+            "enableCompositeTerm": true
+        }, {
+            "key": { "$**": 1 },
+            "name": "raw_bounds_wildcard",
+            "collation": { "locale": "en", "strength": 2 },
+            "enableOrderedIndex": true
+        }]
+    }',
+    TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "3" }, "numIndexesAfter" : { "$numberInt" : "6" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SET documentdb.max_non_ordered_term_scan_threshold TO 500;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["Z", "b"] } }, { "a": { "$gte": "a" } }] }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "47" }, "a" : "b", "b" : { "$numberInt" : "7" } }
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(3 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["Z", "b"] } }, { "a": { "$gte": "a" } }] }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                             run_explain_and_trim                                                                             
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=3 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: raw_bounds_collated
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   indexBounds: ["a": ["Z", "Z"], "b": (MinKey, MaxKey)], ["a": ["b", "b"], "b": (MinKey, MaxKey)]
+   innerScanLoops: 3 loops
+   scanType: regular
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 1)]
+   ->  Index Scan using raw_bounds_collated on documents_8134 collection (actual rows=3 loops=1)
+         Index Cond: ((document @*= '{ "a" : [ "Z", "b" ], "collation" : "en-u-ks-level2" }'::bson) AND (document @>= '{ "a" : "a", "collation" : "en-u-ks-level2" }'::bson))
+(12 rows)
+
+-- A simple index keeps binary extrema for the same predicates.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["Z", "b"] } }, { "a": { "$gte": "a" } }] }, "hint": "raw_bounds_simple" }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "47" }, "a" : "b", "b" : { "$numberInt" : "7" } }
+(1 row)
+
+-- Distinct raw endpoints that compare equal form a collated point bound.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "z" } }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "z" } }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                        run_explain_and_trim                                                                         
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: raw_bounds_collated
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   indexBounds: ["a": ["Z", "z"], "b": (MinKey, MaxKey)]
+   innerScanLoops: 3 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using raw_bounds_collated on documents_8134 collection (actual rows=2 loops=1)
+         Index Cond: ((document @>= '{ "a" : "Z", "collation" : "en-u-ks-level2" }'::bson) AND (document @<= '{ "a" : "z", "collation" : "en-u-ks-level2" }'::bson))
+(12 rows)
+
+-- Advancing the second path reuses a collated-equal first-path prefix.
+SET documentdb.max_non_ordered_term_scan_threshold TO 1;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "zzzz" }, "b": { "$in": [8, 9] } }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "zzzz" }, "b": { "$in": [8, 9] } }, "hint": "raw_bounds_collated", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                                                                                      run_explain_and_trim                                                                                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: raw_bounds_collated
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   startBounds: ["a": ["Z", "zzzz"], "b": [8, 8]]
+   rawBounds: ["a": ["Z", "zzzz"]], ["b": [8, 8], [9, 9]]
+   innerScanLoops: 3 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using raw_bounds_collated on documents_8134 collection (actual rows=2 loops=1)
+         Index Cond: ((document @>= '{ "a" : "Z", "collation" : "en-u-ks-level2" }'::bson) AND (document @<= '{ "a" : "zzzz", "collation" : "en-u-ks-level2" }'::bson) AND (document @*= '{ "b" : [ { "$numberInt" : "8" }, { "$numberInt" : "9" } ], "collation" : "en-u-ks-level2" }'::bson))
+(13 rows)
+
+SET documentdb.max_non_ordered_term_scan_threshold TO 500;
+-- Wildcard bounds for the same path must keep the tighter collated lower bound.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$gte": "a" } }, { "a": { "$gte": "Z" } }] }, "hint": "raw_bounds_wildcard", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(3 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$gte": "a" } }, { "a": { "$gte": "Z" } }] }, "hint": "raw_bounds_wildcard", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                        run_explain_and_trim                                                                         
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=3 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_scalar
+   indexName: raw_bounds_wildcard
+   indexKey: {"$**": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   indexBounds: ["a": [ { "a": "Z" } ,  { "a": { } } )]
+   innerScanLoops: 11 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 3)]
+   ->  Index Scan using raw_bounds_wildcard on documents_8134 collection (actual rows=3 loops=1)
+         Index Cond: ((document @>= '{ "a" : "a", "collation" : "en-u-ks-level2" }'::bson) AND (document @>= '{ "a" : "Z", "collation" : "en-u-ks-level2" }'::bson))
+(12 rows)
+
+-- Partial $elemMatch merges combine a single range with the remaining points.
+SELECT documentdb_api.insert_one('ord_coll_ordered_db', 'ord_membership_array', value::bson, NULL)
+FROM (VALUES
+    ('{ "_id": 50, "a": ["a", "Z"], "b": 0 }'),
+    ('{ "_id": 51, "a": ["b"], "b": 1 }'),
+    ('{ "_id": 52, "a": ["z"], "b": 2 }'),
+    ('{ "_id": 53, "a": ["a"], "b": 3 }')
+) AS documents(value);
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(4 rows)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'ord_coll_ordered_db',
+    '{
+        "createIndexes": "ord_membership_array",
+        "indexes": [{
+            "key": { "a": 1, "b": 1 },
+            "name": "raw_bounds_array",
+            "collation": { "locale": "en", "strength": 2 },
+            "enableCompositeTerm": true
+        }]
+    }',
+    TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$in": ["Z", "b"], "$gte": "a" } } }, "hint": "raw_bounds_array", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                       document                                        
+---------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "50" }, "a" : [ "a", "Z" ], "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "51" }, "a" : [ "b" ], "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "52" }, "a" : [ "z" ], "b" : { "$numberInt" : "2" } }
+(3 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$in": ["Z", "b"], "$gte": "a" } } }, "hint": "raw_bounds_array", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                                                          run_explain_and_trim                                                                                                           
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=3 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_array
+   indexName: raw_bounds_array
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: true
+   multiKeyPaths: a
+   indexBounds: ["a": ["Z", "Z"], "b": (MinKey, MaxKey)], ["a": ["b", "b"], "b": (MinKey, MaxKey)]
+   innerScanLoops: 3 loops
+   scanType: regular
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2), (isInequality: true, estimatedEntryCount: 1)]
+   ->  Index Scan using raw_bounds_array on documents_8135 collection (actual rows=3 loops=1)
+         Index Cond: (document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "6" }, "value" : [ "Z", "b" ], "isTopLevel" : true }, { "op" : { "$numberInt" : "3" }, "value" : "a", "isTopLevel" : true } ] } }'::bson)
+         Filter: (document @#? '{ "a" : { "$in" : [ "Z", "b" ], "$gte" : "a" }, "collation" : "en-u-ks-level2" }'::bson)
+(14 rows)
+
+SET documentdb.max_non_ordered_term_scan_threshold TO 1;
+-- Ordered variable bounds classify inclusive collated-equal endpoints as a point.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$gte": "Z", "$lte": "z" } }, "b": { "$in": [0, 2] } }, "hint": "raw_bounds_array", "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                       document                                        
+---------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "50" }, "a" : [ "a", "Z" ], "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "52" }, "a" : [ "z" ], "b" : { "$numberInt" : "2" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$gte": "Z", "$lte": "z" } }, "b": { "$in": [0, 2] } }, "hint": "raw_bounds_array", "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                                                                                                                   run_explain_and_trim                                                                                                                                                                   
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiExplainQueryScan) (actual rows=2 loops=1)
+   namespaceName: ord_coll_ordered_db.ord_membership_array
+   indexName: raw_bounds_array
+   indexKey: {"a": 1,"b": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: true
+   multiKeyPaths: a
+   startBounds: ["a": ["Z", "z"], "b": [0, 0]]
+   rawBounds: ["a": ["Z", "z"]], ["b": [0, 0], [2, 2]]
+   innerScanLoops: 2 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 2)]
+   ->  Index Scan using raw_bounds_array on documents_8135 collection (actual rows=2 loops=1)
+         Index Cond: ((document @<> '{ "a" : { "elemMatchIndexOp" : [ { "op" : { "$numberInt" : "3" }, "value" : "Z", "isTopLevel" : true }, { "op" : { "$numberInt" : "5" }, "value" : "z", "isTopLevel" : true } ] } }'::bson) AND (document @*= '{ "b" : [ { "$numberInt" : "0" }, { "$numberInt" : "2" } ], "collation" : "en-u-ks-level2" }'::bson))
+         Filter: (document @#? '{ "a" : { "$gte" : "Z", "$lte" : "z" }, "collation" : "en-u-ks-level2" }'::bson)
+(15 rows)
+
+SET enable_seqscan TO on;
+SET enable_indexscan TO off;
+SET enable_bitmapscan TO off;
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } }, "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(4 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["\u0301short", "zzz"] } } }')
+) AS query_result
+ORDER BY document::text;
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "44" }, "a" : [ "short", "zzz" ], "b" : { "$numberInt" : "4" } }
+(2 rows)
+
+SELECT count(*) AS matching_documents
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": ["no-match", "never"] } }, "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result;
+ matching_documents 
+--------------------
+                  0
+(1 row)
+
+SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership", "filter": { "a": { "$in": "short" } }, "collation": { "locale": "en", "strength": 1 } }');
+ERROR:  Expected 'array' type for $in
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$lte": "w" } }] }, "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                     document                                     
+----------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "40" }, "a" : "short", "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "41" }, "a" : "SHORT", "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["\u0301short", "zzz"] } }, { "a": { "$gte": "w" } }] }, "collation": { "locale": "en", "strength": 1 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+(1 row)
+
+-- Sequential scans must agree with all three collated index paths.
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$in": ["Z", "b"] } }, { "a": { "$gte": "a" } }] }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "47" }, "a" : "b", "b" : { "$numberInt" : "7" } }
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(3 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "$and": [{ "a": { "$gte": "a" } }, { "a": { "$gte": "Z" } }] }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                    document                                    
+--------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "42" }, "a" : "zzz", "b" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(3 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$in": ["Z", "b"], "$gte": "a" } } }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                       document                                        
+---------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "50" }, "a" : [ "a", "Z" ], "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "51" }, "a" : [ "b" ], "b" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "52" }, "a" : [ "z" ], "b" : { "$numberInt" : "2" } }
+(3 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "z" } }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(2 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_scalar", "filter": { "a": { "$gte": "Z", "$lte": "zzzz" }, "b": { "$in": [8, 9] } }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                   document                                   
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "48" }, "a" : "Z", "b" : { "$numberInt" : "8" } }
+ { "_id" : { "$numberInt" : "49" }, "a" : "z", "b" : { "$numberInt" : "9" } }
+(2 rows)
+
+SELECT document::text AS document
+FROM (
+    SELECT document FROM bson_aggregation_find('ord_coll_ordered_db', '{ "find": "ord_membership_array", "filter": { "a": { "$elemMatch": { "$gte": "Z", "$lte": "z" } }, "b": { "$in": [0, 2] } }, "collation": { "locale": "en", "strength": 2 } }')
+) AS query_result
+ORDER BY document::text;
+                                       document                                        
+---------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "50" }, "a" : [ "a", "Z" ], "b" : { "$numberInt" : "0" } }
+ { "_id" : { "$numberInt" : "52" }, "a" : [ "z" ], "b" : { "$numberInt" : "2" } }
+(2 rows)
+
+RESET enable_seqscan;
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+RESET documentdb.enableExtendedExplainPlans;
+RESET documentdb.max_non_ordered_term_scan_threshold;
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
 RESET documentdb.defaultUseCompositeOpClass;
 RESET documentdb_core.enableCollation;

@@ -350,6 +350,7 @@ DollarArrayToObjectAllMustBeArrays,M0083,40396
 DollarArrayToObjectIncorrectArrayLength,M0084,40397
 DollarArrayToObjectBadInputTypeFormat,M0085,40398
 DollarMergeObjectsInvalidType,M0086,40400
+Location40413,M00FP,40413
 Location40414,M0087,40414
 UnknownBsonField,M0088,40415
 Location40485,M0089,40485
@@ -385,6 +386,12 @@ Location50696,M0093,50696
 Location50699,M0094,50699
 Location50700,M0095,50700
 Location50723,M0096,50723
+Location50736,M00FJ,50736
+Location50737,M00FK,50737
+Location50738,M00FL,50738
+Location50739,M00FM,50739
+Location50740,M00FN,50740
+Location50741,M00FO,50741
 Location50752,M0097,50752
 Location50759,M0098,50759
 NotARetryableWriteCommand,M00FB,50768

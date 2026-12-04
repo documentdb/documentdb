@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/planner/bson_aggregation_pipeline_private.h
  *
@@ -90,6 +91,7 @@ typedef enum
 	Stage_InverseMatch = 100,
 	Stage_LookupUnwind,
 	Stage_SortGroup,
+	Stage_Extensible,
 } Stage;
 
 
@@ -161,11 +163,6 @@ typedef struct AggregationPipelineBuildContext
 	/* The number of nested levels (incremented by MigrateSubQuery) */
 	int numNestedLevels;
 
-	/*
-	 * Whether or not to apply the optimization transformation on the stages
-	 */
-	bool optimizePipelineStages;
-
 	/* Whether or not the query has join stages (to optimize subquery behavior) */
 	JoinStageStatus joinStatus;
 
@@ -186,6 +183,9 @@ typedef struct AggregationPipelineBuildContext
 	/* The collection name associated with this request (if applicable) */
 	StringView collectionNameView;
 
+	/* Whether input can come from somewhere other than the original collection. */
+	bool hasIndependentSource;
+
 	/* Whether or not the aggregation query allows direct shard delegation
 	 * This allows queries to go directly against a local shard *iff* it's available.
 	 * This can be done for base streaming queries. TODO: Investigate whether or not
@@ -198,8 +198,28 @@ typedef struct AggregationPipelineBuildContext
 	 * *********************************************************************
 	 */
 
-	/* Whether or not the query requires a persisted cursor */
+	/* Whether or not the query requires a persisted cursor.
+	 *
+	 * This is accumulated as the pipeline is mutated: each stage ORs in its own
+	 * persistence requirement, so during mutation a stage only sees the stages
+	 * before it. In addition, when EnableSubqueryPushdownForMatchOnPersistedCursors
+	 * is on, the final optimized stage list is scanned in the extract/optimize
+	 * phase and this is raised to true up front if any stage forces persistence.
+	 * That lets a stage consult the final cursor kind before the stages that
+	 * follow it have been mutated, so it can avoid transformations that would
+	 * force a streaming-eligible pipeline onto a persistent cursor. The value is
+	 * monotonic (only ever raised from false to true), so the extract-phase scan
+	 * and the per-stage accumulation (including sub-pipeline extracts such as
+	 * resolved views) can only raise it, never clobber an earlier true. The
+	 * final value is the same either way; the early raise only makes it
+	 * available sooner.
+	 */
 	bool requiresPersistentCursor;
+
+	/* whether or not the query will end up with a dynamic persistent cursor
+	 * false negatives are fine (reporting false when it could be true is acceptable)
+	 */
+	bool requiresDynamicFetchAllCursor;
 
 	/* Whether or not the stage can handle a single batch cursor */
 	bool isSingleRowResult;
@@ -242,6 +262,9 @@ typedef struct AggregationPipelineBuildContext
 	 */
 	const char collationString[MAX_ICU_COLLATION_LENGTH];
 
+	/* Whether parsing left the effective collation to collection metadata. */
+	bool shouldResolveDefaultCollation;
+
 	/* *********************************************************************
 	 * Feature tracking fields
 	 * *********************************************************************
@@ -255,6 +278,47 @@ typedef struct AggregationPipelineBuildContext
 		ShardKeyFilter_In = 2,
 	} shardKeyFilterAppliedType;
 } AggregationPipelineBuildContext;
+
+typedef Query *(*MutateQueryForStageFunc)(const bson_value_t *existingValue,
+										  Query *query,
+										  AggregationPipelineBuildContext *context);
+typedef void (*PipelineStagesPreCheckFunc)(const bson_value_t *existingValue,
+										   const AggregationPipelineBuildContext *context);
+typedef bool (*RequiresPersistentCursorFunc)(const bson_value_t *existingValue,
+											 bool *isSingleRowResult);
+typedef bool (*CanInlineLookupStage)(const bson_value_t *stageValue,
+									 const StringView *lookupPath, bool hasLet);
+typedef bool (*IsDynamicCursorFetchAllFunc)(const bson_value_t *existingValue,
+											Query *query);
+
+struct AggregationStageDefinition
+{
+	const char *stage;
+	MutateQueryForStageFunc mutateFunc;
+	RequiresPersistentCursorFunc requiresPersistentCursor;
+	CanInlineLookupStage canInlineLookupStageFunc;
+	bool preservesStableSortOrder;
+	bool canHandleAgnosticQueries;
+
+	/* True only for a projection transform of the input. */
+	bool isProjectTransform;
+	PipelineStagesPreCheckFunc pipelineCheckFunc;
+	bool isOutputStage;
+	bool isMultiJoinUnionStage;
+	bool allowBaseShardTablePushdown;
+
+	/* Whether dynamic cursors must fetch all results into a persisted cursor. */
+	IsDynamicCursorFetchAllFunc isDynamicCursorFetchAllFunc;
+	Stage stageEnum;
+};
+
+/*
+ * Register during shared-preload initialization.
+ * Up to ten distinct stage names are supported; built-in names are reserved.
+ * The definition and name are copied, and stageEnum is set to Stage_Extensible.
+ * Mutation and both cursor callbacks are required; other callbacks are optional.
+ */
+void RegisterAggregationStageExtension(const AggregationStageDefinition *definition);
 
 
 typedef struct
@@ -275,9 +339,17 @@ Aggref * CreateMultiArgAggregate(Oid aggregateFunctionId, List *args, List *argT
 								 ParseState *parseState);
 List * ExtractAggregationStages(const bson_value_t *pipelineValue,
 								AggregationPipelineBuildContext *context);
+List * TryOptimizeAggregationPipelines(List *aggregationStages,
+									   AggregationPipelineBuildContext *context);
 Query * GenerateBaseTableQuery(text *databaseDatum, const StringView *collectionNameView,
 							   pg_uuid_t *collectionUuid, const bson_value_t *indexHint,
 							   AggregationPipelineBuildContext *context);
+Query * GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
+										   StringView *collectionNameView,
+										   pg_uuid_t *collectionUuid, const
+										   bson_value_t *indexHint,
+										   AggregationPipelineBuildContext *context,
+										   List **pipelineStagesToApply);
 Query * GenerateBaseAgnosticQuery(text *databaseDatum,
 								  AggregationPipelineBuildContext *context);
 RangeTblEntry * MakeSubQueryRte(Query *subQuery, int stageNum, int pipelineDepth,
@@ -370,6 +442,7 @@ Query * HandleNativeVectorSearch(const bson_value_t *existingValue, Query *query
 
 /* Metadata based query generators */
 Query * GenerateConfigDatabaseQuery(AggregationPipelineBuildContext *context);
+Query * GenerateAdminDatabaseQuery(AggregationPipelineBuildContext *context);
 
 bool IsPartitionByFieldsOnShardKey(const pgbson *partitionByFields,
 								   const MongoCollection *collection);
@@ -379,6 +452,9 @@ Expr * GenerateMultiExpressionRepathExpression(List *repathArgs,
 Stage GetAggregationStageAtPosition(const List *aggregationStages, int position);
 
 /* Helper methods */
+
+Query * UnionQueries(Query *leftQuery, Query *rightQuery,
+					 AggregationPipelineBuildContext *context);
 
 /* GUC defined in feature_flag_configs.c; consumed by the inline helpers below. */
 extern bool EnableAddShardKeyOnlyOnPrimaryKeyFilters;
@@ -412,6 +488,12 @@ ShouldSkipShardKeyFilterOnBaseTable(AggregationPipelineBuildContext *context)
 		   context->mongoCollection->shardKey == NULL &&
 		   context->mongoCollection->isSingleShardTable;
 }
+
+
+void FillRteForMongoCollection(Query *query, RangeTblEntry *rte,
+							   const char *collectionAlias,
+							   bool *allowShardBaseTable,
+							   MongoCollection *collection);
 
 
 #endif

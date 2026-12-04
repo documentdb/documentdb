@@ -5,9 +5,10 @@
 # `format-check` tasks in `Makefile.toml` invoke them.
 #   cargo gwfmt        - apply the formatting
 #   cargo gwfmt-check  - verify without writing (what CI runs)
+# Omit --all so retained path dependencies keep their upstream formatting.
 [alias]
-gwfmt = "fmt --all -- --config imports_granularity=Crate --config group_imports=StdExternalCrate --config format_code_in_doc_comments=true"
-gwfmt-check = "fmt --all --check -- --config imports_granularity=Crate --config group_imports=StdExternalCrate --config format_code_in_doc_comments=true"
+gwfmt = "fmt -- --config imports_granularity=Crate --config group_imports=StdExternalCrate --config format_code_in_doc_comments=true"
+gwfmt-check = "fmt --check -- --config imports_granularity=Crate --config group_imports=StdExternalCrate --config format_code_in_doc_comments=true"
 
 [unstable]
 registry-auth = false

@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/opclass/bson_gin_composite_entrypoint.c
  *
@@ -44,15 +45,12 @@
  #include "opclass/bson_gin_composite_scan.h"
  #include "opclass/bson_gin_composite_private.h"
  #include "opclass/bson_gin_composite.h"
+ #include "index_am/documentdb_rum_opclass.h"
 
 #define BSON_TREE_PRIVATE
 #include "aggregation/bson_tree_private.h"
 #undef BSON_TREE_PRIVATE
 #include "aggregation/bson_tree.h"
-
-/* CodeSync: pg_documentdb_rum.h */
-#define RUM_SEARCH_MODE_ORDERED 4
-#define RUM_SEARCH_MODE_ORDERED_REVERSE 5
 
 /*
  * Ordered-any requests require ordered execution but leave the direction for
@@ -60,6 +58,12 @@
  * the operator class has no directional preference.
  */
 #define RUM_ORDERED_ANY_SCAN 6
+
+/* Opaque page-level state passed from the high-key check to compare_partial. */
+#define HIGH_KEY_PRECHECKED_PATHS_MASK 0xFF
+#define HIGH_KEY_PRIOR_MATCHES_EQUALITY (1U << 8)
+#define HIGH_KEY_HAS_EQUALITY_PREFIX (1U << 9)
+#define HIGH_KEY_ALLOW_SKIP_SCAN_BOUNDARIES (1U << 10)
 
 typedef enum RumIndexTransformOperation
 {
@@ -81,14 +85,14 @@ typedef struct CompositeTermGenerateState
 	/* The set of index paths for a composite index */
 	const char *indexPaths[INDEX_MAX_KEYS];
 
+	/* the set of index path lengths for a composite index */
+	uint32_t indexPathLengths[INDEX_MAX_KEYS];
+
 	/* The sort orders for each of the paths above. */
 	int8_t sortOrders[INDEX_MAX_KEYS];
 
 	/* the path term metadata per path declared above. */
 	GinEntryPathData pathData[INDEX_MAX_KEYS];
-
-	/* The options on a per path basis for single path terms */
-	BsonGinSinglePathOptions *pathOptions[INDEX_MAX_KEYS];
 
 	/* The current status for index paths per path */
 	IndexTraverseOption matchStatus[INDEX_MAX_KEYS];
@@ -96,8 +100,18 @@ typedef struct CompositeTermGenerateState
 	/* The total number of actual paths */
 	uint32_t pathCount;
 
+	int32_t wildCardIndex;
+
 	List *correlatedTerms;
 } CompositeTermGenerateState;
+
+struct CompositeTermGenerationState
+{
+	BsonGinCompositePathOptions *options;
+	CompositeTermGenerateState termState;
+	IndexTermCreateMetadata overallMetadata;
+	bool enableValueOnlyIndexTerms;
+};
 
 
 typedef struct
@@ -147,58 +161,6 @@ typedef struct IndexProjectionCache
 	int numPaths;
 } IndexProjectionCache;
 
-
-#define MAX_STRATEGIES (8)
-PGDLLIMPORT typedef struct RumConfig
-{
-	Oid addInfoTypeOid;
-
-	struct
-	{
-		StrategyNumber strategy;
-		ScanDirection direction;
-	}       strategyInfo[MAX_STRATEGIES];
-
-	bool skipGenerateEmptyEntries;
-	bool compareFunctionHasRecheck;
-	bool enableOpClassMetadataStorage;
-	bool enableHighKeyOptimization;
-}   RumConfig;
-
-/*
- * Metadata blob reservation for the composite index.
- * bit0 - isMultiKey
- * bit1-33 - pathWiseMultiKey
- * bit34 - reduced correlated
- * bit35 - truncated
- * bit36-42 - perPathTruncated
- * 43-63 -> Unused
- */
-typedef uint64_t RumCompositeIndexMetadataBitMask;
-
-/* The multikey bit is the LSB which just globally says if the index is multikey. */
-#define CompositeIndexMetadata_MultiKeyBitMask 0x1
-
-/* The next 32 bits store the path-wise multikey information. */
-#define CompositeIndexMetadata_PathWiseMultiKeyBitPosition 1
-
-/* The next bit (34) indicates if the index is reduced and correlated. */
-#define CompositeIndexMetadata_ReducedCorrelatedBitPosition 34
-#define CompositeIndexMetadata_ReducedCorrelatedBitMask (1ULL << \
-														 CompositeIndexMetadata_ReducedCorrelatedBitPosition)
-
-/* The next bit (35) indicates if the index is truncated. */
-#define CompositeIndexMetadata_TruncatedBitPosition 35
-#define CompositeIndexMetadata_TruncationBitMask (1ULL << \
-												  CompositeIndexMetadata_TruncatedBitPosition)
-
-/* The next 6 bits (36-41) store the path-wise truncated information. Only the
- * first 6 paths are tracked per-path; truncation on any later path is lossy and
- * is reflected only in the global truncated bit (35) above. */
-#define CompositeIndexMetadata_PerPathTruncatedBitPosition 36
-#define CompositeIndexMetadata_PerPathTruncatedBitCount 6
-#define CompositeIndexMetadata_PerPathTruncatedBitMask 0x3F
-
 /* --------------------------------------------------------- */
 /* Top level exports */
 /* --------------------------------------------------------- */
@@ -220,16 +182,24 @@ extern bool EnablePartialMatchHasRecheck;
 extern bool EnableFailureOnParallelIndexArrays;
 extern bool EnableHighKeyOptimization;
 extern bool EnableFailureOnParallelIndexArraysForMetadataTracking;
-extern bool EnableDynamicCursorDedupTracking;
-extern bool EnableCompositeSecondaryPathOrderPushdown;
+extern bool EnableReducedCorrelatedNonMultiKeyOrderBy;
+extern bool EnableOrderedSaopMultiRangeSkipAdvance;
+extern bool EnableUniqueNullMissingSemantics;
+extern bool EnableValueOnlyIndexTerms;
+extern bool EnableEmptyArrayMultiKeyMarking;
 
+static void InitializeCompositeTermGenerateState(CompositeTermGenerateState *termState,
+												 BsonGinCompositePathOptions *options);
 static void ValidateCompositePathSpec(const char *prefix);
 static Size FillCompositePathSpec(const char *prefix, void *buffer);
 static Size FillCompositePathSpecFromBson(pgbson *bson, void *buffer, bool isIndexSpec);
 static Datum * GenerateCompositeTermsCore(pgbson *doc,
 										  BsonGinCompositePathOptions *options,
 										  int32_t *nentries, bool addMetadataTerms,
-										  uint64_t *termBlobMetadata);
+										  uint64_t *termBlobMetadata,
+										  const CompositeTermGenerationState *
+										  preparedState,
+										  bool reportEmptyArrayAsMultiKey);
 static int32_t GetIndexPathsFromOptions(BsonGinCompositePathOptions *options,
 										const char **indexPaths,
 										int8_t *sortOrders);
@@ -248,6 +218,7 @@ static void ParseBoundsForCompositeOperator(pgbsonelement *singleElement, const
 											int32_t numPaths,
 											int32_t wildcardPathIndex,
 											ScanDirection *scanDirection,
+											bool *requiresOrderedScan,
 											VariableIndexBounds *variableBounds,
 											const char *indexCollation,
 											bool hasArrayPaths,
@@ -258,19 +229,28 @@ static bytea * BuildTermForBounds(CompositeQueryRunData *runData,
 								  IndexTermCreateMetadata *compositeMetadata,
 								  CompositeRowBounds *minBounds,
 								  bool *partialMatch, const char **indexPaths,
-								  uint32_t *indexPathLengths, int8_t *sortOrders);
+								  uint32_t *indexPathLengths, int8_t *sortOrders,
+								  bool hasTruncatedIndexTerms,
+								  uint32_t truncatedPathBitMask,
+								  bool enableMetadataBasedTracking);
 static void ParseCompositeQuerySpec(pgbson *querySpec, pgbsonelement *singleElement,
 									bool *isMultiKey,
 									bool *hasCorrelatedReducedTerms,
 									bool *supportsOrderedOperatorScans,
 									uint32_t *multiKeyBitMask,
-									bool *projectRawIndexTuple);
+									bool *projectRawIndexTuple,
+									bool *hasTruncatedIndexTerms,
+									uint32_t *truncatedPathBitMask);
 static int32_t RunCompareOnBounds(CompositeIndexBounds *bounds,
 								  SerializedCompositeTermPair *termPair,
 								  bool hasEqualityPrefix, bool isBackwardScan,
 								  bool isWildcardMatch, bool allowSkipScanBoundaries,
 								  bool *priorMatchesEquality, bool *hasUnspecifiedPrefix,
-								  const char *collation);
+								  const char *collation, bool *requiresRecheck);
+static int32_t CompareIndexTermToBound(SerializedCompositeTermPair *termPair,
+									   CompositeSingleBound *bound, bool isWildCardMatch,
+									   const char *collation, bool *isComparisonValid,
+									   bool *requiresRecheck);
 static int AdvanceOrderedScanData(CompositeQueryRunData *runData,
 								  SerializedCompositeTermPair *serializedTermsSet,
 								  int compareIndex, bool *hasNoScalarArrayBounds);
@@ -286,7 +266,7 @@ static void OptimizeVariableBoundsForOrderedScans(CompositeQueryRunData *runData
 												  bool hasArrayPaths);
 static int RunCompareOnOrderedIndexSet(CompositeQueryRunData *runData,
 									   SerializedCompositeTermPair *serializedTermsSet,
-									   bool *hasTruncation);
+									   bool *requiresRecheck);
 static Datum * GenerateCompositeExtractQueryUniqueEqual(pgbson *bson,
 														BsonGinCompositePathOptions *
 														options,
@@ -308,9 +288,11 @@ static Datum * ProcessStandardCompositeQueryEntries(int32_t totalPathTerms,
 													const char **indexPaths,
 													uint32_t *indexPathLengths,
 													int8_t *sortOrders, bool
-													isOrderedScan);
-static Datum * ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
-												   IndexTermCreateMetadata *
+													isOrderedScan,
+													bool hasTruncatedIndexTerms,
+													uint32_t truncatedPathBitMask,
+													bool enableMetadataBasedTracking);
+static Datum * ProcessOrderedCompositeQueryEntries(IndexTermCreateMetadata *
 												   singlePathMetadata,
 												   IndexTermCreateMetadata *
 												   compositeMetadata,
@@ -322,11 +304,15 @@ static Datum * ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 												   uint32_t *indexPathLengths,
 												   int8_t *sortOrders, bool hasArrayPaths,
 												   bool isOrderedScan,
-												   int32_t *searchMode);
+												   int32_t *searchMode,
+												   bool hasTruncatedIndexTerms,
+												   uint32_t truncatedPathBitMask,
+												   bool enableMetadataBasedTracking);
 static int RunCompareOnStandardIndexSet(CompositeQueryRunData *runData,
 										SerializedCompositeTermPair *serializedTermsSet,
 										int32_t precheckedPaths,
-										bool *hasTruncation);
+										uint32_t highKeyMatchState,
+										bool *requiresRecheck);
 
 inline static IndexTermCreateMetadata
 GetSinglePathTermCreateMetadata(void *options, int32_t numPaths)
@@ -410,9 +396,14 @@ gin_bson_composite_path_extract_value(PG_FUNCTION_ARGS)
 		(BsonGinCompositePathOptions *) PG_GET_OPCLASS_OPTIONS();
 
 	bool addMetadataTerms = true;
+
+	/* Report the empty array counter only on the index write path */
+	bool reportEmptyArrayAsMultiKey = true;
 	Datum *indexEntries = GenerateCompositeTermsCore(bson, options, nentries,
 													 addMetadataTerms,
-													 termBlobMetadata);
+													 termBlobMetadata, NULL,
+													 reportEmptyArrayAsMultiKey);
+
 	PG_RETURN_POINTER(indexEntries);
 }
 
@@ -550,11 +541,14 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 	bool isCorrelatedReducedScan = false;
 	bool supportsOrderedOperatorScans = false;
 	uint32_t multiKeyBitMask = 0;
+	bool hasTruncatedIndexTerms = false;
+	uint32_t truncatedPathBitMask = 0;
 
 	bool projectRawIndexTuple = false;
 
 	/* Round 1, collect fixed index bounds and collect variable index bounds */
 	ScanDirection scanDir = NoMovementScanDirection;
+	bool requiresOrderedScan = false;
 	if (strategy == BSON_INDEX_STRATEGY_UNIQUE_EQUAL)
 	{
 		if (*searchMode == RUM_ORDERED_ANY_SCAN)
@@ -582,7 +576,7 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 
 		ParseOperatorStrategy(indexPaths, indexPathLengths, sortOrders, numPaths,
 							  metaInfo->wildcardPathIndex, &singleElement, strategy,
-							  &scanDir, &variableBounds,
+							  &scanDir, &requiresOrderedScan, &variableBounds,
 							  metaInfo->collation,
 							  hasArrayPaths, multiKeyBitMask,
 							  options->enableMetadataBasedTracking);
@@ -594,11 +588,14 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 								&isCorrelatedReducedScan,
 								&supportsOrderedOperatorScans,
 								&multiKeyBitMask,
-								&projectRawIndexTuple);
+								&projectRawIndexTuple,
+								&hasTruncatedIndexTerms,
+								&truncatedPathBitMask);
 		ParseBoundsForCompositeOperator(&singleElement, indexPaths, indexPathLengths,
 										sortOrders, numPaths,
 										metaInfo->wildcardPathIndex,
 										&scanDir,
+										&requiresOrderedScan,
 										&variableBounds,
 										metaInfo->collation,
 										hasArrayPaths, multiKeyBitMask,
@@ -614,6 +611,7 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 	{
 		metaInfo->dedupState = variableBounds.dedupState;
 	}
+	metaInfo->numGroupKeyPaths = variableBounds.numGroupKeyPaths;
 	metaInfo->isOrderedScan = (*searchMode == RUM_SEARCH_MODE_ORDERED ||
 							   *searchMode == RUM_SEARCH_MODE_ORDERED_REVERSE ||
 							   *searchMode == RUM_ORDERED_ANY_SCAN);
@@ -659,6 +657,27 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 		metaInfo->isOrderedScan = true;
 		metaInfo->isBackwardScan = false;
 	}
+	else if (*searchMode == RUM_SEARCH_MODE_ORDERED)
+	{
+		/* The physical layer wants a forward scan */
+		metaInfo->isOrderedScan = true;
+		metaInfo->isBackwardScan = false;
+	}
+	else if (*searchMode == RUM_SEARCH_MODE_ORDERED_REVERSE)
+	{
+		/* The physical layer wants a backward scan */
+		metaInfo->isOrderedScan = true;
+		metaInfo->isBackwardScan = true;
+	}
+	else if (requiresOrderedScan)
+	{
+		/* The operator classes request an ordered scan of any kind, but the physical
+		 * opclass did not provide one - just do a forward walk.
+		 */
+		*searchMode = RUM_SEARCH_MODE_ORDERED;
+		metaInfo->isOrderedScan = true;
+		metaInfo->isBackwardScan = false;
+	}
 
 	/* First thing to check: Optimization - if no arrays and there are bounds with 1 bound
 	 * add it to the global bounds
@@ -680,6 +699,7 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 	 * with each of the boundaries.
 	 */
 	int32_t totalPathTerms = 1;
+	bool termPathsOverflowed = false;
 
 	/* These are the scan keys to validate in consistent checks */
 	runData->metaInfo->numScanKeys = list_length(variableBounds.variableBoundsList);
@@ -702,6 +722,7 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 			{
 				/* If one scanKey is unsatisfiable then the query is not satisfiable */
 				totalPathTerms = 0;
+				termPathsOverflowed = false;
 			}
 
 			/* Insert the index into the active key */
@@ -721,7 +742,14 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 											 (list_length(
 												  pathScanTermMap[i].scanKeyIndexList) >
 											  1);
-				totalPathTerms = totalPathTerms * pathScanTermMap[i].numTermsPerPath;
+				if (!termPathsOverflowed &&
+					totalPathTerms > 0 &&
+					__builtin_mul_overflow(totalPathTerms,
+										   pathScanTermMap[i].numTermsPerPath,
+										   &totalPathTerms))
+				{
+					termPathsOverflowed = true;
+				}
 			}
 		}
 	}
@@ -739,10 +767,11 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 	 */
 	Datum *entries;
 	if (supportsOrderedOperatorScans &&
-		MaxNonOrderedTermScanThreshold > 0 &&
-		totalPathTerms > MaxNonOrderedTermScanThreshold)
+		((MaxNonOrderedTermScanThreshold > 0 &&
+		  totalPathTerms > MaxNonOrderedTermScanThreshold) ||
+		 termPathsOverflowed))
 	{
-		entries = ProcessOrderedCompositeQueryEntries(totalPathTerms, &singlePathMetadata,
+		entries = ProcessOrderedCompositeQueryEntries(&singlePathMetadata,
 													  &compositeMetadata, nentries,
 													  partialmatch, extra_data,
 													  runData, &variableBounds,
@@ -750,7 +779,14 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 													  indexPathLengths, sortOrders,
 													  hasArrayPaths,
 													  metaInfo->isOrderedScan,
-													  searchMode);
+													  searchMode,
+													  hasTruncatedIndexTerms,
+													  truncatedPathBitMask,
+													  options->enableMetadataBasedTracking);
+	}
+	else if (termPathsOverflowed)
+	{
+		ereport(ERROR, (errmsg("Query generates too many index terms to process")));
 	}
 	else
 	{
@@ -765,7 +801,7 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 			ReportFeatureUsage(FEATURE_QUERY_ORDERED_SAOP_50_TERMS);
 		}
 
-		entries = ProcessStandardCompositeQueryEntries(totalPathTerms,
+		entries = ProcessStandardCompositeQueryEntries((int32_t) totalPathTerms,
 													   &singlePathMetadata,
 													   &compositeMetadata,
 													   pathScanTermMap, nentries,
@@ -773,7 +809,11 @@ gin_bson_composite_path_extract_query(PG_FUNCTION_ARGS)
 													   runData, &variableBounds,
 													   indexPaths,
 													   indexPathLengths, sortOrders,
-													   metaInfo->isOrderedScan);
+													   metaInfo->isOrderedScan,
+													   hasTruncatedIndexTerms,
+													   truncatedPathBitMask,
+													   options->
+													   enableMetadataBasedTracking);
 	}
 
 	PG_RETURN_POINTER(entries);
@@ -790,7 +830,10 @@ ProcessStandardCompositeQueryEntries(int32_t totalPathTerms,
 									 CompositeQueryRunData *runData,
 									 VariableIndexBounds *variableBounds,
 									 const char **indexPaths, uint32_t *indexPathLengths,
-									 int8_t *sortOrders, bool isOrderedScan)
+									 int8_t *sortOrders, bool isOrderedScan,
+									 bool hasTruncatedIndexTerms,
+									 uint32_t truncatedPathBitMask,
+									 bool enableMetadataBasedTracking)
 {
 	*nentries = totalPathTerms;
 	*partialmatch = (bool *) palloc0(sizeof(bool) * (totalPathTerms + 1));
@@ -803,7 +846,9 @@ ProcessStandardCompositeQueryEntries(int32_t totalPathTerms,
 		bytea *term = BuildTermForBounds(runData, singlePathMetadata, compositeMetadata,
 										 variableBounds->minBounds,
 										 &(*partialmatch)[0], indexPaths,
-										 indexPathLengths, sortOrders);
+										 indexPathLengths, sortOrders,
+										 hasTruncatedIndexTerms, truncatedPathBitMask,
+										 enableMetadataBasedTracking);
 		extraDataArray[0] = (Pointer) runData;
 		entries[0] = PointerGetDatum(term);
 	}
@@ -825,15 +870,21 @@ ProcessStandardCompositeQueryEntries(int32_t totalPathTerms,
 											 compositeMetadata,
 											 variableBounds->minBounds,
 											 &(*partialmatch)[i], indexPaths,
-											 indexPathLengths, sortOrders);
+											 indexPathLengths, sortOrders,
+											 hasTruncatedIndexTerms,
+											 truncatedPathBitMask,
+											 enableMetadataBasedTracking);
 
 			extraDataArray[i] = (Pointer) runDataCopy;
 			entries[i] = PointerGetDatum(term);
 		}
 	}
 
-	if ((runData->metaInfo->hasTruncation ||
-		 runData->metaInfo->requiresRecheckOnTruncatedIndex) &&
+	/*
+	 * Ordered scans must have one entry, so it cannot also carry the
+	 * root truncated term. Ordered callbacks handle truncated matches directly.
+	 */
+	if (runData->metaInfo->queryTruncationFlags != CompositeQueryTruncation_None &&
 		!isOrderedScan)
 	{
 		*nentries = totalPathTerms + 1;
@@ -849,19 +900,21 @@ ProcessStandardCompositeQueryEntries(int32_t totalPathTerms,
 
 static int
 CompareCompositeIndexBoundsForOrderedScan(const void *a, const void *b,
-										  void *backwardScanVoid)
+										  void *compareMetadataVoid)
 {
 	CompositeIndexBounds *boundA = (CompositeIndexBounds *) a;
 	CompositeIndexBounds *boundB = (CompositeIndexBounds *) b;
-	bool isBackwardScan = *((bool *) backwardScanVoid);
+	const CompareMetadata *compareMetadata = compareMetadataVoid;
+	bool isBackwardScan = compareMetadata->isBackwardScan;
 	bool isComparisonValidIgnore = false;
 	int cmp;
 	if (isBackwardScan)
 	{
 		/* For a backward scan, compare by upperbound first */
-		cmp = CompareBsonValueAndType(&boundA->upperBound.bound,
-									  &boundB->upperBound.bound,
-									  &isComparisonValidIgnore);
+		cmp = CompareBsonValueAndTypeWithCollation(&boundA->upperBound.bound,
+												   &boundB->upperBound.bound,
+												   &isComparisonValidIgnore,
+												   compareMetadata->collation);
 		if (cmp != 0)
 		{
 			/* return upperBound by max first (descending order) */
@@ -869,26 +922,29 @@ CompareCompositeIndexBoundsForOrderedScan(const void *a, const void *b,
 		}
 
 		/* If upper bounds are equal then compare by lower bound */
-		cmp = CompareBsonValueAndType(&boundA->lowerBound.bound,
-									  &boundB->lowerBound.bound,
-									  &isComparisonValidIgnore);
+		cmp = CompareBsonValueAndTypeWithCollation(&boundA->lowerBound.bound,
+												   &boundB->lowerBound.bound,
+												   &isComparisonValidIgnore,
+												   compareMetadata->collation);
 		return -cmp;
 	}
 	else
 	{
 		/* in forward scans sort by minBound ascending order */
-		cmp = CompareBsonValueAndType(&boundA->lowerBound.bound,
-									  &boundB->lowerBound.bound,
-									  &isComparisonValidIgnore);
+		cmp = CompareBsonValueAndTypeWithCollation(&boundA->lowerBound.bound,
+												   &boundB->lowerBound.bound,
+												   &isComparisonValidIgnore,
+												   compareMetadata->collation);
 		if (cmp != 0)
 		{
 			return cmp;
 		}
 
 		/* If lower bounds are equal then compare by upper bound */
-		cmp = CompareBsonValueAndType(&boundA->upperBound.bound,
-									  &boundB->upperBound.bound,
-									  &isComparisonValidIgnore);
+		cmp = CompareBsonValueAndTypeWithCollation(&boundA->upperBound.bound,
+												   &boundB->upperBound.bound,
+												   &isComparisonValidIgnore,
+												   compareMetadata->collation);
 		return cmp;
 	}
 }
@@ -902,8 +958,7 @@ CompareCompositeIndexBoundsForOrderedScan(const void *a, const void *b,
  * revs the ordered path data to keep the keys moving forward.
  */
 static Datum *
-ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
-									IndexTermCreateMetadata *singlePathMetadata,
+ProcessOrderedCompositeQueryEntries(IndexTermCreateMetadata *singlePathMetadata,
 									IndexTermCreateMetadata *compositeMetadata,
 									int32_t *nentries, bool **partialmatch,
 									Pointer **extra_data,
@@ -912,7 +967,10 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 									const char **indexPaths, uint32_t *indexPathLengths,
 									int8_t *sortOrders, bool hasArrayPaths, bool
 									isOrderedScan,
-									int32_t *searchMode)
+									int32_t *searchMode,
+									bool hasTruncatedIndexTerms,
+									uint32_t truncatedPathBitMask,
+									bool enableMetadataBasedTracking)
 {
 	*nentries = 1;
 	*partialmatch = (bool *) palloc0(sizeof(bool) * 1);
@@ -926,7 +984,9 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 		bytea *term = BuildTermForBounds(runData, singlePathMetadata, compositeMetadata,
 										 variableBounds->minBounds,
 										 &(*partialmatch)[0], indexPaths,
-										 indexPathLengths, sortOrders);
+										 indexPathLengths, sortOrders,
+										 hasTruncatedIndexTerms, truncatedPathBitMask,
+										 enableMetadataBasedTracking);
 		extraDataArray[0] = (Pointer) runData;
 		entries[0] = PointerGetDatum(term);
 	}
@@ -979,7 +1039,7 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 			   sizeof(CompositeIndexBounds) * runData->metaInfo->numIndexPaths);
 
 		/* duplicate the index recheck functions so that runData can be reset */
-		for (int i = 0; i < runData->metaInfo->numScanKeys; i++)
+		for (int i = 0; i < runData->metaInfo->numIndexPaths; i++)
 		{
 			if (data->baseIndexBounds[i].indexRecheckFunctions != NIL)
 			{
@@ -1003,9 +1063,14 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 			entry->boundsSet = set;
 			entry->currentOperatorIndex = 0;
 
+			CompareMetadata compareMetadata = {
+				.isBackwardScan = data->perPathEntries[set->indexAttribute].
+								  isEntryScanBackwards,
+				.collation = metadata[set->indexAttribute].collation
+			};
 			qsort_arg(&set->bounds[0], set->numBounds, sizeof(CompositeIndexBounds),
 					  CompareCompositeIndexBoundsForOrderedScan,
-					  &data->perPathEntries[set->indexAttribute].isEntryScanBackwards);
+					  &compareMetadata);
 			data->perPathEntries[set->indexAttribute].entries =
 				lappend(data->perPathEntries[set->indexAttribute].entries, entry);
 
@@ -1021,9 +1086,10 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 				if (bound->lowerBound.isBoundInclusive &&
 					bound->upperBound.isBoundInclusive &&
 					bound->lowerBound.bound.value_type != BSON_TYPE_EOD &&
-					CompareBsonValueAndType(&bound->lowerBound.bound,
-											&bound->upperBound.bound,
-											&isComparisonValidIgnore) == 0)
+					CompareBsonValueAndTypeWithCollation(&bound->lowerBound.bound,
+														 &bound->upperBound.bound,
+														 &isComparisonValidIgnore,
+														 compareMetadata.collation) == 0)
 				{
 					bound->isEqualityBound = true;
 				}
@@ -1048,7 +1114,9 @@ ProcessOrderedCompositeQueryEntries(int32_t totalPathTerms,
 										 compositeMetadata,
 										 variableBounds->minBounds,
 										 &partialMatchInnerIgnore, indexPaths,
-										 indexPathLengths, sortOrders);
+										 indexPathLengths, sortOrders,
+										 hasTruncatedIndexTerms, truncatedPathBitMask,
+										 enableMetadataBasedTracking);
 
 		/* Set partialMatch */
 		(*partialmatch)[0] = true;
@@ -1096,7 +1164,8 @@ OptimizeVariableBoundsForQuery(CompositeQueryRunData *runData,
 		if (!hasArrayPaths)
 		{
 			variableBounds->variableBoundsList =
-				MergeWildCardSingleVariableBounds(variableBounds->variableBoundsList);
+				MergeWildCardSingleVariableBounds(variableBounds->variableBoundsList,
+												  runData->metaInfo->collation);
 		}
 	}
 	else
@@ -1155,7 +1224,8 @@ gin_bson_composite_path_compare_partial(PG_FUNCTION_ARGS)
 	Pointer extraData = PG_GETARG_POINTER(3);
 
 	bool *recheckEntry = PG_NARGS() > 4 ? (bool *) PG_GETARG_POINTER(4) : NULL;
-	int32_t precheckedPaths = PG_NARGS() > 5 ? PG_GETARG_INT32(5) : 0;
+	uint32_t highKeyMatchState = PG_NARGS() > 5 ? PG_GETARG_UINT32(5) : 0;
+	int32_t precheckedPaths = highKeyMatchState & HIGH_KEY_PRECHECKED_PATHS_MASK;
 
 	CompositeQueryRunData *runData = (CompositeQueryRunData *) extraData;
 	SerializedCompositeTermPair serializedTerms[INDEX_MAX_KEYS] = { 0 };
@@ -1265,7 +1335,7 @@ gin_bson_composite_path_compare_partial(PG_FUNCTION_ARGS)
 	}
 
 	int compareResult;
-	bool hasTruncation = false;
+	bool requiresRecheck = false;
 	if (EnableHighKeyOptimization &&
 		precheckedPaths == runData->metaInfo->numIndexPaths)
 	{
@@ -1276,7 +1346,8 @@ gin_bson_composite_path_compare_partial(PG_FUNCTION_ARGS)
 	{
 		compareResult = RunCompareOnStandardIndexSet(runData, serializedTerms,
 													 precheckedPaths,
-													 &hasTruncation);
+													 highKeyMatchState,
+													 &requiresRecheck);
 	}
 	else
 	{
@@ -1286,11 +1357,11 @@ gin_bson_composite_path_compare_partial(PG_FUNCTION_ARGS)
 		 */
 		Assert(precheckedPaths == 0);
 		compareResult = RunCompareOnOrderedIndexSet(runData, serializedTerms,
-													&hasTruncation);
+													&requiresRecheck);
 	}
 
 	if (recheckEntry && compareResult == 0 &&
-		(hasTruncation || runData->metaInfo->requiresRuntimeRecheck))
+		(requiresRecheck || runData->metaInfo->requiresRuntimeRecheck))
 	{
 		/* With extended comparePartial on ordered scans, we can return 2 to signify recheck */
 		*recheckEntry = true;
@@ -1306,7 +1377,7 @@ RunCompareOnPathIndex(CompositeQueryRunData *runData,
 					  SerializedCompositeTermPair serializedTerms[INDEX_MAX_KEYS],
 					  bool allowSkipScanBoundaries,
 					  bool *priorMatchesEquality, bool *hasUnspecifiedPrefix,
-					  bool *hasEqualityPrefix, int compareIndex)
+					  bool *hasEqualityPrefix, int compareIndex, bool *requiresRecheck)
 {
 	/* No early-return for empty bounds: RunCompareOnBounds already handles the
 	 * EOD case (sets *hasUnspecifiedPrefix = true and returns 0), so we always
@@ -1318,7 +1389,7 @@ RunCompareOnPathIndex(CompositeQueryRunData *runData,
 		*hasEqualityPrefix,
 		runData->metaInfo->isBackwardScan, runData->wildcardPath != NULL,
 		allowSkipScanBoundaries, priorMatchesEquality, hasUnspecifiedPrefix,
-		runData->metaInfo->collation);
+		runData->metaInfo->collation, requiresRecheck);
 	if (compareInBounds != 0)
 	{
 		return compareInBounds;
@@ -1337,6 +1408,10 @@ RunCompareOnPathIndex(CompositeQueryRunData *runData,
 		}
 	}
 
+	*requiresRecheck |=
+		runData->indexBounds[compareIndex].requiresRecheckOnTruncatedIndex &&
+		IsSerializedIndexTermTruncated(serializedTerms[compareIndex].serializedTerm);
+
 	return 0;
 }
 
@@ -1345,28 +1420,34 @@ static int
 RunCompareOnStandardIndexSet(CompositeQueryRunData *runData,
 							 SerializedCompositeTermPair *serializedTerms,
 							 int32_t precheckedPaths,
-							 bool *hasTruncation)
+							 uint32_t highKeyMatchState,
+							 bool *requiresRecheck)
 {
 	bool priorMatchesEquality = true;
 	bool hasEqualityPrefix = true;
 	bool allowSkipScanBoundaries = false;
-	int32_t compareIndex = (EnableHighKeyOptimization && precheckedPaths >= 0) ?
-						   precheckedPaths : 0;
+	int32_t compareIndex = 0;
+	if (EnableHighKeyOptimization && precheckedPaths > 0)
+	{
+		compareIndex = precheckedPaths;
+		priorMatchesEquality = (highKeyMatchState & HIGH_KEY_PRIOR_MATCHES_EQUALITY) != 0;
+		hasEqualityPrefix = (highKeyMatchState & HIGH_KEY_HAS_EQUALITY_PREFIX) != 0;
+		allowSkipScanBoundaries = (highKeyMatchState &
+								   HIGH_KEY_ALLOW_SKIP_SCAN_BOUNDARIES) != 0;
+	}
+
 	for (; compareIndex < runData->metaInfo->numIndexPaths; compareIndex++)
 	{
 		bool hasUnspecifiedPrefix = false;
 		int cmp = RunCompareOnPathIndex(runData, serializedTerms,
 										allowSkipScanBoundaries, &priorMatchesEquality,
 										&hasUnspecifiedPrefix, &hasEqualityPrefix,
-										compareIndex);
+										compareIndex, requiresRecheck);
 		if (cmp != 0)
 		{
 			return cmp;
 		}
 
-		*hasTruncation = *hasTruncation ||
-						 IsSerializedIndexTermTruncated(
-			serializedTerms[compareIndex].serializedTerm);
 		allowSkipScanBoundaries = allowSkipScanBoundaries || hasUnspecifiedPrefix;
 	}
 
@@ -1436,10 +1517,10 @@ PinEqualityBoundForRange(CompositeQueryRunData *runData,
 		 * This can happen when we have multiple bounds on the same path and we advance the bounds but not the equality term.
 		 */
 		bool isCompareisonValid = false;
-		const char *collationString = NULL;
+		const char *indexCollation = runData->metaInfo->collation;
 		if (CompareBsonIndexTerm(&entries->currentPathEqualityTermValue,
 								 &serializedTerms[compareIndex].term,
-								 &isCompareisonValid, collationString) == 0)
+								 &isCompareisonValid, indexCollation) == 0)
 		{
 			return;
 		}
@@ -1520,7 +1601,7 @@ PinEqualityBoundForRange(CompositeQueryRunData *runData,
 static int
 RunCompareOnOrderedIndexSet(CompositeQueryRunData *runData,
 							SerializedCompositeTermPair *serializedTerms,
-							bool *hasTruncation)
+							bool *requiresRecheck)
 {
 	bool hasUnspecifiedPrefix = false;
 	bool hasSkipScanBoundary = false;
@@ -1538,7 +1619,8 @@ RunCompareOnOrderedIndexSet(CompositeQueryRunData *runData,
 											  allowSkipScanBoundaries,
 											  &priorMatchesEquality,
 											  &hasUnspecifiedPrefix,
-											  &hasOrderedEqualityPrefix, compareIndex);
+											  &hasOrderedEqualityPrefix, compareIndex,
+											  requiresRecheck);
 
 		/* If the compare Result was a mismatch, check whether it hit termination */
 		if (compareResult == 1)
@@ -1573,9 +1655,6 @@ RunCompareOnOrderedIndexSet(CompositeQueryRunData *runData,
 		}
 		else
 		{
-			*hasTruncation = *hasTruncation ||
-							 IsSerializedIndexTermTruncated(
-				serializedTerms[compareIndex].serializedTerm);
 			priorMatchesEquality = true;
 			hasSkipScanBoundary = false;
 			if (!runData->indexBounds[compareIndex].isEqualityBound &&
@@ -1607,6 +1686,7 @@ MoveUnsatisfiableBoundForward(CompositeQueryRunData *runData, int compareIndex)
 	ListCell *pathCell;
 
 	bool isBackwardScan = entryData->perPathEntries[compareIndex].isEntryScanBackwards;
+	const char *indexCollation = runData->metaInfo->collation;
 
 	/* The current mininum of the upper bound is in runData */
 	CompositeSingleBound currentMax = isBackwardScan ?
@@ -1618,9 +1698,9 @@ MoveUnsatisfiableBoundForward(CompositeQueryRunData *runData, int compareIndex)
 			pathCell);
 
 		/* Rev by equality on the most extreme bound */
-		if (BsonValueEquals(
+		if (BsonValueEqualsWithCollation(
 				&entry->boundsSet->bounds[entry->currentOperatorIndex].upperBound.bound,
-				&currentMax.bound) &&
+				&currentMax.bound, indexCollation) &&
 			entry->boundsSet->bounds[entry->currentOperatorIndex].upperBound.
 			isBoundInclusive == currentMax.isBoundInclusive)
 		{
@@ -1654,9 +1734,9 @@ MoveUnsatisfiableBoundForward(CompositeQueryRunData *runData, int compareIndex)
 			CompositeSingleBound *currentBound =
 				&entry->boundsSet->bounds[entry->currentOperatorIndex].upperBound;
 			bool isComparisonValidIgnore = false;
-			int cmp = CompareBsonValueAndType(&currentBound->bound,
-											  &currentMax.bound,
-											  &isComparisonValidIgnore);
+			int cmp = CompareBsonValueAndTypeWithCollation(
+				&currentBound->bound, &currentMax.bound,
+				&isComparisonValidIgnore, indexCollation);
 
 
 			if (cmp < 0 || (cmp == 0 && !currentBound->isBoundInclusive))
@@ -1678,9 +1758,9 @@ MoveUnsatisfiableBoundForward(CompositeQueryRunData *runData, int compareIndex)
 			CompositeSingleBound *currentBound =
 				&entry->boundsSet->bounds[entry->currentOperatorIndex].lowerBound;
 			bool isComparisonValidIgnore = false;
-			int cmp = CompareBsonValueAndType(&currentBound->bound,
-											  &currentMax.bound,
-											  &isComparisonValidIgnore);
+			int cmp = CompareBsonValueAndTypeWithCollation(
+				&currentBound->bound, &currentMax.bound,
+				&isComparisonValidIgnore, indexCollation);
 
 
 			if (cmp > 0 || (cmp == 0 && !currentBound->isBoundInclusive))
@@ -1715,15 +1795,30 @@ CompareOnBoundsForSearch(const void *a, const void *b, void *arg)
 	bool isEqualityPrefix = true;
 	bool priorMatchesEquality = true;
 	bool hasUnspecifiedPrefix = false;
+
+	/* This locates a bound; the scan validates candidate entries separately. */
+	bool requiresRecheckIgnore = false;
 	int compareResult = RunCompareOnBounds(
 		bound, termPair, isEqualityPrefix,
 		metadata->isBackwardScan,
 		metadata->isWildcardScan,
 		allowSkipScansOnBoundary, &priorMatchesEquality,
 		&hasUnspecifiedPrefix,
-		metadata->collation);
+		metadata->collation, &requiresRecheckIgnore);
 
 	return compareResult == 0 ? 0 : (compareResult < 0 ? 1 : -1);
+}
+
+
+inline static void
+EnsureUnsatisfiableIndexBounds(int unsatisfiableIndex, int compareIndex)
+{
+	if (unsatisfiableIndex != -1 && unsatisfiableIndex < compareIndex)
+	{
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+						errmsg(
+							"Ordered scan found an unsatisfiable bound before the current scan path. This is a bug.")));
+	}
 }
 
 
@@ -1741,6 +1836,10 @@ AdvanceOrderedScanData(CompositeQueryRunData *runData,
 	ListCell *pathCell;
 	CompositeOrderedScanEntryData *entryData = runData->metaInfo->orderedScanEntryData;
 	IndexTermCreateMetadata metadata;
+
+	/* Cursor advancement does not accept entries; the scan validates them afterward. */
+	bool requiresRecheckIgnore = false;
+
 	PopulateTermMetadataForTruncation(&metadata, &entryData->basePathMetadata,
 									  runData, entryData->indexPaths[compareIndex],
 									  entryData->indexPathLengths[compareIndex],
@@ -1749,6 +1848,7 @@ AdvanceOrderedScanData(CompositeQueryRunData *runData,
 advance_ordered_scan_data_start:
 	finalResult = -2;
 	perPathEntries = entryData->perPathEntries[compareIndex].entries;
+	bool hasScalarArrayMismatch = false;
 
 	/* If we exhausted on the current equality, first retry without the equality */
 	if (entryData->perPathEntries[compareIndex].currentPathEqualityTerm != NULL)
@@ -1785,7 +1885,8 @@ advance_ordered_scan_data_start:
 			runData->metaInfo->isBackwardScan,
 			entry->boundsSet->wildcardPath != NULL, allowSkipScansOnBoundary,
 			&priorMatchesEquality, &hasUnspecifiedPrefix,
-			runData->metaInfo->collation);
+			runData->metaInfo->collation, &requiresRecheckIgnore);
+		hasScalarArrayMismatch = hasScalarArrayMismatch || compareResult != 0;
 		if (compareResult == 1)
 		{
 			/* This particular bound is exhausted - move to the next one
@@ -1834,6 +1935,47 @@ advance_ordered_scan_data_start:
 		}
 	}
 
+	int32_t unsatisfiableIndex = -1;
+	if (EnableOrderedSaopMultiRangeSkipAdvance && !hasScalarArrayMismatch)
+	{
+		UpdateRunDataForOrderedBounds(runData, entryData, &unsatisfiableIndex);
+		EnsureUnsatisfiableIndexBounds(unsatisfiableIndex, compareIndex);
+
+		MemoryContext context = MemoryContextSwitchTo(entryData->scanKeyMemoryContext);
+		TryUpdateBoundsForTruncation(
+			runData, &entryData->basePathMetadata, entryData->indexPaths,
+			entryData->indexPathLengths, entryData->sortOrders);
+		MemoryContextSwitchTo(context);
+
+		bool priorMatchesEquality = true;
+		bool hasUnspecifiedPrefix = false;
+		bool hasEqualityPrefix = true;
+		bool allowSkipScanBoundaries = true;
+		int combinedCompareResult = RunCompareOnPathIndex(
+			runData, serializedTermsSet, allowSkipScanBoundaries,
+			&priorMatchesEquality, &hasUnspecifiedPrefix, &hasEqualityPrefix,
+			compareIndex, &requiresRecheckIgnore);
+
+		/*
+		 * The scalar-array cursor may already have advanced while runData still
+		 * contains the prior intersection. Recheck after rebuilding the bounds.
+		 * If the full path still rejects the key, no scalar-array bound can move
+		 * it forward and requesting the same skip boundary would not progress.
+		 */
+		if (combinedCompareResult != 0)
+		{
+			*hasNoScalarArrayBounds = true;
+			if (combinedCompareResult == 1 && compareIndex == 0)
+			{
+				return 1;
+			}
+
+			return -2;
+		}
+
+		return finalResult;
+	}
+
 	/* Reset all subsequent bounds back to the start */
 	for (int i = compareIndex + 1; i < runData->metaInfo->numIndexPaths; i++)
 	{
@@ -1847,26 +1989,54 @@ advance_ordered_scan_data_start:
 		}
 	}
 
-	int32_t unsatisfiableIndex = -1;
 	UpdateRunDataForOrderedBounds(runData, entryData, &unsatisfiableIndex);
-
-	if (unsatisfiableIndex != -1)
+	if (!EnableOrderedSaopMultiRangeSkipAdvance)
 	{
-		/* One of the bounds can't be pushed forward, restart with that index */
-		compareIndex = unsatisfiableIndex;
-		if (!MoveUnsatisfiableBoundForward(runData, compareIndex))
+		if (unsatisfiableIndex != -1)
 		{
-			if (compareIndex == 0)
+			compareIndex = unsatisfiableIndex;
+			if (!MoveUnsatisfiableBoundForward(runData, compareIndex))
+			{
+				if (compareIndex == 0)
+				{
+					return 1;
+				}
+
+				UpdateRunDataForOrderedBounds(runData, entryData,
+											  &unsatisfiableIndex);
+			}
+			else
+			{
+				goto advance_ordered_scan_data_start;
+			}
+		}
+	}
+	else
+	{
+		EnsureUnsatisfiableIndexBounds(unsatisfiableIndex, compareIndex);
+		while (unsatisfiableIndex != -1)
+		{
+			/*
+			 * A leading-path advance resets each following scalar-array cursor.
+			 * Move those cursors past values excluded by the fixed bounds before
+			 * comparing them with the current index key, which belongs to the
+			 * prior prefix.
+			 */
+			int previousUnsatisfiableIndex = unsatisfiableIndex;
+			if (!MoveUnsatisfiableBoundForward(runData, unsatisfiableIndex) &&
+				unsatisfiableIndex == 0)
 			{
 				return 1;
 			}
 
-			/* Move forward after moving the bounds to infinity */
 			UpdateRunDataForOrderedBounds(runData, entryData, &unsatisfiableIndex);
-		}
-		else
-		{
-			goto advance_ordered_scan_data_start;
+			if (unsatisfiableIndex != -1 &&
+				unsatisfiableIndex < previousUnsatisfiableIndex)
+			{
+				ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+								errmsg(
+									"Ordered scan bounds moved to an earlier index path. This is a bug.")));
+			}
 		}
 	}
 
@@ -1959,6 +2129,38 @@ CompareSerializedTermsNaturalOrder(bytea *indexTerm, bytea *boundTerm,
 }
 
 
+static int32_t
+CompareIndexTermToBound(SerializedCompositeTermPair *termPair,
+						CompositeSingleBound *bound, bool isWildCardMatch,
+						const char *collation, bool *isComparisonValid,
+						bool *requiresRecheck)
+{
+	int32_t comparison;
+	bool isTruncated = IsSerializedIndexTermTruncated(termPair->serializedTerm);
+	if (EnableComparableTerms && !isWildCardMatch)
+	{
+		comparison = CompareSerializedTermsNaturalOrder(
+			termPair->serializedTerm, bound->serializedTerm,
+			collation, isComparisonValid);
+	}
+	else
+	{
+		InitializeBsonIndexTermIfNeeded(termPair);
+		comparison = CompareBsonValueAndTypeWithCollation(
+			&termPair->term.element.bsonValue,
+			&bound->indexTermValue.element.bsonValue,
+			isComparisonValid, collation);
+	}
+
+	if (comparison == 0)
+	{
+		*requiresRecheck |= isTruncated;
+	}
+
+	return comparison;
+}
+
+
 /*
  * When running compare_partial, we first check if the current term matches
  * based purely on the lower and upper bounds.
@@ -1970,27 +2172,16 @@ static int32_t
 RunCompareOnBounds(CompositeIndexBounds *bounds, SerializedCompositeTermPair *termPair,
 				   bool hasEqualityPrefix, bool isBackwardScan, bool isWildCardMatch,
 				   bool allowSkipScanBoundaries, bool *priorMatchesEquality,
-				   bool *hasUnspecifiedPrefix, const char *collation)
+				   bool *hasUnspecifiedPrefix, const char *collation,
+				   bool *requiresRecheck)
 {
 	if (bounds->isEqualityBound)
 	{
 		/* We have an equality on a term - if not equal - we can bail */
 		bool isComparisonValid = false;
-		int32_t compareBounds;
-		if (EnableComparableTerms && !isWildCardMatch)
-		{
-			compareBounds = CompareSerializedTermsNaturalOrder(
-				termPair->serializedTerm, bounds->lowerBound.serializedTerm,
-				collation, &isComparisonValid);
-		}
-		else
-		{
-			InitializeBsonIndexTermIfNeeded(termPair);
-			compareBounds = CompareBsonValueAndTypeWithCollation(
-				&termPair->term.element.bsonValue,
-				&bounds->lowerBound.indexTermValue.element.bsonValue,
-				&isComparisonValid, collation);
-		}
+		int32_t compareBounds = CompareIndexTermToBound(
+			termPair, &bounds->lowerBound, isWildCardMatch,
+			collation, &isComparisonValid, requiresRecheck);
 
 		/* If we're an equality and we're less than the lower bound, this
 		 * is an order by situation, and we need to keep searching.
@@ -2054,21 +2245,9 @@ RunCompareOnBounds(CompositeIndexBounds *bounds, SerializedCompositeTermPair *te
 	if (bounds->lowerBound.bound.value_type != BSON_TYPE_EOD)
 	{
 		bool isComparisonValid = false;
-		int32_t compareBounds;
-		if (EnableComparableTerms && !isWildCardMatch)
-		{
-			compareBounds = CompareSerializedTermsNaturalOrder(
-				termPair->serializedTerm, bounds->lowerBound.serializedTerm,
-				collation, &isComparisonValid);
-		}
-		else
-		{
-			InitializeBsonIndexTermIfNeeded(termPair);
-			compareBounds = CompareBsonValueAndTypeWithCollation(
-				&termPair->term.element.bsonValue,
-				&bounds->lowerBound.indexTermValue.element.bsonValue,
-				&isComparisonValid, collation);
-		}
+		int32_t compareBounds = CompareIndexTermToBound(
+			termPair, &bounds->lowerBound, isWildCardMatch,
+			collation, &isComparisonValid, requiresRecheck);
 
 		if (!isComparisonValid)
 		{
@@ -2133,21 +2312,9 @@ RunCompareOnBounds(CompositeIndexBounds *bounds, SerializedCompositeTermPair *te
 	if (bounds->upperBound.bound.value_type != BSON_TYPE_EOD)
 	{
 		bool isComparisonValid = false;
-		int32_t compareBounds;
-		if (EnableComparableTerms && !isWildCardMatch)
-		{
-			compareBounds = CompareSerializedTermsNaturalOrder(
-				termPair->serializedTerm, bounds->upperBound.serializedTerm,
-				collation, &isComparisonValid);
-		}
-		else
-		{
-			InitializeBsonIndexTermIfNeeded(termPair);
-			compareBounds = CompareBsonValueAndTypeWithCollation(
-				&termPair->term.element.bsonValue,
-				&bounds->upperBound.indexTermValue.element.bsonValue,
-				&isComparisonValid, collation);
-		}
+		int32_t compareBounds = CompareIndexTermToBound(
+			termPair, &bounds->upperBound, isWildCardMatch,
+			collation, &isComparisonValid, requiresRecheck);
 
 		if (!isComparisonValid)
 		{
@@ -2271,7 +2438,6 @@ gin_bson_composite_path_consistent(PG_FUNCTION_ARGS)
 
 	/* If operators specifically required runtime recheck honor it */
 	*recheck = runData->metaInfo->requiresRuntimeRecheck;
-
 	if (runData->metaInfo->orderedScanEntryData != NULL)
 	{
 		/* For ordered scans, we can also return early since the scan keys
@@ -2280,15 +2446,19 @@ gin_bson_composite_path_consistent(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(true);
 	}
 
-	if ((runData->metaInfo->hasTruncation ||
-		 runData->metaInfo->requiresRecheckOnTruncatedIndex) &&
-		check[runData->metaInfo->truncationTermIndex])
+	bool hasTruncation = (runData->metaInfo->queryTruncationFlags &
+						  CompositeQueryTruncation_BoundTruncated) != 0;
+	if (!runData->metaInfo->isOrderedScan &&
+		(hasTruncation || runData->metaInfo->requiresRecheckOnTruncatedIndex))
 	{
-		*recheck = true;
+		BsonGinCompositePathOptions *options =
+			(BsonGinCompositePathOptions *) PG_GET_OPCLASS_OPTIONS();
+		*recheck |= options->enableMetadataBasedTracking ?
+					runData->metaInfo->requiresRecheckOnTruncatedIndex :
+					check[runData->metaInfo->truncationTermIndex];
 	}
 
-	if (!runData->metaInfo->hasMultipleScanKeysPerPath &&
-		!runData->metaInfo->hasTruncation)
+	if (!runData->metaInfo->hasMultipleScanKeysPerPath && !hasTruncation)
 	{
 		/* No truncation and each path has exactly 1 scan key to it
 		 * At this point, any matching entry matches the top level query
@@ -2336,9 +2506,9 @@ gin_bson_composite_path_consistent(PG_FUNCTION_ARGS)
 }
 
 
-Datum *
-GenerateCompositeTermsFromIndexSpec(pgbson *document, pgbson *keySpec, uint32_t *numTerms,
-									const StringView *collationStringView)
+BsonGinCompositePathOptions *
+BuildCompositeOptionsFromIndexSpec(pgbson *keySpec,
+								   const StringView *collationStringView)
 {
 	bool isIndexSpec = true;
 	Size compositeKeySpecLength = FillCompositePathSpecFromBson(keySpec, NULL,
@@ -2381,15 +2551,41 @@ GenerateCompositeTermsFromIndexSpec(pgbson *document, pgbson *keySpec, uint32_t 
 						  ((char *) options) + options->base.collation);
 	}
 
+	return options;
+}
+
+
+CompositeTermGenerationState *
+PrepareCompositeTermGeneration(BsonGinCompositePathOptions *options)
+{
+	CompositeTermGenerationState *state = palloc0(sizeof(CompositeTermGenerationState));
+	state->options = options;
+	state->overallMetadata = GetCompositeIndexTermMetadata(options);
+	state->enableValueOnlyIndexTerms = EnableValueOnlyIndexTerms;
+	InitializeCompositeTermGenerateState(&state->termState, options);
+	return state;
+}
+
+
+Datum *
+GenerateCompositeTermsFromOptions(pgbson *document, CompositeTermGenerationState *state,
+								  uint32_t *numTerms)
+{
 	GinEntryPathData pathData = { 0 };
 	bool addMetadataTerms = false;
+	bool reportEmptyArrayAsMultiKey = false;
 	uint64_t termBlobMetadataIgnore = 0;
-	pathData.terms.entries = GenerateCompositeTermsCore(document, options,
+
+	/* A volatile expression can change the term format within an execution. */
+	const CompositeTermGenerationState *preparedState =
+		state->enableValueOnlyIndexTerms == EnableValueOnlyIndexTerms ? state : NULL;
+	pathData.terms.entries = GenerateCompositeTermsCore(document, state->options,
 														&pathData.terms.index,
 														addMetadataTerms,
-														&termBlobMetadataIgnore);
+														&termBlobMetadataIgnore,
+														preparedState,
+														reportEmptyArrayAsMultiKey);
 	*numTerms = pathData.terms.index;
-	pfree(options);
 	return pathData.terms.entries;
 }
 
@@ -2449,12 +2645,14 @@ gin_bson_get_composite_path_generated_terms(PG_FUNCTION_ARGS)
 
 		pathData = palloc0(sizeof(GinEntryPathData));
 		bool addMetadataTerms = true;
+		bool reportEmptyArrayAsMultiKey = false;
 		uint64_t termBlobMetadata = 0;
 		pathData->terms.entries = GenerateCompositeTermsCore(document, options,
 															 &pathData->
 															 terms.index,
 															 addMetadataTerms,
-															 &termBlobMetadata);
+															 &termBlobMetadata, NULL,
+															 reportEmptyArrayAsMultiKey);
 		pathData->terms.entryCapacity = pathData->terms.index;
 		pathData->terms.index = 0;
 		if (termBlobMetadata != 0)
@@ -2560,9 +2758,11 @@ CompositeIndexTermGenerateDistinctSkipBound(PG_FUNCTION_ARGS)
 	Pointer extraData = PG_GETARG_POINTER(3);
 	int32_t orderByPathCount = PG_NARGS() > 4 ? PG_GETARG_INT32(4) : 0;
 	Datum orderByQuery = PG_NARGS() > 5 ? PG_GETARG_DATUM(5) : (Datum) 0;
+	int32_t totalSearchEntries = PG_NARGS() > 6 ? PG_GETARG_INT32(6) : 1;
 
 	CompositeQueryRunData *runData = (CompositeQueryRunData *) extraData;
 	int32_t numIndexPaths = runData->metaInfo->numIndexPaths;
+	int32_t numGroupKeyPaths = runData->metaInfo->numGroupKeyPaths;
 
 	/* The distinct skip-scan re-seeks the ordered scan to a synthetic term that
 	 * pins the order-by prefix and pushes the trailing suffix past the end of
@@ -2576,10 +2776,17 @@ CompositeIndexTermGenerateDistinctSkipBound(PG_FUNCTION_ARGS)
 		return (Datum) 0;
 	}
 
+	if (totalSearchEntries != 1 && numGroupKeyPaths <= 0)
+	{
+		PG_FREE_IF_COPY(compareKeyValue, 0);
+		return (Datum) 0;
+	}
+
 	/* Without the order-by query key we cannot tell which index path drives the
 	 * scan, so we cannot know which trailing paths are safe to skip. Fall back
 	 * to the per-TID skip. */
-	if (orderByPathCount <= 0 || orderByQuery == (Datum) 0)
+	if (numGroupKeyPaths <= 0 &&
+		(orderByPathCount <= 0 || orderByQuery == (Datum) 0))
 	{
 		PG_FREE_IF_COPY(compareKeyValue, 0);
 		return (Datum) 0;
@@ -2619,11 +2826,15 @@ CompositeIndexTermGenerateDistinctSkipBound(PG_FUNCTION_ARGS)
 	 * suffix that is safe to skip. Computing this from the first order-by path
 	 * plus the order-by count would wrongly treat an interleaved order-by
 	 * column as skippable and prune distinct values. */
-	pgbsonelement querySortElement;
-	int orderByIndexPath = GetOrderByIndexPath(DatumGetPgBson(orderByQuery),
-											   indexPaths, indexPathLengths,
-											   numPaths, &querySortElement);
-	int32_t keepPathCount = orderByIndexPath + 1;
+	int32_t keepPathCount = numGroupKeyPaths;
+	if (keepPathCount <= 0)
+	{
+		pgbsonelement querySortElement;
+		int orderByIndexPath = GetOrderByIndexPath(DatumGetPgBson(orderByQuery),
+												   indexPaths, indexPathLengths,
+												   numPaths, &querySortElement);
+		keepPathCount = orderByIndexPath + 1;
+	}
 
 	/* Nothing to skip over if the last order-by column already reaches the last
 	 * index path. Fall back to the per-TID skip. */
@@ -2713,6 +2924,8 @@ CompositeIndexTermGenerateSkipBound(PG_FUNCTION_ARGS)
 	bool allowSkipScansOnBoundary = false;
 	bool foundSkipPath = false;
 	bool isMinBound = false;
+
+	bool requiresRecheckIgnore = false;
 	int32_t compareIndex = 0;
 	for (; compareIndex < runData->metaInfo->numIndexPaths;
 		 compareIndex++)
@@ -2727,7 +2940,7 @@ CompositeIndexTermGenerateSkipBound(PG_FUNCTION_ARGS)
 			runData->metaInfo->isBackwardScan, runData->wildcardPath != NULL,
 			allowSkipScansOnBoundary,
 			&priorMatchesEquality, &hasUnspecifiedPrefix,
-			runData->metaInfo->collation);
+			runData->metaInfo->collation, &requiresRecheckIgnore);
 		if (compareInBounds < -1)
 		{
 			foundSkipPath = true;
@@ -2936,8 +3149,10 @@ RecheckFunctionsCompatibleWithHighKey(List *recheckFunctions,
 				return false;
 			}
 
-			/* Type is larger than null - exists check is valid */
-			return true;
+			/* Type is larger than null - this exists check is valid, but any
+			 * remaining rechecks on the path must also be compatible.
+			 */
+			continue;
 		}
 
 		return false;
@@ -2953,8 +3168,7 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 	Pointer extraData = PG_GETARG_POINTER(3);
 	CompositeQueryRunData *runData = (CompositeQueryRunData *) extraData;
 
-	if (runData->metaInfo->requiresRuntimeRecheck ||
-		runData->metaInfo->requiresRecheckOnTruncatedIndex)
+	if (runData->metaInfo->requiresRuntimeRecheck)
 	{
 		return (Datum) 0;
 	}
@@ -2994,6 +3208,7 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 	}
 
 	int32_t precheckedPaths = 0;
+	uint32_t highKeyMatchState = 0;
 	bool priorMatchesEquality = true;
 	bool hasEqualityPrefix = true;
 	bool lowPriorMatchesEquality = true;
@@ -3028,11 +3243,12 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 		}
 
 		bool hasUnspecifiedPrefix = false;
+		bool requiresRecheck = false;
 		int cmp = RunCompareOnPathIndex(runData, serializedTerms,
 										allowSkipScanBoundaries, &priorMatchesEquality,
 										&hasUnspecifiedPrefix, &hasEqualityPrefix,
-										compareIndex);
-		if (cmp != 0)
+										compareIndex, &requiresRecheck);
+		if (cmp != 0 || requiresRecheck)
 		{
 			break;
 		}
@@ -3043,8 +3259,8 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 			int lowCmp = RunCompareOnPathIndex(
 				runData, lowKeyTerms, allowSkipScanBoundaries,
 				&lowPriorMatchesEquality, &lowHasUnspecifiedPrefix,
-				&lowHasEqualityPrefix, compareIndex);
-			if (lowCmp != 0)
+				&lowHasEqualityPrefix, compareIndex, &requiresRecheck);
+			if (lowCmp != 0 || requiresRecheck)
 			{
 				break;
 			}
@@ -3061,6 +3277,14 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 		}
 
 		precheckedPaths++;
+		allowSkipScanBoundaries = allowSkipScanBoundaries || hasUnspecifiedPrefix;
+
+		/* Cache only the state of the prefix that passed every page-level check. */
+		highKeyMatchState = precheckedPaths |
+							(priorMatchesEquality ? HIGH_KEY_PRIOR_MATCHES_EQUALITY : 0) |
+							(hasEqualityPrefix ? HIGH_KEY_HAS_EQUALITY_PREFIX : 0) |
+							(allowSkipScanBoundaries ?
+							 HIGH_KEY_ALLOW_SKIP_SCAN_BOUNDARIES : 0);
 	}
 
 	PG_FREE_IF_COPY(highKeyValue, 0);
@@ -3069,7 +3293,7 @@ PageLevelStatsScalarCheck(PG_FUNCTION_ARGS, bool pageIsolated)
 	{
 		PG_FREE_IF_COPY(lowKeyValue, 4);
 	}
-	return Int32GetDatum(precheckedPaths);
+	return UInt32GetDatum(highKeyMatchState);
 }
 
 
@@ -3186,12 +3410,8 @@ gin_bson_composite_index_term_transform(PG_FUNCTION_ARGS)
 
 			/* When the continuation carried a serialized dedup state, hand it
 			 * back so the ordered scan can restore its dedup tracker. The binary
-			 * payload is itself a complete varlena (bytea), so copy it verbatim.
-			 * When dedup tracking is disabled we still dedup within a page (so
-			 * batch sizing is honored), but we do not carry state across pages,
-			 * so skip the restore and let the tracker start empty each page. */
-			if (EnableDynamicCursorDedupTracking &&
-				outDedupState != NULL &&
+			 * payload is itself a complete varlena (bytea), so copy it verbatim. */
+			if (outDedupState != NULL &&
 				runData->metaInfo->dedupState.value_type == BSON_TYPE_BINARY)
 			{
 				uint32_t len = runData->metaInfo->dedupState.value.v_binary.data_len;
@@ -4012,12 +4232,25 @@ GetCompositeTraverseOptionSinglePath(BsonGinCompositePathOptions *options,
 				 strategy == BSON_INDEX_STRATEGY_DOLLAR_ORDERBY_REVERSE) &&
 				i > 0)
 			{
-				if (options->enableMetadataBasedTracking &&
-					EnableCompositeSecondaryPathOrderPushdown &&
-					memchr(indexPaths[i], '.', indexPathsLengths[i]) == NULL)
+				bool hasDottedPath = memchr(indexPaths[i], '.', indexPathsLengths[i]) !=
+									 NULL;
+				if (options->enableMetadataBasedTracking && !hasDottedPath)
 				{
 					/* Reduced correlated term index, and secondary path, but it's
 					 * top level (not dotted) - eligible for pushdown
+					 */
+					*compositeIndexCol = i;
+					return IndexTraverse_Match;
+				}
+
+				if (EnableReducedCorrelatedNonMultiKeyOrderBy &&
+					hasDottedPath)
+				{
+					/*
+					 * Reduced correlated terms are only generated for array values,
+					 * so a dotted secondary path is orderable while the index is not
+					 * multi-key. The planner rejects the order by when the index may
+					 * be multi-key (see ProcessOrderByStatements).
 					 */
 					*compositeIndexCol = i;
 					return IndexTraverse_Match;
@@ -4433,6 +4666,7 @@ void
 DecodeCompositeOpClassMetadata(void *options, uint64_t opclassMetadata, bool *hasMultiKey,
 							   uint32_t *multiKeyBitMask, List **multiKeyPerPathList,
 							   bool *hasCorrelatedReducedTerms, bool *hasTruncation,
+							   uint32_t *truncatedPathBitMask,
 							   List **truncatedPerPathList)
 {
 	BsonGinCompositePathOptions *pathOptions = (BsonGinCompositePathOptions *) options;
@@ -4445,10 +4679,9 @@ DecodeCompositeOpClassMetadata(void *options, uint64_t opclassMetadata, bool *ha
 		indexPaths, indexPathsLengths, sortOrders);
 
 	uint32_t multiKeyPerPathStatus = 0;
-	uint32_t truncatedPerPathStatus = 0;
 	DecodeCompositeOpClassQueryMetadata(options, opclassMetadata, hasMultiKey,
 										&multiKeyPerPathStatus, hasCorrelatedReducedTerms,
-										hasTruncation, &truncatedPerPathStatus);
+										hasTruncation, truncatedPathBitMask);
 	*multiKeyPerPathList = NIL;
 	*multiKeyBitMask = multiKeyPerPathStatus;
 	for (int i = 0; i < numPaths; i++)
@@ -4466,7 +4699,7 @@ DecodeCompositeOpClassMetadata(void *options, uint64_t opclassMetadata, bool *ha
 	*truncatedPerPathList = NIL;
 	for (int i = 0; i < maxTruncatedPaths; i++)
 	{
-		if (truncatedPerPathStatus & (UINT32_C(1) << i))
+		if (*truncatedPathBitMask & (UINT32_C(1) << i))
 		{
 			*truncatedPerPathList = lappend(*truncatedPerPathList,
 											pstrdup(indexPaths[i]));
@@ -4685,7 +4918,8 @@ SerializeBoundsStringForExplain(bytea *entry, void *extraData, PG_FUNCTION_ARGS,
 Datum
 FormCompositeDatumFromQuals(List *indexQuals, bool isMultiKey, bool
 							hasCorrelatedReducedTerm, bool supportsOperatorOrderedScans,
-							uint32_t multiKeyBitMask)
+							uint32_t multiKeyBitMask, bool hasTruncatedIndexTerms,
+							uint32_t truncatedPathBitMask)
 {
 	ScanKeyData *scanKeys = palloc0(sizeof(ScanKeyData) * list_length(indexQuals));
 	ScanKeyData targetScanKey = { 0 };
@@ -4754,7 +4988,8 @@ FormCompositeDatumFromQuals(List *indexQuals, bool isMultiKey, bool
 	/* TODO: Extract order by scan direction from index orderby */
 	if (!ModifyScanKeysForCompositeScan(scanKeys, list_length(indexQuals), &targetScanKey,
 										isMultiKey, hasCorrelatedReducedTerm,
-										supportsOperatorOrderedScans, multiKeyBitMask))
+										supportsOperatorOrderedScans, multiKeyBitMask,
+										hasTruncatedIndexTerms, truncatedPathBitMask))
 	{
 		return (Datum) 0;
 	}
@@ -4777,7 +5012,9 @@ bool
 ModifyScanKeysForCompositeScan(ScanKey scankey, int nscankeys, ScanKey targetScanKey,
 							   bool hasArrayKeys, bool hasCorrelatedReducedTerms,
 							   bool supportsOrderedOperatorScans, uint32_t
-							   multiKeyBitMask)
+							   multiKeyBitMask,
+							   bool hasTruncatedIndexTerms,
+							   uint32_t truncatedPathBitMask)
 {
 	pgbson_writer querySpecWriter;
 	PgbsonWriterInit(&querySpecWriter);
@@ -4837,6 +5074,17 @@ ModifyScanKeysForCompositeScan(ScanKey scankey, int nscankeys, ScanKey targetSca
 
 	PgbsonWriterEndArray(&querySpecWriter, &queryWriter);
 	PgbsonWriterAppendBool(&querySpecWriter, "m", 1, hasArrayKeys);
+	if (hasTruncatedIndexTerms)
+	{
+		PgbsonWriterAppendBool(&querySpecWriter, "t", 1, true);
+	}
+
+	if (truncatedPathBitMask != 0)
+	{
+		PgbsonWriterAppendInt64(&querySpecWriter, "tp", 2,
+								(int64_t) truncatedPathBitMask);
+	}
+
 	if (hasCorrelatedReducedTerms)
 	{
 		PgbsonWriterAppendBool(&querySpecWriter, "cr", 2, hasCorrelatedReducedTerms);
@@ -4930,7 +5178,9 @@ ParseCompositeQuerySpec(pgbson *querySpec, pgbsonelement *singleElement,
 						bool *hasCorrelatedReducedTerms,
 						bool *supportsOrderedOperatorScans,
 						uint32_t *multiKeyBitMask,
-						bool *projectRawIndexTuple)
+						bool *projectRawIndexTuple,
+						bool *hasTruncatedIndexTerms,
+						uint32_t *truncatedPathBitMask)
 {
 	bson_iter_t queryIter;
 	PgbsonInitIterator(querySpec, &queryIter);
@@ -4949,6 +5199,14 @@ ParseCompositeQuerySpec(pgbson *querySpec, pgbsonelement *singleElement,
 		else if (strcmp(key, "m") == 0)
 		{
 			*isMultiKey = bson_iter_bool(&queryIter);
+		}
+		else if (strcmp(key, "t") == 0)
+		{
+			*hasTruncatedIndexTerms = bson_iter_bool(&queryIter);
+		}
+		else if (strcmp(key, "tp") == 0)
+		{
+			*truncatedPathBitMask = (uint32_t) bson_iter_int64(&queryIter);
 		}
 		else if (strcmp(key, "cr") == 0)
 		{
@@ -5231,10 +5489,10 @@ GetCompositePathGenerateTraverseOption(void *contextOptions,
 	IndexTraverseOption overallMatchStatus = IndexTraverse_Invalid;
 	for (uint32 i = 0; i < state->pathCount; i++)
 	{
-		int32_t pathIndexInnerIgnore = 0;
-		state->matchStatus[i] = GetSinglePathIndexTraverseOption(
-			state->pathOptions[i], currentPath, currentPathLength, valueType,
-			&pathIndexInnerIgnore);
+		state->matchStatus[i] = GetSinglePathIndexTraverseOptionCore(
+			state->indexPaths[i], state->indexPathLengths[i],
+			currentPath, currentPathLength,
+			(int32_t) i == state->wildCardIndex);
 		if (state->matchStatus[i] >= IndexTraverse_Match)
 		{
 			/* TODO: Revisit this with wildcard term generation */
@@ -5322,11 +5580,22 @@ SetGenerateTermsContextFlags(GenerateTermsContext *context)
 static void
 UpdateCompositePathData(GinEntryPathData *pathData,
 						BsonGinSinglePathOptions *singlePathOptions,
+						const char *indexPath, const char *collation,
 						bool allowValueOnly, int8_t sortOrder)
 {
 	pathData->termMetadata = GetIndexTermMetadata(singlePathOptions);
 	pathData->termMetadata.isDescending = sortOrder < 0;
 	pathData->termMetadata.allowValueOnly = allowValueOnly;
+
+	/* Metadata must borrow storage from the longer-lived composite options. */
+	if (pathData->termMetadata.pathPrefix.string != NULL)
+	{
+		pathData->termMetadata.pathPrefix.string = indexPath;
+	}
+	if (pathData->termMetadata.collation != NULL)
+	{
+		pathData->termMetadata.collation = collation;
+	}
 
 	/* Non wildcard indexes generate path based undefined terms */
 	pathData->generatePathBasedUndefinedTerms = !singlePathOptions->isWildcard;
@@ -5339,6 +5608,35 @@ UpdateCompositePathData(GinEntryPathData *pathData,
 }
 
 
+static void
+InitializeCompositeTermGenerateState(CompositeTermGenerateState *termState,
+									 BsonGinCompositePathOptions *options)
+{
+	StringView collation = { 0 };
+	Get_Index_Collation_Option((&options->base), collation,
+							   collation.string, collation.length);
+
+	termState->pathCount = (uint32_t) GetIndexPathsFromOptionsWithLength(
+		options, termState->indexPaths, termState->indexPathLengths,
+		termState->sortOrders);
+
+	termState->correlatedTerms = NIL;
+	termState->wildCardIndex = options->wildcardPathIndex;
+	for (uint32_t i = 0; i < termState->pathCount; i++)
+	{
+		bool allowValueOnly = false;
+		BsonGinSinglePathOptions *singlePathOptions;
+		singlePathOptions = CreateSinglePathOptions(
+			termState->indexPaths[i], i, termState->pathCount, options,
+			&allowValueOnly);
+		UpdateCompositePathData(&termState->pathData[i], singlePathOptions,
+								termState->indexPaths[i], collation.string,
+								allowValueOnly, termState->sortOrders[i]);
+		pfree(singlePathOptions);
+	}
+}
+
+
 static uint32_t
 BuildSinglePathTermsForCompositeTerms(pgbson *bson,
 									  BsonGinCompositePathOptions *options,
@@ -5348,22 +5646,32 @@ BuildSinglePathTermsForCompositeTerms(pgbson *bson,
 									  uint32_t *pathCountOut,
 									  uint32_t *pathMultiKeyBitMask,
 									  uint32_t *pathTruncationBitMask,
-									  List **correlatedTerms)
+									  bool reportEmptyArrayAsMultiKey,
+									  List **correlatedTerms,
+									  const CompositeTermGenerationState *preparedState)
 {
-	termState->pathCount = (uint32_t) GetIndexPathsFromOptions(options,
-															   termState->indexPaths,
-															   termState->sortOrders);
-	*pathCountOut = termState->pathCount;
-
-	termState->correlatedTerms = NIL;
-	for (uint32_t i = 0; i < termState->pathCount; i++)
+	if (preparedState != NULL)
 	{
-		bool allowValueOnly = false;
-		termState->pathOptions[i] = CreateSinglePathOptions(
-			termState->indexPaths[i], i, termState->pathCount, options, &allowValueOnly);
-		UpdateCompositePathData(&termState->pathData[i], termState->pathOptions[i],
-								allowValueOnly, termState->sortOrders[i]);
+		/* Copy immutable path inputs and reset active traversal state. */
+		termState->pathCount = preparedState->termState.pathCount;
+		termState->wildCardIndex = preparedState->termState.wildCardIndex;
+		termState->correlatedTerms = NIL;
+		for (uint32_t i = 0; i < termState->pathCount; i++)
+		{
+			termState->indexPaths[i] = preparedState->termState.indexPaths[i];
+			termState->indexPathLengths[i] =
+				preparedState->termState.indexPathLengths[i];
+			termState->pathData[i] = preparedState->termState.pathData[i];
+			termState->matchStatus[i] = IndexTraverse_Invalid;
+		}
 	}
+	else
+	{
+		memset(termState, 0, sizeof(*termState));
+		InitializeCompositeTermGenerateState(termState, options);
+	}
+
+	*pathCountOut = termState->pathCount;
 
 	GenerateTermsContext context = { 0 };
 	context.pathDataState = (void *) termState;
@@ -5382,16 +5690,19 @@ BuildSinglePathTermsForCompositeTerms(pgbson *bson,
 	context.traverseOptionsFunc = &GetCompositePathGenerateTraverseOption;
 	SetGenerateTermsContextFlags(&context);
 
-	/* Empty arrays make a path multi-key. This is surfaced when the index tracks
-	 * per-path multi-key status via opclass metadata (the "mkp" reloption). For a
-	 * composite wildcard index we surface it in the default term-based mode as
-	 * well: a wildcard column can match any path, so an empty array anywhere makes
-	 * the wildcard path multi-key, and the index must report that status
-	 * consistently regardless of whether metadata-based tracking is enabled. */
-	context.markEmptyArrayAsMultiKey = options->enableMetadataBasedTracking ||
-									   options->wildcardPathIndex >= 0;
-
 	GenerateTermsForPath(bson, &context);
+
+	/* An empty array makes a path multi-key. Indexes with per-path multi-key
+	 * tracking (the "mkp" reloption) always surface it. A composite wildcard index
+	 * does too: a wildcard column can match any path, so an empty array anywhere
+	 * makes the wildcard path multi-key regardless of metadata-based tracking.
+	 * Other composite indexes surface it behind a kill switch. */
+	bool alwaysMarkEmptyArrayAsMultiKey = options->enableMetadataBasedTracking ||
+										  options->wildcardPathIndex >= 0;
+	bool markEmptyArrayAsMultiKey = alwaysMarkEmptyArrayAsMultiKey ||
+									EnableEmptyArrayMultiKeyMarking;
+	bool hasArrayMultiKeyPath = false;
+	bool hasEmptyArrayOnlyMultiKeyPath = false;
 
 	/* We will have at least 1 term */
 	uint32_t totalTermCount = 1;
@@ -5405,6 +5716,13 @@ BuildSinglePathTermsForCompositeTerms(pgbson *bson,
 			termState->pathData[i].hasArrayAncestors)
 		{
 			*pathMultiKeyBitMask |= (UINT32_C(1) << i);
+			hasArrayMultiKeyPath = true;
+		}
+		else if (markEmptyArrayAsMultiKey &&
+				 termState->pathData[i].hasEmptyArrayValues)
+		{
+			*pathMultiKeyBitMask |= (UINT32_C(1) << i);
+			hasEmptyArrayOnlyMultiKeyPath = true;
 		}
 
 		if (termState->pathData[i].hasTruncatedTerms)
@@ -5420,8 +5738,16 @@ BuildSinglePathTermsForCompositeTerms(pgbson *bson,
 							  termState->pathData[i].hasTruncatedTerms;
 
 		totalTermCount = totalTermCount * termState->pathData[i].terms.index;
-		pfree(termState->pathOptions[i]);
-		termState->pathOptions[i] = NULL;
+	}
+
+	/* Count each document once when only the empty array rule made it multi-key;
+	 * a multi-term entry is already multi-key, so the empty array isn't the cause
+	 * there. */
+	if (reportEmptyArrayAsMultiKey && !alwaysMarkEmptyArrayAsMultiKey &&
+		hasEmptyArrayOnlyMultiKeyPath && !hasArrayMultiKeyPath &&
+		totalTermCount == 1)
+	{
+		ReportFeatureUsage(FEATURE_INDEX_EMPTY_ARRAY_MARKED_MULTI_KEY);
 	}
 
 	*correlatedTerms = termState->correlatedTerms;
@@ -5618,13 +5944,17 @@ BuildCurrentEntrySetFromMergedSet(MergedTermSet *mergedSet, GinEntrySet *current
 static Datum *
 GenerateCompositeTermsCore(pgbson *bson, BsonGinCompositePathOptions *options,
 						   int32_t *nentries, bool addMetadataTerms,
-						   uint64_t *termBlobMetadata)
+						   uint64_t *termBlobMetadata,
+						   const CompositeTermGenerationState *preparedState,
+						   bool reportEmptyArrayAsMultiKey)
 {
-	CompositeTermGenerateState termState = { 0 };
-	GinEntrySet entrySet[INDEX_MAX_KEYS] = { 0 };
+	CompositeTermGenerateState termState;
+	GinEntrySet entrySet[INDEX_MAX_KEYS];
 	bool entryHasTruncation = false;
 	bool considerMultiTermAsMultiKey = options->wildcardPathIndex < 0;
-	IndexTermCreateMetadata overallMetadata = GetCompositeIndexTermMetadata(options);
+	IndexTermCreateMetadata overallMetadata = preparedState != NULL ?
+											  preparedState->overallMetadata :
+											  GetCompositeIndexTermMetadata(options);
 	uint32_t totalTermCount;
 	uint32_t pathCount;
 	uint32_t pathMultiKeyBitMask = 0;
@@ -5637,7 +5967,9 @@ GenerateCompositeTermsCore(pgbson *bson, BsonGinCompositePathOptions *options,
 														   &pathCount,
 														   &pathMultiKeyBitMask,
 														   &pathTruncationBitMask,
-														   &correlatedTerms);
+														   reportEmptyArrayAsMultiKey,
+														   &correlatedTerms,
+														   preparedState);
 
 	if (pathCount == 1)
 	{
@@ -5775,6 +6107,7 @@ GenerateCompositedUniqueEqualQueryValues(Datum *indexEntries, bool *partialMatch
 		int termIndex = i;
 		bool hasTruncationInEntry = false;
 		bool hasNullsInEntry = false;
+		bool hasMaybeUndefinedInEntry = false;
 		CompositeQueryRunData *runDataForEntry = runData;
 		partialMatch[i] = false;
 		for (uint32_t j = 0; j < pathCount; j++)
@@ -5811,6 +6144,12 @@ GenerateCompositedUniqueEqualQueryValues(Datum *indexEntries, bool *partialMatch
 					options, (int32_t) pathCount);
 				metadata.isDescending = IsIndexTermValueDescending(&indexTerm);
 
+				bool useDescendingBound = metadata.isDescending &&
+										  EnableUniqueNullMissingSemantics;
+				if (useDescendingBound)
+				{
+					indexTerm.element.bsonValue.value_type = BSON_TYPE_NULL;
+				}
 				BsonIndexTermSerialized nullKeySerialized = SerializeBsonIndexTerm(
 					&indexTerm.element, &metadata);
 
@@ -5818,7 +6157,10 @@ GenerateCompositedUniqueEqualQueryValues(Datum *indexEntries, bool *partialMatch
 				BsonIndexTermSerialized minKeySerialized = SerializeBsonIndexTerm(
 					&indexTerm.element, &metadata);
 
-				compositeDatums[j] = minKeySerialized.indexTermVal;
+				/* Start at the first bound in physical index order. */
+				compositeDatums[j] = useDescendingBound ?
+									 nullKeySerialized.indexTermVal :
+									 minKeySerialized.indexTermVal;
 				runDataForEntry->indexBounds[j].lowerBound.bound.value_type =
 					BSON_TYPE_MINKEY;
 				runDataForEntry->indexBounds[j].lowerBound.indexTermValue.element.
@@ -5851,10 +6193,20 @@ GenerateCompositedUniqueEqualQueryValues(Datum *indexEntries, bool *partialMatch
 				runDataForEntry->indexBounds[j].upperBound.isBoundInclusive = true;
 				runDataForEntry->indexBounds[j].lowerBound.isBoundInclusive = true;
 				runDataForEntry->indexBounds[j].isEqualityBound = true;
+
+				/*
+				 * A path missing from some elements under an array ancestor is
+				 * not necessarily a key (e.g. sparse indexes skip it), so an
+				 * equal term here must be rechecked against the unique key.
+				 */
+				if (IsIndexTermMaybeUndefined(&indexTerm))
+				{
+					hasMaybeUndefinedInEntry = true;
+				}
 			}
 		}
 
-		if (hasTruncationInEntry || hasNullsInEntry)
+		if (hasTruncationInEntry || hasNullsInEntry || hasMaybeUndefinedInEntry)
 		{
 			/* TODO: We can do better here and only do runtime recheck if that term matches */
 			runDataForEntry->metaInfo->requiresRuntimeRecheck = true;
@@ -5876,13 +6228,14 @@ GenerateCompositeExtractQueryUniqueEqual(pgbson *bson,
 										 CompositeQueryRunData *runData)
 {
 	uint32_t pathCount;
-	CompositeTermGenerateState termState = { 0 };
+	CompositeTermGenerateState termState;
 	GinEntrySet entrySet[INDEX_MAX_KEYS] = { 0 };
 	bool hasTruncation = false;
 	uint32_t totalTermCount;
 	List *correlatedTerms = NIL;
 	uint32_t pathMultiKeyBitMask = 0;
 	uint32_t pathTruncationBitMask = 0;
+	bool reportEmptyArrayAsMultiKey = false;
 
 	totalTermCount = BuildSinglePathTermsForCompositeTerms(bson, options,
 														   entrySet,
@@ -5891,7 +6244,8 @@ GenerateCompositeExtractQueryUniqueEqual(pgbson *bson,
 														   &pathCount,
 														   &pathMultiKeyBitMask,
 														   &pathTruncationBitMask,
-														   &correlatedTerms);
+														   reportEmptyArrayAsMultiKey,
+														   &correlatedTerms, NULL);
 
 	/* Now that we have the per term counts, generate the overall terms */
 	/* Add an additional one in case we need a truncated term */
@@ -6022,8 +6376,8 @@ GetIndexPathsFromOptionsWithLength(BsonGinCompositePathOptions *options,
 static void
 ParseBoundsForCompositeOperator(pgbsonelement *singleElement, const char **indexPaths,
 								uint32_t *indexPathsLengths, int8_t *sortOrders, int32_t
-								numPaths,
-								int32_t wildcardPathIndex, ScanDirection *scanDirection,
+								numPaths, int32_t wildcardPathIndex,
+								ScanDirection *scanDirection, bool *requiresOrderedScan,
 								VariableIndexBounds *variableBounds,
 								const char *indexCollation,
 								bool hasArrayPaths, uint32_t multiKeyBitMask,
@@ -6092,7 +6446,8 @@ ParseBoundsForCompositeOperator(pgbsonelement *singleElement, const char **index
 
 		ParseOperatorStrategy(indexPaths, indexPathsLengths, sortOrders, numPaths,
 							  wildcardPathIndex,
-							  &queryElement, queryStrategy, scanDirection,
+							  &queryElement, queryStrategy,
+							  scanDirection, requiresOrderedScan,
 							  variableBounds, indexCollation,
 							  hasArrayPaths, multiKeyBitMask,
 							  isGlobalIndexMetadataTracked);
@@ -6106,13 +6461,16 @@ BuildTermForBounds(CompositeQueryRunData *runData,
 				   IndexTermCreateMetadata *compositeMetadata,
 				   CompositeRowBounds *minBounds,
 				   bool *partialMatch, const char **indexPaths,
-				   uint32_t *indexPathLengths, int8_t *sortOrders)
+				   uint32_t *indexPathLengths, int8_t *sortOrders,
+				   bool hasTruncatedIndexTerms, uint32_t truncatedPathBitMask,
+				   bool enableMetadataBasedTracking)
 {
 	/* For the next phase, process each term and handle truncation */
-	bool hasTruncation = UpdateBoundsForTruncation(
-		runData, singlePathMetadata, indexPaths, indexPathLengths, sortOrders);
-	runData->metaInfo->hasTruncation = runData->metaInfo->hasTruncation ||
-									   hasTruncation;
+	CompositeQueryTruncationFlags truncationFlags = UpdateBoundsForTruncation(
+		runData, singlePathMetadata, indexPaths, indexPathLengths, sortOrders,
+		hasTruncatedIndexTerms, truncatedPathBitMask,
+		enableMetadataBasedTracking);
+	runData->metaInfo->queryTruncationFlags |= truncationFlags;
 
 	bool hasInequalityMatch = false;
 	bytea *lowerBoundTerm = BuildLowerBoundTermFromIndexBounds(runData,

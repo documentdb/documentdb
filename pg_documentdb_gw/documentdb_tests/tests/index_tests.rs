@@ -24,6 +24,13 @@ async fn create_list_drop_index() -> Result<(), Error> {
 }
 
 #[tokio::test]
+async fn delete_indexes_drops_index() -> Result<(), Error> {
+    let db = initialize::initialize_with_db("delete_indexes").await?;
+
+    indexing::validate_delete_indexes_drops_index(&db).await
+}
+
+#[tokio::test]
 async fn create_index_with_long_name_should_fail() -> Result<(), Error> {
     let db = initialize::initialize_with_db("long_index_name").await?;
 

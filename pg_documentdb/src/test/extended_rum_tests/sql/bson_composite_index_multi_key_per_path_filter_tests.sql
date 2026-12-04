@@ -17,11 +17,6 @@ set documentdb.enableIndexMetadataGlobalTracking to on;
 -- rejection is covered by dedicated tests.
 set documentdb.enable_failure_on_parallel_index_arrays_for_metadata_tracking to off;
 
--- Respect the per-path multi-key bitmask when deciding order-by pushdown for the
--- ORDER BY cases below. This defaults to on; it is pinned explicitly so the order-by
--- plan shapes (Cases 2b, 5b) are deterministic regardless of the default.
-set documentdb.enablePerPathMultiKeySortPushdown to on;
-
 set documentdb.enableExtendedExplainPlans to on;
 -- Suppress per-index cost details so explain output is stable across runs.
 set documentdb.enableExplainScanIndexCosts to off;
@@ -76,9 +71,6 @@ set enable_bitmapscan to off;
 -- is scalar its bounds still merge, distinguishing per-path tracking from an
 -- index-wide multi-key flag (which would have blocked the merge).
 --
--- The per-path merge is gated on documentdb.enablePerPathMultiKeySortPushdown; the
--- final scenario re-runs Cases 4/4b/5/5b with that flag OFF and confirms they revert
--- to the conservative two-bound (un-merged) behavior.
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -192,45 +184,6 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "both_multikey_coll", "filter": { "a": 5, "b": 3 }, "hint": "a_b_1" }') $cmd$);
 
 -- ============================================================================
--- Scenario: the per-path merge is gated on documentdb.enablePerPathMultiKeySortPushdown.
--- With the flag OFF, the merge logic can no longer trust the per-path multi-key
--- bitmask, so any multi-key index falls back to the conservative index-wide rule:
--- a filtered path's multiple bounds are NOT merged even when that path is itself
--- scalar. This reverts Cases 4, 4b, 5, 5b to two separate bound sets (the "diverged"
--- behavior), while the already-merged scalar-index Cases 2/2b are unaffected (they
--- have no multi-key path so the gate never engages).
--- ============================================================================
-set documentdb.enablePerPathMultiKeySortPushdown to off;
-
--- Case 4-off (reverts): scalar path "b" range, index multi-key via "a". With the flag
--- off the bounds on "b" are NO LONGER merged -- indexBounds renders TWO bound sets on
--- "b", matching the conservative index-wide behavior.
-SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
-    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "a_multikey_coll", "filter": { "b": { "$gt": 1, "$lt": 10 } }, "hint": "a_b_1" }') $cmd$);
-
--- Case 4b-off (reverts): equality on "a" plus scalar "b" range; "b" bounds revert to
--- two separate bound sets.
-SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
-    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "a_multikey_coll", "filter": { "a": 7, "b": { "$gt": 1, "$lt": 10 } }, "hint": "a_b_1" }') $cmd$);
-
--- Case 5-off (reverts): scalar leading path "a" range, index multi-key via "b". The
--- bounds on "a" revert to two separate bound sets.
-SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
-    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "b_multikey_coll", "filter": { "a": { "$gt": 1, "$lt": 10 } }, "hint": "a_b_1" }') $cmd$);
-
--- Case 5b-off (reverts): the same scalar-"a" range with a sort on "a". With the flag
--- off the per-path order-by pushdown is also disabled, so a separate Sort node appears
--- above a regular index scan whose bounds on "a" are the two un-merged bound sets.
-SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
-    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "b_multikey_coll", "filter": { "a": { "$gt": 1, "$lt": 10 } }, "sort": { "a": 1 }, "hint": "a_b_1" }') $cmd$);
-
--- Control: a fully scalar index (Case 2) still merges with the flag off, because it
--- has no multi-key path and the gate never engages.
-SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
-    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "scalar_coll", "filter": { "a": { "$gt": 1, "$lt": 10 } }, "hint": "a_b_c_1" }') $cmd$);
-
-set documentdb.enablePerPathMultiKeySortPushdown to on;
--- ============================================================================
 -- Per-path multi-key RUNTIME RECHECK gating for $eq null and the range operators
 -- against null ($gt / $gte / $lt / $lte), plus the scalar-value negations
 -- $ne <scalar> / $nin <scalars>.
@@ -246,8 +199,8 @@ set documentdb.enablePerPathMultiKeySortPushdown to on;
 -- arrays at all. On such a path the bound is exact and the runtime recheck can be
 -- skipped. The optimization is therefore gated on mkp: only a metadata-tracked
 -- index may drop the recheck; a legacy (mkp=false) index conservatively keeps it,
--- because without tracking an empty array would not be reflected in the multi-key
--- state and would leak through.
+-- because it has no per-path multi-key state (and with empty array marking off an
+-- empty array is not reflected in the multi-key state at all).
 --
 -- The negations $ne / $nin also match undefined index terms (missing fields and
 -- empty arrays). They register a term-level recheck that, on a NON-multi-key path,
@@ -306,9 +259,9 @@ SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "null_mk_coll", 
 
 -- ----------------------------------------------------------------------------
 -- Case R3 (mkp=false, empty array present -> recheck PRESERVED by the gate). The
--- index is built with metadata tracking OFF, so the empty array is NOT reflected
--- in the multi-key state and the path still reports isMultiKey: false. The gate
--- must therefore fall back to the conservative behavior and keep the recheck --
+-- index is built with metadata tracking OFF; the empty array marks the index
+-- multi-key (isMultiKey: true) but there is no per-path breakdown. The gate must
+-- therefore fall back to the conservative behavior and keep the recheck --
 -- "Rows Removed by Index Recheck: 1" -- so the empty array is still excluded from
 -- $eq null. This is the case the mkp restriction protects: dropping the recheck
 -- here would wrongly return the empty-array document.
@@ -323,7 +276,7 @@ SELECT documentdb_api.insert_one('mkf_db', 'null_legacy_coll', '{ "_id": 4, "a":
 
 SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "null_legacy_coll", "filter": { "a": null }, "hint": "a_b_1" }') $cmd$);
--- Despite isMultiKey: false, the recheck still runs and excludes the empty array
+-- The recheck still runs and excludes the empty array
 -- (_id 3): only literal null and missing match (_id 1, 2).
 SELECT document FROM bson_aggregation_find('mkf_db', '{ "find": "null_legacy_coll", "filter": { "a": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "a_b_1" }');
 

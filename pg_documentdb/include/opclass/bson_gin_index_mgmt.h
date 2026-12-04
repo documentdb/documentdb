@@ -150,6 +150,7 @@ typedef struct
 {
 	BsonGinIndexOptionsBase base;
 	bool enableCompositeHashGeneration;
+	int optionalCollectionId;
 } BsonShardPathExclusionOptions;
 
 /*
@@ -246,11 +247,14 @@ typedef struct SortIndexInputDetails
 	struct Expr *sortDatum;
 	struct PathKey *sortPathKey;
 	struct Const *collationConst;
+
+	/* Whether this path key groups rows rather than ordering their output. */
+	bool isGroupBy;
 } SortIndexInputDetails;
 
 
-struct IndexPath;
-bool CompositeIndexSupportsIndexOnlyScan(const struct IndexPath *indexPath,
+struct IndexOptInfo;
+bool CompositeIndexSupportsIndexOnlyScan(const struct IndexOptInfo *indexInfo,
 										 bool skipTruncationCheck);
 
 int32_t GetCompositeOpClassColumnNumber(const char *currentPath, void *contextOptions,
@@ -271,8 +275,12 @@ bool TraverseIndexPathForCompositeIndex(struct IndexPath *indexPath, struct
 										bool *canSupportIndexOnlyScan);
 List * ExtractBoundaryQualsForOrderedIndexPath(struct IndexPath *indexPath,
 											   int *num_sa_scans);
+List * GetModifiedClauseListForOrderedIndexPath(struct IndexPath *indexPath);
 OpExpr * CreateFullScanOpExpr(Expr *documentExpr, const char *sourcePath, uint32_t
 							  sourcePathLength, int32_t orderByScanDirection);
+OpExpr * CreateGroupKeyPathCountOpExpr(Expr *documentExpr, const char *sourcePath,
+									   uint32_t sourcePathLength,
+									   int32_t numGroupKeyPaths);
 
 /* Helper macro to retrieve a length prefixed value in the index options */
 #define Get_Index_Path_Option(options, field, result, resultFieldLength) \

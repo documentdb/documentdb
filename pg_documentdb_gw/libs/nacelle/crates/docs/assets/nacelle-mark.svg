@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="508" height="438" viewBox="0 0 508 438" role="img" aria-labelledby="title desc">
+  <title id="title">Nacelle</title>
+  <desc id="desc">A cylindrical nacelle housing with a transparent letter N integrated into its front cowl.</desc>
+  <style>
+    .ink {
+      fill: #0d1a2c;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .ink {
+        fill: #f8f7f2;
+      }
+    }
+  </style>
+  <defs>
+    <mask id="cutouts" x="0" y="0" width="508" height="438" maskUnits="userSpaceOnUse">
+      <rect width="508" height="438" fill="white"/>
+
+      <path
+        d="M130 76h49c16 0 29 11 41 28l57 86c8 12 13 9 12-3l-3-91 51 4v234l-64 1-88-124v142c-18 12-37 18-55 4Z"
+        fill="black"
+      />
+
+      <path
+        d="M130 70C77 83 41 140 41 218c0 79 39 135 91 151 18 6 37 1 53-10"
+        fill="none"
+        stroke="black"
+        stroke-width="8"
+        stroke-linecap="round"
+      />
+
+      <g fill="none" stroke="black" stroke-width="6" stroke-linecap="round">
+        <path d="M171 16c43 9 70 35 90 76"/>
+        <path d="M261 92c64 4 129 7 194 14"/>
+        <path d="M331 34c30 19 54 42 69 66"/>
+        <path d="M405 214h81"/>
+        <path d="M399 333l59-4"/>
+        <path d="M400 100c12 48 12 181-1 233-12 39-39 64-70 78"/>
+        <path d="M171 420c43-18 77-49 102-85"/>
+      </g>
+    </mask>
+  </defs>
+
+  <g class="ink" mask="url(#cutouts)">
+    <path d="M170 15c59-4 116 2 162 19 59 15 104 39 128 78 19 32 28 68 28 104 0 42-9 77-29 113-26 43-77 69-130 82-51 13-107 14-159 9Z"/>
+    <ellipse cx="153" cy="217" rx="136" ry="201"/>
+  </g>
+</svg>

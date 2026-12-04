@@ -3,7 +3,10 @@
  * rumconfig.c
  *	  utilities routines for the configuration management for RUM indexes.
  *
- * Portions Copyright (c) Microsoft Corporation.  All rights reserved.
+ * SPDX-License-Identifier: MIT
+ *
+ * Portions Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  * Portions Copyright (c) 2015-2022, Postgres Professional
  * Portions Copyright (c) 1996-2016, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -31,12 +34,7 @@ PGDLLEXPORT bool DocumentDBRumLoadCommonGUCs = true;
 PGDLLEXPORT bool RumThrowErrorOnInvalidDataPage =
 	RUM_DEFAULT_THROW_ERROR_ON_INVALID_DATA_PAGE;
 
-/* rumbtree.c */
-/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v0.121 */
-#define RUM_DEFAULT_TRACK_INCOMPLETE_SPLIT true
-PGDLLEXPORT bool RumTrackIncompleteSplit = RUM_DEFAULT_TRACK_INCOMPLETE_SPLIT;
-
-/* FeatureFlag: Added in v0.114, enabled in v0.114, remove after v0.125 */
+/* FeatureFlag: Added in v0.114, enabled in v0.114, remove after v1.7 */
 #define RUM_DEFAULT_ALLOW_REPLACE_ON_INSERT_TUPLE true
 PGDLLEXPORT bool RumAllowReplaceOnInsertTuple = RUM_DEFAULT_ALLOW_REPLACE_ON_INSERT_TUPLE;
 
@@ -48,13 +46,14 @@ PGDLLEXPORT bool RumEnableXlogInsertEntry = RUM_DEFAULT_ENABLE_XLOG_INSERT_ENTRY
 #define RUM_DEFAULT_ENABLE_CUSTOM_XLOG_RMRG false
 PGDLLEXPORT bool EnableCustomXlogRmgr = RUM_DEFAULT_ENABLE_CUSTOM_XLOG_RMRG;
 
-/* FeatureFlag: Added in v0.114, enabled in v0.114, remove after v0.118 */
-#define RUM_DEFAULT_ENABLE_COMPARE_FUNCTION_FMGR true
-PGDLLEXPORT bool EnableRumCompareFunctionFmgr = RUM_DEFAULT_ENABLE_COMPARE_FUNCTION_FMGR;
-
-/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v0.121 */
+/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v1.3 */
 #define RUM_DEFAULT_FIX_INCOMPLETE_SPLIT true
 PGDLLEXPORT bool RumFixIncompleteSplit = RUM_DEFAULT_FIX_INCOMPLETE_SPLIT;
+
+/* FeatureFlag: Added in v1.2, enabled in v1.2, remove after v1.5 */
+#define RUM_DEFAULT_ENABLE_CLEAR_INVALID_INCOMPLETE_SPLIT true
+PGDLLEXPORT bool RumEnableClearInvalidIncompleteSplit =
+	RUM_DEFAULT_ENABLE_CLEAR_INVALID_INCOMPLETE_SPLIT;
 
 /* TestingConfig */
 #define RUM_DEFAULT_ENABLE_INJECT_PAGE_SPLIT_INCOMPLETE false
@@ -101,7 +100,7 @@ PGDLLEXPORT bool RumDisableFastScan = RUM_DEFAULT_DISABLE_FAST_SCAN;
 #define RUM_DEFAULT_FORCE_RUM_ORDERED_INDEX_SCAN false
 PGDLLEXPORT bool RumForceOrderedIndexScan = RUM_DEFAULT_FORCE_RUM_ORDERED_INDEX_SCAN;
 
-/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v0.121 */
+/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v1.3 */
 #define RUM_DEFAULT_ENABLE_SKIP_INTERMEDIATE_ENTRY true
 PGDLLEXPORT bool RumEnableSkipIntermediateEntry =
 	RUM_DEFAULT_ENABLE_SKIP_INTERMEDIATE_ENTRY;
@@ -111,29 +110,25 @@ PGDLLEXPORT bool RumEnableSkipIntermediateEntry =
 PGDLLEXPORT int RumParallelIndexWorkersOverride =
 	RUM_DEFAULT_PARALLEL_INDEX_WORKERS_OVERRIDE;
 
-/* FeatureFlag: Added in v0.110, enabled in v0.112, remove after v0.125  */
+/* FeatureFlag: Added in v0.110, enabled in v0.112, remove after v1.7  */
 #define RUM_DEFAULT_ENABLE_PARALLEL_INDEX_BUILD true
 PGDLLEXPORT bool RumEnableParallelIndexBuild = RUM_DEFAULT_ENABLE_PARALLEL_INDEX_BUILD;
 
 /* rumvacuum.c */
-/* FeatureFlag: Added in v0.108, enabled in v0.108, remove after v0.120 */
-#define RUM_DEFAULT_SKIP_RETRY_ON_DELETE_PAGE true
-PGDLLEXPORT bool RumSkipRetryOnDeletePage = RUM_DEFAULT_SKIP_RETRY_ON_DELETE_PAGE;
-
-/* FeatureFlag: Added in v0.108, Pending stabilization, enable on v0.118 */
-#define RUM_DEFAULT_PRUNE_EMPTY_PAGES false
+/* FeatureFlag: Added on v0.108, enabled on v1.0, remove after v1.7 */
+#define RUM_DEFAULT_PRUNE_EMPTY_PAGES true
 PGDLLEXPORT bool RumPruneEmptyPages = RUM_DEFAULT_PRUNE_EMPTY_PAGES;
 
-/* FeatureFlag: Added on v0.108, enabled in v0.113, remove after v0.125 */
+/* FeatureFlag: Added on v0.108, enabled in v0.113, remove after v1.7 */
 #define RUM_DEFAULT_ENABLE_NEW_BULK_DELETE true
 PGDLLEXPORT bool RumEnableNewBulkDelete = RUM_DEFAULT_ENABLE_NEW_BULK_DELETE;
 
-/* FeatureFlag: Added in v0.108, Pending stabilization, enable on v0.120 */
+/* FeatureFlag: Added in v0.108, Pending stabilization, enable on v1.3 */
 #define RUM_DEFAULT_ENABLE_NEW_BULK_DELETE_INLINE_DATA_PAGES false
 PGDLLEXPORT bool RumNewBulkDeleteInlineDataPages =
 	RUM_DEFAULT_ENABLE_NEW_BULK_DELETE_INLINE_DATA_PAGES;
 
-/* FeatureFlag: Added in v0.115, enabled in v0.115, remove after v0.125 */
+/* FeatureFlag: Added in v0.115, enabled in v0.115, remove after v1.7 */
 #define RUM_DEFAULT_ENABLE_ENTRY_PAGE_STEP true
 PGDLLEXPORT bool RumEnableEntryPageStep = RUM_DEFAULT_ENABLE_ENTRY_PAGE_STEP;
 
@@ -156,23 +151,34 @@ PGDLLEXPORT bool RumTraversePageOnlyOnBackTrack =
 PGDLLEXPORT bool RumSkipGlobalVisibilityCheckOnPrune =
 	RUM_DEFAULT_SKIP_GLOBAL_VISIBILITY_CHECK_ON_PRUNE;
 
-/* FeatureFlag: Added in v0.113, enabled in v0.113, remove after v0.120 */
+/* FeatureFlag: Added in v0.113, enabled in v0.113, remove after v1.2 */
 #define RUM_DEFAULT_ENABLE_OVERWRITE_ENTRY_TUPLE_ON_VACUUM true
 PGDLLEXPORT bool RumEnableOverwriteEntryTupleOnVacuum =
 	RUM_DEFAULT_ENABLE_OVERWRITE_ENTRY_TUPLE_ON_VACUUM;
 
-/* FeatureFlag: Added in v0.114, Pending stabilization, enable on v0.117 */
-#define RUM_DEFAULT_ENABLE_TARGETED_POSTING_TREE_PRUNING false
+/* FeatureFlag: Added in v0.114, enabled in v1.0, remove after v1.3 */
+#define RUM_DEFAULT_ENABLE_TARGETED_POSTING_TREE_PRUNING true
 PGDLLEXPORT bool RumEnableTargetedPostingTreePruning =
 	RUM_DEFAULT_ENABLE_TARGETED_POSTING_TREE_PRUNING;
 
-/* FeatureFlag: Added in v0.115, Pending stabilization, enable on v0.118 */
-#define RUM_DEFAULT_ENABLE_SINGLE_PASS_POSTING_TREE_VACUUM false
+/* FeatureFlag: Added in v0.115, enabled on v1.3, remove after v1.8 */
+#define RUM_DEFAULT_ENABLE_SINGLE_PASS_POSTING_TREE_VACUUM true
 PGDLLEXPORT bool RumEnableSinglePassPostingTreeVacuum =
 	RUM_DEFAULT_ENABLE_SINGLE_PASS_POSTING_TREE_VACUUM;
 
+/* FeatureFlag: Added in v1.4, Pending stabilization, enable on v1.6 */
+#define RUM_DEFAULT_ENABLE_SINGLE_PASS_DEFERRED_LEAF_DELETE false
+PGDLLEXPORT bool RumEnableSinglePassDeferredLeafDelete =
+	RUM_DEFAULT_ENABLE_SINGLE_PASS_DEFERRED_LEAF_DELETE;
+
+/* FeatureFlag: Added in v1.0, Pending stabilization, enable on v1.3 */
+#define RUM_DEFAULT_ENABLE_VACUUM_CLEANUP_POSTING_TREE_PRUNING_IF_BULK_DELETE_SKIPPED \
+	false
+PGDLLEXPORT bool RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped =
+	RUM_DEFAULT_ENABLE_VACUUM_CLEANUP_POSTING_TREE_PRUNING_IF_BULK_DELETE_SKIPPED;
+
 /* rumget.c */
-/* FeatureFlag: Added in v0.109, Pending stabilization, enable on v0.118 */
+/* FeatureFlag: Added in v0.109, Pending stabilization, enable on v1.4 */
 #define RUM_DEFAULT_ENABLE_SUPPORT_DEAD_INDEX_ITEMS false
 PGDLLEXPORT bool RumEnableSupportDeadIndexItems =
 	RUM_DEFAULT_ENABLE_SUPPORT_DEAD_INDEX_ITEMS;
@@ -183,17 +189,24 @@ PGDLLEXPORT bool RumEnableSupportDeadIndexItems =
 PGDLLEXPORT bool RumEnableEmitReusePageOnRecycle =
 	RUM_DEFAULT_ENABLE_EMIT_REUSE_PAGE_ON_RECYCLE;
 
-/* FeatureFlag: Added on v0.108, Enabled in v0.108, remove after v0.116 */
-#define RUM_DEFAULT_ENABLE_ORDERED_OPERATOR_SCANS true
-PGDLLEXPORT bool RumEnableOrderedOperatorScans =
-	RUM_DEFAULT_ENABLE_ORDERED_OPERATOR_SCANS;
-
-/* FeatureFlag: Added in v0.113, Enabled in v0.113, remove after v0.125 */
+/* FeatureFlag: Added in v0.113, Enabled in v0.113, remove after v1.7 */
 #define RUM_DEFAULT_ENABLE_PAGE_FILL_FACTOR true
 PGDLLEXPORT bool RumEnablePageFillFactor =
 	RUM_DEFAULT_ENABLE_PAGE_FILL_FACTOR;
 
-/* FeatureFlag: Added in v0.113, Enabled in v0.113, remove after v0.125 */
+/* rumbtree.c */
+/* FeatureFlag: Added in v1.4, Pending stabilization, enable on v1.7 */
+#define RUM_DEFAULT_ENABLE_INSERT_TIME_DELETION false
+PGDLLEXPORT bool RumEnableInsertTimeDeletion =
+	RUM_DEFAULT_ENABLE_INSERT_TIME_DELETION;
+
+/* ruminsert.c */
+/* FeatureFlag: Added in v1.4, Pending stabilization, enable on v1.7 */
+#define RUM_DEFAULT_ENABLE_INSERT_TIME_POSTING_LIST_RECLAIM false
+PGDLLEXPORT bool RumEnableInsertTimePostingListReclaim =
+	RUM_DEFAULT_ENABLE_INSERT_TIME_POSTING_LIST_RECLAIM;
+
+/* FeatureFlag: Added in v0.113, Enabled in v0.113, remove after v1.7 */
 #define RUM_DEFAULT_ENABLE_BTREE_LOCK_ORDER true
 PGDLLEXPORT bool RumEnableBtreeLockOrder = RUM_DEFAULT_ENABLE_BTREE_LOCK_ORDER;
 
@@ -237,15 +250,6 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 							-1, -1, INT_MAX,
 							PGC_USERSET, 0,
 							NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(psprintf("%s.rum_skip_retry_on_delete_page",
-									  documentDBRumGucPrefix),
-							 "Sets whether or not to skip retrying on delete pages during vacuuming",
-							 NULL,
-							 &RumSkipRetryOnDeletePage,
-							 RUM_DEFAULT_SKIP_RETRY_ON_DELETE_PAGE,
-							 PGC_USERSET, 0,
-							 NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
 		psprintf("%s.rum_throw_error_on_invalid_data_page", documentDBRumGucPrefix),
@@ -425,7 +429,7 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		"test only guc to skip checking visibility on pruning pages",
 		NULL,
 		&RumSkipGlobalVisibilityCheckOnPrune,
-		RUM_DEFAULT_TRAVERSE_PAGE_ONLY_ON_BACKTRACK,
+		RUM_DEFAULT_SKIP_GLOBAL_VISIBILITY_CHECK_ON_PRUNE,
 		PGC_USERSET, 0,
 		NULL, NULL, NULL);
 
@@ -460,13 +464,29 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.track_incomplete_split", documentDBRumGucPrefix),
-		"Sets whether or not to track incomplete splits",
-		NULL,
-		&RumTrackIncompleteSplit,
-		RUM_DEFAULT_TRACK_INCOMPLETE_SPLIT,
+		psprintf("%s.enable_single_pass_deferred_leaf_delete", documentDBRumGucPrefix),
+		"Deletes an empty posting tree leaf during single-pass vacuum only after vacuuming its right sibling",
+		"Only applies to single-pass posting tree vacuum. Deleting a leaf rewrites "
+		"its right sibling's left link, so vacuuming the sibling first avoids "
+		"logging a full-page image of the sibling with its dead items still on it.",
+		&RumEnableSinglePassDeferredLeafDelete,
+		RUM_DEFAULT_ENABLE_SINGLE_PASS_DEFERRED_LEAF_DELETE,
 		PGC_USERSET, 0,
 		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_vacuum_cleanup_posting_tree_pruning",
+				 documentDBRumGucPrefix),
+		"Prunes orphaned empty posting tree leaf pages during vacuumcleanup when bulk-delete was skipped",
+		"Applies when a weak-lock pruning algorithm is active and the heap had no "
+		"dead tuples, so ambulkdelete was not called and could not retry leaves a "
+		"previous cycle skipped due to target-page cleanup lock contention. Does not affect the "
+		"pruning that an inline bulk delete defers to vacuumcleanup.",
+		&RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped,
+		RUM_DEFAULT_ENABLE_VACUUM_CLEANUP_POSTING_TREE_PRUNING_IF_BULK_DELETE_SKIPPED,
+		PGC_USERSET, 0,
+		NULL, NULL, NULL);
+
 	DefineCustomBoolVariable(
 		psprintf("%s.allow_replace_on_insert_tuple", documentDBRumGucPrefix),
 		"Sets whether or not to allow replacing an existing tuple on insert",
@@ -493,15 +513,6 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.enable_compare_function_fmgr", documentDBRumGucPrefix),
-		"Sets whether or not to enable the use of the compare function in the fmgr",
-		NULL,
-		&EnableRumCompareFunctionFmgr,
-		RUM_DEFAULT_ENABLE_COMPARE_FUNCTION_FMGR,
-		PGC_USERSET, 0,
-		NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
 		psprintf("%s.fix_incomplete_split", documentDBRumGucPrefix),
 		"Sets whether or not to fix incomplete splits",
 		NULL,
@@ -511,11 +522,11 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-		psprintf("%s.enable_ordered_operator_scans", documentDBRumGucPrefix),
-		"Sets whether or not to enable ordered operator scans",
+		psprintf("%s.enable_clear_invalid_incomplete_split", documentDBRumGucPrefix),
+		"Clears an incomplete split flag that cannot describe a pending split instead of completing it",
 		NULL,
-		&RumEnableOrderedOperatorScans,
-		RUM_DEFAULT_ENABLE_ORDERED_OPERATOR_SCANS,
+		&RumEnableClearInvalidIncompleteSplit,
+		RUM_DEFAULT_ENABLE_CLEAR_INVALID_INCOMPLETE_SPLIT,
 		PGC_USERSET, 0,
 		NULL, NULL, NULL);
 
@@ -525,6 +536,25 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		NULL,
 		&RumEnablePageFillFactor,
 		RUM_DEFAULT_ENABLE_PAGE_FILL_FACTOR,
+		PGC_USERSET, 0,
+		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_insert_time_deletion", documentDBRumGucPrefix),
+		"Tries to perform simple pass LP_DEAD cleanup before splitting an entry-tree leaf page.",
+		NULL,
+		&RumEnableInsertTimeDeletion,
+		RUM_DEFAULT_ENABLE_INSERT_TIME_DELETION,
+		PGC_USERSET, 0,
+		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_insert_time_posting_list_reclaim",
+				 documentDBRumGucPrefix),
+		"Avoid posting list promotion by reclaiming dead entries first.",
+		NULL,
+		&RumEnableInsertTimePostingListReclaim,
+		RUM_DEFAULT_ENABLE_INSERT_TIME_POSTING_LIST_RECLAIM,
 		PGC_USERSET, 0,
 		NULL, NULL, NULL);
 

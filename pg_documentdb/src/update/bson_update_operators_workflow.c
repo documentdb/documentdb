@@ -30,7 +30,6 @@
 
 #include "api_hooks_def.h"
 
-extern bool EnableArrayFilterLogicalOperators;
 
 /* --------------------------------------------------------- */
 /* Data types */
@@ -347,7 +346,8 @@ static bool HandleUnresolvedArrayFields(const BsonUpdateIntermediatePathNode *tr
 										BsonUpdateTracker *tracker);
 
 /* Operator specific writer state functions */
-static void * HandlePullWriterGetState(const bson_value_t *tree);
+static void * HandlePullWriterGetState(const bson_value_t *tree,
+									   const char *collationString);
 
 /* Operator writer functions */
 
@@ -767,7 +767,8 @@ RegisterUpdateOperatorExtension(const MongoUpdateOperatorSpec *extensibleDefinit
  */
 const BsonIntermediatePathNode *
 GetOperatorUpdateState(const bson_value_t *updateSpec, const bson_value_t *querySpec,
-					   const bson_value_t *arrayFilters, bool isUpsert)
+					   const bson_value_t *arrayFilters, const char *collationString,
+					   bool isUpsert)
 {
 	if (updateSpec->value_type != BSON_TYPE_DOCUMENT)
 	{
@@ -782,7 +783,8 @@ GetOperatorUpdateState(const bson_value_t *updateSpec, const bson_value_t *query
 	{
 		.querySpec = querySpec,
 		.arrayFilters = arrayFilterHash,
-		.processedQuerySpec = NULL
+		.processedQuerySpec = NULL,
+		.collationString = collationString
 	};
 
 	BsonUpdateIntermediatePathNode *root = palloc0(
@@ -809,6 +811,7 @@ pgbson *
 ProcessUpdateOperatorWithState(pgbson *sourceDoc,
 							   const BsonIntermediatePathNode *
 							   updateState,
+							   const char *collationString,
 							   bool isUpsert,
 							   BsonUpdateTracker *updateTracker)
 {
@@ -824,7 +827,8 @@ ProcessUpdateOperatorWithState(pgbson *sourceDoc,
 		.documentId = documentId,
 		.isUpsert = isUpsert,
 		.sourceDocument = sourceDoc,
-		.indexOfPositionalTypeQueryFilter = -1
+		.indexOfPositionalTypeQueryFilter = -1,
+		.collationString = collationString
 	};
 
 	PgbsonInitIterator(sourceDoc, &docIterator);
@@ -1178,7 +1182,8 @@ HandleBasicUpdateTree(BsonIntermediatePathNode *tree, bson_iter_t *updateSpec,
 
 		if (stateFunc != NULL)
 		{
-			updateTreeState.updateFuncState = stateFunc(value);
+			updateTreeState.updateFuncState = stateFunc(value,
+														positionalSpec->collationString);
 		}
 
 		/* add a leaf field node into the bson tree. */
@@ -1558,9 +1563,8 @@ GetNodePositionalDataFromPath(const StringView *path,
 		if (state->positionalSpec->processedQuerySpec == NULL)
 		{
 			PositionalUpdateSpec *spec = (PositionalUpdateSpec *) state->positionalSpec;
-			const char *collationString = NULL;
 			spec->processedQuerySpec = GetPositionalQueryData(spec->querySpec,
-															  collationString);
+															  spec->collationString);
 		}
 
 		return (PositionalData) {
@@ -1601,16 +1605,11 @@ GetNodePositionalDataFromPath(const StringView *path,
 		hashEntry->filterUsed = true;
 
 		ExprEvalState *expr;
-		if (EnableArrayFilterLogicalOperators)
-		{
-			expr = GetExpressionEvalStateForArrayFilter(&hashEntry->queryValue,
-														CurrentMemoryContext);
-		}
-		else
-		{
-			expr = GetExpressionEvalState(&hashEntry->queryValue,
-										  CurrentMemoryContext);
-		}
+
+		expr = GetExpressionEvalStateForArrayFilter(&hashEntry->queryValue,
+													CurrentMemoryContext,
+													state->positionalSpec->
+													collationString);
 		return (PositionalData) {
 				   .expression = expr,
 				   .type = PositionalType_ArrayFilter
@@ -2475,7 +2474,8 @@ HandleUnresolvedArrayFields(const BsonUpdateIntermediatePathNode *tree,
  * RETURNS: BsonUpdateDollarPullState
  */
 static void *
-HandlePullWriterGetState(const bson_value_t *updateValue)
+HandlePullWriterGetState(const bson_value_t *updateValue,
+						 const char *collationString)
 {
 	MemoryContext memCtxt = CurrentMemoryContext;
 
@@ -2494,7 +2494,9 @@ HandlePullWriterGetState(const bson_value_t *updateValue)
 		const bson_value_t finalUpdateValue = ConvertPgbsonToBsonValue(
 			PgbsonWriterGetPgbson(&docWriter));
 		pullState->isValue = true;
-		pullState->evalState = GetExpressionEvalState(&finalUpdateValue, memCtxt);
+		pullState->evalState = GetExpressionEvalStateWithCollation(&finalUpdateValue,
+																   memCtxt,
+																   collationString);
 	}
 	else
 	{
@@ -2531,7 +2533,8 @@ HandlePullWriterGetState(const bson_value_t *updateValue)
 
 		/* At this point we know that the update spec is not a mixed type spec containing operators and plain field */
 		pullState->isValue = hasPlainField;
-		pullState->evalState = GetExpressionEvalState(updateValue, memCtxt);
+		pullState->evalState = GetExpressionEvalStateWithCollation(updateValue, memCtxt,
+																   collationString);
 	}
 	return pullState;
 }
@@ -2589,7 +2592,6 @@ BuildExpressionForArrayFilters(const bson_value_t *arrayFilters)
 	while (bson_iter_next(&arrayIterator))
 	{
 		bson_iter_t documentIterator;
-		pgbsonelement singleElement;
 		if (!BSON_ITER_HOLDS_DOCUMENT(&arrayIterator))
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_TYPEMISMATCH),
@@ -2613,70 +2615,10 @@ BuildExpressionForArrayFilters(const bson_value_t *arrayFilters)
 		bool hasElements = false;
 		StringView topLevelKey = { 0 };
 
-		if (EnableArrayFilterLogicalOperators)
-		{
-			topLevelKey = ProcessArrayFilterDocument(&documentIterator,
-													 &writer, false);
-			hasElements = (topLevelKey.length > 0);
-		}
-		else
-		{
-			while (bson_iter_next(&documentIterator))
-			{
-				hasElements = true;
-				BsonIterToPgbsonElement(&documentIterator, &singleElement);
-				StringView keyView = {
-					.length = singleElement.pathLength, .string = singleElement.path
-				};
+		topLevelKey = ProcessArrayFilterDocument(&documentIterator,
+												 &writer, false);
+		hasElements = (topLevelKey.length > 0);
 
-				if (keyView.length == 0 || !isalnum(keyView.string[0]))
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_BADVALUE),
-									errmsg(
-										"The top level field name must be alphanumeric string. Found '%.*s'",
-										keyView.length, keyView.string)));
-				}
-
-				StringView fieldPath = StringViewFindPrefix(&keyView, '.');
-
-				StringView suffix = { 0 };
-				if (fieldPath.length == 0)
-				{
-					/* No dots in path */
-					fieldPath = keyView;
-				}
-				else
-				{
-					suffix = StringViewSubstring(&keyView, fieldPath.length + 1);
-				}
-
-				if (topLevelKey.length > 0 && !StringViewEquals(&fieldPath, &topLevelKey))
-				{
-					ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_FAILEDTOPARSE),
-									errmsg(
-										"Error parsing array filter :: caused by :: "
-										"Expected a single top-level field name, found %.*s and %.*s",
-										topLevelKey.length, topLevelKey.string,
-										fieldPath.length, fieldPath.string)));
-				}
-
-				topLevelKey = fieldPath;
-
-				if (suffix.length == 0)
-				{
-					WriteCurrentArrayFilterValue(&writer, &singleElement.bsonValue);
-				}
-				else
-				{
-					pgbson_writer childWriter;
-					PgbsonWriterStartDocument(&writer, suffix.string, suffix.length,
-											  &childWriter);
-					WriteCurrentArrayFilterValue(&childWriter,
-												 &singleElement.bsonValue);
-					PgbsonWriterEndDocument(&writer, &childWriter);
-				}
-			}
-		}
 
 		if (!hasElements)
 		{

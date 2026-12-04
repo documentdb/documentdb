@@ -17,6 +17,7 @@
 
 #include "aggregation/bson_project.h"
 #include "aggregation/bson_projection_tree.h"
+#include "collation/collation.h"
 #include "io/bson_set_returning_functions.h"
 #include "io/bson_traversal.h"
 #include "metadata/metadata_cache.h"
@@ -34,8 +35,7 @@ extern int DistinctUnwindDefaultRows;
 
 /*
  * Feature flag gating whether the distinct-unwind support function derives its
- * row estimate from statistics of the unwound path. Defined in
- * feature_flag_configs.c.
+ * row estimate from statistics of the unwound path.
  */
 extern bool EnableDistinctUnwindRowsFromStatistics;
 
@@ -51,6 +51,7 @@ typedef struct DistinctTraverseState
 {
 	Tuplestorestate *tupleStore;
 	TupleDesc tupleDescriptor;
+	const char *collationString;
 } DistinctTraverseState;
 
 
@@ -192,6 +193,11 @@ bson_distinct_unwind(PG_FUNCTION_ARGS)
 	Tuplestorestate *tupleStore = SetupBsonTuplestore(fcinfo, &descriptor);
 	pgbson *document = PG_GETARG_PGBSON(0);
 	char *path = text_to_cstring(PG_GETARG_TEXT_P(1));
+	const char *collationString = NULL;
+	if (EnableCollation && PG_NARGS() > 2)
+	{
+		collationString = text_to_cstring(PG_GETARG_TEXT_P(2));
+	}
 
 	bson_iter_t documentIterator;
 	PgbsonInitIterator(document, &documentIterator);
@@ -209,7 +215,8 @@ bson_distinct_unwind(PG_FUNCTION_ARGS)
 	DistinctTraverseState traverseState =
 	{
 		.tupleDescriptor = descriptor,
-		.tupleStore = tupleStore
+		.tupleStore = tupleStore,
+		.collationString = collationString
 	};
 
 	TraverseBson(&documentIterator, path, &traverseState, &distinctExecutionFuncs);
@@ -255,8 +262,10 @@ bson_distinct_unwind_support(PG_FUNCTION_ARGS)
 			 * (e.g. an inlined wrapper). If it is not bson_distinct_unwind,
 			 * fall through to the default estimate below.
 			 */
-			if (distinctUnwindExpr->funcid == BsonDistinctUnwindFunctionOid() &&
-				list_length(distinctUnwindExpr->args) == 2)
+			if ((distinctUnwindExpr->funcid == BsonDistinctUnwindFunctionOid() ||
+				 distinctUnwindExpr->funcid ==
+				 BsonDistinctUnwindWithCollationFunctionOid()) &&
+				list_length(distinctUnwindExpr->args) >= 2)
 			{
 				Node *documentArg = (Node *) linitial(distinctUnwindExpr->args);
 				Node *pathArg = (Node *) lsecond(distinctUnwindExpr->args);
@@ -299,9 +308,14 @@ bson_distinct_unwind_support(PG_FUNCTION_ARGS)
 								BsonGreaterThanEqualMatchIndexFunctionId());
 						List *selectivityArgs =
 							list_make2(documentVar, arrayBoundConst);
+
+						MemoryContext selectivityContext = AllocSetContextCreate(
+							CurrentMemoryContext,
+							"Unwind SelectivityContext",
+							ALLOCSET_SMALL_SIZES);
 						double arraySelectivity = GetDollarOperatorSelectivity(
 							req->root, GetMongoQueryOperatorOid(gteOperator),
-							selectivityArgs, InvalidOid, 0, 1.0);
+							selectivityArgs, InvalidOid, 0, 1.0, selectivityContext);
 
 						/*
 						 * Estimate how often the unwound path is null via an
@@ -329,7 +343,9 @@ bson_distinct_unwind_support(PG_FUNCTION_ARGS)
 							list_make2(documentVar, nullBoundConst);
 						double nullSelectivity = GetDollarOperatorSelectivity(
 							req->root, GetMongoQueryOperatorOid(eqOperator),
-							nullSelectivityArgs, InvalidOid, 0, 0.0);
+							nullSelectivityArgs, InvalidOid, 0, 0.0, selectivityContext);
+
+						MemoryContextDelete(selectivityContext);
 
 						/*
 						 * The unwind expands only documents whose path holds an
@@ -696,10 +712,11 @@ BsonUnwindEmptyArray(pgbson *document, char *path, char *indexFieldName)
 	bool allowInclusionExclusion = true;
 
 	pgbson *variableSpec = NULL;
+	const char *collationString = NULL;
 	const BsonProjectionQueryState *projectionState =
 		GetProjectionStateForBsonProject(&projectSpec,
 										 forceProjectId, allowInclusionExclusion,
-										 variableSpec);
+										 variableSpec, collationString);
 	return ProjectDocumentWithState(document, projectionState);
 }
 
@@ -734,7 +751,19 @@ AddToDistinctTupleStore(const bson_value_t *bsonValue,
 	Datum values[1];
 	bool nulls[1];
 
-	values[0] = PointerGetDatum(BsonValueToDocumentPgbson(bsonValue));
+	if (IsCollationApplicable(traverseState->collationString))
+	{
+		pgbson_writer writer;
+		PgbsonWriterInit(&writer);
+		PgbsonWriterAppendValue(&writer, "", 0, bsonValue);
+		PgbsonWriterAppendUtf8(&writer, "collation", 9,
+							   traverseState->collationString);
+		values[0] = PointerGetDatum(PgbsonWriterGetPgbson(&writer));
+	}
+	else
+	{
+		values[0] = PointerGetDatum(BsonValueToDocumentPgbson(bsonValue));
+	}
 	nulls[0] = false;
 	tuplestore_putvalues(traverseState->tupleStore, traverseState->tupleDescriptor,
 						 values, nulls);

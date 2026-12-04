@@ -51,6 +51,8 @@ PG_PORT=""
 PG_OWNER=""           # OS user to run psql as (postgres for brownfield, documentdb-local for greenfield-via-wizard)
 ADMIN_USER=""
 ADMIN_PASSWORD_FILE=""
+# Validated --admin-password-stdin value, piped by builtin printf.
+ADMIN_PASSWORD=""
 # Which PostgreSQL database holds
 # the `documentdb` extension is configurable, but the script previously
 # hardcoded /postgres in the connection-URL file and in psql -d calls.
@@ -226,9 +228,11 @@ Options:
                         requires --admin-password-file or
                         --admin-password-stdin)
   --admin-password-file FILE  Password file for --admin-user
-  --admin-password-stdin  Read --admin-user password from stdin (one
-                        line). Use for piping a secret without
-                        materializing a file (pass --yes too, since stdin
+  --admin-password-stdin  Read --admin-user password from stdin: one
+                        line of UTF-8 text without control characters; one
+                        trailing newline (LF or CRLF) is removed. Use
+                        for piping a secret without materializing a
+                        file (pass --yes too, since stdin
                         is the password pipe, not a terminal):
                           printf '%s' "$PW" | sudo documentdb-register-gateway \
                             ... --admin-user admin --admin-password-stdin --yes
@@ -333,10 +337,9 @@ resolve_cluster_paths() {
                 [[ "${_pm_sock}" == /* ]] && SOCKET_DIR="${_pm_sock}"
             fi
         fi
-        # /var/run/postgresql is the convention on both Debian and RHEL
-        # packaged PostgreSQL. Operators using a non-default socket dir on a
-        # stopped cluster (no postmaster.pid) must still pass --socket-dir.
-        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="/var/run/postgresql"
+        # Operators using a non-default socket dir on a stopped cluster (no
+        # postmaster.pid) must still pass --socket-dir.
+        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="$(documentdb_distro_pg_socket_dir || true)"
         return 0
     fi
 
@@ -345,12 +348,12 @@ resolve_cluster_paths() {
         PGDATA="/var/lib/postgresql/${PG_VERSION}/${CLUSTER_NAME}"
         HBA_FILE="${pg_conf_dir}/pg_hba.conf"
         IDENT_FILE="${pg_conf_dir}/pg_ident.conf"
-        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="/var/run/postgresql"
+        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="$(documentdb_distro_pg_socket_dir || true)"
     else
         PGDATA="/var/lib/pgsql/${PG_VERSION}/data"
         HBA_FILE="${PGDATA}/pg_hba.conf"
         IDENT_FILE="${PGDATA}/pg_ident.conf"
-        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="/var/run/postgresql"
+        [[ -z "${SOCKET_DIR}" ]] && SOCKET_DIR="$(documentdb_distro_pg_socket_dir || true)"
     fi
     # Explicit return so the function's exit status never reflects the trailing
     # `[[ -z SOCKET_DIR ]] && ...` short-circuit (which returns 1 when
@@ -445,7 +448,7 @@ resolve_target_pg_major() {
         # falling back to 'postgres'. server_version_num is available from any
         # database, and probing TARGET_DB gives the cross-check the same
         # reachability as the operations that follow.
-        vnum="$(run_as_user "${PG_OWNER:-postgres}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
+        vnum="$(run_as_user "${PG_OWNER:-${DOCUMENTDB_DISTRO_PG_OWNER}}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
             -d "${TARGET_DB:-postgres}" -X -tA -c 'SHOW server_version_num;' 2>/dev/null | tr -d '[:space:]' || true)"
         [[ "${vnum}" =~ ^[0-9]+$ ]] && live=$(( vnum / 10000 ))
     fi
@@ -564,7 +567,7 @@ do_setup() {
         if [[ -n "${SECRET_DIR}" ]]; then
             log "Would write connection URL file to ${SECRET_FILE}."
         fi
-        if [[ -n "${ADMIN_USER}" && -n "${ADMIN_PASSWORD_FILE}" ]]; then
+        if [[ -n "${ADMIN_USER}" && -n "${ADMIN_PASSWORD_FILE}${ADMIN_PASSWORD}" ]]; then
             log "Would create admin user '${ADMIN_USER}' in database '${TARGET_DB}'."
         fi
         if [[ -n "${STATE_FILE}" ]]; then
@@ -677,7 +680,7 @@ do_setup() {
         elif [[ "${has_systemd}" == "1" ]]; then
             local reload_cmd="sudo systemctl reload postgresql"
         else
-            local reload_cmd="sudo -u ${PG_OWNER:-postgres} psql -c 'SELECT pg_reload_conf();'  # (no systemd detected)"
+            local reload_cmd="sudo -u ${PG_OWNER:-${DOCUMENTDB_DISTRO_PG_OWNER}} psql -c 'SELECT pg_reload_conf();'  # (no systemd detected)"
         fi
     fi
 
@@ -691,8 +694,44 @@ do_setup() {
         ext_check="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
             -d "${TARGET_DB}" -X -tA -c "SELECT 1 FROM pg_extension WHERE extname = 'documentdb';" 2>/dev/null || true)"
         if [[ "${ext_check}" != "1" ]]; then
+            # Name every extension the database needs, not just 'documentdb':
+            # that alone cannot build an index when the config pins an
+            # alternate handler. This runs post-tune/pre-restart, where the
+            # handler GUC does not exist yet, so resolve via
+            # documentdb_required_index_extension (which falls back to the
+            # installed control file) rather than the raw GUC read. Status
+            # captured explicitly: set -e would abort on a bare assignment, and
+            # status 2 is an answer, not a failure.
+            local required_ext="" resolution_rc=0
+            required_ext="$(documentdb_required_index_extension "${PSQL}" "${SOCKET_DIR}" \
+                "${PG_PORT}" "${TARGET_DB}" "${PG_OWNER}" "${TARGET_PG_MAJOR}")" || resolution_rc=$?
+            case "${resolution_rc}" in
+                0|2) ;;
+                *) die "Cannot determine which index extension database '${TARGET_DB}' requires (status ${resolution_rc})." ;;
+            esac
+
             log "WARNING: The DocumentDB extension is not loaded in the '${TARGET_DB}' database."
-            log "Run:  sudo -u ${PG_OWNER} psql -d ${TARGET_DB} -c 'CREATE EXTENSION documentdb CASCADE;'"
+            if (( resolution_rc != 0 )); then
+                # Nothing live answered — the libraries may not be loaded yet,
+                # or the read itself failed. Either way they load only from
+                # shared_preload_libraries, so pre-restart even the base
+                # CASCADE errors out of _PG_init, which the "Then: reload"
+                # underneath cannot rescue. The advice stays conditional
+                # because a server that already restarted needs no action.
+                log "First: restart PostgreSQL if you have not done so since documentdb-tune ran"
+                log "       (DocumentDB's libraries load only from shared_preload_libraries)."
+                if [[ -z "${required_ext}" ]]; then
+                    log "       Which index extension this database needs could not be confirmed,"
+                    log "       so the command below may be incomplete: re-check with"
+                    log "       'documentdb-gateway-admin check' once the server is back up."
+                fi
+            fi
+            local advice_prefix="Run: " advice_line=""
+            while IFS= read -r advice_line; do
+                log "${advice_prefix} ${advice_line}"
+                advice_prefix="     "
+            done < <(documentdb_create_extension_advice "${PG_OWNER}" "${TARGET_DB}" \
+                        "${required_ext}" -h "${SOCKET_DIR}" -p "${PG_PORT}")
             log "Then: ${reload_cmd}"
         fi
     fi
@@ -712,7 +751,7 @@ do_setup() {
     # completion message below can branch on whether a working admin
     # login actually exists, rather than always printing a happy URI.
     local admin_bootstrap_succeeded=false
-    if [[ -n "${ADMIN_USER}" && -n "${ADMIN_PASSWORD_FILE}" ]]; then
+    if [[ -n "${ADMIN_USER}" && -n "${ADMIN_PASSWORD_FILE}${ADMIN_PASSWORD}" ]]; then
         if create_admin_user; then
             admin_bootstrap_succeeded=true
         fi
@@ -752,17 +791,20 @@ do_setup() {
     # 10260 default. A wildcard/unspecified host is not connectable, so fall back
     # to loopback.
     local connect_host="127.0.0.1"
-    local connect_port="10260"
+    local connect_port="${DOCUMENTDB_DEFAULT_GATEWAY_PORT}"
     if [[ -n "${GATEWAY_LISTEN_ADDR:-}" ]]; then
         local _la="${GATEWAY_LISTEN_ADDR}"
         if [[ "${_la}" =~ ^:[0-9]+$ ]]; then
             connect_port="${_la#:}"
+        elif ! [[ "${_la}" =~ :[0-9]+$ ]]; then
+            connect_host="${_la}"
         else
             connect_host="${_la%:*}"
             connect_port="${_la##*:}"
         fi
+        # The gateway binds IPv6 loopback as 127.0.0.1, so [::1] would be refused.
         case "${connect_host}" in
-            ""|":"|"0.0.0.0"|"::"|"*") connect_host="127.0.0.1" ;;
+            ""|":"|"0.0.0.0"|"::"|"*"|"::1"|"[::1]") connect_host="127.0.0.1" ;;
         esac
     fi
     # Bracket a bare IPv6 literal so host:port stays unambiguous. The pattern
@@ -896,11 +938,22 @@ write_connection_secret() {
     # the Workflow B path (/var/lib/documentdb-gateway/tls is also
     # gateway-owned).
     install -d -m 0700 -o "${GW_OS_USER}" -g "${GW_OS_USER}" "${SECRET_DIR}/tls"
+    # Older packages deleted the gateway account on purge, so the kept key and
+    # certificate can carry a uid the recreated account no longer has; hand
+    # them back. Only these two names, and -h: the directory is gateway-writable.
+    local _tls_file _tls_uid _gw_uid
+    _gw_uid="$(id -u "${GW_OS_USER}")"
+    for _tls_file in "${SECRET_DIR}/tls/cert.pem" "${SECRET_DIR}/tls/pkey.pem"; do
+        _tls_uid="$(stat -c %u "${_tls_file}" 2>/dev/null)" || continue
+        [[ "${_tls_uid}" == "${_gw_uid}" || "${_tls_uid}" == 0 ]] && continue
+        chown -h "${GW_OS_USER}:${GW_OS_USER}" "${_tls_file}" \
+            || die "Cannot give ${_tls_file} back to ${GW_OS_USER}; fix its ownership, then re-run."
+    done
     log "TLS state directory pre-created at ${SECRET_DIR}/tls (gateway-owned, 0700)"
 }
 
 create_admin_user() {
-    if [[ ! -r "${ADMIN_PASSWORD_FILE}" ]]; then
+    if [[ -z "${ADMIN_PASSWORD}" && ! -r "${ADMIN_PASSWORD_FILE}" ]]; then
         die "Admin password file not readable: ${ADMIN_PASSWORD_FILE}"
     fi
 
@@ -919,10 +972,12 @@ create_admin_user() {
     # branch on success vs. Failure and print the right remediation.
     # Previously the wizard printed a happy connect URI even when the
     # bootstrap had warned-and-continued.
+    local pw_args=(--password-file "${ADMIN_PASSWORD_FILE}")
+    [[ -z "${ADMIN_PASSWORD}" ]] || pw_args=(--password-stdin)
     if command -v documentdb-gateway-admin >/dev/null 2>&1; then
-        if ! documentdb-gateway-admin create-user \
+        if ! printf '%s' "${ADMIN_PASSWORD}" | documentdb-gateway-admin create-user \
             --username "${ADMIN_USER}" \
-            --password-file "${ADMIN_PASSWORD_FILE}" \
+            "${pw_args[@]}" \
             --socket-dir "${SOCKET_DIR}" \
             --pg-port "${PG_PORT}" \
             --pg-owner "${PG_OWNER}" \
@@ -1098,7 +1153,7 @@ verify_psql_connects_to_named_cluster() {
         local live_config_file
         live_config_file="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
             -d postgres -X -tA -v ON_ERROR_STOP=1 \
-            -c "SHOW config_file;" 2>/dev/null | tr -d '[:space:]' || true)"
+            -c "SHOW config_file;" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
 
         if [[ -z "${live_config_file}" ]]; then
             die "Cannot SHOW config_file on PostgreSQL ${PG_VERSION} via socket ${SOCKET_DIR}:${PG_PORT} as ${PG_OWNER}. Verify the instance is running and the --pg-port is correct."
@@ -1132,7 +1187,7 @@ verify_psql_connects_to_named_cluster() {
         local live_data_dir want_data_dir
         live_data_dir="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
             -d postgres -X -tA -v ON_ERROR_STOP=1 \
-            -c "SHOW data_directory;" 2>/dev/null | tr -d '[:space:]' || true)"
+            -c "SHOW data_directory;" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
         if [[ -z "${live_data_dir}" ]]; then
             die "Cannot SHOW data_directory on PostgreSQL via socket ${SOCKET_DIR}:${PG_PORT} as ${PG_OWNER}. Verify the instance at --pgdata ${PGDATA} is running and reachable (or pass --pg-port / --socket-dir)."
         fi
@@ -1155,10 +1210,10 @@ verify_psql_connects_to_named_cluster() {
     local live_hba_file live_ident_file
     live_hba_file="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
         -d postgres -X -tA -v ON_ERROR_STOP=1 \
-        -c "SHOW hba_file;" 2>/dev/null | tr -d '[:space:]' || true)"
+        -c "SHOW hba_file;" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
     live_ident_file="$(run_as_user "${PG_OWNER}" "${PSQL}" -h "${SOCKET_DIR}" -p "${PG_PORT}" \
         -d postgres -X -tA -v ON_ERROR_STOP=1 \
-        -c "SHOW ident_file;" 2>/dev/null | tr -d '[:space:]' || true)"
+        -c "SHOW ident_file;" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
 
     if [[ -n "${live_hba_file}" && "${live_hba_file}" != "${HBA_FILE}" ]]; then
         log "Overriding HBA file from cluster query: ${HBA_FILE} -> ${live_hba_file}"
@@ -1216,6 +1271,29 @@ write_gateway_env_fragment() {
     # --tls-key / --listen-addr) or the generated secret path would inject
     # additional env lines. Spaces are safe (systemd takes the rest of the
     # line as the value); only newline/CR can break out of the value.
+    # The block is rewritten whole and moved last, so a re-run without
+    # --listen-addr keeps the effective (last) assignment, read as
+    # documentdb-gateway-wrapper.sh loads it; an operator's override outside the
+    # block must not lose to the stale block value.
+    if [[ -z "${GATEWAY_LISTEN_ADDR:-}" ]]; then
+        local _prev_addr="" _line
+        while IFS= read -r _line || [[ -n "${_line}" ]]; do
+            [[ "${_line}" =~ ^[[:space:]]*(export[[:space:]]+)?DOCUMENTDB_LISTEN_ADDR[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] || continue
+            _prev_addr="${BASH_REMATCH[2]}"
+            [[ "${_prev_addr}" =~ ^\"(.*)\"$ || "${_prev_addr}" =~ ^\'(.*)\'$ ]] && _prev_addr="${BASH_REMATCH[1]}"
+        done < "${env_target}"
+        # The gateway trims the value and takes a bare port as ":port".
+        _prev_addr="${_prev_addr#"${_prev_addr%%[![:space:]]*}"}"
+        _prev_addr="${_prev_addr%"${_prev_addr##*[![:space:]]}"}"
+        [[ "${_prev_addr}" =~ ^[0-9]+$ ]] && _prev_addr=":${_prev_addr}"
+        # Only a bracketed host stands alone; the gateway reads a bare word as a port.
+        if [[ "${_prev_addr}" =~ ^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._:-]*):[0-9]+$ \
+                || "${_prev_addr}" =~ ^\[[0-9A-Fa-f:]+\]$ ]]; then
+            log "Keeping DOCUMENTDB_LISTEN_ADDR=${_prev_addr} from the previous registration (pass --listen-addr to change it)."
+            GATEWAY_LISTEN_ADDR="${_prev_addr}"
+        fi
+    fi
+
     local _ef_v
     for _ef_v in "${SECRET_FILE}" "${GATEWAY_LISTEN_ADDR:-}" \
             "${GATEWAY_TLS_AUTO_GENERATE:-}" "${GATEWAY_TLS_CERT_FILE:-}" \
@@ -1477,6 +1555,7 @@ do_restore() {
 # ── Argument parsing ────────────────────────────────────────────────
 
 parse_arguments() {
+    local _stdin_pw=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --target-postgres-instance|--target-cluster)
@@ -1522,35 +1601,15 @@ parse_arguments() {
                 [[ $# -ge 2 ]] || die "--admin-user requires a value."
                 ADMIN_USER="$2"; shift 2 ;;
             --admin-password-file)
-                [[ $# -ge 2 ]] || die "--admin-password-file requires a value."
+                [[ $# -ge 2 && -n "$2" ]] || die "--admin-password-file requires a value."
                 ADMIN_PASSWORD_FILE="$2"; shift 2 ;;
             --admin-password-stdin)
-                # CLI-surface parity with documentdb-setup: read one line
-                # of password from stdin into a 0600 tempfile and reuse
-                # the existing --admin-password-file plumbing. Without
-                # this, operators following the design-doc pattern
-                # `printf '%s' "$PW" | sudo documentdb-register-gateway
-                # ... --admin-password-stdin` hit "Unknown argument" and
-                # have to materialize a file by hand.
+                # Piped to gateway-admin, so no file holds it.
                 if [[ -n "${ADMIN_PASSWORD_FILE}" ]]; then
                     die "--admin-password-stdin is mutually exclusive with --admin-password-file."
                 fi
-                # Parity with documentdb-gateway-admin --password-stdin: refuse
-                # a TTY so the secret is never read from (and echoed on) an
-                # interactive terminal. The documented form pipes the password:
-                #  printf '%s' "$PW" | sudo documentdb-register-gateway... --admin-password-stdin --yes
-                if [[ -t 0 ]]; then
-                    die "--admin-password-stdin requires the password on stdin (e.g. 'printf %s \"\$PW\" | documentdb-register-gateway ... --admin-password-stdin --yes'). Stdin is a TTY."
-                fi
-                local _stdin_pw_file
-                _stdin_pw_file="$(mktemp /tmp/documentdb-register-gateway.pwd.XXXXXX)"
-                chmod 600 "${_stdin_pw_file}"
-                IFS= read -r _stdin_pw_line || true
-                printf '%s' "${_stdin_pw_line}" > "${_stdin_pw_file}"
-                unset _stdin_pw_line
-                ADMIN_PASSWORD_FILE="${_stdin_pw_file}"
-                # Track so cleanup_temp_files wipes after use.
-                TEMP_FILES+=("${_stdin_pw_file}")
+                # Read after parsing, and only if the mode uses it (not --restore).
+                _stdin_pw=true
                 shift ;;
             --target-db)
                 # Which PostgreSQL database the documentdb extension was
@@ -1578,8 +1637,8 @@ parse_arguments() {
                 [[ $# -ge 2 ]] || die "--listen-addr requires a value (e.g. :10260)."
                 # Conservative validation: forms ":<port>" or "<addr>:<port>"
                 # with port digits only, addr letters/digits/dots/colons.
-                if ! [[ "$2" =~ ^([A-Za-z0-9._:-]*):[0-9]+$ ]]; then
-                    die "--listen-addr must be HOST:PORT or :PORT (got '$2')."
+                if ! [[ "$2" =~ ^(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._:-]*):[0-9]+$ ]]; then
+                    die "--listen-addr must be HOST:PORT, [IPV6]:PORT or :PORT (got '$2')."
                 fi
                 GATEWAY_LISTEN_ADDR="$2"; shift 2 ;;
             --tls-auto-generate)
@@ -1631,6 +1690,9 @@ parse_arguments() {
             *) die "Unknown argument: $1" ;;
         esac
     done
+    # Stdin-then-file order; the stdin branch catches file-then-stdin.
+    [[ "${_stdin_pw}" != "true" || -z "${ADMIN_PASSWORD_FILE}" ]] \
+        || die "--admin-password-stdin is mutually exclusive with --admin-password-file."
 
     # Parse target spec "V/C" into PG_VERSION + CLUSTER_NAME.
     # The slash is mandatory, as in documentdb-setup: for a no-slash value
@@ -1685,12 +1747,23 @@ parse_arguments() {
     fi
 
     if [[ "${RESTORE}" != "true" ]]; then
-        if [[ -n "${ADMIN_PASSWORD_FILE}" && -z "${ADMIN_USER}" ]]; then
-            die "--admin-user is required when --admin-password-file is set."
+        if [[ "${_stdin_pw}" == "true" ]]; then
+            # A terminal would echo the secret; the documented form pipes it:
+            #  printf '%s' "$PW" | sudo documentdb-register-gateway ... --admin-password-stdin --yes
+            [[ ! -t 0 ]] || die "--admin-password-stdin requires the password on stdin (e.g. 'printf %s \"\$PW\" | documentdb-register-gateway ... --admin-password-stdin --yes'). Stdin is a TTY."
+            # Same one-line contract as setup and gateway-admin, checked
+            # before any change so a refusal leaves nothing behind.
+            documentdb_read_password ADMIN_PASSWORD "The password on stdin" \
+                || die "Cannot use the password from --admin-password-stdin (see above)."
+            # An inherited export or allexport would hand it to every child.
+            export -n ADMIN_PASSWORD
+        fi
+        if [[ -n "${ADMIN_PASSWORD_FILE}${ADMIN_PASSWORD}" && -z "${ADMIN_USER}" ]]; then
+            die "--admin-user is required with --admin-password-file or --admin-password-stdin."
         fi
 
-        if [[ -n "${ADMIN_USER}" && -z "${ADMIN_PASSWORD_FILE}" ]]; then
-            die "--admin-password-file is required when --admin-user is set."
+        if [[ -n "${ADMIN_USER}" && -z "${ADMIN_PASSWORD_FILE}${ADMIN_PASSWORD}" ]]; then
+            die "--admin-password-file or --admin-password-stdin is required when --admin-user is set."
         fi
 
         if [[ -z "${ADMIN_USER}" && "${DRY_RUN}" != "true" ]]; then
@@ -1812,6 +1885,11 @@ check_gateway_prereq() {
     if ! getent passwd "${GW_OS_USER}" >/dev/null 2>&1; then
         die "OS user '${GW_OS_USER}' does not exist. Install the documentdb-gateway package first (e.g., 'sudo apt install documentdb-gateway' or 'sudo dnf install documentdb-gateway'), then re-run this command."
     fi
+    # Purge keeps the account, so also require the runtime. documentdb-setup
+    # (which sets the QUIET marker) has already resolved a packaged or repo build.
+    if [[ "${DOCUMENTDB_REGISTER_GATEWAY_QUIET:-}" != "1" && ! -x /usr/bin/documentdb-gateway ]]; then
+        die "The documentdb-gateway package is not installed (/usr/bin/documentdb-gateway is missing). Install it first (e.g., 'sudo apt install documentdb-gateway' or 'sudo dnf install documentdb-gateway'), then re-run this command."
+    fi
 }
 
 # ── Main ────────────────────────────────────────────────────────────
@@ -1873,10 +1951,10 @@ main() {
     fi
 
     # Default socket/port if not set
-    [[ -z "${PG_PORT}" ]] && PG_PORT="5432"
-    # PG_OWNER defaults to "postgres" (distro-managed PG instances). For
-    # stand-alone greenfield, the wizard passes --pg-owner documentdb-local.
-    [[ -z "${PG_OWNER}" ]] && PG_OWNER="postgres"
+    [[ -z "${PG_PORT}" ]] && PG_PORT="${DOCUMENTDB_DISTRO_PG_PORT}"
+    # PG_OWNER defaults to the distro's PostgreSQL OS user. For stand-alone
+    # greenfield, the wizard passes --pg-owner documentdb-local.
+    [[ -z "${PG_OWNER}" ]] && PG_OWNER="${DOCUMENTDB_DISTRO_PG_OWNER}"
 
     # Determine secret/state file paths.
     # Track 1 paths (per packaging-design.md §4.4):

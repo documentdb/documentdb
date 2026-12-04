@@ -6,18 +6,28 @@
  *-------------------------------------------------------------------------
  */
 
-use std::fmt::Debug;
+use std::{fmt::Debug, time::Duration};
 
 use bson::RawBson;
 
 use crate::{
     configuration::{
-        Version, SOCKET_CONNECTION_IDLE_TIMEOUT_DEFAULT_SECS, SOCKET_CONNECTION_IDLE_TIMEOUT_KEY,
+        Version, CONNECTION_GRACEFUL_CLOSURE_INTERVAL_DEFAULT_SECS,
+        CONNECTION_GRACEFUL_CLOSURE_INTERVAL_SEC_KEY, ENABLE_GRACEFUL_CLOSURE_ON_CERT_ROTATION_KEY,
+        ENABLE_WRITE_CONCERN_VALIDATION_KEY, SOCKET_CONNECTION_IDLE_TIMEOUT_DEFAULT_SECS,
+        SOCKET_CONNECTION_IDLE_TIMEOUT_KEY,
     },
-    postgres::conn_mgmt,
+    postgres::conn_mgmt::{self, get_fe_system_connection_budget},
 };
 
 pub const POSTGRES_RECOVERY_KEY: &str = "IsPostgresInRecovery";
+pub const MAX_REQUEST_TIMEOUT_DEFAULT_SEC: u64 = 120;
+pub const MAX_REQUEST_TIMEOUT_SEC_KEY: &str = "max_request_timeout_sec";
+pub const TRANSACTION_TIMEOUT_DEFAULT_SEC: u64 = 30;
+pub const TRANSACTION_TIMEOUT_SEC_KEY: &str = "transaction_timeout_sec";
+const MIN_BACKEND_CONNECTION_BUDGET: usize = 7;
+pub const DEFAULT_GATEWAY_MAX_CLIENT_CONNECTIONS: u64 = 128_000;
+pub const DEFAULT_GATEWAY_MAX_CLIENT_CONNECTION_PER_SECOND: u64 = 1500;
 
 /// The deployed `documentdb` extension version parsed from the cluster topology,
 /// expressed as `major.minor-build` (for example, `1.114-0`).
@@ -69,14 +79,21 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
     fn get_bool(&self, key: &str, default: bool) -> bool;
     fn get_i32(&self, key: &str, default: i32) -> i32;
     fn get_u64(&self, key: &str, default: u64) -> u64;
+    /// Reads an unsigned machine-sized value, using the default when unset or invalid.
+    fn get_usize(&self, key: &str, default: usize) -> usize;
     fn equals_value(&self, key: &str, value: &str) -> bool;
     fn topology(&self) -> RawBson;
-    fn enable_developer_explain(&self) -> bool;
+    // Determines the maximum number of connections used for the backend pools
     fn max_connections(&self) -> usize;
     fn allow_transaction_snapshot(&self) -> bool;
+    fn enable_request_metrics(&self) -> bool;
 
     // Needed to downcast to concrete type
     fn as_any(&self) -> &dyn std::any::Any;
+
+    fn max_request_timeout_sec(&self) -> u64;
+
+    fn transaction_timeout_sec(&self) -> u64;
 
     /// Returns the `DocumentDB` instance identifier surfaced in explain output as
     /// `instanceName`, or `None` when it is not configured. Reads the
@@ -94,7 +111,7 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
     }
 
     fn enable_write_procedures(&self) -> bool {
-        self.get_bool("enableWriteProcedures", false)
+        self.get_bool("enableWriteProcedures", true)
     }
 
     fn enable_write_procedures_with_batch_commit(&self) -> bool {
@@ -103,6 +120,38 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
 
     fn enable_connection_status(&self) -> bool {
         self.get_bool("enableConnectionStatus", true)
+    }
+
+    /// Whether writeConcern field and sub-field validation is enforced during
+    /// request parsing. When disabled, the writeConcern argument is accepted
+    /// without validation, restoring the behavior that preceded strict
+    /// writeConcern validation.
+    fn enable_write_concern_validation(&self) -> bool {
+        self.get_bool(ENABLE_WRITE_CONCERN_VALIDATION_KEY, true)
+    }
+
+    fn enable_bson_type_argument_validation(&self) -> bool {
+        self.get_bool("enable_bson_type_argument_validation", true)
+    }
+
+    fn enable_read_concern_validation(&self) -> bool {
+        self.get_bool("enable_read_concern_validation", true)
+    }
+
+    fn enable_session_argument_validation(&self) -> bool {
+        self.get_bool("enable_session_argument_validation", true)
+    }
+
+    fn enable_getmore_argument_validation(&self) -> bool {
+        self.get_bool("enable_getmore_argument_validation", true)
+    }
+
+    fn enable_server_status_command(&self) -> bool {
+        self.get_bool("enable_server_status_command", true)
+    }
+
+    fn enable_role_crud(&self) -> bool {
+        self.get_bool("enableRoleCrud", false)
     }
 
     fn enable_verbose_logging_in_gateway(&self) -> bool {
@@ -115,6 +164,22 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
 
     fn is_postgres_writable(&self) -> bool {
         !self.get_bool(POSTGRES_RECOVERY_KEY, false)
+    }
+
+    /// Whether this node should advertise itself in `hello` and `isMaster`
+    /// replies to a client that connected with the TLS server name
+    /// `server_name`. When `false`, the handshake reply carries `ok: 0` so the
+    /// client selects a different host. Defaults to `true`.
+    fn is_endpoint_routable(&self, _server_name: Option<&str>) -> bool {
+        true
+    }
+
+    /// Whether `hello` replies echo the TLS server name the client connected
+    /// with as `endpointName`. A deployment that publishes several endpoint
+    /// aliases for the same node can enable this so a client can confirm which
+    /// alias terminated its connection. Defaults to `false`.
+    fn report_endpoint_name(&self) -> bool {
+        false
     }
 
     fn is_read_only_for_disk_full(&self) -> bool {
@@ -139,10 +204,33 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
         self.get_bool("SendShutdownResponses", false)
     }
 
+    /// Whether a retriable failure should stop being retried here and be
+    /// returned instead. Only enable this where the caller can genuinely
+    /// reissue the request somewhere else.
+    fn defer_retries_to_caller(&self) -> bool {
+        false
+    }
+
     fn socket_connection_idle_timeout_sec(&self) -> u64 {
         self.get_u64(
             SOCKET_CONNECTION_IDLE_TIMEOUT_KEY,
             SOCKET_CONNECTION_IDLE_TIMEOUT_DEFAULT_SECS,
+        )
+    }
+
+    /// Whether an established connection should be closed gracefully once the
+    /// server certificate has been rotated on disk. Defaults to `false`.
+    fn enable_graceful_closure_on_cert_rotation(&self) -> bool {
+        self.get_bool(ENABLE_GRACEFUL_CLOSURE_ON_CERT_ROTATION_KEY, false)
+    }
+
+    /// Minimum interval, in seconds, between certificate rotation checks on a
+    /// single connection. Defaults to
+    /// `CONNECTION_GRACEFUL_CLOSURE_INTERVAL_DEFAULT_SECS`.
+    fn connection_graceful_closure_interval_sec(&self) -> u64 {
+        self.get_u64(
+            CONNECTION_GRACEFUL_CLOSURE_INTERVAL_SEC_KEY,
+            CONNECTION_GRACEFUL_CLOSURE_INTERVAL_DEFAULT_SECS,
         )
     }
 
@@ -165,17 +253,66 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
         self.get_u64("mongoCursorIdleResolutionIntervalSeconds", 5)
     }
 
-    #[expect(clippy::cast_possible_truncation, reason = "value fits in i32")]
-    #[expect(clippy::cast_possible_wrap, reason = "value is small positive")]
-    #[expect(clippy::cast_sign_loss, reason = "value is always positive")]
-    fn system_connection_budget(&self) -> usize {
-        let min_system_connections = (conn_mgmt::SYSTEM_REQUESTS_MAX_CONNECTIONS
-            + conn_mgmt::AUTHENTICATION_MAX_CONNECTIONS)
-            as i32;
-        let system_connection_budget =
-            self.get_i32("systemConnectionBudget", min_system_connections);
+    #[must_use]
+    fn min_data_pool_size_percent(&self) -> usize {
+        0
+    }
 
-        system_connection_budget as usize
+    fn enable_gateway_connection_limits(&self) -> bool {
+        true
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "value fits in u64")]
+    fn gateway_max_client_connections(&self) -> usize {
+        let enable_limits = self.enable_gateway_connection_limits();
+
+        let value = self.get_u64(
+            "gateway_max_client_connections",
+            DEFAULT_GATEWAY_MAX_CLIENT_CONNECTIONS,
+        ) as usize;
+
+        if !enable_limits || value == 0 {
+            return 1024 * 512;
+        }
+
+        value
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "value fits in u64")]
+    fn gateway_max_client_connection_per_second(&self) -> usize {
+        let enable_limits = self.enable_gateway_connection_limits();
+
+        let value = self.get_u64(
+            "gateway_max_client_connection_per_second",
+            DEFAULT_GATEWAY_MAX_CLIENT_CONNECTION_PER_SECOND,
+        ) as usize;
+
+        if !enable_limits || value == 0 {
+            return self.gateway_max_client_connections();
+        }
+
+        value
+    }
+
+    /// Returns the configured backend reservation with the minimum budget enforced.
+    #[must_use]
+    fn be_connection_budget(&self) -> usize {
+        let backend_connection_budget =
+            self.get_usize("systemConnectionBudget", MIN_BACKEND_CONNECTION_BUDGET);
+
+        backend_connection_budget.max(MIN_BACKEND_CONNECTION_BUDGET)
+    }
+
+    /// Returns the combined backend reservation and gateway authentication/system budget.
+    /// The total saturates at the maximum representable budget.
+    #[must_use]
+    fn system_connection_budget(&self) -> usize {
+        let fe_system_budget = get_fe_system_connection_budget();
+        self.be_connection_budget().saturating_add(fe_system_budget)
+    }
+
+    fn connect_timeout(&self) -> Option<Duration> {
+        None
     }
 
     fn gateway_connection_idle_lifetime_sec(&self) -> u64 {
@@ -215,10 +352,6 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
         self.get_i32("tailableCursorAwaitTimeSliceIntervalMs", 100)
     }
 
-    fn enable_tailable_cursor_max_await_time(&self) -> bool {
-        self.get_bool("enableTailableCursorMaxAwaitTime", true)
-    }
-
     /// Returns the parsed `ClusterVersion` of the deployed `documentdb` extension
     /// as reported in the topology, or `None` if the topology has no version entry
     /// or it fails to parse.
@@ -251,6 +384,7 @@ mod tests {
     use bson::{rawdoc, RawArrayBuf};
 
     use super::*;
+    use crate::testing::TestDynamicConfiguration;
 
     fn topology_with_versions(versions: &[&str]) -> RawBson {
         let mut arr = RawArrayBuf::new();
@@ -260,6 +394,47 @@ mod tests {
         RawBson::Document(rawdoc! {
             "documentdb_versions": arr,
         })
+    }
+
+    #[test]
+    fn write_procedures_enabled_by_default() {
+        let config = TestDynamicConfiguration::default();
+
+        assert!(config.enable_write_procedures());
+    }
+
+    #[test]
+    fn system_connection_budget_uses_default() {
+        let config = TestDynamicConfiguration::default();
+
+        assert_eq!(
+            config.system_connection_budget(),
+            MIN_BACKEND_CONNECTION_BUDGET + get_fe_system_connection_budget()
+        );
+    }
+
+    #[test]
+    fn system_connection_budget_cannot_reduce_default_capacity() {
+        let config = TestDynamicConfiguration::default();
+
+        for value in 0..MIN_BACKEND_CONNECTION_BUDGET as u64 {
+            config.set_u64("systemConnectionBudget", value);
+            assert_eq!(
+                config.system_connection_budget(),
+                MIN_BACKEND_CONNECTION_BUDGET + get_fe_system_connection_budget()
+            );
+        }
+    }
+
+    #[test]
+    fn system_connection_budget_allows_additional_capacity() {
+        let config = TestDynamicConfiguration::default();
+        config.set_u64("systemConnectionBudget", 100);
+
+        assert_eq!(
+            config.system_connection_budget(),
+            100 + get_fe_system_connection_budget()
+        );
     }
 
     #[test]

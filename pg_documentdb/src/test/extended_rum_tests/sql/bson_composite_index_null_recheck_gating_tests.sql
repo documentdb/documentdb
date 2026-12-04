@@ -32,7 +32,6 @@ set documentdb.enableIndexMetadataGlobalTracking to on;
 -- This suite intentionally exercises independent multi-key path topologies.
 -- Parallel-array rejection is covered by dedicated tests.
 set documentdb.enable_failure_on_parallel_index_arrays_for_metadata_tracking to off;
-set documentdb.enablePerPathMultiKeySortPushdown to on;
 set documentdb.enableExtendedExplainPlans to on;
 set documentdb.enableExplainScanIndexCosts to off;
 set enable_seqscan to off;
@@ -168,11 +167,11 @@ SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "scalar", "filte
 
 -- ----------------------------------------------------------------------------
 -- Fixture D: legacy (mkp=false) index with an empty array present. The empty
--- array is NOT reflected in the multi-key state (isMultiKey: false), yet the gate
--- must fall back to the conservative behavior and KEEP the recheck so the empty
--- array is still excluded from $eq null / $gte null / $lte null. Dropping the
--- recheck here would wrongly return the empty-array document -- this is the case
--- the mkp restriction protects.
+-- array marks the index multi-key (isMultiKey: true), and the gate must fall back
+-- to the conservative behavior and KEEP the recheck so the empty array is still
+-- excluded from $eq null / $gte null / $lte null. Dropping the recheck here would
+-- wrongly return the empty-array document -- this is the case the mkp restriction
+-- protects.
 -- ----------------------------------------------------------------------------
 set documentdb.enableIndexMetadataGlobalTracking to off;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('nrg_db', '{ "createIndexes": "legacy", "indexes": [ { "key": { "a.b": 1, "a.c": 1 }, "name": "ab_ac_1", "enableOrderedIndex": 1 } ] }');
@@ -182,17 +181,16 @@ SELECT documentdb_api.insert_one('nrg_db', 'legacy', '{ "_id": 2, "a": { "c": 1 
 SELECT documentdb_api.insert_one('nrg_db', 'legacy', '{ "_id": 3, "a": { "b": [ ], "c": 1 } }');
 SELECT documentdb_api.insert_one('nrg_db', 'legacy', '{ "_id": 4, "a": { "b": 5, "c": 1 } }');
 
--- isMultiKey: false (empty array untracked) but "Rows Removed by Index Recheck: 1"
--- still appears -- the conservative gate keeps the recheck and excludes the empty
--- array (_id 3). Result: literal null + missing (_id 1, 2).
+-- isMultiKey: true and "Rows Removed by Index Recheck: 1" -- the conservative gate
+-- keeps the recheck and excludes the empty array (_id 3). Result: literal null +
+-- missing (_id 1, 2).
 SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "legacy", "filter": { "a.b": null }, "hint": "ab_ac_1" }') $cmd$);
 SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "legacy", "filter": { "a.b": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "ab_ac_1" }');
 SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "legacy", "filter": { "a.b": { "$gte": null } }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "ab_ac_1" }');
 SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "legacy", "filter": { "a.b": { "$lte": null } }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "ab_ac_1" }');
 
--- $ne null / $nin over the empty-array-bearing a.b path. a.b is reported
--- non-multi-key (empty array untracked in legacy mode), but $ne / $nin always
+-- $ne null / $nin over the empty-array-bearing a.b path. $ne / $nin always
 -- force the runtime recheck (AddMultiBoundaryForDollarNotIn passes
 -- IndexMultiKeyStatus_Unknown), so the empty array (_id 3) -- which is NOT null --
 -- is correctly KEPT while literal null (_id 1) and missing (_id 2) are excluded.
@@ -1046,23 +1044,6 @@ SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "abcd_null", "fi
 reset enable_seqscan;
 reset enable_indexscan;
 
--- The enable_existential_null_array_match GUC (on by default) gates the fix.
--- With it off, the deep leaf reverts to the pre-fix last-position-wins behavior:
--- _id 6 is dropped from a.b.c : null (a later element supplies a.b.c) and instead
--- appears under a.b.c : $ne null. Index scan and collection scan still agree.
-set documentdb.enable_existential_null_array_match to off;
-set enable_seqscan to off;
-set enable_indexscan to on;
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "abcd_null", "filter": { "a.b.c": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "ix" }');
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "abcd_null", "filter": { "a.b.c": { "$ne": null } }, "projection": { "_id": 1 }, "sort": { "_id": 1 }, "hint": "ix" }');
-set enable_indexscan to off;
-set enable_seqscan to on;
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "abcd_null", "filter": { "a.b.c": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 } }');
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "abcd_null", "filter": { "a.b.c": { "$ne": null } }, "projection": { "_id": 1 }, "sort": { "_id": 1 } }');
-reset enable_seqscan;
-reset enable_indexscan;
-reset documentdb.enable_existential_null_array_match;
-
 -- ============================================================================
 -- Fixture Q: positional array-index null semantics on a wildcard ordered index.
 --
@@ -1164,23 +1145,6 @@ SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "arr_idx", "filt
 SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "arr_idx", "filter": { "av.0.1": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 } }');
 reset enable_seqscan;
 reset enable_indexscan;
-
--- The enable_existential_null_array_match GUC (on by default) gates the array-index
--- correction. With it off, an out-of-bounds positional index reverts to the legacy
--- behavior of matching null: av.2 : null then additionally matches the empty array
--- (_id 3) and the array-of-arrays element (_id 9) -- the two documents whose av.2 is
--- out of bounds. (_id 1 / _id 12 keep av.2 = 30, an in-bounds concrete value, so they
--- stay excluded.) Index scan and collection scan still agree.
-set documentdb.enable_existential_null_array_match to off;
-set enable_seqscan to off;
-set enable_indexscan to on;
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "arr_idx", "filter": { "av.2": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 } }');
-set enable_indexscan to off;
-set enable_seqscan to on;
-SELECT document FROM bson_aggregation_find('nrg_db', '{ "find": "arr_idx", "filter": { "av.2": null }, "projection": { "_id": 1 }, "sort": { "_id": 1 } }');
-reset enable_seqscan;
-reset enable_indexscan;
-reset documentdb.enable_existential_null_array_match;
 
 -- ============================================================================
 -- Fixture R: null-equality is independent of the SHAPE of a path component
