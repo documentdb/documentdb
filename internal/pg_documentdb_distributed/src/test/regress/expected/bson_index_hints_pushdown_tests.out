@@ -3,6 +3,10 @@ SET citus.next_shard_id TO 695000;
 SET documentdb.next_collection_id TO 69500;
 SET documentdb.next_collection_index_id TO 69500;
 set documentdb.enableExtendedExplainPlans to on;
+-- ForceUseIndexHintsV2 prevents legacy fallback from hiding V2 failures.
+SET documentdb.use_index_hints_v2 TO off;
+SET documentdb.force_use_index_hints_v2 TO on;
+SET citus.propagate_set_commands TO 'local';
 SELECT documentdb_api.drop_collection('hint_db', 'query_index_hints') IS NOT NULL;
  ?column? 
 ---------------------------------------------------------------------
@@ -97,6 +101,106 @@ SELECT documentdb_api.insert_one('hint_db', 'query_index_hints', '{ "_id": 1, "a
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+BEGIN;
+-- SET LOCAL propagates ForceUseIndexHintsV2 to task sessions.
+SET LOCAL documentdb.use_index_hints_v2 TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL documentdb.useLocalExecutionShardQueries TO off;
+-- Unsharded name and key hints must use the selective index path.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","filter":{"a":1},"hint":"a_1"}')
+$cmd$);
+                                                          run_explain_and_trim                                                           
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Bitmap Heap Scan on documents_69501_695002 collection
+               Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson)
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson)
+(9 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","filter":{"a":1},"hint":"a_1"}');
+                                            document                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_pipeline('hint_db',
+        '{"aggregate":"query_index_hints","pipeline":[{"$match":{"a":1}}],"hint":{"a":1}}')
+$cmd$);
+                                                          run_explain_and_trim                                                           
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Bitmap Heap Scan on documents_69501_695002 collection
+               Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson)
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::documentdb_core.bson)
+(9 rows)
+
+SELECT document FROM bson_aggregation_pipeline('hint_db',
+    '{"aggregate":"query_index_hints","pipeline":[{"$match":{"a":1}}],"hint":{"a":1}}');
+                                            document                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "1" } }
+(1 row)
+
+-- Full-scan hints also need the resolved physical index in a transaction.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","hint":"a_1"}')
+$cmd$);
+                                                       run_explain_and_trim                                                        
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Index Scan using a_1 on documents_69501_695002 collection
+               Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "a" : { "fullScan" : true } }'::documentdb_core.bson)
+(7 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","hint":"a_1"}');
+                                            document                                            
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "1" } }
+(1 row)
+
+COMMIT;
+-- A valid logical name without V2 metadata must fail, not resolve through the catalog.
+BEGIN;
+SET LOCAL documentdb.use_index_hints_v2 TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL documentdb.useLocalExecutionShardQueries TO off;
+SELECT document FROM documentdb_data.documents_69501
+WHERE bson_dollar_index_hint(document, 'a_1', '{"a":1}', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+CONTEXT:  while executing command on localhost:58070
+ROLLBACK;
+-- Discard shard-routing metadata cached while useLocalExecutionShardQueries was off.
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+---------------------------------------------------------------------
+ 
 (1 row)
 
 -- query index hints by name - every index works except text index
@@ -383,3 +487,218 @@ EXPLAIN (COSTS OFF, VERBOSE OFF, TIMING OFF) SELECT document from bson_aggregati
          ->  Index Scan using _id_ on documents_69501_695004 collection
 (6 rows)
 
+SELECT documentdb_api.insert_one('hint_db', 'query_index_hints', '{"_id":2,"a":2,"b":2,"c":2,"label":"Alpha"}');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('hint_db', 'query_index_hints', '{"_id":3,"a":2,"b":3,"c":3,"label":"alpha"}');
+                              insert_one                              
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb.use_index_hints_v2 TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL documentdb.useLocalExecutionShardQueries TO off;
+-- Selective name hints exercise path matching rather than alternate full scans.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","filter":{"a":2},"hint":"a_1","sort":{"_id":1}}')
+$cmd$);
+                                                             run_explain_and_trim                                                              
+---------------------------------------------------------------------
+ Sort
+   Sort Key: remote_scan."?sort?" NULLS FIRST
+   ->  Custom Scan (Citus Adaptive)
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Node: host=localhost port=58070 dbname=regression
+               ->  Bitmap Heap Scan on documents_69501_695004 collection
+                     Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+                     ->  Bitmap Index Scan on a_1
+                           Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+(11 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","filter":{"a":2},"hint":"a_1","sort":{"_id":1}}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "3" }, "c" : { "$numberInt" : "3" }, "label" : "alpha" }
+(2 rows)
+
+-- Aggregate key hints resolve the compound index after the collection is sharded.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_pipeline('hint_db',
+        '{"aggregate":"query_index_hints","pipeline":[{"$match":{"b":2}}],"hint":{"b":1,"c":1}}')
+$cmd$);
+                                                          run_explain_and_trim                                                           
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 8
+   Tasks Shown: One of 8
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Bitmap Heap Scan on documents_69501_695004 collection
+               Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+               ->  Bitmap Index Scan on b_1_c_1
+                     Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "b" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+(9 rows)
+
+SELECT document FROM bson_aggregation_pipeline('hint_db',
+    '{"aggregate":"query_index_hints","pipeline":[{"$match":{"b":2}}],"hint":{"b":1,"c":1}}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+(1 row)
+
+-- A full-scan hint must preserve every document across shard tasks.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","hint":"a_1","sort":{"_id":1}}')
+$cmd$);
+                                                          run_explain_and_trim                                                           
+---------------------------------------------------------------------
+ Sort
+   Sort Key: remote_scan."?sort?" NULLS FIRST
+   ->  Custom Scan (Citus Adaptive)
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Node: host=localhost port=58070 dbname=regression
+               ->  Index Scan using a_1 on documents_69501_695004 collection
+                     Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "a" : { "fullScan" : true } }'::documentdb_core.bson)
+(9 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","hint":"a_1","sort":{"_id":1}}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "3" }, "c" : { "$numberInt" : "3" }, "label" : "alpha" }
+(3 rows)
+
+-- A shard-key predicate must retain the explicitly hinted secondary index.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","filter":{"_id":2,"a":2},"hint":"a_1"}')
+$cmd$);
+                                                                                                         run_explain_and_trim                                                                                                          
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Bitmap Heap Scan on documents_69501_695005 collection
+               Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+               Filter: ((document OPERATOR(documentdb_api_catalog.@=) '{ "_id" : { "$numberInt" : "2" } }'::documentdb_core.bson) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "2" } }'::documentdb_core.bson))
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::documentdb_core.bson)
+(10 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","filter":{"_id":2,"a":2},"hint":"a_1"}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+(1 row)
+
+COMMIT;
+-- ForceUseIndexHintsV2 must reject legacy metadata on sharded collections too.
+BEGIN;
+SET LOCAL documentdb.use_index_hints_v2 TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL documentdb.useLocalExecutionShardQueries TO off;
+SELECT document FROM documentdb_data.documents_69501
+WHERE bson_dollar_index_hint(document, 'a_1', '{"a":1}', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+CONTEXT:  while executing command on localhost:58070
+ROLLBACK;
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('hint_db',
+    '{"createIndexes":"query_index_hints","indexes":[{"key":{"label":1},"name":"label_ci","enableOrderedIndex":true,"collation":{"locale":"en","strength":2}}]}', true);
+                                                                                                    create_indexes_non_concurrently                                                                                                     
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "13" }, "numIndexesAfter" : { "$numberInt" : "14" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+BEGIN;
+SET LOCAL documentdb.use_index_hints_v2 TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SET LOCAL citus.enable_local_execution TO off;
+SET LOCAL documentdb.useLocalExecutionShardQueries TO off;
+-- Matching collation uses the index and returns both case variants.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","filter":{"label":"ALPHA"},"hint":"label_ci","sort":{"_id":1},"collation":{"locale":"en","strength":2}}')
+$cmd$);
+                                                                        run_explain_and_trim                                                                        
+---------------------------------------------------------------------
+ Sort
+   Sort Key: remote_scan."?sort?" NULLS FIRST
+   ->  Custom Scan (Citus Adaptive)
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Node: host=localhost port=58070 dbname=regression
+               ->  Bitmap Heap Scan on documents_69501_695004 collection
+                     Recheck Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "label" : "ALPHA", "collation" : "en-u-ks-level2" }'::documentdb_core.bson)
+                     ->  Bitmap Index Scan on label_ci
+                           Index Cond: (document OPERATOR(documentdb_api_catalog.@=) '{ "label" : "ALPHA", "collation" : "en-u-ks-level2" }'::documentdb_core.bson)
+(11 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","filter":{"label":"ALPHA"},"hint":"label_ci","sort":{"_id":1},"collation":{"locale":"en","strength":2}}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "3" }, "c" : { "$numberInt" : "3" }, "label" : "alpha" }
+(2 rows)
+
+-- Incompatible collation retains the runtime filter on the hinted full scan.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"query_index_hints","filter":{"label":"Alpha"},"hint":"label_ci","collation":{"locale":"simple"}}')
+$cmd$);
+                                                         run_explain_and_trim                                                          
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 8
+   Tasks Shown: One of 8
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Index Scan using label_ci on documents_69501_695004 collection
+               Index Cond: (document OPERATOR(documentdb_api_catalog.@<>) '{ "label" : { "fullScan" : true } }'::documentdb_core.bson)
+               Filter: (document OPERATOR(documentdb_api_catalog.@=) '{ "label" : "Alpha" }'::documentdb_core.bson)
+(8 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"query_index_hints","filter":{"label":"Alpha"},"hint":"label_ci","collation":{"locale":"simple"}}');
+                                                                    document                                                                     
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "2" }, "label" : "Alpha" }
+(1 row)
+
+COMMIT;
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+RESET documentdb_core.enableCollation;
+RESET documentdb.force_use_index_hints_v2;
+RESET documentdb.use_index_hints_v2;
+RESET citus.propagate_set_commands;
