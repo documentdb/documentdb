@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # Test script to validate error handling for invalid initialization data
 # This script tests that DocumentDB properly handles invalid JS files and exits gracefully

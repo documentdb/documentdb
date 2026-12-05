@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # Pure bash script to convert PostgreSQL .out files to JUnit XML
 # Simple and robust approach using awk

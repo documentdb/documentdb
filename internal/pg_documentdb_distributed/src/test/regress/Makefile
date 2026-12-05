@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 BASEPATH:=../../../
 OSS_SRC_DIR:=$(BASEPATH)../../

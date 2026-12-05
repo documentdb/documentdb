@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Systemd lifecycle E2E for the DocumentDB stand-alone packages.
 #
 # Runs INSIDE the systemd container (see Dockerfile-systemd-deb-test) as root,

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 #
 # Build the DocumentDB gateway with the `profiling` profile and run it under
 # heaptrack for heap-allocation profiling.

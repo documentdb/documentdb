@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Shared helpers for the DocumentDB .deb build scripts: build-gateway-deb.sh,
 # build-postgresql-tools-deb.sh, build-standalone-deb.sh and build-meta-deb.sh.
 #

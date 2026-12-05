@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 EXTENSION = documentdb_extended_rum
 MODULE_big = pg_$(EXTENSION)
 EXTVERSION = 1.0

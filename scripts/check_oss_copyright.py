@@ -9,24 +9,20 @@ from __future__ import annotations
 import argparse
 import ast
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, ExitStack
-import ctypes
-import errno
 import io
 import os
 from pathlib import Path
 import re
-import secrets
-import stat
+import shutil
 import subprocess
 import sys
+import tempfile
 import tokenize
-from typing import Literal, Tuple
+from typing import Literal
 
 
 SourceLanguage = Literal["c", "rust", "sql", "shell", "python", "makefile"]
 CommentStyle = Literal["block", "doc-block", "line", "///", "//!"]
-DirectoryHandle = Tuple[int, str, int]
 
 COPYRIGHT = "Copyright (c) Microsoft Corporation."
 LICENSE = "Licensed under the MIT License"
@@ -42,20 +38,8 @@ SUFFIX_LANGUAGES: dict[str, SourceLanguage] = {
     ".mk": "makefile",
 }
 LANGUAGES = sorted(set(SUFFIX_LANGUAGES.values()))
-SAFE_SOURCE_IO = all(
-    operation in os.supports_dir_fd
-    for operation in (os.open, os.stat, os.unlink, os.rename)
-) and all(
-    hasattr(os, name)
-    for name in (
-        "O_NOFOLLOW",
-        "O_DIRECTORY",
-        "listxattr",
-        "getxattr",
-        "setxattr",
-        "removexattr",
-    )
-)
+# Vendored forks keep their upstream headers; this file marks a fork's root.
+FORK_MARKER = "FORK_METADATA.toml"
 SHELL_SHEBANG = re.compile(rb"^#![^\r\n]*\b(?:bash|sh|dash|ksh|zsh)\b")
 PYTHON_SHEBANG = re.compile(rb"^#![^\r\n]*\bpython(?:[23](?:\.\d+)?)?\b")
 PYTHON_ENCODING = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+")
@@ -71,6 +55,9 @@ MIT_LINES = re.compile(
     r"This source code is licensed under the MIT license found in the|"
     r"LICENSE file in the root directory of this source tree\.)[ \t]*(?:\n|$)",
     re.MULTILINE,
+)
+STACKED_BLANK_LINES = re.compile(
+    r"^([ \t]*\*?[ \t]*\n)(?:[ \t]*\*?[ \t]*\n)+", re.MULTILINE
 )
 COPYRIGHT_NOTICE = re.compile(
     r"^[ \t]*(?:\*[ \t]*)?(?:Portions[ \t]+)?Copyright\b",
@@ -113,308 +100,6 @@ def source_language(path: Path, first_line: bytes = b"") -> SourceLanguage | Non
     return None
 
 
-def open_nofollow(name: str, flags: int, parent_fd: int) -> int:
-    mode = os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode
-    if stat.S_ISLNK(mode):
-        raise ValueError(f"symlink path component: {name}")
-    if flags & os.O_DIRECTORY:
-        if not stat.S_ISDIR(mode):
-            raise ValueError(f"{name}: expected a directory")
-    elif not stat.S_ISREG(mode):
-        raise ValueError(f"{name}: expected a regular file")
-    try:
-        return os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as error:
-        if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-            raise ValueError(
-                f"symlink or non-directory path component: {name}"
-            ) from error
-        raise
-
-
-@contextmanager
-def source_file(
-    root: Path, path: Path
-) -> Iterator[tuple[int, int, os.stat_result, list[DirectoryHandle]]]:
-    if not SAFE_SOURCE_IO:
-        raise ValueError(
-            "safe source access requires POSIX directory descriptors; use the devcontainer"
-        )
-    if path.is_absolute() or not path.parts or ".." in path.parts:
-        raise ValueError("source path must be relative to the repository")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    with ExitStack() as stack:
-        parent_fd = os.open(root, directory_flags)
-        stack.callback(os.close, parent_fd)
-        directories: list[DirectoryHandle] = []
-        for part in path.parts[:-1]:
-            directory_fd = open_nofollow(part, directory_flags, parent_fd)
-            stack.callback(os.close, directory_fd)
-            directories.append((parent_fd, part, directory_fd))
-            parent_fd = directory_fd
-        source_fd = open_nofollow(path.name, os.O_RDONLY | os.O_NONBLOCK, parent_fd)
-        stack.callback(os.close, source_fd)
-        snapshot = os.fstat(source_fd)
-        if not stat.S_ISREG(snapshot.st_mode):
-            raise ValueError(f"{path}: expected a regular file")
-        yield parent_fd, source_fd, snapshot, directories
-
-
-def read_source(source_fd: int, limit: int | None = None) -> bytes:
-    if limit is not None:
-        return os.read(source_fd, limit)
-    chunks = []
-    while chunk := os.read(source_fd, 65536):
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-def source_fingerprint(info: os.stat_result) -> tuple[int, ...]:
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_size,
-        info.st_mtime_ns,
-        info.st_ctime_ns,
-        info.st_mode,
-        info.st_uid,
-        info.st_gid,
-    )
-
-
-def verify_source(
-    parent_fd: int,
-    source_fd: int,
-    snapshot: os.stat_result,
-    directories: Sequence[DirectoryHandle],
-    name: str,
-) -> None:
-    for ancestor_fd, component, directory_fd in directories:
-        current = os.stat(component, dir_fd=ancestor_fd, follow_symlinks=False)
-        if stat.S_ISLNK(current.st_mode):
-            raise ValueError(f"symlink path component: {component}")
-        opened = os.fstat(directory_fd)
-        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-            raise ValueError("source directory changed during processing")
-    current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    if source_fingerprint(current) != source_fingerprint(snapshot) or (
-        source_fingerprint(os.fstat(source_fd)) != source_fingerprint(snapshot)
-    ):
-        raise ValueError("source file changed during processing")
-
-
-def extended_attributes(fd: int) -> dict[str, bytes]:
-    try:
-        names = os.listxattr(fd)
-    except OSError as error:
-        if error.errno == errno.EOPNOTSUPP:
-            # This filesystem cannot carry extended attributes.
-            return {}
-        raise
-    return {name: os.getxattr(fd, name) for name in names}
-
-
-def exchange_paths(
-    first_fd: int, first_name: str, second_fd: int, second_name: str
-) -> None:
-    try:
-        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-    except AttributeError as error:
-        raise ValueError(
-            "safe fixes require Linux renameat2; use the devcontainer"
-        ) from error
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    if renameat2(
-        first_fd, os.fsencode(first_name), second_fd, os.fsencode(second_name), 2
-    ):
-        code = ctypes.get_errno()
-        raise OSError(code, "atomic exchange failed: " + os.strerror(code))
-
-
-def exchanged_fingerprint(info: os.stat_result) -> tuple[int, ...]:
-    # renameat2 changes ctime; all other saved identity/content metadata must match.
-    return (
-        info.st_dev,
-        info.st_ino,
-        info.st_size,
-        info.st_mtime_ns,
-        info.st_mode,
-        info.st_uid,
-        info.st_gid,
-    )
-
-
-def verify_exchanged_file(
-    directory_fd: int,
-    name: str,
-    fd: int,
-    snapshot: os.stat_result,
-    content: bytes,
-    attributes: dict[str, bytes],
-) -> None:
-    expected = exchanged_fingerprint(snapshot)
-    if (
-        exchanged_fingerprint(os.stat(name, dir_fd=directory_fd, follow_symlinks=False))
-        != expected
-    ):
-        raise ValueError("exchanged file changed during publication")
-    os.lseek(fd, 0, os.SEEK_SET)
-    if (
-        read_source(fd) != content
-        or extended_attributes(fd) != attributes
-        or exchanged_fingerprint(os.fstat(fd)) != expected
-    ):
-        raise ValueError("exchanged content or metadata changed during publication")
-
-
-def replace_source(
-    parent_fd: int,
-    source_fd: int,
-    snapshot: os.stat_result,
-    directories: Sequence[DirectoryHandle],
-    name: str,
-    original: bytes,
-    updated: bytes,
-) -> None:
-    verify_source(parent_fd, source_fd, snapshot, directories, name)
-    staging_name = ".copyright-" + secrets.token_hex(16)
-    os.mkdir(staging_name, 0o700, dir_fd=parent_fd)
-    with ExitStack() as stack:
-        staging_fd = open_nofollow(
-            staging_name, os.O_RDONLY | os.O_DIRECTORY, parent_fd
-        )
-        stack.callback(os.close, staging_fd)
-        staging_snapshot = os.fstat(staging_fd)
-        retain_recovery = False
-        recovery_payload_removed = False
-        temporary_info: os.stat_result | None = None
-        try:
-            temporary_fd = os.open(
-                "payload",
-                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=staging_fd,
-            )
-            stack.callback(os.close, temporary_fd)
-            temporary_info = os.fstat(temporary_fd)
-            remaining = memoryview(updated)
-            while remaining:
-                written = os.write(temporary_fd, remaining)
-                if written == 0:
-                    raise OSError("could not finish writing copyright update")
-                remaining = remaining[written:]
-            if (temporary_info.st_uid, temporary_info.st_gid) != (
-                snapshot.st_uid,
-                snapshot.st_gid,
-            ):
-                os.fchown(temporary_fd, snapshot.st_uid, snapshot.st_gid)
-            os.fchmod(temporary_fd, stat.S_IMODE(snapshot.st_mode))
-            original_attributes = extended_attributes(source_fd)
-            temporary_attributes = extended_attributes(temporary_fd)
-            for attribute in temporary_attributes.keys() - original_attributes.keys():
-                os.removexattr(temporary_fd, attribute)
-            for attribute, value in original_attributes.items():
-                if temporary_attributes.get(attribute) != value:
-                    os.setxattr(temporary_fd, attribute, value)
-            os.fsync(temporary_fd)
-            verify_source(parent_fd, source_fd, snapshot, directories, name)
-            candidate_snapshot = os.fstat(temporary_fd)
-            verify_exchanged_file(
-                staging_fd,
-                "payload",
-                temporary_fd,
-                candidate_snapshot,
-                updated,
-                original_attributes,
-            )
-            os.fsync(staging_fd)
-            retain_recovery = True
-            exchange_paths(staging_fd, "payload", parent_fd, name)
-            try:
-                verify_source(
-                    parent_fd, temporary_fd, os.fstat(temporary_fd), directories, name
-                )
-                verify_exchanged_file(
-                    staging_fd,
-                    "payload",
-                    source_fd,
-                    snapshot,
-                    original,
-                    original_attributes,
-                )
-                verify_exchanged_file(
-                    parent_fd,
-                    name,
-                    temporary_fd,
-                    candidate_snapshot,
-                    updated,
-                    original_attributes,
-                )
-                os.fsync(parent_fd)
-                os.fsync(staging_fd)
-            except (OSError, ValueError) as error:
-                try:
-                    # Exchange again: preserve an intervening save in the recovery entry.
-                    exchange_paths(staging_fd, "payload", parent_fd, name)
-                    os.fsync(parent_fd)
-                    os.fsync(staging_fd)
-                except (OSError, ValueError) as rollback_error:
-                    raise ValueError(
-                        f"{error}; rollback failed: {rollback_error}"
-                    ) from error
-                raise ValueError(f"{error}; publication rolled back") from error
-            verify_exchanged_file(
-                staging_fd,
-                "payload",
-                source_fd,
-                snapshot,
-                original,
-                original_attributes,
-            )
-            os.unlink("payload", dir_fd=staging_fd)
-            recovery_payload_removed = True
-            os.rmdir(staging_name, dir_fd=parent_fd)
-            os.fsync(parent_fd)
-        except (OSError, ValueError) as error:
-            if recovery_payload_removed:
-                raise ValueError(
-                    f"source update installed, but cleanup or durability failed: {error}"
-                ) from error
-            if retain_recovery:
-                recovery_path = os.readlink(f"/proc/self/fd/{staging_fd}")
-                raise ValueError(
-                    f"{error}; recovery files retained at {recovery_path}"
-                ) from error
-            entries = os.listdir(staging_fd)
-            if entries == ["payload"]:
-                info = os.stat("payload", dir_fd=staging_fd, follow_symlinks=False)
-                if temporary_info is not None and (info.st_dev, info.st_ino) == (
-                    temporary_info.st_dev,
-                    temporary_info.st_ino,
-                ):
-                    os.unlink("payload", dir_fd=staging_fd)
-            if not os.listdir(staging_fd):
-                current = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
-                if (current.st_dev, current.st_ino) == (
-                    staging_snapshot.st_dev,
-                    staging_snapshot.st_ino,
-                ):
-                    os.rmdir(staging_name, dir_fd=parent_fd)
-            else:
-                recovery_path = os.readlink(f"/proc/self/fd/{staging_fd}")
-                raise ValueError(
-                    f"{error}; recovery files retained at {recovery_path}"
-                ) from error
-            raise
-
-
 def source_files(
     root: Path, languages: Sequence[SourceLanguage] | None = None
 ) -> list[Path]:
@@ -424,7 +109,7 @@ def source_files(
         check=True,
         capture_output=True,
     )
-    paths = []
+    tracked = []
     for entry in result.stdout.split(b"\0"):
         if not entry:
             continue
@@ -433,20 +118,19 @@ def source_files(
         path = Path(name.decode("utf-8"))
         if stage != b"0":
             raise ValueError(f"{path}: unresolved index conflict")
-        if mode not in {b"100644", b"100755"}:
+        tracked.append((path, mode))
+    forks = {path.parent for path, _ in tracked if path.name == FORK_MARKER}
+    paths = []
+    for path, mode in tracked:
+        if mode not in {b"100644", b"100755"} or forks.intersection(path.parents):
             continue
-        try:
-            with source_file(root, path) as (
-                _parent_fd,
-                source_fd,
-                _snapshot,
-                _directories,
-            ):
-                language = source_language(path)
-                if language is None and not path.suffix:
-                    language = source_language(path, read_source(source_fd, 256))
-        except FileNotFoundError:
+        source = root / path
+        if not source.is_symlink() and not source.exists():
             continue  # Unstaged deletions have no working-tree content to check.
+        language = source_language(path)
+        if language is None and not path.suffix and source.is_file():
+            with source.open("rb") as stream:
+                language = source_language(path, stream.read(256))
         if language in selected:
             paths.append(path)
     if not paths:
@@ -533,10 +217,22 @@ def normalize_comment(
         body = "".join(lines)
     else:
         body = MIT_LINES.sub("", body)
+    # A normalized header never stacks blank comment lines.
+    body = STACKED_BLANK_LINES.sub(r"\1", body)
     license_text = LICENSE if c_source else LICENSE + "."
+
+    def license_prefix(match: re.Match[str]) -> str:
+        # A notice sharing the opening "/*" line has no "*" continuation prefix.
+        opening = style in {"block", "doc-block"} and match.start() == 0
+        return " * " if opening and "*" not in match["prefix"] else match["prefix"]
+
     body = MICROSOFT_NOTICE.sub(
         lambda match: (
-            match["prefix"] + match["notice"] + "\n" + match["prefix"] + license_text
+            match["prefix"]
+            + match["notice"]
+            + "\n"
+            + license_prefix(match)
+            + license_text
         ),
         body,
     )
@@ -552,6 +248,8 @@ def normalize_comment(
         lines = [
             line[:-1] if line.endswith("\n") else line for line in io.StringIO(body)
         ]
+        while lines and not lines[0].strip():
+            lines.pop(0)
     if c_source:
         return (
             "/*\n"
@@ -701,6 +399,26 @@ def normalize(path: Path, data: bytes, add_missing: bool = False) -> tuple[bytes
     return bom + text.replace("\n", newline).encode(encoding), False
 
 
+def file_version(source: Path) -> tuple[int, int, int]:
+    info = source.stat()
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def replace_source(source: Path, content: bytes, read: tuple[int, int, int]) -> None:
+    """Publish complete content so a failed write leaves the original intact."""
+    descriptor, name = tempfile.mkstemp(dir=source.parent, prefix=".copyright-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(content)
+        shutil.copymode(source, temporary)
+        if file_version(source) != read:
+            raise ValueError("changed while being fixed; rerun --fix")
+        os.replace(temporary, source)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -738,36 +456,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     failures = changed = third_party = 0
     for path in paths:
+        source = args.root / path
         try:
-            with source_file(args.root, path) as (
-                parent_fd,
-                source_fd,
-                snapshot,
-                directories,
-            ):
-                original = read_source(source_fd)
-                verify_source(parent_fd, source_fd, snapshot, directories, path.name)
-                updated, preserved = normalize(path, original, args.add_missing)
-                third_party += preserved
-                if updated != original:
-                    if args.fix:
-                        replace_source(
-                            parent_fd,
-                            source_fd,
-                            snapshot,
-                            directories,
-                            path.name,
-                            original,
-                            updated,
-                        )
-                        changed += 1
-                        print(f"Updated {path}")
-                    else:
-                        failures += 1
-                        print(
-                            f"{path}: noncanonical Microsoft header (run with --fix)",
-                            file=sys.stderr,
-                        )
+            # Never follow a symlinked path component out of the source root.
+            if source.resolve() != source or not source.is_file():
+                raise ValueError("expected a regular file without symlinked components")
+            read = file_version(source)
+            original = source.read_bytes()
+            updated, preserved = normalize(path, original, args.add_missing)
+            third_party += preserved
+            if updated != original:
+                if args.fix:
+                    replace_source(source, updated, read)
+                    changed += 1
+                    print(f"Updated {path}")
+                else:
+                    failures += 1
+                    print(
+                        f"{path}: noncanonical Microsoft header (run with --fix)",
+                        file=sys.stderr,
+                    )
         except (
             OSError,
             UnicodeError,

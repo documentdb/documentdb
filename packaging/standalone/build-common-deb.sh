@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the documentdb-common DEB package — the PG-agnostic shared payload
 # for the stand-alone product per packaging-design.md §4.4.
 #

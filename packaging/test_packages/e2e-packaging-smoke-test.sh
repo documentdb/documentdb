@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # E2E smoke test for the DocumentDB packaging redesign tools.
 # Runs inside a Debian/Ubuntu container with PostgreSQL available.
 set -euo pipefail

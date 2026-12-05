@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Host-side driver for the systemd lifecycle E2E.
 #
 # Builds a systemd-as-PID-1 container from the freshly built .deb packages,

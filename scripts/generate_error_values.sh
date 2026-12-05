@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 #########################################################
 # This script generates the error code mappings for
@@ -47,7 +50,8 @@ function WriteHeaderBase()
 cat << EOF > $_filePath
 
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/utils/$_fileName
  *

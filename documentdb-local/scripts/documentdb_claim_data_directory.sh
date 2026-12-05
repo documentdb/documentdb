@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copyright (c) Microsoft Corporation.
-# SPDX-License-Identifier: MIT
+# Licensed under the MIT License.
 
 # "PID START_TIME" (postmaster.pid lines 1 and 3), which tells two postmasters apart.
 # initdb's standalone backends write a negative PID; they are not postmasters.
