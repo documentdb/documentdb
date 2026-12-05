@@ -21,9 +21,9 @@ SELECT shard_collection(
     'sharded_default',
     '{ "region": "hashed" }',
     false);
- shard_collection
+ shard_collection 
 ---------------------------------------------------------------------
-
+ 
 (1 row)
 
 -- Seed the immutable default directly in the catalog because collection
@@ -123,12 +123,14 @@ SELECT bson_dollar_project(
 FROM sharded_inherited_first_page;
                                       first_page                                      | has_continuation | coordinator_holds_portal | persisted_cursor 
 ---------------------------------------------------------------------
- { "ids" : [ { "$numberInt" : "1" } ], "cursorId" : { "$numberLong" : "300030001" } } | t                | t                        | t
+ { "ids" : [ { "$numberInt" : "1" } ], "cursorId" : { "$numberLong" : "300030001" } } | t                | f                        | t
 (1 row)
 
+-- getMore must keep using the file selected by the first page after an opt-out.
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
 -- Supported commands cannot remove the immutable default. This catalog-only
 -- fault makes metadata re-resolution binary so continuation must keep using
--- the open portal instead of rebuilding the query from collection metadata.
+-- materialized results instead of rebuilding the query from collection metadata.
 UPDATE documentdb_api_catalog.collections
 SET options = '{}'::bson
 WHERE database_name = 'sharded_find_collation_db'
@@ -139,7 +141,7 @@ SELECT documentdb_api_internal.invalidate_collection_cache();
  
 (1 row)
 
--- The open cursor retains the inherited collation across all remaining pages.
+-- The persisted cursor retains the inherited collation across all remaining pages.
 CREATE TEMP TABLE sharded_inherited_second_page AS
 SELECT cursorpage, continuation
 FROM cursor_get_more(
@@ -217,6 +219,7 @@ SELECT documentdb_api_internal.invalidate_collection_cache();
 (1 row)
 
 -- Aggregate cursor results retain the same inherited default.
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
 CREATE TEMP TABLE sharded_aggregate_first_page AS
 SELECT cursorpage, continuation, persistconnection
 FROM aggregate_cursor_first_page(
@@ -242,7 +245,7 @@ SELECT bson_dollar_project(
 FROM sharded_aggregate_first_page;
                                       first_page                                      | has_continuation | coordinator_holds_portal | persisted_cursor 
 ---------------------------------------------------------------------
- { "ids" : [ { "$numberInt" : "1" } ], "cursorId" : { "$numberLong" : "300030002" } } | t                | t                        | t
+ { "ids" : [ { "$numberInt" : "1" } ], "cursorId" : { "$numberLong" : "300030002" } } | t                | f                        | t
 (1 row)
 
 UPDATE documentdb_api_catalog.collections

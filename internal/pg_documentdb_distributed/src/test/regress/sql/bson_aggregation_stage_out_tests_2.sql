@@ -215,3 +215,7 @@ SELECT documentdb_api.insert('db', '{"insert":"source", "documents":[
 ]}');
 SELECT * FROM aggregate_cursor_first_page('db', '{ "aggregate": "source", "pipeline": [ { "$redact": { "$cond": { "if": { "$lte": [ "$level", 2 ] }, "then": "$$KEEP", "else": "$$PRUNE" } } }, { "$out": "target" } ], "cursor": { "batchSize": 1 } }', 4294967294);
 SELECT document FROM documentdb_api.collection('db', 'target') ORDER BY object_id;
+
+-- The $lookup case above leaves an undrained cursor; close it so later tests
+-- can reuse the cursor id.
+SELECT documentdb_api_internal.delete_cursors(ARRAY[4294967294::int8]);

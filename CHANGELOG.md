@@ -34,6 +34,7 @@
 <!-- changelog v1.4-0 slot 15 -->
 
 <!-- changelog v1.4-0 slot 16 -->
+* Use file-based persisted cursors by default for all persisted cursors, including sharded, view, and collection-agnostic fallbacks, when dynamic cursors are enabled, honoring `documentdb.use_file_based_persisted_dynamic_cursors` while preserving streaming queries and the legacy storage setting when dynamic cursors are disabled. *[Bugfix]*
 
 * Fix queries that hint an index created with an explicit `sparse: false` skipping documents that lack the indexed field. *[Bugfix]*
 * Report node-wide base backup progress in `currentOp` under `basebackup`, including `phase`, `backup_total`, and `backup_streamed`, without PID-derived identifiers. *[Feature]*

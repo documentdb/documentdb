@@ -679,7 +679,7 @@ SELECT drain_skip_report(
     9019) AS gate_missing_collection;
  gate_missing_collection
 --------------------------
- persist=t pages=1 ids=[]
+ persist=f pages=1 ids=[]
 (1 row)
 
 -- Gate: skip is a positive number. Neither case produces an offset node at all

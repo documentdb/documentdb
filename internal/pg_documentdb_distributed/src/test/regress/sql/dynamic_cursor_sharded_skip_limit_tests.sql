@@ -12,7 +12,8 @@
 --
 -- Results on a sharded collection are order-unspecified (rows are gathered from
 -- multiple shards), so the helper reports only the drained total count plus the
--- fallback classification (persistConnection) - both stable across runs.
+-- fallback classification - all stable across runs. A persisted cursor carries a
+-- cursor name and "qp"; it is stored in a file ("qf") or a held portal.
 
 SET search_path TO documentdb_api, documentdb_core, documentdb_api_catalog, documentdb_api_internal;
 
@@ -22,6 +23,8 @@ SET documentdb.next_collection_index_id TO 62000;
 
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.enable_dynamic_cursor_with_skiplimit TO on;
+SET documentdb.useFileBasedPersistedCursors TO off;
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
 
 -- ===========================================================================
 -- Data setup: 30 documents across two hashed shard-key values (15 + 15)
@@ -49,12 +52,15 @@ CREATE OR REPLACE FUNCTION sharded_window_report(
     p_getmore text,
     p_batch_size int,
     p_expected bigint,
-    p_is_agg  bool DEFAULT false
+    p_is_agg  bool DEFAULT false,
+    p_expected_file_cursor bool DEFAULT NULL
 ) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     v_page    documentdb_core.bson;
     v_cont    documentdb_core.bson;
     v_persist bool;
+    v_file_cursor bool;
+    v_persisted bool;
     v_total   bigint := 0;
     v_batch   bigint;
     v_ids     text[] := '{}';
@@ -74,6 +80,9 @@ BEGIN
             commandSpec => p_find::documentdb_core.bson, cursorId => 700) fp;
     END IF;
 
+    v_file_cursor := COALESCE(v_cont::text::jsonb ? 'qf', false);
+    v_persisted := COALESCE((v_cont::text::jsonb ->> 'qp')::bool, false)
+        AND COALESCE(v_cont::text::jsonb ? 'qn', false);
     SELECT (bson_dollar_project(v_page,
         '{ "c": { "$size": { "$ifNull": ["$cursor.firstBatch", []] } } }') ->> 'c')::bigint
     INTO v_batch;
@@ -121,7 +130,14 @@ BEGIN
             p_label, p_expected, v_total, v_distinct;
     END IF;
 
-    RETURN format('%s: total=%s, coordinator_holds_portal=%s', p_label, v_total, v_persist);
+    IF p_expected_file_cursor IS NOT NULL AND
+       v_file_cursor IS DISTINCT FROM p_expected_file_cursor THEN
+        RAISE EXCEPTION '%: expected file cursor %, got file cursor % with persistConnection %',
+            p_label, p_expected_file_cursor, v_file_cursor, v_persist;
+    END IF;
+
+    RETURN format('%s: total=%s, persisted=%s, file_cursor=%s, coordinator_holds_portal=%s',
+        p_label, v_total, v_persisted, v_file_cursor, v_persist);
 END;
 $$;
 
@@ -130,7 +146,8 @@ $$;
 -- ===========================================================================
 SELECT sharded_window_report('T0 baseline no skip/limit',
     '{ "find": "shard_coll", "batchSize": 4 }',
-    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }', 4, 30);
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => false);
 
 -- ===========================================================================
 -- FIND: skip / limit / skip+limit windows
@@ -263,9 +280,68 @@ SELECT sharded_window_report('T15 $project+$match pushdown on dynamic on',
 RESET documentdb.enable_subquery_pushdown_for_match_on_persisted_cursors;
 RESET documentdb_core.enableCollation;
 
+-- With dynamic cursors enabled, persisted fallbacks use the dynamic file setting.
+SELECT sharded_window_report('T16 default file cursor, general sharded find',
+    '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => true);
+
+SELECT sharded_window_report('T17 default file cursor, shard-key equality aggregate',
+    '{ "aggregate": "shard_coll", "pipeline": [
+        { "$match": { "sh": 1 } }, { "$sort": { "val": 1, "_id": 1 } }
+    ], "cursor": { "batchSize": 4 } }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 15, p_is_agg => true, p_expected_file_cursor => true);
+
+SELECT sharded_window_report('T18 default file cursor, shard-key $in find',
+    '{ "find": "shard_coll", "filter": { "sh": { "$in": [1, 2] } },
+       "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => true);
+
+-- Collection-agnostic pipelines are persisted without a sharded topology.
+SELECT sharded_window_report('T18b default file cursor, collection-agnostic $documents',
+    '{ "aggregate": 1, "pipeline": [ { "$documents": [
+        { "_id": 1 }, { "_id": 2 }, { "_id": 3 }, { "_id": 4 }, { "_id": 5 }, { "_id": 6 } ] } ],
+       "cursor": { "batchSize": 4 } }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "$cmd.aggregate", "batchSize": 4 }',
+    4, 6, p_is_agg => true, p_expected_file_cursor => true);
+
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
+SELECT sharded_window_report('T19 dynamic file opt-out find',
+    '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => false);
+
+-- The dynamic setting takes precedence over the legacy file setting.
+SET documentdb.useFileBasedPersistedCursors TO on;
+SELECT sharded_window_report('T20 dynamic file opt-out aggregate, legacy files on',
+    '{ "aggregate": "shard_coll", "pipeline": [ { "$sort": { "val": 1, "_id": 1 } } ],
+       "cursor": { "batchSize": 4 } }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_is_agg => true, p_expected_file_cursor => false);
+
+SET documentdb.enableDynamicCursors TO off;
+SELECT sharded_window_report('T21 legacy files with dynamic cursors off',
+    '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => true);
+
+SET documentdb.enableDynamicCursors TO on;
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+BEGIN;
+SELECT sharded_window_report('T22 explicit transaction keeps its portal',
+    '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
+    '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
+    4, 30, p_expected_file_cursor => false);
+COMMIT;
+
 -- ===========================================================================
 -- Cleanup
 -- ===========================================================================
 RESET documentdb.enable_dynamic_cursor_with_skiplimit;
-DROP FUNCTION IF EXISTS sharded_window_report(text, text, text, int, bigint, bool);
+RESET documentdb.useFileBasedPersistedCursors;
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+RESET documentdb.enableDynamicCursors;
+DROP FUNCTION IF EXISTS sharded_window_report(text, text, text, int, bigint, bool, bool);
 SELECT documentdb_api.drop_collection('dyncur_sharded_db', 'shard_coll');
