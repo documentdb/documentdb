@@ -73,7 +73,7 @@ async fn connection_admission_preserves_global_rate_and_setup_capacity() {
     .expect("runtime should configure");
     let first = runtime
         .admit_connection(NacelleConnectionMeta::tcp(
-            Some("127.0.0.1:1234".parse().expect("test peer")),
+            Some("192.0.2.1:1234".parse().expect("test peer")),
             None,
         ))
         .expect("first connection should enter setup");
@@ -88,7 +88,7 @@ async fn connection_admission_preserves_global_rate_and_setup_capacity() {
     drop(first);
     assert!(matches!(
         runtime.admit_connection(NacelleConnectionMeta::tcp(
-            Some("[::1]:1234".parse().expect("another test peer")),
+            Some("[2001:db8::1]:1234".parse().expect("another test peer")),
             None,
         )),
         Err(NacelleError::ResourceLimit(
@@ -102,6 +102,54 @@ async fn connection_admission_preserves_global_rate_and_setup_capacity() {
             .admit_connection(NacelleConnectionMeta::unix_socket(None))
             .expect("a new rate window should admit"),
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_admission_exempts_only_loopback_peers() {
+    let configuration = TestDynamicConfiguration::default();
+    configuration.set_u64("gateway_max_client_connections", 1);
+    configuration.set_u64("gateway_max_client_connection_per_second", 1);
+    let context = test_service_context(configuration).await;
+
+    for peer in ["127.0.0.1:1234", "127.0.0.2:1234", "[::1]:1234"] {
+        let runtime = GatewayRuntime::<DocumentDBDataClient, _>::new(
+            context.clone(),
+            None,
+            DefaultRequestRouter {},
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .expect("runtime should configure");
+        let loopback = NacelleConnectionMeta::tcp(Some(peer.parse().expect("loopback peer")), None);
+        let remote = NacelleConnectionMeta::tcp(
+            Some("192.0.2.1:1234".parse().expect("non-loopback peer")),
+            None,
+        );
+        let first_loopback = runtime
+            .admit_connection(loopback.clone())
+            .expect("loopback should enter setup");
+        let remote_admission = runtime
+            .admit_connection(remote.clone())
+            .expect("loopback should consume neither connection capacity nor rate budget");
+        let second_loopback = runtime
+            .admit_connection(loopback)
+            .expect("loopback should bypass exhausted capacity and rate budget");
+
+        assert!(matches!(
+            runtime.admit_connection(remote.clone()),
+            Err(NacelleError::ResourceLimit(
+                NacelleResourceLimitReason::ConnectionRate
+            ))
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(matches!(
+            runtime.admit_connection(remote),
+            Err(NacelleError::ResourceLimit(
+                NacelleResourceLimitReason::Connections
+            ))
+        ));
+
+        drop((first_loopback, remote_admission, second_loopback));
+    }
 }
 
 #[tokio::test(start_paused = true)]

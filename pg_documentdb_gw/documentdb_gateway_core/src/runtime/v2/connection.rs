@@ -14,9 +14,9 @@ use std::{sync::Arc, time::Duration};
 
 use nacelle::{
     core::{
-        NacelleConnectionLimits, NacelleConnectionMeta, NacelleError, NacelleLimits,
-        NacelleRequestMetrics, NacelleRuntimeState, NacelleTelemetry, NacelleTelemetryConfig,
-        NacelleTelemetryDiagnostics, NacelleTransport,
+        NacelleConnectionAccounting, NacelleConnectionLimits, NacelleConnectionMeta, NacelleError,
+        NacelleLimits, NacelleRequestMetrics, NacelleRuntimeState, NacelleTelemetry,
+        NacelleTelemetryConfig, NacelleTelemetryDiagnostics, NacelleTransport,
     },
     tcp::{
         connection::serve_serial_stream_with_admission, NacelleTcpConfig, NacelleTcpLimits,
@@ -120,6 +120,13 @@ where
         &self,
         connection: NacelleConnectionMeta,
     ) -> std::result::Result<TcpConnectionAdmission, NacelleError> {
+        // Exempt loopback connections from connection limits.
+        let connection = if connection.peer_ip.is_some_and(|ip| ip.is_loopback()) {
+            connection.with_accounting(NacelleConnectionAccounting::Exempt)
+        } else {
+            connection
+        };
+
         TcpConnectionAdmission::new(&self.runtime_state, &self.telemetry, connection)
     }
 
