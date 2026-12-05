@@ -2331,7 +2331,10 @@ LANGUAGE plpgsql AS $$
 DECLARE
     batch jsonb;
 BEGIN
-    persistent := persist_connection AND (continuation ->> 'qp')::boolean
+    -- A persisted cursor is either a held portal (persistConnection) or a
+    -- cursor file ("qf"); both carry "qp" and no dynamic scan state.
+    persistent := (continuation ->> 'qp')::boolean
+        AND (persist_connection OR continuation::text::jsonb ? 'qf')
         AND (continuation ->> 'dc.type') IS NULL;
     ids := '{}';
     items := '{}';
@@ -2860,7 +2863,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'on';
@@ -2906,7 +2909,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'off';
@@ -3303,7 +3306,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'on';
@@ -3350,7 +3353,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'off';
@@ -3999,7 +4002,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'on';
@@ -4044,7 +4047,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'off';
@@ -4441,7 +4444,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'on';
@@ -4488,7 +4491,7 @@ CROSS JOIN LATERAL pg_temp.drain_unwind_eq_cursor(fp.cursorPage, fp.continuation
 
  persistent | rows | correct_ids | correct_items 
 ------------+------+-------------+---------------
- f          |  100 | t           | t
+ t          |  100 | t           | t
 (1 row)
 
 SET documentdb.enableDynamicCursors TO 'off';
@@ -4820,12 +4823,12 @@ FROM unwind_eq_cursor_results ORDER BY mode;
               mode              | persistent | rows | correct_ids | correct_items 
 --------------------------------+------------+------+-------------+---------------
  stats_off_dynamic_off          | t          |  200 | t           | t
- stats_off_dynamic_on           | f          |  200 | t           | t
- stats_off_dynamic_on_all_rows  | f          |  200 | t           | t
- stats_off_dynamic_on_collation | f          |  200 | t           | t
+ stats_off_dynamic_on           | t          |  200 | t           | t
+ stats_off_dynamic_on_all_rows  | t          |  200 | t           | t
+ stats_off_dynamic_on_collation | t          |  200 | t           | t
  stats_on_dynamic_off           | t          |  200 | t           | t
- stats_on_dynamic_on            | f          |  200 | t           | t
- stats_on_dynamic_on_all_rows   | f          |  200 | t           | t
+ stats_on_dynamic_on            | t          |  200 | t           | t
+ stats_on_dynamic_on_all_rows   | t          |  200 | t           | t
 (7 rows)
 
 DROP FUNCTION pg_temp.drain_unwind_eq_cursor(documentdb_core.bson, documentdb_core.bson, boolean);
@@ -4845,6 +4848,155 @@ RESET documentdb.enableCompositeIndexPlanner;
 RESET documentdb.defaultUseCompositeOpClass;
 RESET documentdb.enablePlannerStatisticsNewCollections;
 RESET documentdb.enablePerCollectionPlannerStatistics;
+-- ============================================================================
+-- Cursor storage with and without an explicit transaction.
+--
+-- Each case classifies the first page's continuation and drains every page:
+--   dynamic streaming - "qd"/"dc": the scan position is resumed on getMore
+--   streaming         - "qc": legacy per-shard streaming continuation
+--   file              - "qn" + "qf": remaining results stored in a cursor file
+--   portal            - "qn" without "qf": remaining results held in a portal
+-- Scenarios:
+--   streamable                 - plain find that a dynamic cursor can stream
+--   persistent                 - sorted find on a sharded collection, persistent
+--                                from the start because a dynamic cursor cannot
+--                                attach to a sharded collection
+--   falls back to persistent   - dynamic cursor whose plan cannot stream (sort
+--                                on an unindexed field)
+-- Outside a transaction persisted cursors use files by default. Inside an
+-- explicit transaction they keep a portal that ends with the transaction.
+-- ============================================================================
+SET documentdb.enableDynamicCursors TO on;
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+RESET documentdb.useFileBasedPersistedCursors;
+SELECT COUNT(documentdb_api.insert_one('dyncurdb', 'storage_coll',
+    FORMAT('{ "_id": %s, "b": %s }', i, 13 - i)::documentdb_core.bson))
+FROM generate_series(1, 12) AS i;
+NOTICE:  creating collection
+ count 
+-------
+    12
+(1 row)
+
+SELECT documentdb_api.create_collection('dyncurdb', 'storage_sharded');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.shard_collection('dyncurdb', 'storage_sharded', '{ "_id": "hashed" }', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+SELECT COUNT(documentdb_api.insert_one('dyncurdb', 'storage_sharded',
+    FORMAT('{ "_id": %s, "b": %s }', i, 13 - i)::documentdb_core.bson))
+FROM generate_series(1, 12) AS i;
+ count 
+-------
+    12
+(1 row)
+
+CREATE FUNCTION pg_temp.report_cursor_storage(
+    p_label text, p_spec text, p_collection text, p_cursor_id bigint)
+RETURNS text LANGUAGE plpgsql AS $$
+DECLARE
+    v_page documentdb_core.bson;
+    v_cont documentdb_core.bson;
+    v_persist bool;
+    v_json jsonb;
+    v_storage text;
+    v_pages int := 1;
+    v_total int;
+    v_getmore documentdb_core.bson := FORMAT(
+        '{ "getMore": { "$numberLong": "%s" }, "collection": "%s", "batchSize": 5 }',
+        p_cursor_id, p_collection)::documentdb_core.bson;
+BEGIN
+    SELECT cursorPage, continuation, persistConnection INTO v_page, v_cont, v_persist
+    FROM documentdb_api.find_cursor_first_page('dyncurdb', p_spec::documentdb_core.bson, p_cursor_id);
+
+    v_json := v_cont::text::jsonb;
+    v_storage := CASE
+        WHEN v_json IS NULL THEN 'drained on first page'
+        WHEN v_json ? 'qd' OR v_json ? 'dc' THEN 'dynamic streaming'
+        WHEN v_json ? 'qc' THEN 'streaming'
+        WHEN v_json ? 'qf' THEN 'file'
+        WHEN v_json ? 'qn' THEN 'portal'
+        ELSE 'unknown' END;
+
+    v_total := jsonb_array_length((v_page::text::jsonb) -> 'cursor' -> 'firstBatch');
+    WHILE v_cont IS NOT NULL LOOP
+        SELECT cursorPage, continuation INTO v_page, v_cont
+        FROM documentdb_api.cursor_get_more('dyncurdb', v_getmore, v_cont);
+        v_pages := v_pages + 1;
+        v_total := v_total + jsonb_array_length((v_page::text::jsonb) -> 'cursor' -> 'nextBatch');
+    END LOOP;
+
+    RETURN FORMAT('%s: storage=%s, persistConnection=%s, pages=%s, total=%s',
+        p_label, v_storage, v_persist, v_pages, v_total);
+END;
+$$;
+-- Outside a transaction.
+SELECT pg_temp.report_cursor_storage('streamable',
+    '{ "find": "storage_coll", "batchSize": 5 }', 'storage_coll', 5501);
+                             report_cursor_storage                             
+-------------------------------------------------------------------------------
+ streamable: storage=dynamic streaming, persistConnection=f, pages=3, total=12
+(1 row)
+
+SELECT pg_temp.report_cursor_storage('persistent',
+    '{ "find": "storage_sharded", "sort": { "b": 1 }, "batchSize": 5 }', 'storage_sharded', 5502);
+                      report_cursor_storage                       
+------------------------------------------------------------------
+ persistent: storage=file, persistConnection=f, pages=3, total=12
+(1 row)
+
+SELECT pg_temp.report_cursor_storage('falls back to persistent',
+    '{ "find": "storage_coll", "sort": { "b": 1 }, "batchSize": 5 }', 'storage_coll', 5503);
+                             report_cursor_storage                              
+--------------------------------------------------------------------------------
+ falls back to persistent: storage=file, persistConnection=f, pages=3, total=12
+(1 row)
+
+-- Inside an explicit transaction.
+BEGIN;
+SELECT pg_temp.report_cursor_storage('streamable in transaction',
+    '{ "find": "storage_coll", "batchSize": 5 }', 'storage_coll', 5511);
+                                    report_cursor_storage                                     
+----------------------------------------------------------------------------------------------
+ streamable in transaction: storage=dynamic streaming, persistConnection=f, pages=3, total=12
+(1 row)
+
+SELECT pg_temp.report_cursor_storage('persistent in transaction',
+    '{ "find": "storage_sharded", "sort": { "b": 1 }, "batchSize": 5 }', 'storage_sharded', 5512);
+                               report_cursor_storage                               
+-----------------------------------------------------------------------------------
+ persistent in transaction: storage=portal, persistConnection=f, pages=3, total=12
+(1 row)
+
+SELECT pg_temp.report_cursor_storage('falls back to persistent in transaction',
+    '{ "find": "storage_coll", "sort": { "b": 1 }, "batchSize": 5 }', 'storage_coll', 5513);
+                                      report_cursor_storage                                      
+-------------------------------------------------------------------------------------------------
+ falls back to persistent in transaction: storage=portal, persistConnection=f, pages=3, total=12
+(1 row)
+
+COMMIT;
+DROP FUNCTION pg_temp.report_cursor_storage(text, text, text, bigint);
+SELECT documentdb_api.drop_collection('dyncurdb', 'storage_coll');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+SELECT documentdb_api.drop_collection('dyncurdb', 'storage_sharded');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
 -- Reset for any tests that may run after this section.
 SET documentdb.enableDynamicCursors TO off;
 RESET documentdb.enableCursorsOnAggregationQueryRewrite;

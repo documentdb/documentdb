@@ -105,6 +105,7 @@ BEGIN
         --   qr without wc.dc.type = remote unsharded file
         --   qd = CursorKind_DynamicStreaming          (local streaming)
         --   qc = CursorKind_Streaming                 (legacy streaming)
+        --   qn + qf = CursorKind_PersistedFile        (coordinator file cursor)
         --   qp = true + qn = CursorKind_Persisted     (coordinator portal)
         IF (bson_dollar_project(v_cont, '{ "qr": 1 }') ->> 'qr') IS NOT NULL THEN
             -- A streaming worker cursor carries a "wc.dc.type" scan type. A
@@ -123,6 +124,8 @@ BEGIN
             v_cursor_kind := 'DynamicStreaming';
         ELSIF (bson_dollar_project(v_cont, '{ "qc": 1 }') ->> 'qc') IS NOT NULL THEN
             v_cursor_kind := 'Streaming';
+        ELSIF (bson_dollar_project(v_cont, '{ "qf": 1 }') ->> 'qf') IS NOT NULL THEN
+            v_cursor_kind := 'PersistedFile';
         ELSIF v_persist THEN
             v_cursor_kind := 'Persisted';
         ELSE
@@ -133,7 +136,7 @@ BEGIN
         -- held portal: a continuation of either kind means it persisted state
         -- instead of returning a single self-contained batch and closing.
         IF v_is_single_batch AND v_cursor_kind IN
-            ('DynamicFileCursorRemote', 'DynamicHoldPortalRemote', 'Persisted') THEN
+            ('DynamicFileCursorRemote', 'DynamicHoldPortalRemote', 'Persisted', 'PersistedFile') THEN
             RAISE EXCEPTION 'singleBatch must not create a file or hold-portal cursor, got Kind=%, Continuation=%',
                 v_cursor_kind, v_cont;
         END IF;
@@ -144,7 +147,7 @@ BEGIN
             v_cursor_type := 0;
         END IF;
         v_cursor_type_name := CASE
-            WHEN v_cursor_kind IN ('Persisted', 'Unknown') THEN 'N/A'
+            WHEN v_cursor_kind IN ('Persisted', 'PersistedFile', 'Unknown') THEN 'N/A'
             WHEN v_cursor_type =  0 THEN v_cursor_kind
             WHEN v_cursor_type =  1 THEN 'QueryScanType_TidRangeScan'
             WHEN v_cursor_type =  2 THEN 'QueryScanType_PrimaryKeyScan'
@@ -209,6 +212,8 @@ BEGIN
                 END IF;
             ELSIF (bson_dollar_project(v_cont, '{ "qd": 1 }') ->> 'qd') IS NOT NULL THEN
                 v_cursor_kind := 'DynamicStreaming';
+            ELSIF (bson_dollar_project(v_cont, '{ "qf": 1 }') ->> 'qf') IS NOT NULL THEN
+                v_cursor_kind := 'PersistedFile';
             ELSIF v_persist THEN
                 v_cursor_kind := 'Persisted';
             ELSE
@@ -218,7 +223,7 @@ BEGIN
             -- A singleBatch query must never resume via a worker file cursor or
             -- a held portal on getMore either.
             IF v_is_single_batch AND v_cursor_kind IN
-                ('DynamicFileCursorRemote', 'DynamicHoldPortalRemote', 'Persisted') THEN
+                ('DynamicFileCursorRemote', 'DynamicHoldPortalRemote', 'Persisted', 'PersistedFile') THEN
                 RAISE EXCEPTION 'singleBatch must not create a file or hold-portal cursor, got Kind=%, Continuation=%',
                     v_cursor_kind, v_cont;
             END IF;
@@ -229,7 +234,7 @@ BEGIN
                 v_cursor_type := 0;
             END IF;
             v_cursor_type_name := CASE
-                WHEN v_cursor_kind IN ('Persisted', 'Unknown') THEN 'N/A'
+                WHEN v_cursor_kind IN ('Persisted', 'PersistedFile', 'Unknown') THEN 'N/A'
                 WHEN v_cursor_type =  0 THEN v_cursor_kind
                 WHEN v_cursor_type =  1 THEN 'QueryScanType_TidRangeScan'
                 WHEN v_cursor_type =  2 THEN 'QueryScanType_PrimaryKeyScan'
