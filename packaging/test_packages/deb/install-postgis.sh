@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Install postgis into the DEB test image: the PGDG package when it exists,
 # else build from source and register a dpkg stub in its place.
 #

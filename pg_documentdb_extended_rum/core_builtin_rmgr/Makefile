@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 OSS_SRC_DIR = ../../
 
 MODULE_big = pg_documentdb_extended_rum_core_builtin_rmgr

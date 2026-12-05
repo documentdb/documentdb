@@ -39,3 +39,5 @@ jobs:
         run: python -m black --check --target-version py38 scripts/check_oss_copyright.py scripts/test_check_oss_copyright.py
       - name: Test copyright tooling
         run: python scripts/test_check_oss_copyright.py -v
+      - name: Check copyright headers
+        run: python scripts/check_oss_copyright.py --languages shell makefile

@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 EXTENSION = documentdb
 MODULE_big = pg_$(EXTENSION)
 

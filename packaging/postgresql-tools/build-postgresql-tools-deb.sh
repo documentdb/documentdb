@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the documentdb-postgresql-tools DEB package.
 #
 # This package ships the administrator helpers that mutate PostgreSQL

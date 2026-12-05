@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Behavioral co-install / removal / upgrade regression test for the
 # documentdb-common shared-payload split (packaging-design.md §10.6).
 #

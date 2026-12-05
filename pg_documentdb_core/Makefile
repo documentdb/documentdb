@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 .PHONY: all clean install check check-minimal check-regress build-sql generate_errors_file clean-sql trim_installed_data_files citus-indent analysis
 EXTENSION = documentdb_core
 MODULE_big = pg_$(EXTENSION)

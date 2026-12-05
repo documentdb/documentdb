@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the three "extra" packages that complete the four-package shape from
 # packaging-design.md §4:
 #

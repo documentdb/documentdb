@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the documentdb meta DEB package per packaging-design.md §4.4.
 # The meta package depends on the paved-road per-major package
 # (documentdb-18 by default) and owns the public systemd alias

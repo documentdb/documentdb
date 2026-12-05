@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Clone the upstream functional-tests suite at the source_sha pinned in
 # config/image.yml and install its python requirements.
 #

@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import errno
 import io
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -47,6 +46,12 @@ class HeaderTests(unittest.TestCase):
         for suffix in (".c", ".h"):
             self.assertEqual(self.fix(suffix, source.encode()), expected.encode())
 
+    def test_c_notice_on_opening_line_keeps_continuation_prefix(self) -> None:
+        canonical = f"/* {COPYRIGHT}\n * {LICENSE}\n */\n\nint example;\n"
+        legacy = canonical.replace(COPYRIGHT, f"{COPYRIGHT} All rights reserved.")
+        for source in (canonical, legacy):
+            self.assertEqual(self.fix(".c", source.encode()), canonical.encode())
+
     def test_rust_block_becomes_line_comments(self) -> None:
         source = (
             f"/*---\n * {COPYRIGHT}  All rights reserved.\n"
@@ -57,6 +62,32 @@ class HeaderTests(unittest.TestCase):
             "#![forbid(unsafe_code)]\n"
         )
         self.assertEqual(self.fix(".rs", source.encode()), expected.encode())
+
+    def test_headers_never_stack_blank_comment_lines(self) -> None:
+        spdx = "SPDX-License-Identifier: MIT"
+        shell = f"#!/bin/sh\n#\n# {spdx}\n#\n# {COPYRIGHT}\n#\n# Usage.\nexit 0\n"
+        rust = f"/*---\n * {COPYRIGHT}  All rights reserved.\n *\n * {spdx}\n *\n * lib.rs\n *---\n */\n"
+        c = (
+            f"/*---\n * {COPYRIGHT}  All rights reserved.\n *\n * {spdx}\n *\n"
+            " * src/example.c\n *\n *\n * Description.\n *---\n */\n"
+        )
+        cases = (
+            (
+                ".sh",
+                shell,
+                f"#!/bin/sh\n# {COPYRIGHT}\n# {LICENSE}.\n#\n# Usage.\nexit 0\n",
+            ),
+            (".rs", rust, f"// {COPYRIGHT}\n// {LICENSE}.\n//\n// lib.rs\n"),
+            (
+                ".c",
+                c,
+                f"/*---\n * {COPYRIGHT}\n * {LICENSE}\n *\n * src/example.c\n"
+                " *\n * Description.\n *---\n */\n",
+            ),
+        )
+        for suffix, source, expected in cases:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.fix(suffix, source.encode()), expected.encode())
 
     def test_sql_block_and_inline_include(self) -> None:
         source = f"/* {COPYRIGHT} SPDX-License-Identifier: MIT */ \\i sql/base.sql"
@@ -411,15 +442,6 @@ class CommandTests(unittest.TestCase):
             cwd=self.directory.name,
         )
 
-    def run_in_process(self, *args: str) -> subprocess.CompletedProcess[str]:
-        arguments = ["--root", str(self.root), *args]
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            with contextlib.redirect_stderr(io.StringIO()) as errors:
-                result = checker.main(arguments)
-        return subprocess.CompletedProcess(
-            arguments, result, output.getvalue(), errors.getvalue()
-        )
-
     def test_check_fails_without_writing_then_fix_is_idempotent(self) -> None:
         path = self.track("oss/space here/example.sql", b"SELECT 1;")
         original = path.read_bytes()
@@ -499,96 +521,65 @@ class CommandTests(unittest.TestCase):
         path.symlink_to(target)
         result = self.run_cli("--fix", "--add-missing")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("symlink", result.stderr)
+        self.assertIn("expected a regular file", result.stderr)
         self.assertEqual(target.read_bytes(), b"int untouched;")
 
-    def test_hardlinked_source_does_not_modify_an_external_inode(self) -> None:
-        path = self.track("oss/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            external = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            external.write_bytes(original)
-            path.unlink()
-            os.link(external, path)
-            result = self.run_cli("--fix", "--add-missing")
-            self.assertEqual(external.read_bytes(), original)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(COPYRIGHT.encode(), path.read_bytes())
-            self.assertNotEqual(path.stat().st_ino, external.stat().st_ino)
-
-    def test_symlinked_parent_cannot_overwrite_outside_repository(self) -> None:
+    def test_symlinked_parent_cannot_redirect_a_fix(self) -> None:
         path = self.track("oss/module/example.c", b"int example;\n")
         path.unlink()
         path.parent.rmdir()
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
+            target.write_bytes(b"int untouched;\n")
             path.parent.symlink_to(directory, target_is_directory=True)
-
             result = self.run_cli("--fix", "--add-missing")
-
-            self.assertEqual(target.read_bytes(), original)
             self.assertEqual(result.returncode, 1)
-            self.assertIn("symlink", result.stderr)
+            self.assertIn("symlinked components", result.stderr)
+            self.assertEqual(target.read_bytes(), b"int untouched;\n")
 
-    def test_symlinked_ancestor_cannot_overwrite_outside_repository(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        path.unlink()
-        path.parent.rmdir()
-        (self.root / "oss").rmdir()
+    def test_fix_replaces_the_file_instead_of_writing_through_aliases(self) -> None:
+        path = self.track("oss/example.c", b"int example;\n")
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "module/example.c"
-            target.parent.mkdir()
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-            (self.root / "oss").symlink_to(directory, target_is_directory=True)
-
+            alias = Path(directory) / "example.c"
+            os.link(path, alias)
             result = self.run_cli("--fix", "--add-missing")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(alias.read_bytes(), b"int example;\n")
+            self.assertIn(COPYRIGHT.encode(), path.read_bytes())
 
-            self.assertEqual(target.read_bytes(), original)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("symlink", result.stderr)
+    def test_failed_publication_keeps_the_original(self) -> None:
+        path = self.track("oss/example.c", b"int example;\n")
+        errors = io.StringIO()
+        with mock.patch("os.replace", side_effect=OSError("full")):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(errors):
+                    result = checker.main(
+                        ["--root", str(self.root), "--fix", "--add-missing"]
+                    )
+        self.assertEqual(result, 1)
+        self.assertIn("full", errors.getvalue())
+        self.assertEqual(path.read_bytes(), b"int example;\n")
+        self.assertEqual(list(path.parent.iterdir()), [path])
 
-    def test_symlinked_parent_within_repository_is_rejected(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        target = self.root / "other/example.c"
-        target.parent.mkdir()
-        original = b"int untouched;\n"
-        target.write_bytes(original)
-        path.unlink()
-        path.parent.rmdir()
-        path.parent.symlink_to(target.parent, target_is_directory=True)
+    def test_save_during_a_fix_is_not_overwritten(self) -> None:
+        path = self.track("oss/example.c", b"int example;\n")
+        saved = b"int saved_while_fixing;\n"
 
-        for options in ((), ("--fix", "--add-missing")):
-            with self.subTest(options=options):
-                result = self.run_cli(*options)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("symlink", result.stderr)
-                self.assertEqual(target.read_bytes(), original)
+        def save_then_normalize(*args: Any) -> tuple[bytes, bool]:
+            path.write_bytes(saved)
+            return normalize(*args)
 
-    def test_symlinked_parent_is_rejected_before_shebang_discovery(self) -> None:
-        path = self.track("oss/module/tool", b"#!/bin/sh\nexit 0\n")
-        path.unlink()
-        path.parent.rmdir()
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "tool"
-            target.write_bytes(b"#!/bin/sh\nexit 0\n")
-            path.parent.symlink_to(directory, target_is_directory=True)
-            with mock.patch.object(
-                checker, "read_source", side_effect=AssertionError("unexpected read")
-            ):
-                with self.assertRaisesRegex(ValueError, "symlink"):
-                    checker.source_files(self.root)
-
-    def test_dangling_parent_symlink_is_not_treated_as_a_deletion(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        path.unlink()
-        path.parent.rmdir()
-        path.parent.symlink_to(self.root / "missing", target_is_directory=True)
-        result = self.run_cli()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("symlink", result.stderr)
+        errors = io.StringIO()
+        with mock.patch.object(checker, "normalize", save_then_normalize):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stderr(errors):
+                    result = checker.main(
+                        ["--root", str(self.root), "--fix", "--add-missing"]
+                    )
+        self.assertEqual(result, 1)
+        self.assertIn("changed while being fixed", errors.getvalue())
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_repository_root_alias_is_supported(self) -> None:
         path = self.track("oss/example.c", b"int example;\n")
@@ -615,458 +606,6 @@ class CommandTests(unittest.TestCase):
         result = self.run_cli("--fix", "--add-missing")
         self.assertEqual(result.returncode, 1)
         self.assertIn("expected a regular file", result.stderr)
-
-    def test_parent_path_is_rechecked_before_reading(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        path.unlink()
-        path.parent.rmdir()
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            target.write_bytes(b"int untouched;\n")
-            path.parent.symlink_to(directory, target_is_directory=True)
-            with mock.patch.object(
-                checker, "source_files", return_value=[Path("oss/module/example.c")]
-            ):
-                with mock.patch.object(
-                    checker,
-                    "read_source",
-                    side_effect=AssertionError("unexpected read"),
-                ):
-                    with contextlib.redirect_stderr(io.StringIO()) as errors:
-                        with contextlib.redirect_stdout(io.StringIO()):
-                            result = checker.main(
-                                ["--root", str(self.root), "--fix", "--add-missing"]
-                            )
-            self.assertEqual(result, 1)
-            self.assertIn("symlink", errors.getvalue())
-            self.assertEqual(target.read_bytes(), b"int untouched;\n")
-
-    def test_parent_path_is_rechecked_before_writing(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-
-            def replace_parent(
-                source: Path, data: bytes, add_missing: bool
-            ) -> tuple[bytes, bool]:
-                updated = normalize(source, data, add_missing)
-                path.unlink()
-                path.parent.rmdir()
-                path.parent.symlink_to(directory, target_is_directory=True)
-                return updated
-
-            with mock.patch.object(checker, "normalize", side_effect=replace_parent):
-                with contextlib.redirect_stderr(io.StringIO()) as errors:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        result = checker.main(
-                            ["--root", str(self.root), "--fix", "--add-missing"]
-                        )
-            self.assertEqual(result, 1)
-            self.assertIn("symlink", errors.getvalue())
-            self.assertEqual(target.read_bytes(), original)
-
-    def test_parent_swap_at_replace_cannot_redirect_the_write(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-            exchange = checker.exchange_paths
-            raced: list[bool] = []
-
-            def swap_parent(
-                first_fd: int, first: str, second_fd: int, second: str
-            ) -> None:
-                if not raced:
-                    raced.append(True)
-                    path.parent.rename(self.root / "parked")
-                    path.parent.symlink_to(directory, target_is_directory=True)
-                exchange(first_fd, first, second_fd, second)
-
-            with mock.patch.object(checker, "exchange_paths", side_effect=swap_parent):
-                result = self.run_in_process("--fix", "--add-missing")
-            self.assertTrue(raced)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("symlink", result.stderr)
-            self.assertEqual(target.read_bytes(), original)
-
-    def test_leaf_swap_at_replace_does_not_follow_the_link(self) -> None:
-        path = self.track("oss/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-            exchange = checker.exchange_paths
-            raced: list[bool] = []
-
-            def swap_leaf(
-                first_fd: int, first: str, second_fd: int, second: str
-            ) -> None:
-                if not raced:
-                    raced.append(True)
-                    path.unlink()
-                    path.symlink_to(target)
-                exchange(first_fd, first, second_fd, second)
-
-            with mock.patch.object(checker, "exchange_paths", side_effect=swap_leaf):
-                result = self.run_in_process("--fix", "--add-missing")
-            self.assertTrue(raced)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertEqual(target.read_bytes(), original)
-            self.assertTrue(path.is_symlink())
-            self.assertIn("recovery files retained", result.stderr)
-
-    def test_atomic_editor_save_at_publication_is_restored(self) -> None:
-        path = self.track("oss/example.c", b"int initial;\n")
-        edited = b"int newer_editor_save;\n"
-        exchange = checker.exchange_paths
-        calls: list[bool] = []
-
-        def save_at_exchange(
-            first_fd: int, first: str, second_fd: int, second: str
-        ) -> None:
-            if not calls:
-                editor = path.parent / "editor-save"
-                editor.write_bytes(edited)
-                os.replace(editor, path)
-            calls.append(True)
-            exchange(first_fd, first, second_fd, second)
-
-        with mock.patch.object(checker, "exchange_paths", side_effect=save_at_exchange):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("rolled back", result.stderr)
-        self.assertIn("recovery files retained", result.stderr)
-        self.assertEqual(path.read_bytes(), edited)
-        self.assertNotIn("Updated oss/example.c", result.stdout)
-
-    def test_save_during_rollback_is_retained_for_recovery(self) -> None:
-        path = self.track("oss/example.c", b"int initial;\n")
-        first_save = b"int first_editor_save;\n"
-        second_save = b"int second_editor_save;\n"
-        exchange = checker.exchange_paths
-        calls: list[bool] = []
-
-        def save_at_each_exchange(
-            first_fd: int, first: str, second_fd: int, second: str
-        ) -> None:
-            editor = path.parent / "editor-save"
-            editor.write_bytes(second_save if calls else first_save)
-            os.replace(editor, path)
-            calls.append(True)
-            exchange(first_fd, first, second_fd, second)
-
-        with mock.patch.object(
-            checker, "exchange_paths", side_effect=save_at_each_exchange
-        ):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(path.read_bytes(), first_save)
-        recovery = list(path.parent.glob(".copyright-*/payload"))
-        self.assertEqual(len(recovery), 1)
-        self.assertEqual(recovery[0].read_bytes(), second_save)
-        self.assertIn(str(recovery[0].parent), result.stderr)
-
-    def test_failed_rollback_retains_the_displaced_editor_save(self) -> None:
-        path = self.track("oss/example.c", b"int initial;\n")
-        edited = b"int newer_editor_save;\n"
-        exchange = checker.exchange_paths
-        calls: list[bool] = []
-
-        def fail_rollback(
-            first_fd: int, first: str, second_fd: int, second: str
-        ) -> None:
-            if calls:
-                raise OSError(errno.EIO, "simulated rollback failure")
-            editor = path.parent / "editor-save"
-            editor.write_bytes(edited)
-            os.replace(editor, path)
-            calls.append(True)
-            exchange(first_fd, first, second_fd, second)
-
-        with mock.patch.object(checker, "exchange_paths", side_effect=fail_rollback):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("rollback failed", result.stderr)
-        recovery = list(path.parent.glob(".copyright-*/payload"))
-        self.assertEqual(len(recovery), 1)
-        self.assertEqual(recovery[0].read_bytes(), edited)
-        self.assertIn(str(recovery[0].parent), result.stderr)
-
-    def test_candidate_replacement_and_content_changes_restore_original(self) -> None:
-        for replace_inode in (False, True):
-            with self.subTest(replace_inode=replace_inode):
-                path = self.track("oss/example.c", b"int original;\n")
-                original = path.read_bytes()
-                substituted = b"int substituted_payload;\n"
-                exchange = checker.exchange_paths
-                calls: list[bool] = []
-
-                def change_candidate(
-                    first_fd: int, first: str, second_fd: int, second: str
-                ) -> None:
-                    if not calls:
-                        if replace_inode:
-                            os.unlink(first, dir_fd=first_fd)
-                        fd = os.open(
-                            first,
-                            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                            0o600,
-                            dir_fd=first_fd,
-                        )
-                        try:
-                            os.write(fd, substituted)
-                        finally:
-                            os.close(fd)
-                    calls.append(True)
-                    exchange(first_fd, first, second_fd, second)
-
-                with mock.patch.object(
-                    checker, "exchange_paths", side_effect=change_candidate
-                ):
-                    result = self.run_in_process("--fix", "--add-missing")
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(path.read_bytes(), original)
-                self.assertIn("recovery files retained", result.stderr)
-                self.assertNotIn("Updated oss/example.c", result.stdout)
-
-    def test_unsupported_exchange_never_falls_back_to_replace(self) -> None:
-        original = b"int original;\n"
-        path = self.track("oss/example.c", original)
-        with mock.patch.object(
-            checker,
-            "exchange_paths",
-            side_effect=OSError(errno.ENOSYS, "exchange unavailable"),
-        ), mock.patch.object(
-            os, "replace", side_effect=AssertionError("unsafe fallback")
-        ):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("exchange unavailable", result.stderr)
-        self.assertEqual(path.read_bytes(), original)
-
-    def test_successful_exchange_leaves_no_recovery_directory(self) -> None:
-        path = self.track("oss/example.c", b"int original;\n")
-        result = self.run_cli("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(COPYRIGHT.encode(), path.read_bytes())
-        self.assertEqual(list(path.parent.glob(".copyright-*")), [])
-
-    def test_staging_cleanup_failure_does_not_claim_retained_payload(self) -> None:
-        original = b"int original;\n"
-        path = self.track("oss/example.c", original)
-        with mock.patch.object(
-            os,
-            "rmdir",
-            side_effect=PermissionError(
-                errno.EACCES, "simulated staging cleanup failure"
-            ),
-        ):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("simulated staging cleanup failure", result.stderr)
-        self.assertIn(
-            "source update installed, but cleanup or durability failed", result.stderr
-        )
-        self.assertNotIn("recovery files retained", result.stderr)
-        self.assertNotIn("Updated oss/example.c", result.stdout)
-        self.assertEqual(path.read_bytes(), normalize(path, original, True)[0])
-        staging = list(path.parent.glob(".copyright-*"))
-        self.assertEqual(len(staging), 1)
-        self.assertEqual(list(staging[0].iterdir()), [])
-
-    def test_final_sync_failure_does_not_report_deleted_recovery_directory(
-        self,
-    ) -> None:
-        original = b"int original;\n"
-        path = self.track("oss/example.c", original)
-        fsync = os.fsync
-
-        def fail_after_staging_removal(fd: int) -> None:
-            if not list(path.parent.glob(".copyright-*")):
-                raise OSError(errno.EIO, "simulated final sync failure")
-            fsync(fd)
-
-        with mock.patch.object(os, "fsync", side_effect=fail_after_staging_removal):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("simulated final sync failure", result.stderr)
-        self.assertIn(
-            "source update installed, but cleanup or durability failed", result.stderr
-        )
-        self.assertNotIn("recovery files retained", result.stderr)
-        self.assertNotIn("(deleted)", result.stderr)
-        self.assertNotIn("Updated oss/example.c", result.stdout)
-        self.assertEqual(path.read_bytes(), normalize(path, original, True)[0])
-        self.assertEqual(list(path.parent.glob(".copyright-*")), [])
-
-    def test_parent_swap_between_stat_and_open_is_rejected(self) -> None:
-        path = self.track("oss/module/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-            open_file = os.open
-            raced: list[bool] = []
-
-            def swap_parent(
-                name: str | Path,
-                flags: int,
-                mode: int = 0o777,
-                *,
-                dir_fd: int | None = None,
-            ) -> int:
-                if name == "module" and not raced:
-                    raced.append(True)
-                    path.parent.rename(self.root / "parked")
-                    path.parent.symlink_to(directory, target_is_directory=True)
-                return open_file(name, flags, mode, dir_fd=dir_fd)
-
-            with mock.patch.object(os, "open", side_effect=swap_parent):
-                result = self.run_in_process("--fix", "--add-missing")
-            self.assertTrue(raced)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn("symlink", result.stderr)
-            self.assertEqual(target.read_bytes(), original)
-
-    def test_leaf_swap_between_stat_and_open_is_rejected(self) -> None:
-        path = self.track("oss/example.c", b"int example;\n")
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "example.c"
-            original = b"int untouched;\n"
-            target.write_bytes(original)
-            open_file = os.open
-            raced: list[bool] = []
-
-            def swap_leaf(
-                name: str | Path,
-                flags: int,
-                mode: int = 0o777,
-                *,
-                dir_fd: int | None = None,
-            ) -> int:
-                if name == "example.c" and not raced:
-                    raced.append(True)
-                    path.unlink()
-                    path.symlink_to(target)
-                return open_file(name, flags, mode, dir_fd=dir_fd)
-
-            with mock.patch.object(os, "open", side_effect=swap_leaf):
-                with self.assertRaisesRegex(ValueError, "symlink"):
-                    with checker.source_file(self.root, Path("oss/example.c")):
-                        self.fail("a replaced leaf was opened")
-            self.assertTrue(raced)
-            self.assertEqual(target.read_bytes(), original)
-
-    def test_preexisting_temporary_name_is_not_deleted_or_modified(self) -> None:
-        original = b"int original;\n"
-        path = self.track("oss/example.c", original)
-        collision = path.parent / ".copyright-collision"
-        collision.write_bytes(b"unrelated contents")
-        with mock.patch.object(secrets, "token_hex", return_value="collision"):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(collision.read_bytes(), b"unrelated contents")
-
-    def test_partial_write_failure_keeps_the_original_and_cleans_temporary_file(
-        self,
-    ) -> None:
-        original = b"#!/bin/sh\nprintf unchanged\n"
-        path = self.track("oss/example.sh", original)
-        path.chmod(0o755)
-        write = os.write
-        calls = []
-
-        def fail_after_partial_write(fd: int, data: memoryview) -> int:
-            calls.append(True)
-            if len(calls) == 1:
-                return write(fd, data[:10])
-            raise OSError(errno.ENOSPC, "simulated full filesystem")
-
-        with mock.patch.object(os, "write", side_effect=fail_after_partial_write):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("simulated full filesystem", result.stderr)
-        self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(path.stat().st_mode & 0o777, 0o755)
-        self.assertEqual(list(path.parent.glob(".copyright-*")), [])
-
-    def test_atomic_update_preserves_file_metadata(self) -> None:
-        path = self.track("oss/example.sh", b"#!/bin/sh\nexit 0\n")
-        path.chmod(0o755)
-        os.setxattr(path, "user.copyright_review", b"preserved attribute")
-        original = path.stat()
-        result = self.run_cli("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(path.stat().st_mode, original.st_mode)
-        self.assertEqual(path.stat().st_uid, original.st_uid)
-        self.assertEqual(path.stat().st_gid, original.st_gid)
-        self.assertEqual(
-            os.getxattr(path, "user.copyright_review"), b"preserved attribute"
-        )
-
-    def test_metadata_copy_failure_does_not_replace_the_original(self) -> None:
-        original = b"#!/bin/sh\nexit 0\n"
-        path = self.track("oss/example.sh", original)
-        os.setxattr(path, "user.copyright_review", b"preserved attribute")
-        with mock.patch.object(
-            os, "setxattr", side_effect=PermissionError("cannot preserve attributes")
-        ):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("cannot preserve attributes", result.stderr)
-        self.assertEqual(path.read_bytes(), original)
-        self.assertEqual(
-            os.getxattr(path, "user.copyright_review"), b"preserved attribute"
-        )
-        self.assertEqual(list(path.parent.glob(".copyright-*")), [])
-
-    def test_concurrent_content_edit_is_not_overwritten(self) -> None:
-        path = self.track("oss/example.c", b"int initial;\n")
-        edited = b"int edited_by_another_writer;\n"
-
-        def edit_during_normalization(
-            source: Path, data: bytes, add_missing: bool
-        ) -> tuple[bytes, bool]:
-            updated = normalize(source, data, add_missing)
-            path.write_bytes(edited)
-            return updated
-
-        with mock.patch.object(
-            checker, "normalize", side_effect=edit_during_normalization
-        ):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("changed during processing", result.stderr)
-        self.assertEqual(path.read_bytes(), edited)
-
-    def test_unsafe_relative_source_paths_are_rejected(self) -> None:
-        for path in (Path(), Path("../outside.c"), self.root / "absolute.c"):
-            with self.subTest(path=path):
-                with self.assertRaisesRegex(ValueError, "relative"):
-                    with checker.source_file(self.root, path):
-                        self.fail("invalid source path was opened")
-
-    def test_nonregular_leaf_is_rejected_before_open(self) -> None:
-        path = self.track("oss/example.c", b"int example;\n")
-        path.unlink()
-        os.mkfifo(path)
-        with mock.patch.object(os, "open", wraps=os.open) as opened:
-            with self.assertRaisesRegex(ValueError, "expected a regular file"):
-                with checker.source_file(self.root, Path("oss/example.c")):
-                    self.fail("FIFO was opened as source")
-        self.assertNotIn("example.c", [call.args[0] for call in opened.call_args_list])
-
-    def test_unsupported_filesystem_primitives_fail_explicitly(self) -> None:
-        self.track("oss/example.c", b"int example;\n")
-        with mock.patch.object(checker, "SAFE_SOURCE_IO", False):
-            result = self.run_in_process("--fix", "--add-missing")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("use the devcontainer", result.stderr)
 
     def test_invalid_mode_and_empty_scope_fail(self) -> None:
         self.assertNotEqual(self.run_cli("--add-missing").returncode, 0)
@@ -1129,6 +668,123 @@ class CommandTests(unittest.TestCase):
         result = self.run_cli("--languages", "python")
         self.assertEqual(result.returncode, 1)
         self.assertIn("no tracked OSS source files", result.stderr)
+
+    def test_vendored_forks_are_skipped(self) -> None:
+        self.track("oss/libs/upstream/FORK_METADATA.toml", b"")
+        vendored = [
+            self.track("oss/libs/upstream/crates/lib.rs", b"pub fn f() {}\n"),
+            self.track("oss/libs/upstream/scripts/run", b"#!/bin/sh\nexit 0\n"),
+            self.track(
+                "oss/libs/upstream/header.c",
+                f"/* {COPYRIGHT} All rights reserved. */\nint x;\n".encode(),
+            ),
+        ]
+        originals = {path: path.read_bytes() for path in vendored}
+        owned = self.track("oss/libs/upstream_tool.rs", b"pub fn g() {}\n")
+        result = self.run_cli("--fix", "--add-missing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Checked 1 files", result.stdout)
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original)
+        self.assertIn(COPYRIGHT.encode(), owned.read_bytes())
+        self.assertEqual(self.run_cli().returncode, 0)
+
+
+class IncludeShimTests(unittest.TestCase):
+    HEADER = f"-- {COPYRIGHT}\n-- {LICENSE}.\n\n"
+    BLOCK = f"/*\n * {COPYRIGHT}\n * {LICENSE}\n */\n"
+    CASES = (
+        ("\\i sql/example.sql", True),
+        (HEADER + "\\i sql/example.sql\n", True),
+        (f"/* {COPYRIGHT} */ \\i sql/example.sql", True),
+        (BLOCK + "\\i sql/example.sql\n", True),
+        (HEADER + "\\i sql/example.sql\nSELECT 1;\n", False),
+        (HEADER + "\\i sql/example.sql\n\\i sql/example.sql\n", False),
+        (BLOCK + "\\i sql/example.sql\nSELECT 1; /* note */\n", False),
+    )
+
+    def fixture(self, root: Path, schedule: str, output: str) -> Path:
+        (root / "sql").mkdir()
+        (root / "expected").mkdir()
+        (root / schedule).write_text("test: example example_pg16\n")
+        for name in ("example", "example_pg16"):
+            (root / "expected" / (name + ".out")).write_text(output)
+        (root / "sql/example.sql").write_text(output)
+        return root / "sql/example_pg16.sql"
+
+    def test_validator_accepts_headered_include_but_rejects_extra_statements(
+        self,
+    ) -> None:
+        validator = SCRIPT.parent.parent / (
+            "pg_documentdb/src/test/regress/validate_test_output.sh"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shim = self.fixture(
+                root,
+                "basic_schedule",
+                "SET documentdb.next_collection_id TO 100;\n"
+                "SET documentdb.next_collection_index_id TO 100;\n",
+            )
+            for source, valid in self.CASES:
+                with self.subTest(source=source):
+                    shim.write_text(source)
+                    result = subprocess.run(
+                        ["bash", str(validator), "16", "."],
+                        cwd=root,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if valid:
+                        self.assertEqual(
+                            result.returncode, 0, result.stdout + result.stderr
+                        )
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Duplicate CollectionId", result.stdout)
+
+    def test_distributed_validator_recognizes_headered_include_shims(self) -> None:
+        source_validator = SCRIPT.parent.parent / (
+            "internal/pg_documentdb_distributed/src/test/regress/"
+            "validate_test_output.sh"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # The distributed validator reads tests next to its own location.
+            validator = root / source_validator.name
+            validator.write_bytes(source_validator.read_bytes())
+            shim = self.fixture(
+                root,
+                "basic_schedule_core",
+                "SET citus.next_shard_id TO 1000;\n"
+                "SET documentdb.next_collection_id TO 100;\n"
+                "SET documentdb.next_collection_index_id TO 100;\n",
+            )
+            for source, valid in self.CASES:
+                with self.subTest(source=source):
+                    shim.write_text(source)
+                    # Later suite-wide checks need real baselines, so assert the
+                    # shim decision the validator logs rather than its exit code.
+                    result = subprocess.run(
+                        ["bash", str(validator), "16"],
+                        cwd=root,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    skipped = (
+                        "Skipping test file prefix validation on "
+                        "'example_pg16.sql' due to it being a simple test"
+                    )
+                    reached = (
+                        "Skipping duplicate collectionId check for example_pg16.sql"
+                    )
+                    self.assertIn(reached, result.stdout, result.stderr)
+                    if valid:
+                        self.assertIn(skipped, result.stdout)
+                    else:
+                        self.assertNotIn(skipped, result.stdout)
 
 
 if __name__ == "__main__":

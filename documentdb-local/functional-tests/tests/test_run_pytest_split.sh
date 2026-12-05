@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Smoke tests for scripts/run_pytest_split.sh's collection guards (OSS lane).
 #
 # These exist because the guards are the part of the script

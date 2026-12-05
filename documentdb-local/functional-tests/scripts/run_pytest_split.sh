@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Split DocDB functional-test runner + known-failures gate for one matrix leg —
 # OSS-gateway lane (the GitHub Actions gate in .github/workflows/functional_tests.yml).
 #

@@ -1,6 +1,6 @@
 # Copyright header tooling
 
-Run from the DocumentDB source root in the Linux devcontainer with Python 3.8 or newer:
+Run from the DocumentDB source root with Python 3.8 or newer:
 
 ```sh
 python3 scripts/check_oss_copyright.py --check
@@ -11,18 +11,17 @@ python3 scripts/check_oss_copyright.py --fix
 The default source root is the directory containing `scripts/`, independent of
 the current working directory. `--root` selects another source directory.
 Only Git-tracked files within that directory are considered, including
-extensionless Shell and Python scripts. `--languages` restricts checking or
-fixing to the named languages.
+extensionless Shell and Python scripts. Directories containing a
+`FORK_METADATA.toml` hold vendored forks and are skipped, so their upstream
+headers are left unchanged. `--languages` restricts checking or fixing to the
+named languages.
 
 `--fix` normalizes existing Microsoft notices. Use `--fix --add-missing` only
 after confirming Microsoft authorship of files without notices. Third-party
 notices are preserved; conflicting license declarations require manual review.
 
-Fixes use no-follow directory descriptors and Linux atomic exchange. On a
-publication conflict, the command fails and reports retained recovery files.
-Inspect both the source and recovery directory before retrying or deleting
-anything: a save racing with rollback can leave the newest version in recovery.
-Cleanup or durability failures after publication are reported separately.
+`--fix` rewrites files in place and refuses symlinks and other non-regular
+files. Review the result with `git diff`; Git is the undo mechanism.
 
 ## Tool maintenance
 
