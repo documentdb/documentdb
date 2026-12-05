@@ -104,6 +104,8 @@ extern bool EnableDistinctExistsFilterPushdown;
 extern bool EnableSubqueryPushdownForMatchOnPersistedCursors;
 extern bool EnableSubqueryPushdownForGroup;
 extern bool EnableSupportFunctionIdPushdown;
+extern bool UseIndexHintsV2;
+extern bool ForceUseIndexHintsV2;
 
 /* GUC to config tdigest compression */
 extern int TdigestCompressionAccuracy;
@@ -10348,6 +10350,7 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 		const char *indexName = NULL;
 		bool isSparse = false;
 		pgbson *indexKeyDocument = NULL;
+		int64_t indexId = -1;
 		if (indexHint->value_type == BSON_TYPE_UTF8)
 		{
 			indexName = indexHint->value.v_utf8.str;
@@ -10367,6 +10370,7 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 
 			indexKeyDocument = details->indexSpec.indexKeyDocument;
 			isSparse = details->indexSpec.indexSparse == BoolIndexOption_True;
+			indexId = details->indexId;
 		}
 		else if (indexHint->value_type == BSON_TYPE_DOCUMENT)
 		{
@@ -10403,6 +10407,7 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 				IndexDetails *detail = linitial(indexDocs);
 				indexName = pstrdup(detail->indexSpec.indexName);
 				isSparse = detail->indexSpec.indexSparse == BoolIndexOption_True;
+				indexId = detail->indexId;
 				list_free_deep(indexDocs);
 			}
 		}
@@ -10413,10 +10418,22 @@ GenerateBaseTableQueryAndGetStages(text *databaseDatum, const
 								"Index hint should be provided as either a string or a document")));
 		}
 
+		/* Keep the raw key argument until the cluster version permits V2 metadata. */
+		pgbson *optionsDocument = indexKeyDocument;
+		if (ForceUseIndexHintsV2 ||
+			(UseIndexHintsV2 && IsClusterVersionAtleast(DocDB_V1, 3, 0)))
+		{
+			pgbson_writer writer;
+			PgbsonWriterInit(&writer);
+			PgbsonWriterAppendDocument(&writer, "$key", 4, indexKeyDocument);
+			PgbsonWriterAppendInt64(&writer, "$indexId", 8, indexId);
+			optionsDocument = PgbsonWriterGetPgbson(&writer);
+		}
+
 		FuncExpr *indexHintExpr = makeFuncExpr(
 			BsonIndexHintFunctionOid(), BOOLOID,
 			list_make4(documentEntry, MakeTextConst(indexName, strlen(indexName)),
-					   MakeBsonConst(indexKeyDocument), makeBoolConst(isSparse, false)),
+					   MakeBsonConst(optionsDocument), makeBoolConst(isSparse, false)),
 			InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
 		if (query->jointree->quals == NULL)
 		{

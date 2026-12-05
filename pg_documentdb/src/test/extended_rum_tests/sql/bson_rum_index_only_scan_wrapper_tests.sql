@@ -255,6 +255,40 @@ $cmd$, p_ignore_heap_fetches => true);
 SELECT document FROM bson_aggregation_count('rumidxonly_db',
     '{ "count": "records", "query": { "_id": "ALPHA" }, "hint": "idx_id_zone_ci", "collation": { "locale": "en", "strength": 1 } }');
 
+-- RUM costing copies IndexOptInfo; forced V2 must retain selective bounds for a key hint.
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_count('rumidxonly_db',
+        '{ "count": "records", "query": { "zone": "z1", "band": "b1" }, "hint": { "zone": 1, "band": 1 } }')
+$cmd$, p_ignore_heap_fetches => true);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "records", "query": { "zone": "z1", "band": "b1" }, "hint": { "zone": 1, "band": 1 } }');
+ROLLBACK;
+
+-- A copied path for a named collated index must retain case-insensitive bounds.
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_count('rumidxonly_db',
+        '{ "count": "records", "query": { "_id": "ALPHA" }, "hint": "idx_id_zone_ci", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$, p_ignore_heap_fetches => true);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "records", "query": { "_id": "ALPHA" }, "hint": "idx_id_zone_ci", "collation": { "locale": "en", "strength": 1 } }');
+ROLLBACK;
+
 -- Neither an uncovered _id nor an uncovered additional filter may become index-only.
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)

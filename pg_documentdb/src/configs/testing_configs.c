@@ -85,6 +85,9 @@ bool ForceRunDiagnosticCommandInline = DEFAULT_FORCE_RUN_DIAGNOSTIC_COMMAND_INLI
 #define DEFAULT_FORCE_INDEX_ONLY_SCAN_IF_AVAILABLE false
 bool ForceIndexOnlyScanIfAvailable = DEFAULT_FORCE_INDEX_ONLY_SCAN_IF_AVAILABLE;
 
+#define DEFAULT_FORCE_USE_INDEX_HINTS_V2 false
+bool ForceUseIndexHintsV2 = DEFAULT_FORCE_USE_INDEX_HINTS_V2;
+
 #define DEFAULT_FORCE_PARALLEL_SCAN_IF_AVAILABLE false
 bool ForceParallelScanIfAvailable = DEFAULT_FORCE_PARALLEL_SCAN_IF_AVAILABLE;
 
@@ -415,6 +418,13 @@ InitializeTestConfigurations(const char *prefix, const char *newGucPrefix)
 			"If an indexonlyscan is available, force use it in the plan."),
 		NULL, &ForceIndexOnlyScanIfAvailable,
 		DEFAULT_FORCE_INDEX_ONLY_SCAN_IF_AVAILABLE,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.force_use_index_hints_v2", newGucPrefix),
+		gettext_noop(
+			"Whether to force version 2 index hints in tests."),
+		NULL, &ForceUseIndexHintsV2, DEFAULT_FORCE_USE_INDEX_HINTS_V2,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
