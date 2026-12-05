@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 #-------------------------------------------------------------------------
 #
 # Makefile for extended_rum_recovery_tests

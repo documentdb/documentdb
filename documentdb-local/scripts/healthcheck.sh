@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # Health probe for the documentdb-local container. Backs the image's built-in
 # HEALTHCHECK and docker-compose `healthcheck:` blocks:

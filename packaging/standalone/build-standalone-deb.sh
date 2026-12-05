@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the documentdb-N DEB package — the per-major stand-alone
 # package per packaging-design.md §4.4. It ships NO payload files: the shared,
 # PG-agnostic payload (systemd template units, the documentdb-setup wizard,

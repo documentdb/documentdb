@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # Our custom diff tool which normalizes result and expected files before
 # doing the actual diff. Rules for normalization are in normalize.sed. See

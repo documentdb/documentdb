@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Generate NOTICE file with alphabetically sorted dependencies
 # Usage: ./generate_notice.sh -d [project-directory] -o [output_file] [-f]
 

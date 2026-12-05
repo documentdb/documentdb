@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # The three spellings of one DocumentDB release, in one place. Sourced (POSIX
 # sh) by the package build scripts and the gateway Dockerfiles so the RC
 # grammar cannot drift between them.

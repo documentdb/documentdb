@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # documentdb-gateway — thin wrapper that sources the per-major or global
 # gateway.env before exec'ing the daemon binary. Manual --check must use the
 # env file as the authoritative source, and root-shell invocations must

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Scan engine/gateway logs for internal-error signatures.
 #
 # Exits 1 when any signature is present so a caller can gate on it. The

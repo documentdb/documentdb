@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Makefile for pg_documentdb_gw
 
 DOCDB_GW_DIR := $(dir $(realpath $(firstword $(MAKEFILE_LIST))))

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Build the documentdb_gateway DEB package from a pre-built binary.
 #
 # This script replaces cargo-deb for the gateway package, keeping all

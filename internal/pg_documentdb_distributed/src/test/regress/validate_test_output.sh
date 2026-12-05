@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # fail if trying to reference a variable that is not set.
 set -u -e
@@ -201,8 +204,9 @@ for validationFile in $(ls $scriptDir/expected/*.out); do
 
     isSimpleIncludeTest=false
     if [[ "$sqlFile" =~ _pg[0-9]+ ]]; then
-        lineCount=$(cat $scriptDir/sql/$sqlFile | wc -l)
-        if [ $lineCount -eq 0 ]; then
+        # Copyright headers and a final newline do not turn an include shim into a test.
+        sqlBody=$(sed -z 's#/\*\([^*]\|\*\+[^*/]\)*\*\+/##g' "$scriptDir/sql/$sqlFile" | sed '/^[[:space:]]*--/d; /^[[:space:]]*$/d')
+        if [[ "$sqlBody" =~ ^[[:space:]]*\\i[[:space:]]+[^[:space:]]+[[:space:]]*$ ]]; then
             isSimpleIncludeTest="true"
         fi
     fi

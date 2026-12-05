@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 # DocumentDB Data Initialization Script
 # This script initializes DocumentDB with data from JavaScript files

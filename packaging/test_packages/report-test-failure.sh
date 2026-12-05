@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 # Failure diagnostics for the package test containers.
 #
 # These run with `docker run --rm`, so everything the regression suite wrote is

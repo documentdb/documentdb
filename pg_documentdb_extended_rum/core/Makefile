@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 MODULE_big ?= pg_documentdb_extended_rum_core
 EXTVERSION = 1.0

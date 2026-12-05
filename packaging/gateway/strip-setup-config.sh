@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-#
-# SPDX-License-Identifier: MIT
-#
 # Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
 #
 # Shared build-time helper: strip connection-pinning and credential fields
 # from SetupConfiguration.json so packaged installs are env-driven. The live
