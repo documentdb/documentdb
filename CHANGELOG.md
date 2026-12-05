@@ -1,5 +1,6 @@
 ### documentdb v1.4-0 (Unreleased) ###
 <!-- changelog v1.4-0 slot 1 -->
+* Exempt gateway connections from IPv4 loopback (`127.0.0.0/8`) and IPv6 loopback (`::1`) peers from connection capacity, connection-rate limits, and runtime connection tracking; retain connection limits for non-loopback TCP peers and Unix-domain sockets. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 2 -->
 
