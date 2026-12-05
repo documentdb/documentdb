@@ -165,6 +165,10 @@ bool DefaultUseCompositeOpClass = DEFAULT_USE_NEW_COMPOSITE_INDEX_OPCLASS;
 bool EnableCompositeIndexPlanner = DEFAULT_ENABLE_COMPOSITE_INDEX_PLANNER;
 
 /* Added on v1.4, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_USE_INDEX_HINTS_V2 true
+bool UseIndexHintsV2 = DEFAULT_USE_INDEX_HINTS_V2;
+
+/* Added on v1.4, enabled on v1.4, remove after v1.6 */
 #define DEFAULT_ENABLE_SHARDED_QUAL_PLANNER_OPTIMIZATION true
 bool EnableShardedQualPlannerOptimization =
 	DEFAULT_ENABLE_SHARDED_QUAL_PLANNER_OPTIMIZATION;
@@ -1182,6 +1186,13 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		gettext_noop(
 			"Whether to enable the new ordered index opclass planner improvements"),
 		NULL, &EnableCompositeIndexPlanner, DEFAULT_ENABLE_COMPOSITE_INDEX_PLANNER,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.use_index_hints_v2", newGucPrefix),
+		gettext_noop(
+			"Whether to use version 2 index hints."),
+		NULL, &UseIndexHintsV2, DEFAULT_USE_INDEX_HINTS_V2,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	/* Gate AddShardKeyQual and partial-path marker pruning, not shard routing. */

@@ -465,6 +465,64 @@ SELECT document FROM bson_aggregation_count('rumidxonly_db',
  { "n" : { "$numberInt" : "2" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
+-- RUM costing copies IndexOptInfo; forced V2 must retain selective bounds for a key hint.
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_count('rumidxonly_db',
+        '{ "count": "records", "query": { "zone": "z1", "band": "b1" }, "hint": { "zone": 1, "band": 1 } }')
+$cmd$, p_ignore_heap_fetches => true);
+                                           run_explain_and_trim                                            
+-----------------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   ->  Index Only Scan using idx_zone_band on documents_29501 collection (actual rows=18 loops=1)
+         Index Cond: ((document @= '{ "zone" : "z1" }'::bson) AND (document @= '{ "band" : "b1" }'::bson))
+         Heap Fetches: xxx
+(4 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "records", "query": { "zone": "z1", "band": "b1" }, "hint": { "zone": 1, "band": 1 } }');
+                               document                                
+-----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "18" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+ROLLBACK;
+-- A copied path for a named collated index must retain case-insensitive bounds.
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_count('rumidxonly_db',
+        '{ "count": "records", "query": { "_id": "ALPHA" }, "hint": "idx_id_zone_ci", "collation": { "locale": "en", "strength": 1 } }')
+$cmd$, p_ignore_heap_fetches => true);
+                                       run_explain_and_trim                                       
+--------------------------------------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   ->  Index Only Scan using idx_id_zone_ci on documents_29501 collection (actual rows=2 loops=1)
+         Index Cond: (document @= '{ "_id" : "ALPHA", "collation" : "en-u-ks-level1" }'::bson)
+         Heap Fetches: xxx
+(4 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_native_planner_index_only_scan TO off;
+SET LOCAL documentdb.force_use_index_hints_v2 TO on;
+SELECT document FROM bson_aggregation_count('rumidxonly_db',
+    '{ "count": "records", "query": { "_id": "ALPHA" }, "hint": "idx_id_zone_ci", "collation": { "locale": "en", "strength": 1 } }');
+                               document                               
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "2" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+ROLLBACK;
 -- Neither an uncovered _id nor an uncovered additional filter may become index-only.
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
     EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)

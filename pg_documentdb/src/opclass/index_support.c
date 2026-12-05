@@ -85,6 +85,8 @@ typedef struct
 	Expr *documentExpr;
 	const char *documentDBIndexName;
 	bool isSparse;
+	int64_t indexId;
+	List *matchedIndexes;
 } IndexHintMatchContext;
 
 typedef struct
@@ -363,6 +365,8 @@ extern bool EnableBtreeOrderByWithFilters;
 extern bool EnableCompositeRangeSelectivity;
 extern bool EnableNativePlannerIndexOnlyScan;
 extern bool EnableShardedQualPlannerOptimization;
+extern bool UseIndexHintsV2;
+extern bool ForceUseIndexHintsV2;
 
 /* --------------------------------------------------------- */
 /* Forward declaration */
@@ -1410,6 +1414,22 @@ CheckRestrictionPathNodeForIndexOperation(Expr *currentExpr,
 			hintContext->documentDBIndexName = TextDatumGetCString(
 				secondConst->constvalue);
 			hintContext->isSparse = DatumGetBool(((Const *) sparseNode)->constvalue);
+
+			if (UseIndexHintsV2 || ForceUseIndexHintsV2)
+			{
+				pgbson *optionsDocument = DatumGetPgBson(
+					((Const *) keyDocumentNode)->constvalue);
+				bson_iter_t iter;
+				if (PgbsonInitIteratorAtPath(optionsDocument, "$indexId", &iter) &&
+					BSON_ITER_HOLDS_INT64(&iter))
+				{
+					int64_t indexId = bson_iter_int64(&iter);
+					if (indexId > 0 && indexId <= PG_INT32_MAX)
+					{
+						hintContext->indexId = indexId;
+					}
+				}
+			}
 
 			context->forceIndexQueryOpData.type = ForceIndexOpType_IndexHint;
 			context->forceIndexQueryOpData.path = NULL;
@@ -10796,11 +10816,55 @@ UpdateIndexListForIndexHint(List *existingIndex,
 							ReplaceExtensionFunctionContext *context)
 {
 	/* Trim all indexes except those that match the hint */
-	const IndexHintMatchContext *hintContext = (const
-												IndexHintMatchContext *) context->
-											   forceIndexQueryOpData.opExtraState;
+	IndexHintMatchContext *hintContext = (IndexHintMatchContext *)
+										 context->forceIndexQueryOpData.opExtraState;
 	List *newIndexesListForHint = NIL;
 	ListCell *indexCell;
+	if (UseIndexHintsV2 || ForceUseIndexHintsV2)
+	{
+		char indexName[NAMEDATALEN];
+		int indexNameLen = snprintf(indexName, sizeof(indexName),
+									DOCUMENT_DATA_TABLE_INDEX_NAME_FORMAT,
+									(int32_t) hintContext->indexId);
+		bool isPrimaryKeyHint = strcmp(hintContext->documentDBIndexName,
+									   ID_INDEX_NAME) == 0;
+		foreach(indexCell, existingIndex)
+		{
+			IndexOptInfo *index = lfirst_node(IndexOptInfo, indexCell);
+			if (isPrimaryKeyHint && IsBtreePrimaryKeyIndex(index))
+			{
+				newIndexesListForHint = lappend(newIndexesListForHint, index);
+			}
+			else if (hintContext->indexId > 0)
+			{
+				char *relName = get_rel_name(index->indexoid);
+				if (relName == NULL)
+				{
+					continue;
+				}
+
+				/* Accept a physical suffix, but not another index ID with this prefix. */
+				if (strncmp(relName, indexName, indexNameLen) == 0 &&
+					(relName[indexNameLen] == '\0' || relName[indexNameLen] == '_'))
+				{
+					newIndexesListForHint = lappend(newIndexesListForHint, index);
+				}
+				pfree(relName);
+			}
+		}
+
+		if (newIndexesListForHint != NIL)
+		{
+			hintContext->matchedIndexes = newIndexesListForHint;
+			return newIndexesListForHint;
+		}
+		if (ForceUseIndexHintsV2)
+		{
+			/* An empty list would let alternate-path generation use an unrelated index. */
+			ThrowIndexHintUnableToFindIndex();
+		}
+	}
+
 	foreach(indexCell, existingIndex)
 	{
 		bool useLibPq = false;
@@ -10818,6 +10882,7 @@ UpdateIndexListForIndexHint(List *existingIndex,
 		}
 	}
 
+	hintContext->matchedIndexes = newIndexesListForHint;
 	return newIndexesListForHint;
 }
 
@@ -10826,13 +10891,37 @@ static bool
 MatchIndexPathForIndexHint(IndexPath *path, void *matchContext)
 {
 	const IndexHintMatchContext *context = (const IndexHintMatchContext *) matchContext;
-	bool useLibPq = false;
-	const char *docdbIndexName = ExtensionIndexOidGetIndexName(path->indexinfo->indexoid,
-															   useLibPq);
-
-	if (docdbIndexName == NULL)
+	bool isMatch;
+	if (UseIndexHintsV2 || ForceUseIndexHintsV2)
 	{
-		return false;
+		/*
+		 * extension_rumcostestimate_core can copy IndexOptInfo for index-only
+		 * scans. Match the indexes resolved for this relation by their local OIDs.
+		 */
+		isMatch = false;
+		ListCell *indexCell;
+		foreach(indexCell, context->matchedIndexes)
+		{
+			const IndexOptInfo *indexInfo = lfirst_node(IndexOptInfo, indexCell);
+			if (indexInfo->indexoid == path->indexinfo->indexoid)
+			{
+				isMatch = true;
+				break;
+			}
+		}
+	}
+	else
+	{
+		/* Disabling V2 must also bypass its resolved-index state. */
+		bool useLibPq = false;
+		const char *docdbIndexName = ExtensionIndexOidGetIndexName(
+			path->indexinfo->indexoid, useLibPq);
+		if (docdbIndexName == NULL)
+		{
+			return false;
+		}
+
+		isMatch = (strcmp(docdbIndexName, context->documentDBIndexName) == 0);
 	}
 
 	/*
@@ -10843,7 +10932,7 @@ MatchIndexPathForIndexHint(IndexPath *path, void *matchContext)
 	 * some Json parsers. To not have that happen for selected paths, we explicitly
 	 * also set the costs to 0.
 	 */
-	bool isMatch = (strcmp(docdbIndexName, context->documentDBIndexName) == 0);
+
 	if (isMatch)
 	{
 		path->indextotalcost = 0;

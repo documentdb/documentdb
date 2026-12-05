@@ -65,8 +65,6 @@ FROM find_cursor_first_page(
     commandSpec => '{ "find": "mk", "filter": { "a": { "$exists": true } }, "hint": "a_1", "batchSize": 1 }',
     cursorId => 93501);
 DEBUG:  executing "SELECT index_id, index_spec, FALSE AS index_build_in_progress FROM documentdb_api_catalog.collection_indexes WHERE collection_id = $1 AND (index_spec).index_name = $2 AND index_is_valid" via SPI
-DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
-DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
 DEBUG:  dynamic cursor released 1 unused planner index lock(s)
                       continuation_flags                      
 --------------------------------------------------------------
@@ -240,8 +238,6 @@ FROM find_cursor_first_page(
     commandSpec => '{ "find": "mk", "filter": { "a": { "$exists": true } }, "hint": "a_1", "batchSize": 1 }',
     cursorId => 93505);
 DEBUG:  executing "SELECT index_id, index_spec, FALSE AS index_build_in_progress FROM documentdb_api_catalog.collection_indexes WHERE collection_id = $1 AND (index_spec).index_name = $2 AND index_is_valid" via SPI
-DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
-DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
  t 
 ---
  t

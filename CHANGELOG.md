@@ -17,6 +17,7 @@
 * Support dynamic cursors for sharded finds and aggregation pipelines with shard-key equality, controlled by the default-off `documentdb.enable_dynamic_cursors_on_shard_key_equals` setting and requiring dynamic cursors to be enabled. Aggregation requires equality in consecutive leading `$match` stages and excludes joins, unions, and other multi-collection stages. Indexed sorts stream when their order can be pushed into the index; other sorts use remote file cursors. GetMore revalidates eligibility and the original routing hash before resuming. Count successful first-page dispatches, including exhausted cursors, with `cursor_dynamic_shard_key_equality`. Queries without eligible shard-key equality retain their existing cursor behavior. *[Feature]*
 
 <!-- changelog v1.4-0 slot 9 -->
+* Reuse resolved index IDs during hint planning behind `documentdb.use_index_hints_v2`, preserving selective bounds for copied index-only paths, with strict no-fallback testing through `documentdb.force_use_index_hints_v2`. *[Feature]*
 
 <!-- changelog v1.4-0 slot 10 -->
 

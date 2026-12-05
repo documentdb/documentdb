@@ -1,6 +1,9 @@
 SET search_path TO documentdb_api,documentdb_api_catalog,documentdb_api_internal,documentdb_core;
 SET documentdb.next_collection_id TO 69500;
 SET documentdb.next_collection_index_id TO 69500;
+-- Force V2 even when its feature flag is off, so legacy matching cannot mask failures.
+SET documentdb.use_index_hints_v2 TO off;
+SET documentdb.force_use_index_hints_v2 TO on;
 SELECT documentdb_api.drop_collection('hint_db', 'query_index_hints') IS NOT NULL;
  ?column? 
 ----------
@@ -190,3 +193,323 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
          Index Cond: (document @>= '{ "a" : { "$minKey" : 1 } }'::bson)
 (5 rows)
 
+-- A selective filter exercises path matching, not just alternate full-scan creation.
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }')
+$cmd$);
+                                 run_explain_and_trim                                  
+---------------------------------------------------------------------------------------
+ Index Scan using a_sparse_false on documents_69503 collection (actual rows=1 loops=1)
+   Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+(2 rows)
+
+SELECT document FROM bson_aggregation_pipeline('hint_db', '{ "aggregate": "sparse_false_hints", "pipeline": [ { "$match": { "a": 1 } } ], "hint": { "a": 1 } }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_pipeline('hint_db', '{ "aggregate": "sparse_false_hints", "pipeline": [ { "$match": { "a": 1 } } ], "hint": { "a": 1 } }')
+$cmd$);
+                                 run_explain_and_trim                                  
+---------------------------------------------------------------------------------------
+ Index Scan using a_sparse_false on documents_69503 collection (actual rows=1 loops=1)
+   Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+(2 rows)
+
+-- Primary-key and natural hints do not have a secondary-index physical name.
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "hint": "_id_" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "hint": { "_id": 1 } }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "hint": { "$natural": 1 } }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "hint": { "$natural": -1 } }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "hint": { "$natural": 1 } }')
+$cmd$);
+                            run_explain_and_trim                             
+-----------------------------------------------------------------------------
+ Index Scan using _id_ on documents_69503 collection (actual rows=2 loops=1)
+   Index Cond: (shard_key_value = '69503'::bigint)
+(2 rows)
+
+SELECT index_id,
+       format('{"$indexId":{"$numberLong":"%s"}}', index_id) AS hint_v2_options,
+       format('{"$indexId":{"$numberLong":"%s"}}', index_id::bigint + 4294967296) AS hint_v2_overflow_options,
+       format('documents_rum_index_%s', index_id) AS hint_v2_index_name,
+       format('documents_rum_index_%s_101', index_id) AS hint_v2_suffixed_name,
+       format('documents_rum_index_%s0', index_id) AS hint_v2_lookalike_name
+FROM documentdb_api_catalog.collection_indexes
+WHERE collection_id = 69503 AND (index_spec).index_name = 'a_sparse_false'
+\gset
+-- Force V2 must reject absent, unknown, mistyped, and overflowing index IDs.
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', '{"a":1}', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', '{"$indexId":{"$numberLong":"2147483647"}}', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', '{"$indexId":"invalid"}', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', :'hint_v2_overflow_options', false);
+ERROR:  index specified by index hint is not found or invalid for the filters
+-- Both the path-matching callback and full-scan path must work without the catalog.
+BEGIN;
+ALTER TABLE documentdb_api_catalog.collection_indexes RENAME TO hidden_hint_indexes;
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', :'hint_v2_options', false)
+  AND document OPERATOR(documentdb_api_catalog.@@) '{"a":1}';
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', :'hint_v2_options', false)
+ORDER BY object_id;
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+ROLLBACK;
+-- Accept a physical suffix without confusing a longer numeric ID for the same index.
+BEGIN;
+ALTER INDEX documentdb_data.:"hint_v2_index_name" RENAME TO :"hint_v2_suffixed_name";
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }')
+$cmd$);
+                                 run_explain_and_trim                                  
+---------------------------------------------------------------------------------------
+ Index Scan using a_sparse_false on documents_69503 collection (actual rows=1 loops=1)
+   Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+ALTER INDEX documentdb_data.:"hint_v2_index_name" RENAME TO :"hint_v2_lookalike_name";
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+ERROR:  index specified by index hint is not found or invalid for the filters
+ROLLBACK;
+-- Ordinary V2 still permits legacy payloads, including those used by TTL callers.
+SET documentdb.force_use_index_hints_v2 TO off;
+SET documentdb.use_index_hints_v2 TO on;
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', '{"a":1}', false)
+ORDER BY object_id;
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+SELECT document FROM documentdb_data.documents_69503
+WHERE bson_dollar_index_hint(document, 'a_sparse_false', '{"$indexId":{"$numberLong":"2147483647"}}', false)
+ORDER BY object_id;
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "1" } }
+(2 rows)
+
+-- Disabling both switches retains legacy planning for name and key hints.
+SET documentdb.use_index_hints_v2 TO off;
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": { "a": 1 } }')
+$cmd$);
+                                 run_explain_and_trim                                  
+---------------------------------------------------------------------------------------
+ Index Scan using a_sparse_false on documents_69503 collection (actual rows=1 loops=1)
+   Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+(2 rows)
+
+SET documentdb.force_use_index_hints_v2 TO on;
+-- A cached statement must resolve a replacement index instead of retaining its old ID.
+PREPARE hint_v2_cached AS
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+EXECUTE hint_v2_cached;
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+CALL documentdb_api.drop_indexes('hint_db', '{"dropIndexes":"sparse_false_hints","index":"a_sparse_false"}');
+                          retval                          
+----------------------------------------------------------
+ { "ok" : true, "nIndexesWas" : { "$numberLong" : "3" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('hint_db',
+    '{"createIndexes":"sparse_false_hints","indexes":[{"key":{"a":1},"name":"a_sparse_false","sparse":false}]}', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "2" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+EXECUTE hint_v2_cached;
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+DEALLOCATE hint_v2_cached;
+-- Force V2 must preserve collation-aware filtering through the hinted index.
+SET documentdb_core.enableCollation TO on;
+SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
+SELECT documentdb_api.create_collection('hint_db', 'collated_hints');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api.insert_one('hint_db', 'collated_hints', '{"_id":1,"value":"Alpha"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('hint_db', 'collated_hints', '{"_id":2,"value":"alpha"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('hint_db', 'collated_hints', '{"_id":3,"value":"Beta"}');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('hint_db',
+    '{"createIndexes":"collated_hints","indexes":[{"key":{"value":1},"name":"value_ci","collation":{"locale":"en","strength":2}}]}', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"collated_hints","filter":{"value":"ALPHA"},"sort":{"_id":1},"hint":"value_ci","collation":{"locale":"en","strength":2}}');
+                       document                        
+-------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "value" : "Alpha" }
+ { "_id" : { "$numberInt" : "2" }, "value" : "alpha" }
+(2 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"collated_hints","filter":{"value":"ALPHA"},"sort":{"_id":1},"hint":"value_ci","collation":{"locale":"en","strength":2}}')
+$cmd$);
+                                                    run_explain_and_trim                                                    
+----------------------------------------------------------------------------------------------------------------------------
+ Sort (actual rows=2 loops=1)
+   Sort Key: (bson_orderby_index(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, 'en-u-ks-level2'::text)) NULLS FIRST
+   Sort Method: quicksort  Memory: xxxkB
+   ->  Index Scan using value_ci on documents_69504 collection (actual rows=2 loops=1)
+         Index Cond: (document @= '{ "value" : "ALPHA", "collation" : "en-u-ks-level2" }'::bson)
+(5 rows)
+
+-- An incompatible query collation keeps its runtime filter on the hinted full scan.
+SELECT document FROM bson_aggregation_find('hint_db',
+    '{"find":"collated_hints","filter":{"value":"Alpha"},"hint":"value_ci","collation":{"locale":"simple"}}');
+                       document                        
+-------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "value" : "Alpha" }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db',
+        '{"find":"collated_hints","filter":{"value":"Alpha"},"hint":"value_ci","collation":{"locale":"simple"}}')
+$cmd$);
+                              run_explain_and_trim                               
+---------------------------------------------------------------------------------
+ Index Scan using value_ci on documents_69504 collection (actual rows=1 loops=1)
+   Index Cond: (document @<> '{ "value" : { "fullScan" : true } }'::bson)
+   Filter: (document @= '{ "value" : "Alpha" }'::bson)
+   Rows Removed by Filter: 2
+(4 rows)
+
+RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;
+RESET documentdb_core.enableCollation;
+-- Shard-key filtering must preserve the forced secondary-index match.
+SELECT documentdb_api.shard_collection('hint_db', 'sparse_false_hints', '{"a":"hashed"}', false);
+ shard_collection 
+------------------
+ 
+(1 row)
+
+SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }');
+                             document                             
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+    EXPLAIN (COSTS OFF, ANALYZE ON, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+    SELECT document FROM bson_aggregation_find('hint_db', '{ "find": "sparse_false_hints", "filter": { "a": 1 }, "hint": "a_sparse_false" }')
+$cmd$);
+                                 run_explain_and_trim                                  
+---------------------------------------------------------------------------------------
+ Index Scan using a_sparse_false on documents_69503 collection (actual rows=1 loops=1)
+   Index Cond: (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+(2 rows)
+
+RESET documentdb.force_use_index_hints_v2;
+RESET documentdb.use_index_hints_v2;
