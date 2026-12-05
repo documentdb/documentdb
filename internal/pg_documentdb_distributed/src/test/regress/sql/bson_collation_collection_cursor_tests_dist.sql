@@ -81,16 +81,19 @@ SELECT bson_dollar_project(
        continuation::text::jsonb ? 'qn' AS persisted_cursor
 FROM sharded_inherited_first_page;
 
+-- getMore must keep using the file selected by the first page after an opt-out.
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
+
 -- Supported commands cannot remove the immutable default. This catalog-only
 -- fault makes metadata re-resolution binary so continuation must keep using
--- the open portal instead of rebuilding the query from collection metadata.
+-- materialized results instead of rebuilding the query from collection metadata.
 UPDATE documentdb_api_catalog.collections
 SET options = '{}'::bson
 WHERE database_name = 'sharded_find_collation_db'
   AND collection_name = 'sharded_default';
 SELECT documentdb_api_internal.invalidate_collection_cache();
 
--- The open cursor retains the inherited collation across all remaining pages.
+-- The persisted cursor retains the inherited collation across all remaining pages.
 CREATE TEMP TABLE sharded_inherited_second_page AS
 SELECT cursorpage, continuation
 FROM cursor_get_more(
@@ -155,6 +158,7 @@ WHERE database_name = 'sharded_find_collation_db'
 SELECT documentdb_api_internal.invalidate_collection_cache();
 
 -- Aggregate cursor results retain the same inherited default.
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
 CREATE TEMP TABLE sharded_aggregate_first_page AS
 SELECT cursorpage, continuation, persistconnection
 FROM aggregate_cursor_first_page(

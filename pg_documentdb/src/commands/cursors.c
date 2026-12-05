@@ -42,6 +42,7 @@
 #include <commands/cursor_common.h>
 #include <commands/cursor_private.h>
 #include <utils/hashset_utils.h>
+#include "api_hooks.h"
 #include "aggregation/bson_aggregation_pipeline.h"
 #include "io/bson_set_returning_functions.h"
 #include "commands/commands_common.h"
@@ -368,7 +369,14 @@ ShouldUseFileBasedPersistedCursor(QueryCursorType cursorType)
 	{
 		case QueryCursorType_Persistent:
 		{
-			return UseFileBasedPersistedCursors;
+			/*
+			 * When dynamic cursors are enabled, queries that TryAddDynamicCursorQuery
+			 * could not make dynamic (sharded collections, views, collection-agnostic
+			 * pipelines) still follow the dynamic file setting.
+			 */
+			return ShouldEnableDynamicCursors() ?
+				   UseFileBasedPersistedDynamicCursors :
+				   UseFileBasedPersistedCursors;
 		}
 
 		case QueryCursorType_Dynamic:

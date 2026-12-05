@@ -177,7 +177,7 @@ SELECT documentdb_api_catalog.bson_dollar_project(
 	:'persistent'::bool AS persistent;
                 first_page                 | has_more | persistent 
 -------------------------------------------+----------+------------
- { "batchCount" : { "$numberInt" : "1" } } | t        | t
+ { "batchCount" : { "$numberInt" : "1" } } | t        | f
 (1 row)
 
 SELECT cursorpage AS page, continuation IS NULL AS exhausted
