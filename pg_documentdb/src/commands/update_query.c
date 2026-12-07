@@ -2,7 +2,7 @@
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
- * Native UPDATE construction and execution for update-all operations.
+ * Native query construction and execution for update operations.
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -18,6 +18,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "parser/parse_clause.h"
 #include "parser/parse_func.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
@@ -50,6 +51,7 @@ typedef enum UpdateParameterName
 	UpdateParameter_Variables,
 	UpdateParameter_Collation,
 	UpdateParameter_Validator,
+	UpdateParameter_ShardKey,
 
 	/* Always add all the parameters before this */
 	UpdateParameter_Max
@@ -82,7 +84,7 @@ typedef struct UpdateQueryVars
 
 typedef struct UpdateAstContext
 {
-	const UpdateAllQuerySpec *spec;
+	const UpdateQuerySpec *spec;
 	pgbson *queryDocument;
 	pgbson *variables;
 
@@ -107,9 +109,15 @@ extern bool EnableCommutativeUpdateMany;
 extern int NumBsonDocumentsUpdated;
 
 static Query * BuildUpdateManyQueryAst(UpdateAstContext *context);
+static void InitializeUpdateAstContext(UpdateAstContext *context,
+									   const UpdateQuerySpec *spec);
+static ParamListInfo BuildUpdateParameters(UpdateAstContext *context);
+static Query * BuildUpdateCandidateQueryAst(UpdateAstContext *context);
+static void AddUpdateCandidateSort(UpdateAstContext *context,
+								   UpdateQueryVars *queryVars);
 static Expr * UpdateParameter(UpdateAstContext *context, UpdateParameterName name);
 static Query * MakeQueryNode(CmdType commandType);
-static void AddUpdateRelation(Query *query, const UpdateAllQuerySpec *spec);
+static void AddUpdateRelation(Query *query, const UpdateQuerySpec *spec);
 static void PopulateUpdateRelation(Query *query, Relation relation, const
 								   char *tableName);
 static Var * UpdateRelationVar(UpdateQueryVars *queryVars, UpdateBaseTableVar column);
@@ -125,8 +133,17 @@ static void ApplySchemaValidationToUpdateMany(UpdateAstContext *context,
 											  UpdateQueryVars *updateVars);
 static Query * BuildUpdateManyResultQuery(UpdateAstContext *context,
 										  UpdateQueryVars *updateVars);
-static uint64 ExecuteUpdateManyQueryAst(Query *query, ParamListInfo params,
-										bool commutativeWrites);
+static uint64 ExecuteUpdateQueryAst(Query *query, ParamListInfo params,
+									bool commutativeWrites);
+
+/*
+ * Mutations take RowExclusiveLock; the locking candidate SELECT takes RowShareLock.
+ */
+inline static LOCKMODE
+UpdateRelationLockMode(const Query *query)
+{
+	return query->commandType == CMD_UPDATE ? RowExclusiveLock : RowShareLock;
+}
 
 
 /*
@@ -134,7 +151,7 @@ static uint64 ExecuteUpdateManyQueryAst(Query *query, ParamListInfo params,
  * fallback at the caller, before planning or executing any part of the write.
  */
 UpdateAllMatchingDocsResult
-PerformUpdateAll(const UpdateAllQuerySpec *spec)
+PerformUpdateAll(const UpdateQuerySpec *spec)
 {
 	if (UpdateQueryHasFlag(spec, UPDATE_QUERY_FLAG_HAS_OBJECT_ID) &&
 		!UpdateQueryHasFlag(spec, UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS))
@@ -146,34 +163,9 @@ PerformUpdateAll(const UpdateAllQuerySpec *spec)
 	}
 
 	UpdateAstContext context = { 0 };
-	context.spec = spec;
-	context.queryDocument = PgbsonInitFromDocumentBsonValue(spec->updateParams->query);
-	context.applyCollation = IsCollationApplicable(spec->updateParams->collationString);
-
-	if (spec->updateParams->variableSpec != NULL &&
-		spec->updateParams->variableSpec->value_type == BSON_TYPE_DOCUMENT)
-	{
-		context.variables = PgbsonInitFromDocumentBsonValue(
-			spec->updateParams->variableSpec);
-	}
-	else if (context.applyCollation)
-	{
-		context.variables = PgbsonInitEmpty();
-	}
-
-	context.useVariableSpecOrCollationArgs = context.variables != NULL ||
-											 context.applyCollation;
-
+	InitializeUpdateAstContext(&context, spec);
 	Query *query = BuildUpdateManyQueryAst(&context);
-
-	/* Add the all the parameters that are referenced in the query AST */
-	ParamListInfo params = makeParamList(list_length(context.bindings));
-	int index = 0;
-	ListCell *cell;
-	foreach(cell, context.bindings)
-	{
-		params->params[index++] = *((ParamExternData *) lfirst(cell));
-	}
+	ParamListInfo params = BuildUpdateParameters(&context);
 
 	if (spec->collection->shardTableName[0] != '\0')
 	{
@@ -185,7 +177,7 @@ PerformUpdateAll(const UpdateAllQuerySpec *spec)
 	bool commutativeWrites = spec->collection->shardKey != NULL &&
 							 EnableCommutativeUpdateMany &&
 							 context.schemaValidationCTEs == NIL;
-	uint64 processed = ExecuteUpdateManyQueryAst(query, params, commutativeWrites);
+	uint64 processed = ExecuteUpdateQueryAst(query, params, commutativeWrites);
 
 	UpdateAllMatchingDocsResult result = { 0 };
 	if (context.useDirectUpdate)
@@ -214,13 +206,213 @@ PerformUpdateAll(const UpdateAllQuerySpec *spec)
 
 
 /*
+ * Keep selection separate from transformation and the optimized TID mutation.
+ * The caller consumes the same four columns as the legacy locking SELECT.
+ */
+bool
+SelectUpdateCandidateQueryAst(const UpdateQuerySpec *spec)
+{
+	if (UpdateQueryHasFlag(spec, UPDATE_QUERY_FLAG_HAS_ONLY_OBJECT_ID_FILTER))
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
+				 errmsg("object-ID-only updates must use legacy execution")));
+	}
+
+	UpdateAstContext context = { 0 };
+	InitializeUpdateAstContext(&context, spec);
+	Query *query = BuildUpdateCandidateQueryAst(&context);
+	ParamListInfo params = BuildUpdateParameters(&context);
+	bool commutativeWrites = false;
+	uint64 processed = ExecuteUpdateQueryAst(query, params, commutativeWrites);
+	Assert(processed <= 1);
+	return processed > 0;
+}
+
+
+static void
+InitializeUpdateAstContext(UpdateAstContext *context, const UpdateQuerySpec *spec)
+{
+	context->spec = spec;
+	context->queryDocument = PgbsonInitFromDocumentBsonValue(spec->updateParams->query);
+	context->applyCollation = IsCollationApplicable(spec->updateParams->collationString);
+	if (spec->updateParams->variableSpec != NULL &&
+		spec->updateParams->variableSpec->value_type == BSON_TYPE_DOCUMENT)
+	{
+		context->variables = PgbsonInitFromDocumentBsonValue(
+			spec->updateParams->variableSpec);
+	}
+	else if (context->applyCollation)
+	{
+		context->variables = PgbsonInitEmpty();
+	}
+	context->useVariableSpecOrCollationArgs = context->variables != NULL ||
+											  context->applyCollation;
+}
+
+
+/*
+ * Add all the parameters that are referenced in the query AST.
+ */
+static ParamListInfo
+BuildUpdateParameters(UpdateAstContext *context)
+{
+	ParamListInfo params = makeParamList(list_length(context->bindings));
+	int index = 0;
+	ListCell *cell;
+	foreach(cell, context->bindings)
+	{
+		params->params[index++] = *((ParamExternData *) lfirst(cell));
+	}
+	return params;
+}
+
+
+/*
+ * Builds the locking candidate SELECT for single-document updates:
+ * SELECT ctid, object_id, document, tableoid FROM ... WHERE <match> AND
+ * shard_key_value = $n [ORDER BY <sort>] LIMIT 1 FOR UPDATE
+ */
+static Query *
+BuildUpdateCandidateQueryAst(UpdateAstContext *context)
+{
+	Query *query = MakeQueryNode(CMD_SELECT);
+	query->hasForUpdate = true;
+	AddUpdateRelation(query, context->spec);
+	UpdateQueryVars queryVars = { .query = query };
+	query->targetList = list_make4(
+		makeTargetEntry((Expr *) UpdateRelationVar(&queryVars,
+												   UpdateBaseTableVar_SelfItemPointer),
+						1, "ctid", false),
+		makeTargetEntry((Expr *) UpdateRelationVar(&queryVars,
+												   UpdateBaseTableVar_ObjectId),
+						2, "object_id", false),
+		makeTargetEntry((Expr *) UpdateRelationVar(&queryVars,
+												   UpdateBaseTableVar_Document),
+						3, "document", false),
+		makeTargetEntry((Expr *) UpdateRelationVar(&queryVars,
+												   UpdateBaseTableVar_TableOid),
+						4, "tableoid", false));
+
+	Expr *qual = BuildUpdateQuals(context, &queryVars);
+
+	/* The worker's chosen shard key also bounds mixed-ID and scatter retries. */
+	bool returnsSet = false;
+	Expr *shardQual = make_opclause(BigintEqualOperatorId(), BOOLOID, returnsSet,
+									(Expr *) UpdateRelationVar(&queryVars,
+															   UpdateBaseTableVar_ShardKey),
+									UpdateParameter(context, UpdateParameter_ShardKey),
+									InvalidOid, InvalidOid);
+	query->jointree->quals = (Node *) make_and_qual((Node *) qual, (Node *) shardQual);
+	AddUpdateCandidateSort(context, &queryVars);
+	query->limitCount = (Node *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64),
+										   Int64GetDatum(1), false, FLOAT8PASSBYVAL);
+	query->limitOption = LIMIT_OPTION_COUNT;
+	RowMarkClause *rowMark = makeNode(RowMarkClause);
+	rowMark->rti = UPDATE_BASE_TABLE_RTINDEX;
+	rowMark->strength = LCS_FORUPDATE;
+	rowMark->waitPolicy = LockWaitBlock;
+	query->rowMarks = list_make1(rowMark);
+	return query;
+}
+
+
+/*
+ * Preserve the candidate SELECT's ordering, including collated index terms.
+ * Use the same sort/full-scan specifications as the legacy write builders.
+ */
+static void
+AddUpdateCandidateSort(UpdateAstContext *context, UpdateQueryVars *queryVars)
+{
+	const UpdateQuerySpec *spec = context->spec;
+	if (spec->updateParams->sort == NULL)
+	{
+		return;
+	}
+
+	Query *query = queryVars->query;
+	List *sortDocuments = BsonValueDocumentDecomposeFields(spec->updateParams->sort);
+	ParseState *pstate = make_parsestate(NULL);
+	pstate->p_expr_kind = EXPR_KIND_ORDER_BY;
+	pstate->p_next_resno = list_length(query->targetList) + 1;
+	ListCell *cell;
+	foreach(cell, sortDocuments)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pgbson *sortDoc = lfirst(cell);
+		bool isAscending = ValidateOrderbyExpressionAndGetIsAscending(sortDoc);
+		pgbson *indexSortDoc = context->applyCollation ?
+							   GetIndexTermOrderbySpec(sortDoc) : NULL;
+		Oid functionOid = BsonOrderByFunctionOid();
+		Oid returnType = BsonTypeId();
+		if (context->applyCollation)
+		{
+			functionOid = BsonOrderByWithCollationFunctionOid();
+			if (indexSortDoc != NULL)
+			{
+				functionOid = isAscending ? BsonOrderByIndexWithCollationFunctionOid() :
+							  BsonOrderByIndexWithCollationReverseFunctionOid();
+				returnType = BsonIndexTermTypeId();
+				bool applyObjectIdFilter = spec->objectIdFilter != NULL &&
+										   !UpdateQueryHasFlag(spec,
+															   UPDATE_QUERY_FLAG_HAS_COLLATION_AWARE_ID_FILTER);
+				if (!applyObjectIdFilter)
+				{
+					pgbson *fullScanSpec = GetFullScanSortSpec(sortDoc,
+															   spec->updateParams->
+															   collationString);
+					List *fullScanArgs = list_make2(
+						UpdateRelationVar(queryVars, UpdateBaseTableVar_Document),
+						MakeBsonConst(fullScanSpec));
+					Expr *fullScan = (Expr *) makeFuncExpr(BsonFullScanFunctionOid(),
+														   BOOLOID, fullScanArgs,
+														   InvalidOid, InvalidOid,
+														   COERCE_EXPLICIT_CALL);
+					query->jointree->quals = (Node *) make_and_qual(
+						query->jointree->quals, (Node *) fullScan);
+				}
+			}
+		}
+
+		List *args = list_make2(UpdateRelationVar(queryVars, UpdateBaseTableVar_Document),
+								MakeBsonConst(indexSortDoc == NULL ? sortDoc :
+											  indexSortDoc));
+		if (context->applyCollation)
+		{
+			args = lappend(args, UpdateParameter(context, UpdateParameter_Collation));
+		}
+		Expr *sortExpr = (Expr *) makeFuncExpr(functionOid, returnType, args,
+											   InvalidOid, InvalidOid,
+											   COERCE_EXPLICIT_CALL);
+		TargetEntry *target = makeTargetEntry(sortExpr, pstate->p_next_resno++, NULL,
+											  true);
+		query->targetList = lappend(query->targetList, target);
+		SortBy *sortBy = makeNode(SortBy);
+		sortBy->node = (Node *) sortExpr;
+		sortBy->location = -1;
+		sortBy->sortby_dir = isAscending ? SORTBY_ASC : SORTBY_DESC;
+		sortBy->sortby_nulls = SORTBY_NULLS_DEFAULT;
+		if (context->applyCollation && indexSortDoc == NULL)
+		{
+			sortBy->sortby_dir = SORTBY_USING;
+			sortBy->useOp = list_make2(makeString(ApiInternalSchemaNameV2),
+									   makeString(isAscending ? "<<<" : ">>>"));
+		}
+		query->sortClause = addTargetToSortList(pstate, target, query->sortClause,
+												query->targetList, sortBy);
+	}
+	free_parsestate(pstate);
+}
+
+
+/*
  * Build matching and transformation once, then layer validation and result counts
  * over the same UPDATE rather than maintaining independent query shapes.
  */
 static Query *
 BuildUpdateManyQueryAst(UpdateAstContext *context)
 {
-	const UpdateAllQuerySpec *spec = context->spec;
+	const UpdateQuerySpec *spec = context->spec;
 	bool isLocalShard = spec->collection->shardTableName[0] != '\0';
 	bool validate = EnableSchemaValidation && spec->schemaValidator != NULL;
 
@@ -260,7 +452,7 @@ UpdateParameter(UpdateAstContext *context, UpdateParameterName name)
 {
 	if (context->parameters[name] == NULL)
 	{
-		const UpdateAllQuerySpec *spec = context->spec;
+		const UpdateQuerySpec *spec = context->spec;
 		pgbson *bson = NULL;
 		Oid type = BsonTypeId();
 		Datum value = (Datum) 0;
@@ -314,6 +506,13 @@ UpdateParameter(UpdateAstContext *context, UpdateParameterName name)
 				break;
 			}
 
+			case UpdateParameter_ShardKey:
+			{
+				type = INT8OID;
+				value = Int64GetDatum(spec->shardKeyHash);
+				break;
+			}
+
 			default:
 				ereport(ERROR,
 						(errcode(ERRCODE_DOCUMENTDB_INTERNALERROR),
@@ -352,7 +551,7 @@ UpdateParameter(UpdateAstContext *context, UpdateParameterName name)
 
 /*
  * Creates a new Query node with given commandType.
- * The returned Query object is initialized with the basic components needed for an UPDATE operation.
+ * Initialize the shared components for selection, mutation, or result wrapping.
  */
 static Query *
 MakeQueryNode(CmdType commandType)
@@ -367,11 +566,11 @@ MakeQueryNode(CmdType commandType)
 
 
 /*
- * Adds the target relation for the UPDATE query.
+ * Adds the target relation for an UPDATE or its locking candidate SELECT.
  * This includes setting up the range table entry, result relation, and join tree.
  */
 static void
-AddUpdateRelation(Query *query, const UpdateAllQuerySpec *spec)
+AddUpdateRelation(Query *query, const UpdateQuerySpec *spec)
 {
 	const MongoCollection *collection = spec->collection;
 	const char *tableName = collection->shardTableName[0] != '\0' ?
@@ -385,12 +584,12 @@ AddUpdateRelation(Query *query, const UpdateAllQuerySpec *spec)
 
 	/*
 	 * Native queries bypass parse analysis, which normally acquires this lock.
-	 * The executor expects the target's write lock to be held already.
+	 * Acquire the relation lock appropriate to mutation or locking selection.
 	 */
-	Relation relation = table_openrv(rangeVar, RowExclusiveLock);
+	Relation relation = table_openrv(rangeVar, UpdateRelationLockMode(query));
 	PopulateUpdateRelation(query, relation, tableName);
 
-	/* Hold the write lock through execution. */
+	/* Hold the relation lock through execution. */
 	table_close(relation, NoLock);
 }
 
@@ -398,6 +597,7 @@ AddUpdateRelation(Query *query, const UpdateAllQuerySpec *spec)
 static void
 PopulateUpdateRelation(Query *query, Relation relation, const char *tableName)
 {
+	LOCKMODE lockMode = UpdateRelationLockMode(query);
 	List *columnNames = NIL;
 	for (int index = 0; index < RelationGetDescr(relation)->natts; index++)
 	{
@@ -411,11 +611,13 @@ PopulateUpdateRelation(Query *query, Relation relation, const char *tableName)
 	rte->rtekind = RTE_RELATION;
 	rte->relid = RelationGetRelid(relation);
 	rte->relkind = relation->rd_rel->relkind;
-	rte->rellockmode = RowExclusiveLock;
+	rte->rellockmode = lockMode;
 	rte->inh = true;
+	rte->inFromCl = query->commandType == CMD_SELECT;
 	rte->eref = makeAlias(pstrdup(tableName), columnNames);
 	query->rtable = list_make1(rte);
-	query->resultRelation = UPDATE_BASE_TABLE_RTINDEX;
+	query->resultRelation = query->commandType == CMD_UPDATE ?
+							UPDATE_BASE_TABLE_RTINDEX : 0;
 #if PG_VERSION_NUM >= 160000
 	RTEPermissionInfo *permissions = addRTEPermissionInfo(&query->rteperminfos, rte);
 #else
@@ -426,9 +628,12 @@ PopulateUpdateRelation(Query *query, Relation relation, const char *tableName)
 	 * TODO: with EnableGranularRbac we should be able to do updateMany correctly in terms of perms
 	 */
 	permissions->requiredPerms = ACL_SELECT | ACL_UPDATE;
-	permissions->updatedCols = bms_make_singleton(
-		DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER -
-		FirstLowInvalidHeapAttributeNumber);
+	if (query->commandType == CMD_UPDATE)
+	{
+		permissions->updatedCols = bms_make_singleton(
+			DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER -
+			FirstLowInvalidHeapAttributeNumber);
+	}
 
 	RangeTblRef *reference = makeNode(RangeTblRef);
 	reference->rtindex = UPDATE_BASE_TABLE_RTINDEX;
@@ -887,7 +1092,7 @@ BuildUpdateManyResultQuery(UpdateAstContext *context, UpdateQueryVars *updateVar
  * The fresh operation-owned tree is never put in the SQL prepared-plan cache.
  */
 static uint64
-ExecuteUpdateManyQueryAst(Query *query, ParamListInfo params, bool commutativeWrites)
+ExecuteUpdateQueryAst(Query *query, ParamListInfo params, bool commutativeWrites)
 {
 	CmdType commandType = query->commandType;
 	CommandTag commandTag = CreateCommandTag((Node *) query);

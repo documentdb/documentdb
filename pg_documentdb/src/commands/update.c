@@ -479,13 +479,13 @@ static void BuildUpdateOneByObjectIdPlanQuery(MongoCollection *collection,
 											  bool isIdFilterCollationAware,
 											  UpdateQueryParserState *state);
 
-static void BuildUpdateAllQuerySpec(MongoCollection *collection, UpdateOneParams *params,
-									bool hasShardKeyValueFilter, int64 shardKeyHash,
-									bool *hasOnlyObjectIdFilter,
-									UpdateAllQuerySpec *spec);
-static UpdateAllMatchingDocsResult PerformUpdateAllLegacy(const UpdateAllQuerySpec *spec,
+static void BuildUpdateQuerySpec(MongoCollection *collection, UpdateOneParams *params,
+								 bool hasShardKeyValueFilter, int64 shardKeyHash,
+								 bool *hasOnlyObjectIdFilter,
+								 UpdateQuerySpec *spec);
+static UpdateAllMatchingDocsResult PerformUpdateAllLegacy(const UpdateQuerySpec *spec,
 														  pgbson *schemaValidator);
-static void BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateAllQuerySpec *spec,
+static void BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateQuerySpec *spec,
 													  pgbson *schemaValidator,
 													  bool forceBsonOutput,
 													  UpdateQueryParserState *updateState);
@@ -2209,13 +2209,13 @@ ProcessUpdate(MongoCollection *collection, UpdateSpec *updateSpec,
 
 
 /*
- * Builds the query specification context used to update all matching documents.
+ * Builds the shared matching specification for single and multi-document updates.
  */
 static void
-BuildUpdateAllQuerySpec(MongoCollection *collection, UpdateOneParams *params,
-						bool hasShardKeyValueFilter, int64 shardKeyHash,
-						bool *hasOnlyObjectIdFilter,
-						UpdateAllQuerySpec *spec)
+BuildUpdateQuerySpec(MongoCollection *collection, UpdateOneParams *params,
+					 bool hasShardKeyValueFilter, int64 shardKeyHash,
+					 bool *hasOnlyObjectIdFilter,
+					 UpdateQuerySpec *spec)
 {
 	spec->collection = collection;
 	spec->updateParams = params;
@@ -2269,10 +2269,10 @@ BuildUpdateAllMatchingDocumentQuery(MongoCollection *collection,
 									bool forceBsonOutput,
 									UpdateQueryParserState *updateState)
 {
-	UpdateAllQuerySpec spec;
-	memset(&spec, 0, sizeof(UpdateAllQuerySpec));
-	BuildUpdateAllQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
-							shardKeyHash, hasOnlyObjectIdFilter, &spec);
+	UpdateQuerySpec spec;
+	memset(&spec, 0, sizeof(UpdateQuerySpec));
+	BuildUpdateQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
+						 shardKeyHash, hasOnlyObjectIdFilter, &spec);
 
 	BuildUpdateAllMatchingDocumentQueryLegacy(&spec, schemaValidator, forceBsonOutput,
 											  updateState);
@@ -2280,7 +2280,7 @@ BuildUpdateAllMatchingDocumentQuery(MongoCollection *collection,
 
 
 static void
-BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateAllQuerySpec *spec,
+BuildUpdateAllMatchingDocumentQueryLegacy(const UpdateQuerySpec *spec,
 										  pgbson *schemaValidator,
 										  bool forceBsonOutput,
 										  UpdateQueryParserState *updateState)
@@ -2749,11 +2749,11 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 {
 	SPI_connect();
 
-	UpdateAllQuerySpec spec;
-	memset(&spec, 0, sizeof(UpdateAllQuerySpec));
+	UpdateQuerySpec spec;
+	memset(&spec, 0, sizeof(UpdateQuerySpec));
 
-	BuildUpdateAllQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
-							shardKeyHash, hasOnlyObjectIdFilter, &spec);
+	BuildUpdateQuerySpec(collection, currentUpdate, hasShardKeyValueFilter,
+						 shardKeyHash, hasOnlyObjectIdFilter, &spec);
 
 	/* Keep the optimized ID-only path and its prepared plans in legacy execution. */
 	UpdateAllMatchingDocsResult result = { 0 };
@@ -2776,7 +2776,7 @@ UpdateAllMatchingDocuments(MongoCollection *collection,
 
 
 static UpdateAllMatchingDocsResult
-PerformUpdateAllLegacy(const UpdateAllQuerySpec *spec, pgbson *schemaValidator)
+PerformUpdateAllLegacy(const UpdateQuerySpec *spec, pgbson *schemaValidator)
 {
 	MongoCollection *collection = spec->collection;
 	UpdateAllMatchingDocsResult result = { 0 };
@@ -4249,11 +4249,12 @@ ExecuteLocalUpdateOne(MongoCollection *collection, UpdateOneParams *updateOnePar
  * and returns whether a document was found.
  */
 static void
-BuildSelectUpdateCandidateQuery(MongoCollection *collection, int64 shardKeyHash,
-								UpdateOneParams *updateOneParams,
-								bool getOriginalDocument, bool *hasOnlyObjectIdFilter,
+BuildSelectUpdateCandidateQuery(const UpdateQuerySpec *spec,
 								UpdateQueryParserState *state)
 {
+	MongoCollection *collection = spec->collection;
+	UpdateOneParams *updateOneParams = spec->updateParams;
+	int64 shardKeyHash = spec->shardKeyHash;
 	state->preparedQueryKey = QUERY_UPDATE_SELECT_UPDATE_CANDIDATE;
 
 	List *sortFieldDocuments = updateOneParams->sort != NULL ?
@@ -4261,13 +4262,11 @@ BuildSelectUpdateCandidateQuery(MongoCollection *collection, int64 shardKeyHash,
 							   NIL;
 	state->argCount = list_length(sortFieldDocuments);
 
-	bool queryHasNonIdFilters = false;
-	bool isIdFilterCollationAware = false;
-	pgbson *objectIdFilter =
-		GetObjectIdFilterFromQueryDocumentValue(updateOneParams->query,
-												&queryHasNonIdFilters,
-												&isIdFilterCollationAware);
-	*hasOnlyObjectIdFilter = objectIdFilter != NULL && !queryHasNonIdFilters;
+	bool queryHasNonIdFilters = UpdateQueryHasFlag(spec,
+												   UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS);
+	bool isIdFilterCollationAware = UpdateQueryHasFlag(spec,
+													   UPDATE_QUERY_FLAG_HAS_COLLATION_AWARE_ID_FILTER);
+	pgbson *objectIdFilter = spec->objectIdFilter;
 
 	int nextSqlArgIndex = 1;
 	appendStringInfo(&state->updateQuery,
@@ -4557,36 +4556,48 @@ SelectUpdateCandidate(MongoCollection *collection, int64 shardKeyHash,
 {
 	SPI_connect();
 
-	UpdateQueryParserState state = { 0 };
+	UpdateQuerySpec spec = { 0 };
+	bool hasShardKeyValueFilter = true;
+	BuildUpdateQuerySpec(collection, updateOneParams, hasShardKeyValueFilter,
+						 shardKeyHash, hasOnlyObjectIdFilter, &spec);
 
-	initStringInfo(&state.updateQuery);
-	BuildSelectUpdateCandidateQuery(collection, shardKeyHash, updateOneParams,
-									getOriginalDocument, hasOnlyObjectIdFilter, &state);
+	bool foundDocument;
 
-	bool readOnly = false;
-	long maxTupleCount = 1;
-
-	if (state.preparedQueryKey == 0)
+	/* Schema validation runs on the extracted candidate, independently of selection. */
+	if (IsUpdateAstEnabled(*hasOnlyObjectIdFilter) &&
+		UpdateQueryHasFlag(&spec, UPDATE_QUERY_FLAG_HAS_NON_ID_FILTERS))
 	{
-		SPI_execute_with_args(state.updateQuery.data, state.argCount, state.argTypes,
-							  state.argValues, state.argNulls,
-							  readOnly, maxTupleCount);
-		Assert(SPI_processed <= 1);
+		foundDocument = SelectUpdateCandidateQueryAst(&spec);
 	}
 	else
 	{
-		SPIPlanPtr plan = GetSPIQueryPlanWithLocalShard(collection->collectionId,
-														collection->shardTableName,
-														state.preparedQueryKey,
-														state.updateQuery.data,
-														state.argTypes,
-														state.argCount);
+		UpdateQueryParserState state = { 0 };
+		initStringInfo(&state.updateQuery);
+		BuildSelectUpdateCandidateQuery(&spec, &state);
+		bool readOnly = false;
+		long maxTupleCount = 1;
 
-		SPI_execute_plan(plan, state.argValues, state.argNulls, readOnly, maxTupleCount);
+		if (state.preparedQueryKey == 0)
+		{
+			SPI_execute_with_args(state.updateQuery.data, state.argCount, state.argTypes,
+								  state.argValues, state.argNulls,
+								  readOnly, maxTupleCount);
+		}
+		else
+		{
+			SPIPlanPtr plan = GetSPIQueryPlanWithLocalShard(collection->collectionId,
+															collection->shardTableName,
+															state.preparedQueryKey,
+															state.updateQuery.data,
+															state.argTypes,
+															state.argCount);
+			SPI_execute_plan(plan, state.argValues, state.argNulls, readOnly,
+							 maxTupleCount);
+		}
 		Assert(SPI_processed <= 1);
+		foundDocument = SPI_processed > 0;
 	}
 
-	bool foundDocument = SPI_processed > 0;
 	if (foundDocument && updateCandidate != NULL)
 	{
 		ExtractUpdateCandidateFromSPI(updateOneParams, updateCandidate,
@@ -5602,16 +5613,16 @@ GenerateUpdateQuery(text *database, pgbson *updateSpec, bool setStatementTimeout
 	}
 	else if (useShardKeyValueFilter)
 	{
-		bool getOriginalDocument = false;
+		UpdateQuerySpec spec = { 0 };
+		BuildUpdateQuerySpec(collection, &updateSingleSpec->updateOneParams,
+							 useShardKeyValueFilter, shardKeyHash,
+							 &hasOnlyObjectIdFilter, &spec);
 		initStringInfo(&state.updateQuery);
 
 		appendStringInfo(&state.updateQuery, "WITH base AS (");
 
 		/* This does the SELECT ctid, object_id, document, tableoid FROM .. LIMIT 1 */
-		BuildSelectUpdateCandidateQuery(collection, shardKeyHash,
-										&updateSingleSpec->updateOneParams,
-										getOriginalDocument, &hasOnlyObjectIdFilter,
-										&state);
+		BuildSelectUpdateCandidateQuery(&spec, &state);
 
 		appendStringInfo(&state.updateQuery, ") ");
 
