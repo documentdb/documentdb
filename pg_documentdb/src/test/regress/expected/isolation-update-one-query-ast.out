@@ -1,0 +1,295 @@
+Parsed test spec with 2 sessions
+
+starting permutation: legacy change-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step legacy: SET documentdb.enable_update_query_ast TO OFF;
+step change-first: 
+    BEGIN;
+    SELECT documentdb_api.update('update_one_lock', documentdb_core.bson_build_document(
+        'update', 'items'::text, 'updates', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1),
+            'u', documentdb_core.bson_build_document(
+                '$set', documentdb_core.bson_build_document('ready', false)))]));
+
+update                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""25"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                              
+--------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "1" }, "ready" : false, "value" : { "$numberInt" : "10" } }
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "25" } } 
+(2 rows)
+
+drop_database
+-------------
+             
+(1 row)
+
+
+starting permutation: native change-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step native: SET documentdb.enable_update_query_ast TO ON;
+step change-first: 
+    BEGIN;
+    SELECT documentdb_api.update('update_one_lock', documentdb_core.bson_build_document(
+        'update', 'items'::text, 'updates', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1),
+            'u', documentdb_core.bson_build_document(
+                '$set', documentdb_core.bson_build_document('ready', false)))]));
+
+update                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""25"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                              
+--------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "1" }, "ready" : false, "value" : { "$numberInt" : "10" } }
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "25" } } 
+(2 rows)
+
+drop_database
+-------------
+             
+(1 row)
+
+
+starting permutation: legacy delete-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step legacy: SET documentdb.enable_update_query_ast TO OFF;
+step delete-first: 
+    BEGIN;
+    SELECT documentdb_api.delete('update_one_lock', documentdb_core.bson_build_document(
+        'delete', 'items'::text, 'deletes', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1), 'limit', 1)]));
+
+delete                                                                                
+--------------------------------------------------------------------------------------
+("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""25"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                             
+-------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "25" } }
+(1 row)
+
+drop_database
+-------------
+             
+(1 row)
+
+
+starting permutation: native delete-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step native: SET documentdb.enable_update_query_ast TO ON;
+step delete-first: 
+    BEGIN;
+    SELECT documentdb_api.delete('update_one_lock', documentdb_core.bson_build_document(
+        'delete', 'items'::text, 'deletes', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1), 'limit', 1)]));
+
+delete                                                                                
+--------------------------------------------------------------------------------------
+("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""2"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""25"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                             
+-------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "25" } }
+(1 row)
+
+drop_database
+-------------
+             
+(1 row)
+
+
+starting permutation: legacy increment-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step legacy: SET documentdb.enable_update_query_ast TO OFF;
+step increment-first: 
+    BEGIN;
+    SELECT documentdb_api.update('update_one_lock', documentdb_core.bson_build_document(
+        'update', 'items'::text, 'updates', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1),
+            'u', documentdb_core.bson_build_document(
+                '$inc', documentdb_core.bson_build_document('value', 1)))]));
+
+update                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""16"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                             
+-------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "1" }, "ready" : true, "value" : { "$numberInt" : "16" } }
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "20" } }
+(2 rows)
+
+drop_database
+-------------
+             
+(1 row)
+
+
+starting permutation: native increment-first update-first commit-writer check-documents
+insert_one                                                          
+--------------------------------------------------------------------
+{ "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+step native: SET documentdb.enable_update_query_ast TO ON;
+step increment-first: 
+    BEGIN;
+    SELECT documentdb_api.update('update_one_lock', documentdb_core.bson_build_document(
+        'update', 'items'::text, 'updates', ARRAY[documentdb_core.bson_build_document(
+            'q', documentdb_core.bson_build_document('_id', 1),
+            'u', documentdb_core.bson_build_document(
+                '$inc', documentdb_core.bson_build_document('value', 1)))]));
+
+update                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------
+("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+step update-first: 
+    SELECT documentdb_api.find_and_modify('update_one_lock', documentdb_core.bson_build_document(
+        'findAndModify', 'items'::text, 'query', documentdb_core.bson_build_document('ready', true),
+        'sort', documentdb_core.bson_build_document('_id', 1),
+        'update', documentdb_core.bson_build_document(
+            '$inc', documentdb_core.bson_build_document('value', 5)), 'new', true));
+ <waiting ...>
+step commit-writer: COMMIT;
+step update-first: <... completed>
+find_and_modify                                                                                                                                                                                                                                              
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+("{ ""lastErrorObject"" : { ""n"" : { ""$numberInt"" : ""1"" }, ""updatedExisting"" : true }, ""value"" : { ""_id"" : { ""$numberInt"" : ""1"" }, ""ready"" : true, ""value"" : { ""$numberInt"" : ""16"" } }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+step check-documents: 
+    SELECT document FROM documentdb_api.collection('update_one_lock', 'items')
+    ORDER BY object_id;
+
+document                                                                             
+-------------------------------------------------------------------------------------
+{ "_id" : { "$numberInt" : "1" }, "ready" : true, "value" : { "$numberInt" : "16" } }
+{ "_id" : { "$numberInt" : "2" }, "ready" : true, "value" : { "$numberInt" : "20" } }
+(2 rows)
+
+drop_database
+-------------
+             
+(1 row)
+
