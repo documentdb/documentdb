@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Unit tests for the shared backend-contract detector (``backend_contract``).
 

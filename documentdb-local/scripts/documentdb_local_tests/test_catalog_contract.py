@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Unit tests for the backend-catalog contract parser (``catalog_contract``).
 

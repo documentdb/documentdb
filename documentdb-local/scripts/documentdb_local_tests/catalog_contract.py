@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Backend-catalog contract for documentdb-local (issue #650, coverage hardening).
 
