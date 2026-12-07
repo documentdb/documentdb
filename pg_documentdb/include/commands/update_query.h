@@ -2,7 +2,7 @@
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * SPDX-License-Identifier: MIT
  *
- * Native UPDATE construction and execution for update-all operations.
+ * Native query construction and execution for update operations.
  *-------------------------------------------------------------------------
  */
 #ifndef DOCUMENTDB_UPDATE_QUERY_H
@@ -50,14 +50,14 @@ typedef enum UpdateQueryFlags
 
 
 /*
- * Specification for an update-all query.
+ * Shared specification for update matching and execution.
  */
-typedef struct UpdateAllQuerySpec
+typedef struct UpdateQuerySpec
 {
-	/* The target collection for the update-all operation. */
+	/* The target collection. */
 	MongoCollection *collection;
 
-	/* The update parameters for the update-all operation. */
+	/* The update parameters. */
 	UpdateOneParams *updateParams;
 
 	/* object_id filter if present */
@@ -74,7 +74,7 @@ typedef struct UpdateAllQuerySpec
 
 	/* Is collation required for the update query. */
 	bool isCollationApplicable;
-} UpdateAllQuerySpec;
+} UpdateQuerySpec;
 
 
 static inline bool
@@ -85,13 +85,16 @@ IsUpdateAstEnabled(bool hasOnlyObjectIdFilter)
 
 
 static inline bool
-UpdateQueryHasFlag(const UpdateAllQuerySpec *spec, UpdateQueryFlags flag)
+UpdateQueryHasFlag(const UpdateQuerySpec *spec, UpdateQueryFlags flag)
 {
 	return (spec->queryFlags & flag) != 0;
 }
 
 
 /* The caller owns the SPI frame and the lifetime of request values. */
-UpdateAllMatchingDocsResult PerformUpdateAll(const UpdateAllQuerySpec *spec);
+UpdateAllMatchingDocsResult PerformUpdateAll(const UpdateQuerySpec *spec);
+
+/* Leaves ctid, object_id, document, tableoid in the caller's SPI result. */
+bool SelectUpdateCandidateQueryAst(const UpdateQuerySpec *spec);
 
 #endif

@@ -5,3 +5,4 @@ test: isolation-currentop-compact
 test: isolation-drop-indexes-deadlock
 test: isolation-background-index-wait
 test: isolation-write-collation
+test: isolation-update-one-query-ast
