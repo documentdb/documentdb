@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Tests for functional_gate.py reconcile — folding a gate run's outcomes back
 into a known-failures list (the source_sha-bump maintenance operation)."""
 

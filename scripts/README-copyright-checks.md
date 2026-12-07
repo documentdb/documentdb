@@ -4,7 +4,7 @@ Run from the DocumentDB source root with Python 3.8 or newer:
 
 ```sh
 python3 scripts/check_oss_copyright.py --check
-python3 scripts/check_oss_copyright.py --languages shell makefile
+python3 scripts/check_oss_copyright.py --languages shell makefile python
 python3 scripts/check_oss_copyright.py --fix
 ```
 
@@ -20,8 +20,10 @@ named languages.
 after confirming Microsoft authorship of files without notices. Third-party
 notices are preserved; conflicting license declarations require manual review.
 
-`--fix` rewrites files in place and refuses symlinks and other non-regular
-files. Review the result with `git diff`; Git is the undo mechanism.
+`--fix` replaces each changed file through a temporary file, refuses symlinked
+paths and non-regular files, and reports (without overwriting) a file saved
+while it was being fixed.
+Review the result with `git diff`; Git is the undo mechanism.
 
 ## Tool maintenance
 
@@ -34,5 +36,6 @@ python3 scripts/test_check_oss_copyright.py -v
 
 The copyright workflow runs these quality gates on Python 3.8 and 3.12.
 During a staged migration, source enforcement is enabled per language as its
-headers are normalized. Do not replace the workflow's selected languages with
-an unrestricted check until the remaining source batches are ready.
+headers are normalized; the `--languages` example above matches the languages
+CI currently checks. Do not replace the workflow's selected languages with an
+unrestricted check until the remaining source batches are ready.

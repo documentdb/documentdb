@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Tests for `reconcile --summary-json` — the machine-readable classification
 the auto-reconcile bot uses to decide clean XPASS-drift (safe to PR) vs a red
 that needs a human (new failures / errors / flaky overlap)."""

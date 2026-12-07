@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Tests for functional_gate.py report-failures — the node IDs whose outcome is
 failed/error in a (merged) JSON report, used for both the sequential re-run set
 and the final gate verdict."""
