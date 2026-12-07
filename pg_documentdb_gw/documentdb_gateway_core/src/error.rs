@@ -1,6 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/error.rs
  *
  *-------------------------------------------------------------------------
@@ -59,6 +59,7 @@ struct ErrorInner {
     error_message_internal: Option<String>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
     backtrace: Backtrace,
+    replay_prohibited: bool,
 }
 
 pub struct DocumentDBError(Box<ErrorInner>);
@@ -72,6 +73,22 @@ impl DocumentDBError {
     #[must_use]
     pub const fn error_code(&self) -> ErrorCode {
         self.0.error_code
+    }
+
+    /// Prevents callers from replaying a request whose effects may already be committed.
+    ///
+    /// Retry policies must honor this even when the underlying error is transient.
+    /// This does not change the error code or its source.
+    #[must_use]
+    pub fn prohibit_replay(mut self) -> Self {
+        self.0.replay_prohibited = true;
+        self
+    }
+
+    /// Whether the failed request must not be retried, regardless of its error code.
+    #[must_use]
+    pub const fn is_replay_prohibited(&self) -> bool {
+        self.0.replay_prohibited
     }
 
     /// Returns the HTTP status code corresponding to this error's error code.
@@ -172,6 +189,7 @@ impl DocumentDBError {
             backtrace: Backtrace::capture(),
             source,
             kind,
+            replay_prohibited: false,
         }))
     }
 

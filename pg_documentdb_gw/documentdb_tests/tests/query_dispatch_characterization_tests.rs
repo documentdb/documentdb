@@ -101,6 +101,11 @@ async fn dispatched_failure(
         |error| {
             observed_failures.fetch_add(1, Ordering::Relaxed);
             assert_eq!(
+                error.is_replay_prohibited(),
+                !options.retry_after_execution(),
+                "the failure policy must receive the execution safety decision"
+            );
+            assert_eq!(
                 error
                     .as_postgres_error()
                     .and_then(|error| error.code())
@@ -168,7 +173,7 @@ async fn dispatched_terminal_errors_preserve_sqlstate_and_do_not_retry() {
 async fn dispatched_transaction_and_procedural_errors_execute_only_once() {
     for in_transaction in [false, true] {
         let options = QueryOptions::builder()
-            .retry_request(in_transaction)
+            .retry_after_execution(in_transaction)
             .build();
         let (result, attempts) = dispatched_failure(
             "25006",
@@ -185,23 +190,28 @@ async fn dispatched_transaction_and_procedural_errors_execute_only_once() {
 
 #[tokio::test]
 async fn caller_failure_disposition_intercepts_a_dispatched_retryable_error() {
-    let (result, attempts) = dispatched_failure(
-        "25006",
-        QueryOptions::default(),
-        false,
-        usize::MAX,
-        QueryFailureAction::Return,
-    )
-    .await;
-    let error = result.expect_err("caller-directed return must preserve the backend error");
-    assert_eq!(
-        error
-            .as_postgres_error()
-            .and_then(|error| error.code())
-            .map(SqlState::code),
-        Some("25006")
-    );
-    assert_eq!(attempts, 1);
+    for retry_after_execution in [true, false] {
+        let (result, attempts) = dispatched_failure(
+            "25006",
+            QueryOptions::builder()
+                .retry_after_execution(retry_after_execution)
+                .build(),
+            false,
+            usize::MAX,
+            QueryFailureAction::Return,
+        )
+        .await;
+        let error = result.expect_err("caller-directed return must preserve the backend error");
+        assert_eq!(
+            error
+                .as_postgres_error()
+                .and_then(|error| error.code())
+                .map(SqlState::code),
+            Some("25006")
+        );
+        assert_eq!(error.is_replay_prohibited(), !retry_after_execution);
+        assert_eq!(attempts, 1);
+    }
 }
 
 #[tokio::test]
@@ -245,7 +255,7 @@ async fn explicit_and_configured_timeouts_bound_dispatched_work() {
             conn_mgmt::ConnectionSource::Pool(&pool),
             QueryOptions::builder()
                 .supports_backend_timeout(true)
-                .retry_request(false)
+                .retry_after_execution(false)
                 .build(),
             RequestOptions::new(false, timeout_ms),
             Duration::from_secs(1),

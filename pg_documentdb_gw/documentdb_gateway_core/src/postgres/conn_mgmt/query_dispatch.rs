@@ -198,13 +198,17 @@ fn retry_policy(
     )
 }
 
-/// How a failure should be retried, or `None` when it carries nothing to
-/// classify and the request must end.
+/// How a failure should be retried, or `None` when replay is prohibited or there
+/// is no supported cause to classify.
 fn retry_for(
     error: &DocumentDBError,
     query_options: QueryOptions,
     request_options: RequestOptions,
 ) -> Option<Retry> {
+    if error.is_replay_prohibited() {
+        return None;
+    }
+
     if let Some(pg_error) = extract_pg_error(error) {
         return Some(retry_policy(pg_error, query_options, request_options));
     }
@@ -293,6 +297,28 @@ fn check_for_command_timeout_error(
     }
 }
 
+fn map_terminal_error(
+    error: DocumentDBError,
+    request_options: RequestOptions,
+    elapsed: Duration,
+    dynamic_configuration: &dyn DynamicConfiguration,
+) -> DocumentDBError {
+    let can_replay = !error.is_replay_prohibited();
+    let error =
+        if let Err(timeout_error) = check_for_command_timeout_error(&request_options, elapsed) {
+            timeout_error
+        } else {
+            map_shutdown_connectivity_error(extract_pg_error(&error), dynamic_configuration)
+                .unwrap_or(error)
+        };
+
+    if can_replay {
+        error
+    } else {
+        error.prohibit_replay()
+    }
+}
+
 /// Maps a [`StatementError`] into a [`DocumentDBError`], applying the same
 /// context-aware Postgres error mapping used elsewhere in this module for the
 /// raw Postgres variant and surfacing a deadline expiry as an exceeded time
@@ -372,6 +398,40 @@ async fn set_statement_timeout(
     request_tracker.record_duration(RequestIntervalKind::PostgresSetStatementTimeout, set_start);
 
     Ok(use_transaction)
+}
+
+fn log_query_failure(
+    error: &DocumentDBError,
+    query_options: QueryOptions,
+    core_command_execution_started: bool,
+    activity_id: &str,
+) {
+    tracing::error!(activity_id, "Error executing postgres request: {error}");
+
+    let error_code = extract_pg_error(error)
+        .and_then(tokio_postgres::Error::code)
+        .map_or("unknown", SqlState::code);
+    if error.is_replay_prohibited() {
+        tracing::info!(
+            activity_id,
+            error_code,
+            "Write command failed after execution but can not retry as it was non-atomic write. Error code: {error_code}"
+        );
+    } else if core_command_execution_started && query_options.is_write_command() {
+        tracing::info!(
+            activity_id,
+            core_command_execution_started,
+            error_code,
+            "Write command failed after execution may have started, error code: {error_code}"
+        );
+    } else if query_options.is_write_command() {
+        tracing::info!(
+            activity_id,
+            core_command_execution_started,
+            error_code,
+            "Write command failed before execution started, error code: {error_code}"
+        );
+    }
 }
 
 /// Executes a query with default acquisition, timeout and retry handling.
@@ -475,32 +535,44 @@ where
     let tracker = request_context.tracker;
 
     loop {
-        let result = match acquire(&acquisition_state, needs_timeout_pool, tracker).await {
-            Ok(connection) => {
-                execute_on_connection(
-                    connection,
-                    query_options,
-                    request_options,
-                    in_transaction,
-                    needs_gateway_timeout,
-                    request_context,
-                    &mut run_func,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
+        let (result, core_command_execution_started) =
+            match acquire(&acquisition_state, needs_timeout_pool, tracker).await {
+                Ok(connection) => {
+                    execute_on_connection(
+                        connection,
+                        query_options,
+                        request_options,
+                        in_transaction,
+                        needs_gateway_timeout,
+                        request_context,
+                        &mut run_func,
+                    )
+                    .await
+                }
+                Err(error) => (Err(error), false),
+            };
 
         // Handle result / retry
         match result {
             Ok(value) => return Ok(value),
 
             Err(error) => {
+                let error =
+                    if !query_options.retry_after_execution() && core_command_execution_started {
+                        error.prohibit_replay()
+                    } else {
+                        error
+                    };
                 if on_failure(&error) == QueryFailureAction::Return {
                     mark_span_error(&tracing::Span::current());
                     return Err(error);
                 }
-                tracing::error!("Error executing postgres request: {error}");
+                log_query_failure(
+                    &error,
+                    query_options,
+                    core_command_execution_started,
+                    request_context.activity_id,
+                );
 
                 // a request is retriable if:
                 // - it is a retriable error,
@@ -514,9 +586,7 @@ where
                                      due to the request being in a transaction."
                             );
                         }
-                    } else if query_options.retry_request()
-                        && retry_context.stopwatch.elapsed() < overall_command_timeout
-                    {
+                    } else if retry_context.stopwatch.elapsed() < overall_command_timeout {
                         if let Some(interval) = get_retry_interval(&retry, &mut retry_context) {
                             // The point where a retry is due is also the point
                             // where it can be sent elsewhere. A caller that has
@@ -550,27 +620,18 @@ where
                             tokio::time::sleep(interval).await;
                             continue;
                         }
-                    } else if !query_options.retry_request() {
-                        tracing::info!(
-                            "Error is not retriable, as it is a procedural bulk write request."
-                        );
                     }
                 }
 
-                if let Err(timeout_error) = check_for_command_timeout_error(
-                    &request_options,
+                let error = map_terminal_error(
+                    error,
+                    request_options,
                     retry_context.stopwatch.elapsed(),
-                ) {
-                    mark_span_error(&tracing::Span::current());
-                    return Err(timeout_error);
-                }
+                    dynamic_configuration,
+                );
 
                 mark_span_error(&tracing::Span::current());
-                return Err(map_shutdown_connectivity_error(
-                    extract_pg_error(&error),
-                    dynamic_configuration,
-                )
-                .unwrap_or(error));
+                return Err(error);
             }
         }
     }
@@ -584,11 +645,12 @@ async fn execute_on_connection<T, F, Fut>(
     needs_gateway_timeout: bool,
     request_context: &RequestContext<'_>,
     run_func: &mut F,
-) -> Result<T>
+) -> (Result<T>, bool)
 where
     F: FnMut(Arc<Connection>) -> Fut,
     Fut: Future<Output = std::result::Result<T, StatementError>>,
 {
+    let mut core_command_execution_started = false;
     let result = 'attempt: {
         connection.set_command_deadline(request_options.command_timeout());
         let in_gateway_txn = if needs_gateway_timeout {
@@ -615,9 +677,19 @@ where
             false
         };
 
+        connection.reset_execution_started();
         let started = Instant::now();
         if !in_gateway_txn {
-            let result = run_func(connection).await;
+            // Retain a handle only for replay protection or write diagnostics.
+            // Ordinary reads need neither, so move their connection without a clone.
+            let result =
+                if !query_options.retry_after_execution() || query_options.is_write_command() {
+                    let result = run_func(Arc::clone(&connection)).await;
+                    core_command_execution_started = connection.execution_started();
+                    result
+                } else {
+                    run_func(connection).await
+                };
             request_context
                 .tracker
                 .record_duration(RequestIntervalKind::ProcessRequest, started);
@@ -631,7 +703,10 @@ where
             });
         }
 
+        // Retain ownership for COMMIT/ROLLBACK after the callback.
         let result = run_func(Arc::clone(&connection)).await;
+        // Cleanup must not count as core command execution after a preparation failure.
+        core_command_execution_started = connection.execution_started();
         request_context
             .tracker
             .record_duration(RequestIntervalKind::ProcessRequest, started);
@@ -669,7 +744,7 @@ where
             }
         }
     };
-    result
+    (result, core_command_execution_started)
 }
 
 #[cfg(test)]
@@ -741,7 +816,7 @@ mod tests {
         let acquisitions = Arc::new(AtomicUsize::new(0));
         let queries = AtomicUsize::new(0);
         let result = run_request_with_retries_using(
-            QueryOptions::default(),
+            QueryOptions::builder().retry_after_execution(false).build(),
             RequestOptions::new(false, Some(1_000)),
             Duration::from_secs(1),
             &configuration,
@@ -942,15 +1017,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transactions_and_nonretryable_commands_do_not_reacquire() {
+    async fn transactions_and_replay_prohibited_errors_do_not_reacquire() {
         let request = execution_request();
         let tracker = RequestTracker::new();
         let context = RequestContext::new("", &request, &tracker);
         let configuration = TestDynamicConfiguration::default();
-        for (in_transaction, retry_request) in [(true, true), (false, false)] {
+        for (in_transaction, replay_prohibited) in [(true, false), (false, true)] {
             let acquisitions = AtomicUsize::new(0);
             let error = run_request_with_retries_using(
-                QueryOptions::builder().retry_request(retry_request).build(),
+                QueryOptions::default(),
                 RequestOptions::new(false, Some(1_000)),
                 Duration::from_secs(1),
                 &configuration,
@@ -959,9 +1034,12 @@ mod tests {
                 (),
                 |(): &(), _, _: &RequestTracker| async {
                     acquisitions.fetch_add(1, Ordering::Relaxed);
-                    Err(DocumentDBError::from(PoolError::Timeout(
-                        TimeoutType::Create,
-                    )))
+                    let error = DocumentDBError::from(PoolError::Timeout(TimeoutType::Create));
+                    Err(if replay_prohibited {
+                        error.prohibit_replay()
+                    } else {
+                        error
+                    })
                 },
                 |_| async { Err::<(), _>(StatementError::Timeout(Duration::ZERO)) },
                 |_| QueryFailureAction::UseRetryPolicy,
@@ -970,6 +1048,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(acquisitions.load(Ordering::Relaxed), 1);
             assert!(error.as_pool_error().is_some());
+            assert_eq!(error.is_replay_prohibited(), replay_prohibited);
         }
     }
 
@@ -1053,6 +1132,26 @@ mod tests {
             retry_for(&error, default_query_context(), non_replica_options()),
             Some(Retry::Short)
         ));
+    }
+
+    #[test]
+    fn replay_prohibition_overrides_transient_pool_errors() {
+        let error =
+            DocumentDBError::from(PoolError::Timeout(TimeoutType::Create)).prohibit_replay();
+
+        assert!(retry_for(&error, default_query_context(), non_replica_options()).is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_prohibition_overrides_transient_postgres_errors() {
+        let error = mapped_connectivity_error().await;
+        assert!(matches!(
+            retry_for(&error, default_query_context(), non_replica_options()),
+            Some(Retry::Short | Retry::Long)
+        ));
+
+        let error = error.prohibit_replay();
+        assert!(retry_for(&error, default_query_context(), non_replica_options()).is_none());
     }
 
     #[test]
