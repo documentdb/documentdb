@@ -1,6 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_tests/tests/connection_pool_tests.rs
  *
  * Integration tests for `ConnectionPool` and `PoolManager` metric recording
@@ -12,7 +12,11 @@
 #![allow(clippy::unwrap_used, reason = "test utility code")]
 
 use std::{
-    sync::{Arc, Mutex},
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -43,6 +47,39 @@ use tokio::{
     time::{sleep, Instant},
 };
 use tokio_postgres::IsolationLevel;
+use tracing::instrument::WithSubscriber;
+
+#[derive(Clone, Debug, Default)]
+struct RetryLogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl RetryLogCapture {
+    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+        let output = self.clone();
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || output.clone())
+            .finish()
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for RetryLogCapture {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn ping_request() -> WireRequest<'static> {
     WireRequest::from_owned_command_document(
@@ -75,11 +112,13 @@ async fn run_dropped_connection_request(command_timeout_ms: Option<u64>) -> Docu
     let request_context = RequestContext::new("", &ping, &request_tracker);
     let dynamic_configuration = TestConfiguration::default();
     dynamic_configuration.set_send_shutdown_responses(true);
+    let logs = RetryLogCapture::default();
 
     let error = run_request_with_retries(
         ConnectionSource::Pool(&pool),
         QueryOptions::builder()
-            .retry_request(true)
+            .retry_after_execution(true)
+            .is_write_command(true)
             .supports_backend_timeout(true)
             .build(),
         RequestOptions::new(false, command_timeout_ms),
@@ -88,10 +127,16 @@ async fn run_dropped_connection_request(command_timeout_ms: Option<u64>) -> Docu
         &request_context,
         |_| async { Ok::<(), StatementError>(()) },
     )
+    .with_subscriber(logs.subscriber())
     .await
     .expect_err("connection to a listener that closes during startup should fail");
 
     accept_task.await.unwrap();
+    assert!(logs.output().lines().any(|line| {
+        line.contains("Write command failed before execution started")
+            && line.contains("core_command_execution_started=false")
+            && line.contains("error code: unknown")
+    }));
     error
 }
 
@@ -138,6 +183,418 @@ async fn failed_connection_creation_does_not_record_creation_metrics() {
 
     assert_eq!(report.connections_created(), 0);
     assert_eq!(report.connection_create_time_us(), 0);
+}
+
+async fn assert_preparation_retry_phase(retry_after_execution: bool, is_write_command: bool) {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let control_pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let pid: i32 = pool
+        .acquire_connection()
+        .await
+        .unwrap()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let attempts = AtomicUsize::new(0);
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("preparation-retry-phase", &request, &tracker);
+    let configuration = TestConfiguration::default();
+    let logs = RetryLogCapture::default();
+
+    run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder()
+            .retry_after_execution(retry_after_execution)
+            .is_write_command(is_write_command)
+            .build(),
+        RequestOptions::new(false, Some(10_000)),
+        Duration::from_secs(10),
+        &configuration,
+        &context,
+        |connection| {
+            let attempts = &attempts;
+            let control_pool = &control_pool;
+            async move {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // This pool has one connection, so the first attempt owns the PID sampled above.
+                    let terminated: bool = control_pool
+                        .acquire_connection()
+                        .await
+                        .unwrap()
+                        .query_one(
+                            "SELECT pg_catalog.pg_terminate_backend($1::int4, 5000::int8)",
+                            &[&pid],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    assert!(terminated, "the preparation must use a terminated backend");
+                }
+                connection.query("SELECT 1", &[], &[]).await.map(|_| ())
+            }
+        },
+    )
+    .with_subscriber(logs.subscriber())
+    .await
+    .expect("a failed preparation must allow a fresh connection and a successful retry");
+
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    let output = logs.output();
+    assert_eq!(
+        output.matches("core_command_execution_started=").count(),
+        usize::from(is_write_command)
+    );
+    if is_write_command {
+        assert!(output.lines().any(|line| {
+            line.contains("Write command failed before execution started")
+                && line.contains("core_command_execution_started=false")
+                && line.contains("error code:")
+                && line.contains("activity_id=")
+                && line.contains("preparation-retry-phase")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn callbacks_retain_connection_only_for_execution_tracking() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = TestConfiguration::default();
+
+    for (retry_after_execution, is_write_command, expected_handles) in [
+        (true, false, 1),
+        (true, true, 2),
+        (false, true, 2),
+        (false, false, 2),
+    ] {
+        let (rows, connection) = run_request_with_retries(
+            ConnectionSource::Pool(&pool),
+            QueryOptions::builder()
+                .retry_after_execution(retry_after_execution)
+                .is_write_command(is_write_command)
+                .build(),
+            RequestOptions::new(false, None),
+            Duration::from_secs(5),
+            &configuration,
+            &context,
+            |connection| async move {
+                assert_eq!(Arc::strong_count(&connection), expected_handles);
+                let rows = connection.query("SELECT 1", &[], &[]).await?;
+                Ok((rows, connection))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rows[0].get::<_, i32>(0), 1);
+        assert_eq!(Arc::strong_count(&connection), 1);
+        assert_eq!(
+            connection.query("SELECT 2", &[], &[]).await.unwrap()[0].get::<_, i32>(0),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_retry_recovers_from_connection_loss_during_preparation_after_setup() {
+    assert_preparation_retry_phase(false, true).await;
+}
+
+#[tokio::test]
+async fn ordinary_preparation_retry_does_not_count_setup_as_core_execution() {
+    assert_preparation_retry_phase(true, true).await;
+}
+
+#[tokio::test]
+async fn non_write_preparation_retry_does_not_log_write_diagnostics() {
+    assert_preparation_retry_phase(true, false).await;
+}
+
+#[tokio::test]
+async fn transaction_failure_logs_execution_state_without_claiming_a_retry() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let connection = Arc::new(Connection::new(
+        pool.acquire_connection().await.unwrap(),
+        true,
+        pool.command_deadline(),
+    ));
+    connection.batch_execute("BEGIN").await.unwrap();
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = TestConfiguration::default();
+    let logs = RetryLogCapture::default();
+    let attempts = AtomicUsize::new(0);
+
+    let error = run_request_with_retries(
+        ConnectionSource::Transaction(Arc::clone(&connection)),
+        QueryOptions::builder().is_write_command(true).build(),
+        RequestOptions::new(false, Some(10_000)),
+        Duration::from_secs(10),
+        &configuration,
+        &context,
+        |connection| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                connection
+                    .batch_execute("DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P03'; END $$")
+                    .await
+            }
+        },
+    )
+    .with_subscriber(logs.subscriber())
+    .await
+    .unwrap_err();
+
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert!(error.as_postgres_error().is_some());
+    let output = logs.output();
+    assert!(output.contains("due to the request being in a transaction"));
+    assert!(output.contains("Write command failed after execution may have started"));
+    assert!(!output.contains("Retrying write command "));
+    connection.batch_execute("ROLLBACK").await.unwrap();
+    connection.set_in_transaction(false);
+}
+
+#[tokio::test]
+async fn retry_telemetry_resets_execution_progress_between_attempts() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let attempts = AtomicUsize::new(0);
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = TestConfiguration::default();
+    let logs = RetryLogCapture::default();
+
+    let error = run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder().is_write_command(true).build(),
+        RequestOptions::new(false, Some(10_000)),
+        Duration::from_secs(10),
+        &configuration,
+        &context,
+        |connection| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    connection
+                        .batch_execute(
+                            "DO $$ BEGIN RAISE EXCEPTION USING ERRCODE = '57P03'; END $$",
+                        )
+                        .await
+                } else {
+                    connection.query("SELECT FROM", &[], &[]).await.map(|_| ())
+                }
+            }
+        },
+    )
+    .with_subscriber(logs.subscriber())
+    .await
+    .expect_err("the second attempt must fail during preparation");
+
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    assert!(!error.is_replay_prohibited());
+    let output = logs.output();
+    assert!(!output.contains("Retrying write command "));
+    assert_eq!(output.matches("Retrying request (attempt ").count(), 1);
+    assert_eq!(output.matches("core_command_execution_started=").count(), 2);
+    let failures: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("Write command failed "))
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert!(failures[0].contains("Write command failed after execution may have started"));
+    assert!(failures[0].contains("core_command_execution_started=true"));
+    assert!(failures[0].contains("error code: 57P03"));
+    assert!(output.contains("Error executing postgres request:"));
+    assert!(failures[1].contains("Write command failed before execution started"));
+    assert!(failures[1].contains("core_command_execution_started=false"));
+    assert!(failures[1].contains("error code: 42601"));
+    assert_eq!(
+        error.as_postgres_error().and_then(|error| error.code()),
+        Some(&tokio_postgres::error::SqlState::SYNTAX_ERROR)
+    );
+}
+
+async fn assert_retry_after_committed_batch(
+    retry_after_execution: bool,
+    is_write_command: bool,
+    expected_attempts: usize,
+) {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let connection = Arc::new(Connection::new(
+        pool.acquire_connection().await.unwrap(),
+        false,
+        pool.command_deadline(),
+    ));
+    connection
+        .batch_execute(
+            "CREATE TEMP TABLE retry_committed_batches(id int); \
+             CREATE PROCEDURE pg_temp.retry_committed_batch() LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               INSERT INTO retry_committed_batches VALUES (1); \
+               COMMIT; \
+               IF (SELECT count(*) FROM retry_committed_batches) = 1 THEN \
+                 RAISE EXCEPTION USING ERRCODE = '57P03', MESSAGE = 'shutdown after a committed batch'; \
+               END IF; \
+             END $$",
+        )
+        .await
+        .unwrap();
+    let attempts = AtomicUsize::new(0);
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = TestConfiguration::default();
+    let logs = RetryLogCapture::default();
+
+    let result = run_request_with_retries(
+        ConnectionSource::Cursor(Arc::clone(&connection)),
+        QueryOptions::builder()
+            .retry_after_execution(retry_after_execution)
+            .is_write_command(is_write_command)
+            .supports_backend_timeout(true)
+            .build(),
+        RequestOptions::new(false, Some(10_000)),
+        Duration::from_secs(10),
+        &configuration,
+        &context,
+        |connection| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                connection
+                    .query("CALL pg_temp.retry_committed_batch()", &[], &[])
+                    .await
+                    .map(|_| ())
+            }
+        },
+    )
+    .with_subscriber(logs.subscriber())
+    .await;
+
+    assert_eq!(attempts.load(Ordering::Relaxed), expected_attempts);
+    assert_eq!(result.is_ok(), retry_after_execution);
+    if let Err(error) = &result {
+        assert_eq!(error.error_code(), ErrorCode::ShutdownInProgress);
+        assert!(
+            error.is_replay_prohibited(),
+            "the shutdown error must not let an outer router replay committed batches"
+        );
+    }
+    let output = logs.output();
+    let blocked_message =
+        "Write command failed after execution but can not retry as it was non-atomic write.";
+    assert_eq!(
+        output.matches(blocked_message).count(),
+        usize::from(!retry_after_execution)
+    );
+    if !retry_after_execution {
+        assert!(output.lines().any(|line| {
+            line.contains(blocked_message)
+                && line.contains("Error code: 57P03")
+                && line.contains("error_code=\"57P03\"")
+        }));
+    }
+    let expected_logs = usize::from(retry_after_execution && is_write_command);
+    assert_eq!(
+        output.matches("core_command_execution_started=").count(),
+        expected_logs
+    );
+    if expected_logs != 0 {
+        assert!(output.lines().any(|line| {
+            line.contains("Write command failed after execution may have started")
+                && line.contains("core_command_execution_started=true")
+                && line.contains("error code: 57P03")
+        }));
+    }
+    let committed: i64 = connection
+        .query("SELECT count(*) FROM retry_committed_batches", &[], &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(usize::try_from(committed).unwrap(), expected_attempts);
+}
+
+#[tokio::test]
+async fn bulk_retry_does_not_replay_a_partially_committed_procedure() {
+    assert_retry_after_committed_batch(false, true, 1).await;
+}
+
+#[tokio::test]
+async fn ordinary_retry_behavior_is_unchanged_after_execution_starts() {
+    assert_retry_after_committed_batch(true, true, 2).await;
+}
+
+#[tokio::test]
+async fn write_diagnostics_classification_does_not_change_retry_permission() {
+    assert_retry_after_committed_batch(false, false, 1).await;
+    assert_retry_after_committed_batch(true, false, 2).await;
+}
+
+#[tokio::test]
+async fn executed_non_atomic_write_timeout_logs_terminal_retry_decision() {
+    let setup_config = setup_configuration();
+    let pool =
+        build_connection_pool(&setup_config, &setup_config.postgres_system_user.clone(), 1).await;
+    let tracker = RequestTracker::new();
+    let request = ping_request();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = TestConfiguration::default();
+    let logs = RetryLogCapture::default();
+    let attempts = AtomicUsize::new(0);
+
+    let error = run_request_with_retries(
+        ConnectionSource::Pool(&pool),
+        QueryOptions::builder()
+            .retry_after_execution(false)
+            .is_write_command(true)
+            .supports_backend_timeout(true)
+            .build(),
+        RequestOptions::new(false, Some(1000)),
+        Duration::from_secs(5),
+        &configuration,
+        &context,
+        |connection| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async move { connection.batch_execute("SELECT pg_sleep(2)").await }
+        },
+    )
+    .with_subscriber(logs.subscriber())
+    .await
+    .expect_err("an executed non-atomic write must remain terminal on timeout");
+
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(error.error_code(), ErrorCode::ExceededTimeLimit);
+    assert!(error.is_replay_prohibited());
+    let output = logs.output();
+    let decisions: Vec<_> = output
+        .lines()
+        .filter(|line| {
+            line.contains(
+                "Write command failed after execution but can not retry as it was non-atomic write.",
+            )
+        })
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert!(decisions[0].contains("Error code: unknown"));
+    assert!(decisions[0].contains("error_code=\"unknown\""));
+    assert!(!output.contains("Write command failed before execution started"));
+    assert!(!output.contains("Write command failed after execution may have started"));
 }
 
 #[tokio::test]
@@ -225,7 +682,7 @@ async fn run_request_with_retries_counts_deadpool_timeouts_once() {
 
     let error = run_request_with_retries(
         ConnectionSource::Pool(&pool),
-        QueryOptions::builder().retry_request(false).build(),
+        QueryOptions::builder().retry_after_execution(false).build(),
         RequestOptions::new(false, Some(30000)),
         Duration::from_secs(30),
         &dynamic_configuration,
@@ -361,7 +818,7 @@ async fn gateway_timeout_commit_clears_transaction_flag() {
     run_request_with_retries(
         ConnectionSource::Pool(&pool),
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(true)
             .build(),
@@ -552,7 +1009,7 @@ async fn non_connectivity_error_is_preserved_when_shutdown_responses_are_enabled
 
     let error = run_request_with_retries(
         ConnectionSource::Pool(&pool),
-        QueryOptions::builder().retry_request(false).build(),
+        QueryOptions::builder().retry_after_execution(false).build(),
         RequestOptions::new(false, None),
         Duration::from_secs(30),
         &dynamic_configuration,
@@ -608,7 +1065,7 @@ async fn failed_rollback_after_request_error_keeps_transaction_flag_set() {
     let _error = run_request_with_retries(
         ConnectionSource::Pool(&pool),
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(true)
             .build(),
@@ -759,7 +1216,7 @@ async fn failed_set_statement_timeout_rolls_back_gateway_transaction_and_clears_
     let error = run_request_with_retries(
         ConnectionSource::Cursor(Arc::clone(&connection)),
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(true)
             .build(),
@@ -818,7 +1275,7 @@ async fn gateway_commit_timeout_clears_transaction_flag() {
     let error = run_request_with_retries(
         ConnectionSource::Cursor(Arc::clone(&connection)),
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(true)
             .build(),
@@ -1107,7 +1564,7 @@ async fn run_session_timeout_request(
     run_request_with_retries(
         source,
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(false)
             .build(),
@@ -1199,7 +1656,7 @@ async fn transaction_scoped_statement_timeout_does_not_reset_the_session() {
     let (request_timeout, modified) = run_request_with_retries(
         ConnectionSource::Pool(&pool),
         QueryOptions::builder()
-            .retry_request(false)
+            .retry_after_execution(false)
             .supports_backend_timeout(false)
             .supports_transaction_timeout(true)
             .build(),

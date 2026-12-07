@@ -1,7 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
- *
  * documentdb_gateway_core/src/postgres/conn_mgmt/connection.rs
  *
  *-------------------------------------------------------------------------
@@ -94,6 +93,10 @@ pub struct Connection {
     /// Deadline to fall back to for a request that carries no timeout of its
     /// own. Inherited from the owning pool and never changes.
     default_command_deadline: Duration,
+    /// Whether core statement execution may have started in the current attempt.
+    /// Reset after gateway setup; set before execution, after any explicit
+    /// preparation. Used to block unsafe replay of non-atomic writes.
+    execution_started: AtomicBool,
 }
 
 /// Discard a connection if the caller drops a statement before it completes.
@@ -125,6 +128,7 @@ impl Connection {
             abandoned_deadline_nanos: AtomicU64::new(0),
             command_deadline_nanos: AtomicU64::new(duration_to_nanos(command_deadline)),
             default_command_deadline: command_deadline,
+            execution_started: AtomicBool::new(false),
         }
     }
 
@@ -266,6 +270,7 @@ impl Connection {
             .prepare_typed_cached(query, parameter_types)
             .await?;
 
+        self.execution_started.store(true, Ordering::Relaxed);
         self.client()
             .query(&statement, params)
             .await
@@ -296,12 +301,24 @@ impl Connection {
     /// [`StatementError::Timeout`] if the deadline expires first.
     pub async fn batch_execute(&self, query: &str) -> std::result::Result<(), StatementError> {
         self.with_command_deadline(async {
+            self.execution_started.store(true, Ordering::Relaxed);
             self.client()
                 .batch_execute(query)
                 .await
                 .map_err(StatementError::Postgres)
         })
         .await
+    }
+
+    /// Starts tracking business execution after side-effect-free request setup.
+    pub(crate) fn reset_execution_started(&self) {
+        self.execution_started.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a statement could have executed since request setup completed.
+    #[must_use]
+    pub(crate) fn execution_started(&self) -> bool {
+        self.execution_started.load(Ordering::Relaxed)
     }
 }
 
@@ -397,7 +414,8 @@ impl RequestOptions {
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct QueryOptions {
-    retry_request: bool,
+    retry_after_execution: bool,
+    is_write_command: bool,
     retry_deadlock: bool,
     /// If true, the backend extension handles timeout internally via the command
     /// document — the gateway does NOT set `statement_timeout`.
@@ -411,7 +429,8 @@ pub struct QueryOptions {
 impl Default for QueryOptions {
     fn default() -> Self {
         Self {
-            retry_request: true,
+            retry_after_execution: true,
+            is_write_command: false,
             retry_deadlock: false,
             supports_backend_timeout: false,
             supports_transaction_timeout: true,
@@ -429,9 +448,18 @@ pub struct QueryOptionsBuilder {
 }
 
 impl QueryOptionsBuilder {
+    /// Controls replay after execution starts. Acquisition, setup, and explicit
+    /// preparation failures remain eligible for bounded transient retries.
     #[must_use]
-    pub const fn retry_request(mut self, value: bool) -> Self {
-        self.inner.retry_request = value;
+    pub const fn retry_after_execution(mut self, value: bool) -> Self {
+        self.inner.retry_after_execution = value;
+        self
+    }
+
+    /// Marks write commands for retry diagnostics without changing retry permission.
+    #[must_use]
+    pub const fn is_write_command(mut self, value: bool) -> Self {
+        self.inner.is_write_command = value;
         self
     }
 
@@ -468,9 +496,16 @@ impl QueryOptions {
         }
     }
 
+    /// Whether a failed request may be replayed after statement execution starts.
     #[must_use]
-    pub const fn retry_request(self) -> bool {
-        self.retry_request
+    pub const fn retry_after_execution(self) -> bool {
+        self.retry_after_execution
+    }
+
+    /// Whether retry diagnostics should identify this request as a write command.
+    #[must_use]
+    pub const fn is_write_command(self) -> bool {
+        self.is_write_command
     }
 
     #[must_use]
@@ -512,6 +547,7 @@ mod tests {
             abandoned_deadline_nanos: AtomicU64::new(0),
             command_deadline_nanos: AtomicU64::new(duration_to_nanos(Duration::from_secs(30))),
             default_command_deadline: Duration::from_secs(30),
+            execution_started: AtomicBool::new(false),
         }
     }
 

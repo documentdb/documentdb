@@ -1,6 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
  * documentdb_gateway_core/src/postgres/documentdb_data_client.rs
  *
  *-------------------------------------------------------------------------
@@ -738,9 +738,11 @@ impl PgDataClient for DocumentDBDataClient {
         let doc = request.document();
         let extra = request.extra();
 
-        let mut query_options_builder = QueryOptions::builder().supports_backend_timeout(true);
+        let mut query_options_builder = QueryOptions::builder()
+            .supports_backend_timeout(true)
+            .is_write_command(true);
         if is_batch_commit {
-            query_options_builder = query_options_builder.retry_request(false);
+            query_options_builder = query_options_builder.retry_after_execution(false);
         }
 
         let run_insert = |conn: Arc<Connection>| async move {
@@ -856,12 +858,13 @@ impl PgDataClient for DocumentDBDataClient {
         let mut query_str: &str = self.service_context.query_catalog().process_update();
         let mut query_options_builder = QueryOptions::builder()
             .supports_backend_timeout(true)
+            .is_write_command(true)
             .retry_deadlock(true);
 
         if is_batch_commit {
             query_str = self.service_context.query_catalog().update_bulk();
             query_options_builder = query_options_builder
-                .retry_request(false)
+                .retry_after_execution(false)
                 .retry_deadlock(false); // turn off deadlock retry
         } else if enable_write_procedures && connection_context.transaction.is_none() {
             query_str = self.service_context.query_catalog().update_txn_proc();

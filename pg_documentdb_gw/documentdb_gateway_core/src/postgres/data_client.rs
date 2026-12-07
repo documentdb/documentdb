@@ -18,7 +18,7 @@ use crate::{
     auth::UserAuthState,
     configuration::DynamicConfiguration,
     context::{ConnectionContext, Cursor, RequestContext, ServiceContext},
-    error::Result,
+    error::{DocumentDBError, ErrorCode, Result},
     explain::Verbosity,
     postgres::{
         conn_mgmt::{
@@ -757,10 +757,10 @@ where
 /// Resolves a retained transaction/cursor connection or the client's pool.
 ///
 /// Transactions take precedence over the requested source. A missing transaction
-/// connection retains the existing logged pool fallback.
+/// connection must not fall back to executing outside that transaction.
 ///
 /// # Errors
-/// Returns an authorization or pool-resolution error.
+/// Returns an authorization, missing-transaction or pool-resolution error.
 pub fn resolve_connection_source<'a, D>(
     client: &'a D,
     connection_context: &ConnectionContext,
@@ -771,18 +771,18 @@ where
 {
     if let Some((lsid, _)) = connection_context.transaction.as_ref() {
         let caller = connection_context.user().principal()?;
-        if let Some(connection) = client
+        return if let Some(connection) = client
             .service_context()
             .transaction_store()
             .get_connection(lsid, caller)
         {
-            return Ok(ConnectionSource::Transaction(connection));
-        }
-        tracing::error!(
-            "Transaction connection not found for lsid {:?}, falling back to pool connection",
-            lsid
-        );
-        return Ok(ConnectionSource::Pool(client.connection_pool()?));
+            Ok(ConnectionSource::Transaction(connection))
+        } else {
+            Err(DocumentDBError::documentdb_error(
+                ErrorCode::NoSuchTransaction,
+                "No transaction is active for this session".to_owned(),
+            ))
+        };
     }
 
     match pull_connection {
@@ -810,6 +810,56 @@ pub fn bounded_by_deadline(requested_ms: Option<u64>, deadline: Option<Instant>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        context::{LogicalSessionId, TransactionNumber},
+        postgres::DocumentDBDataClient,
+        requests::{
+            request_tracker::RequestTracker, RequestExecutionMode, RequestType, WireRequest,
+        },
+        security::principal::Principal,
+        testing::{test_connection_context, TestDynamicConfiguration},
+    };
+
+    #[tokio::test]
+    async fn missing_transaction_connection_does_not_fall_back_to_pool() {
+        let mut connection_context =
+            test_connection_context(false, Arc::new(TestDynamicConfiguration::default()), None)
+                .await;
+        connection_context.set_user(UserAuthState::authenticated(
+            "TEST",
+            Principal::new("caller", 1),
+            None,
+            None,
+        ));
+        // The transaction may expire after request validation but before dispatch.
+        connection_context.transaction =
+            Some((LogicalSessionId::new(vec![1]), TransactionNumber::new(1)));
+        let client = DocumentDBDataClient::new_unauthorized(&connection_context.service_context)
+            .expect("client should initialize");
+        let request = WireRequest::from_owned_command_document(
+            RequestType::Ping,
+            RequestExecutionMode::Normal,
+            None,
+            rawdoc! { "ping": 1, "$db": "admin" },
+            None,
+        )
+        .expect("request should parse");
+        let tracker = RequestTracker::new();
+        let context = RequestContext::new("", &request, &tracker);
+
+        let error = client
+            .run_query::<(), _, _>(
+                &context,
+                &connection_context,
+                PullConnection::PoolOrTransaction,
+                QueryOptions::default(),
+                |_| async { panic!("a lost transaction must not execute a command") },
+            )
+            .await
+            .expect_err("a lost transaction must not acquire a pooled connection");
+
+        assert_eq!(error.error_code(), ErrorCode::NoSuchTransaction);
+    }
 
     #[test]
     fn cursor_privilege_requires_the_cluster_resource_and_exact_action() {
