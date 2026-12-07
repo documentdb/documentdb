@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 
 """
 diff-filter denormalizes diff output by having lines beginning with ' ' or '+'

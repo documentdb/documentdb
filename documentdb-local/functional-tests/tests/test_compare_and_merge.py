@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Tests for the non-gate functional_gate.py helpers that survive the
 known-failures model: derive_area + compare_engines (reference-comparison lane)
 and merge_reports (re-run / shard-combine folding)."""

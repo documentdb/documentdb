@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Tests for the clone-on-host default-pass helpers in functional_gate.py:
 collection-manifest test splitting (split-collection) and failed/error extraction

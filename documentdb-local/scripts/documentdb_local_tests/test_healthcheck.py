@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Unit tests for documentdb-local/scripts/healthcheck.sh.
 
 Same stub-PATH harness as test_emulator_entrypoint.py: the real script runs

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """Triage which OPEN issues a recently merged pull request might close.
 
 This tool produces a SHORTLIST FOR HUMAN REVIEW only. It never closes issues.

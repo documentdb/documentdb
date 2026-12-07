@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Detect extern variable declarations in .c files that are never referenced
 elsewhere in the same file. Such declarations are dead code — the variable

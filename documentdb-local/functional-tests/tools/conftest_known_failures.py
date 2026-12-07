@@ -1,3 +1,6 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
 """
 Pytest plugin that marks known-failing tests as xfail(strict=True)
 and flaky tests as xfail(strict=False).
