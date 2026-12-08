@@ -8,12 +8,14 @@
 
 use std::sync::Arc;
 
-use bson::{rawdoc, DateTime, RawBsonRef, RawDocumentBuf};
+use bson::{rawdoc, DateTime, RawBsonRef, RawDocument, RawDocumentBuf};
 use tokio::time::Instant;
 
 use crate::{
     configuration::DynamicConfiguration,
     context::{ConnectionContext, RequestContext},
+    error::Result,
+    postgres::PgDataClient,
     protocol::OK_SUCCEEDED,
     responses::{RawResponse, Response},
     time::STARTUP_INSTANT,
@@ -152,44 +154,64 @@ fn section(name: &str) -> RawDocumentBuf {
 /// Builds the serverStatus response. The command argument value is ignored;
 /// top-level fields describe the process identity and uptime, and each default
 /// section is included unless the command toggles it off.
-pub fn process(
+///
+/// # Errors
+/// Returns an error if backend dispatch is enabled and execution fails.
+pub async fn process(
     request_context: &RequestContext<'_>,
     connection_context: &ConnectionContext,
     dynamic_configuration: &Arc<dyn DynamicConfiguration>,
-) -> Response {
+    pg_data_client: &impl PgDataClient,
+) -> Result<Response> {
     let elapsed = process_start().elapsed();
     let uptime_millis = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
 
+    let mut additional_info = RawDocumentBuf::new();
+    additional_info.append(
+        "host",
+        connection_context
+            .service_context
+            .setup_configuration()
+            .node_host_name(),
+    );
+    additional_info.append("version", dynamic_configuration.server_version().as_str());
+    additional_info.append("pid", i64::from(std::process::id()));
+    additional_info.append("uptime", elapsed.as_secs_f64());
+    additional_info.append("uptimeMillis", uptime_millis);
+    additional_info.append("uptimeEstimate", uptime_millis / 1000);
+
+    if dynamic_configuration.enable_native_server_status() {
+        if let Some(response) = pg_data_client
+            .execute_server_status(request_context, connection_context, &additional_info)
+            .await?
+        {
+            return Ok(response);
+        }
+    }
+
+    let mut doc = additional_info;
+    doc.append("process", "mongod");
+    doc.append("localTime", DateTime::now());
+    append_sections(request_context.request().document(), &mut doc);
+    doc.append("ok", OK_SUCCEEDED);
+
+    Ok(Response::Raw(RawResponse::new(doc)))
+}
+
+/// Appends default sections and applies the final toggle for each opt-in section.
+fn append_sections(spec: &RawDocument, doc: &mut RawDocumentBuf) {
     let mut excluded: Vec<&str> = Vec::new();
     let mut include_mirrored_reads = false;
-    for element in request_context.request().document() {
+    for element in spec {
         let Ok((name, value)) = element else {
             continue;
         };
         if name == "mirroredReads" {
-            if toggle_is_truthy(&value) {
-                include_mirrored_reads = true;
-            }
+            include_mirrored_reads = toggle_is_truthy(&value);
         } else if DEFAULT_SECTIONS.contains(&name) && !toggle_is_truthy(&value) {
             excluded.push(name);
         }
     }
-
-    let host = connection_context
-        .service_context
-        .setup_configuration()
-        .node_host_name()
-        .to_owned();
-
-    let mut doc = RawDocumentBuf::new();
-    doc.append("host", host);
-    doc.append("version", dynamic_configuration.server_version().as_str());
-    doc.append("process", "mongod");
-    doc.append("pid", i64::from(std::process::id()));
-    doc.append("uptime", elapsed.as_secs_f64());
-    doc.append("uptimeMillis", uptime_millis);
-    doc.append("uptimeEstimate", uptime_millis / 1000);
-    doc.append("localTime", DateTime::now());
 
     for name in DEFAULT_SECTIONS {
         if !excluded.contains(name) {
@@ -200,19 +222,39 @@ pub fn process(
     if include_mirrored_reads {
         doc.append("mirroredReads", rawdoc! {});
     }
-
-    doc.append("ok", OK_SUCCEEDED);
-
-    Response::Raw(RawResponse::new(doc))
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
-    use bson::{Decimal128, RawBsonRef};
+    use bson::{rawdoc, Decimal128, RawBsonRef, RawDocumentBuf};
 
-    use super::toggle_is_truthy;
+    use super::{append_sections, toggle_is_truthy};
+
+    #[test]
+    fn duplicate_opt_in_toggles_use_last_value() {
+        for enabled in [false, true] {
+            let mut spec = rawdoc! { "connections": false };
+            spec.append("mirroredReads", !enabled);
+            spec.append("mirroredReads", enabled);
+            let mut response = RawDocumentBuf::new();
+
+            append_sections(&spec, &mut response);
+
+            assert_eq!(
+                response
+                    .get("mirroredReads")
+                    .expect("valid response")
+                    .is_some(),
+                enabled
+            );
+            assert!(response
+                .get("connections")
+                .expect("valid response")
+                .is_none());
+        }
+    }
 
     #[test]
     fn toggle_is_truthy_treats_numeric_zero_as_falsy() {

@@ -146,8 +146,8 @@ pub trait DynamicConfiguration: Send + Sync + Debug {
         self.get_bool("enable_getmore_argument_validation", true)
     }
 
-    fn enable_server_status_command(&self) -> bool {
-        self.get_bool("enable_server_status_command", true)
+    fn enable_native_server_status(&self) -> bool {
+        self.get_bool("enable_native_server_status", true)
     }
 
     fn enable_role_crud(&self) -> bool {

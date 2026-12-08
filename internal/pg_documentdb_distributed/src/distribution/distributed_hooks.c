@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/distribution/distributed_hooks.c
  *
@@ -23,6 +24,7 @@
 #include "utils/query_utils.h"
 #include "utils/guc_utils.h"
 #include "utils/version_utils.h"
+#include "utils/version_utils_private.h"
 #include "metadata/metadata_cache.h"
 #include "utils/documentdb_errors.h"
 
@@ -631,6 +633,14 @@ TryGetExtendedInitializedVersionRefreshQueryCore(void)
 }
 
 
+static void
+AppendDocumentDBServerStatusCore(pgbson_writer *writer)
+{
+	PgbsonWriterAppendUtf8(writer, "initializedVersion", -1,
+						   GetInitializedShortVersionStringForLogging());
+}
+
+
 static List *
 GetShardIdsForCollection(Oid relationOid)
 {
@@ -1025,6 +1035,7 @@ InitializeDocumentDBDistributedHooks(void)
 	try_get_extended_version_refresh_query_hook = TryGetExtendedVersionRefreshQueryCore;
 	try_get_extended_initialized_version_refresh_query_hook =
 		TryGetExtendedInitializedVersionRefreshQueryCore;
+	append_documentdb_server_status_hook = AppendDocumentDBServerStatusCore;
 	get_shard_ids_and_names_for_collection_hook = GetShardIdsAndNamesForCollectionCore;
 
 	get_pid_for_index_build_hook = GetPidForIndexBuildCore;

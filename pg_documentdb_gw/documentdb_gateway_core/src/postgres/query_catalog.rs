@@ -90,6 +90,7 @@ pub struct QueryCatalog {
     pub current_op: String,
     pub get_parameter: String,
     pub custom_action: String,
+    pub server_status: String,
     pub compact: String,
     pub kill_op: String,
     pub balancer_start: String,
@@ -507,6 +508,11 @@ impl QueryCatalog {
     }
 
     #[must_use]
+    pub fn server_status(&self) -> &str {
+        &self.server_status
+    }
+
+    #[must_use]
     pub fn create_role(&self) -> &str {
         &self.create_role
     }
@@ -716,6 +722,7 @@ pub fn create_query_catalog() -> QueryCatalog {
             users_info: "SELECT documentdb_api.users_info($1)".to_owned(),
             connection_status: "SELECT documentdb_api.connection_status($1)".to_owned(),
             custom_action: "SELECT documentdb_api.custom_action($1)".to_owned(),
+            server_status: "SELECT documentdb_api.server_status($1, $2)".to_owned(),
 
             // roles.rs
             create_role: "SELECT documentdb_api.create_role($1)".to_owned(),

@@ -9,6 +9,7 @@
 <!-- changelog v1.4-0 slot 4 -->
 
 <!-- changelog v1.4-0 slot 5 -->
+* Add a `server_status` command that accepts gateway identity in a separate BSON document, reports `process: "mongod"` and the current time from the backend, and preserves diagnostic sections and section toggles, using the last value for repeated opt-in toggles; expose binary-version diagnostics in an opt-in `documentdb` section with an augmentation hook; make the gateway command always available. *[Feature]*
 
 <!-- changelog v1.4-0 slot 6 -->
 

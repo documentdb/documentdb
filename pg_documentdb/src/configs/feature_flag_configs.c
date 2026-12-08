@@ -66,10 +66,6 @@ bool EnableSessionArgumentValidation = DEFAULT_ENABLE_SESSION_ARGUMENT_VALIDATIO
 #define DEFAULT_ENABLE_GETMORE_ARGUMENT_VALIDATION true
 bool EnableGetMoreArgumentValidation = DEFAULT_ENABLE_GETMORE_ARGUMENT_VALIDATION;
 
-/* Added in v1.2, enabled in v1.2, remove after v1.4 */
-#define DEFAULT_ENABLE_SERVER_STATUS_COMMAND true
-bool EnableServerStatusCommand = DEFAULT_ENABLE_SERVER_STATUS_COMMAND;
-
 /* Added on v1.2, enabled on v1.2, remove after v1.4 */
 #define DEFAULT_ENABLE_WRITE_CONCERN_VALIDATION true
 bool EnableWriteConcernValidation = DEFAULT_ENABLE_WRITE_CONCERN_VALIDATION;
@@ -814,17 +810,6 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		NULL,
 		&EnableGetMoreArgumentValidation,
 		DEFAULT_ENABLE_GETMORE_ARGUMENT_VALIDATION,
-		PGC_USERSET,
-		0,
-		NULL, NULL, NULL);
-
-	DefineCustomBoolVariable(
-		psprintf("%s.enable_server_status_command", prefix),
-		gettext_noop(
-			"Whether or not the gateways handle the serverStatus command. When disabled the command is reported as unsupported."),
-		NULL,
-		&EnableServerStatusCommand,
-		DEFAULT_ENABLE_SERVER_STATUS_COMMAND,
 		PGC_USERSET,
 		0,
 		NULL, NULL, NULL);
