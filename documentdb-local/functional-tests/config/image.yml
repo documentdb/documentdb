@@ -1,6 +1,6 @@
 schema_version: 1
 # Pin the manifest list digest so Docker auto-selects the correct platform (amd64/arm64).
-image: ghcr.io/documentdb/functional-tests@sha256:7f93d379dc731ea17c6dcfb0944f5b86207b03ff7029070423bf4457ef8b2940
+image: ghcr.io/documentdb/functional-tests@sha256:92d8fc017628416604cd60c5b60e794618a57b32883ab72e58754515c5fbf424
 source_ref: documentdb/functional-tests@main
-source_sha: 364acd89ab6f67acf2a2a6fd9d7c3161f4c0ece7
+source_sha: 417748913ff9dac132f32c146f9eb514eba82538
 updated_by: guanzhousong
