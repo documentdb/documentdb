@@ -58,7 +58,8 @@ wait_for_pg_ready() {
     interval=$((10#$interval))
     [ "$interval" -ge 1 ] || interval=1
     start=$SECONDS
-    while ! pg_isready -h localhost -p "$POSTGRESQL_PORT" >/dev/null 2>&1; do
+    # -d postgres: the default database is the user's, and each probe logged a FATAL for it.
+    while ! pg_isready -h localhost -p "$POSTGRESQL_PORT" -d postgres >/dev/null 2>&1; do
         [ $((SECONDS - start)) -lt "$pg_ready_timeout" ] || return 1
         sleep "$interval"
     done

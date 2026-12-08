@@ -107,7 +107,14 @@ Optional arguments:
   --password            Password for the DocumentDB user. REQUIRED.
                         Overrides PASSWORD environment variable; both are visible to docker inspect.
                         DOCUMENTDB_ALLOW_DEFAULT_PASSWORD=true gives a newly created user the public default (evaluation only).
+                        On an existing data volume the user's password is reset to this value on every boot;
+                        to manage it from a client instead, start with --create-user false.
+                        A value that starts with an option name (such as --help) has to come from
+                        PASSWORD or PASSWORD_FILE.
                         Not needed with --create-user false unless data is loaded.
+  --password-file       File holding the password, e.g. a Docker or Kubernetes secret (preferred:
+                        unlike PASSWORD it stays out of docker inspect). One trailing LF or CRLF is dropped.
+                        Overrides PASSWORD_FILE environment variable; cannot be combined with PASSWORD.
   --create-user         Specify whether to create a user. 
                         Defaults to $(documentdb_local_setting_default CREATE_USER).
   --start-pg            Start PostgreSQL (default: $(documentdb_local_setting_default START_POSTGRESQL)).
@@ -141,8 +148,9 @@ Optional arguments:
   --init-data-path [PATH]
                         Specify a directory containing JavaScript files for database initialization.
                         Files will be executed in alphabetical order using mongosh.
-                        Runs once per data volume (on a fresh volume), so scripts should be
-                        idempotent; a failed run is not retried on restart. To re-run, start
+                        Runs once per data volume (on a fresh volume, never on one that already
+                        holds collections), so scripts should be idempotent; a failed run is not
+                        retried on restart and keeps the container unhealthy. To re-run, start
                         with a fresh data volume.
                         Defaults to ${d_init}
                         Overrides INIT_DATA_PATH environment variable.
@@ -188,6 +196,13 @@ Optional arguments:
 EOF
 }
 
+documentdb_local_is_flag() {
+    case "$1" in
+        --disable-usage-telemetry|--disable-extended-rum|--skip-init-data|-h|--help) return 0 ;;
+    esac
+    documentdb_local_setting_row_by_flag "$1" >/dev/null
+}
+
 parse_args() {
     # Handle arguments. Every value flag is looked up in the settings table and
     # exported as its environment variable, so child processes see CLI values as
@@ -217,16 +232,30 @@ parse_args() {
                 continue ;;
         esac
         if ! _setting_row="$(documentdb_local_setting_row_by_flag "$1")"; then
-            echo "Unknown option $1" >&2
+            # Never echo a value: --password=SECRET or a stray secret would land in the logs.
+            if [[ $1 != -* ]]; then
+                echo "Unexpected argument; a value must follow its flag (the value is not shown)." >&2
+            elif [[ $1 == *=* ]] && documentdb_local_setting_row_by_flag "${1%%=*}" >/dev/null; then
+                echo "${1%%=*} takes its value as the next argument, not after '='." >&2
+            elif [[ $1 == *=* ]] && documentdb_local_is_flag "${1%%=*}"; then
+                echo "${1%%=*} takes no value." >&2
+            else
+                # A value can start with '-' too (--password a -b), so not even the name.
+                echo "Unknown option (not shown); run with --help for the options." >&2
+            fi
             exit 1
         fi
         _setting_var="${_setting_row#*|}"
         _setting_var="${_setting_var%%|*}"
-        if [ $# -lt 2 ] || [ -z "$2" ]; then
+        # A flag as the value means the real value is missing (--username --password x).
+        if [ $# -lt 2 ] || [ -z "$2" ] || documentdb_local_is_flag "${2%%=*}"; then
             # A missing or empty value would read as "not set" and take the
             # default silently; fail loudly instead.
             _setting_allowed="$(documentdb_local_setting_allowed "${_setting_var}")"
             echo "$1 requires a value${_setting_allowed:+: ${_setting_allowed}}." >&2
+            if [ $# -ge 2 ] && [ -n "$2" ]; then
+                echo "The next argument was read as an option; a value that starts with an option name has to come from the ${_setting_var} environment variable$([ "${_setting_var}" != PASSWORD ] || echo ' or PASSWORD_FILE')." >&2
+            fi
             exit 1
         fi
         export "${_setting_var}=$2"
@@ -249,38 +278,82 @@ apply_setting_defaults() {
         exit 1
     fi
 
+    # Docker and Kubernetes secrets: a mounted file keeps the password out of docker inspect.
+    if [ -n "${PASSWORD_FILE:-}" ]; then
+        if [ -n "${PASSWORD:-}" ]; then
+            echo "Error: set either PASSWORD (--password) or PASSWORD_FILE (--password-file), not both." >&2
+            exit 1
+        fi
+        if [ ! -f "$PASSWORD_FILE" ] || [ ! -r "$PASSWORD_FILE" ]; then
+            echo "Error: PASSWORD_FILE '$PASSWORD_FILE' is not a readable file." >&2
+            exit 1
+        fi
+        # As documentdb_read_password in the packaged tools: read -d '' succeeds only on a NUL, which
+        # $(< ...) would drop silently; one trailing LF or CRLF goes, a Windows-edited secret keeps working.
+        if IFS= read -r -d '' PASSWORD < "$PASSWORD_FILE"; then
+            echo "Error: PASSWORD_FILE '$PASSWORD_FILE' contains a NUL byte." >&2
+            exit 1
+        fi
+        if [[ $PASSWORD == *$'\n' ]]; then
+            PASSWORD="${PASSWORD%?}"
+            [[ $PASSWORD != *$'\r' ]] || PASSWORD="${PASSWORD%?}"
+        fi
+        if [ -z "$PASSWORD" ]; then
+            echo "Error: PASSWORD_FILE '$PASSWORD_FILE' is empty." >&2
+            exit 1
+        fi
+        if ! password_is_usable "$PASSWORD"; then
+            echo "Error: PASSWORD_FILE '$PASSWORD_FILE' ${DOCUMENTDB_LOCAL_PASSWORD_RULE}" >&2
+            exit 1
+        fi
+        # Consumed: the ownership repair re-runs this script, which would see both.
+        export PASSWORD
+        unset PASSWORD_FILE
+    fi
+
     # Record which settings the operator supplied (CLI flag or non-empty
     # environment variable) BEFORE any default is applied. Two things read this:
     # the default-password refusal, and the TOAST resolution, which fails
     # loudly on an explicit request the build cannot honour but degrades quietly
     # for the built-in default.
-    DOCUMENTDB_LOCAL_EXPLICIT=" "
-    for _setting_row in "${DOCUMENTDB_LOCAL_SETTINGS[@]}"; do
-        IFS='|' read -r _f _setting_var _setting_default _setting_type _setting_label <<< "${_setting_row}"
-        if [ -n "${!_setting_var:-}" ]; then
-            DOCUMENTDB_LOCAL_EXPLICIT="${DOCUMENTDB_LOCAL_EXPLICIT}${_setting_var} "
-        elif [ -n "${_setting_default}" ] && [ "${_setting_var}" != "DOCUMENTDB_TOAST_COMPRESSION" ]; then
-            # Inside the image the Dockerfile's ENV block already supplies these;
-            # the table default is what makes a source-checkout run work.
-            export "${_setting_var}=${_setting_default}"
-        fi
-    done
+    # The ownership repair re-runs this script with the defaults below exported;
+    # the inherited record keeps them from passing as supplied.
+    if [ -z "${DOCUMENTDB_LOCAL_EXPLICIT:-}" ]; then
+        DOCUMENTDB_LOCAL_EXPLICIT=" "
+        for _setting_row in "${DOCUMENTDB_LOCAL_SETTINGS[@]}"; do
+            IFS='|' read -r _f _setting_var _setting_default _setting_type _setting_label <<< "${_setting_row}"
+            if [ -n "${!_setting_var:-}" ]; then
+                DOCUMENTDB_LOCAL_EXPLICIT="${DOCUMENTDB_LOCAL_EXPLICIT}${_setting_var} "
+            elif [ -n "${_setting_default}" ] && [ "${_setting_var}" != "DOCUMENTDB_TOAST_COMPRESSION" ]; then
+                # Inside the image the Dockerfile's ENV block already supplies these;
+                # the table default is what makes a source-checkout run work.
+                export "${_setting_var}=${_setting_default}"
+            fi
+        done
+        export DOCUMENTDB_LOCAL_EXPLICIT
+    fi
 
     # The built-in password is public; a defaulted username behind a real one is harmless.
     if ! setting_is_explicit PASSWORD; then
         if [ "${DOCUMENTDB_ALLOW_DEFAULT_PASSWORD:-false}" = "true" ]; then
-            echo "WARNING: DOCUMENTDB_ALLOW_DEFAULT_PASSWORD=true: no password supplied, so the public built-in password '${PASSWORD}' is used to create user '${USERNAME}' (an existing user keeps its password; --create-user false creates none). Anyone who knows it can log in; use this only for short-lived local evaluation." >&2
+            echo "WARNING: DOCUMENTDB_ALLOW_DEFAULT_PASSWORD=true: no password supplied, so the public built-in password '$(documentdb_local_setting_default PASSWORD)' is used to create user '${USERNAME}' (an existing user keeps its password; --create-user false creates none). Anyone who knows it can log in; use this only for short-lived local evaluation." >&2
         elif [ "${CREATE_USER}" = "false" ]; then
             # No user is created, so nothing gets the public password; loading data still needs the real one.
             export PASSWORD=""
         else
             cat >&2 <<'EOF'
-Error: no password was supplied. Set PASSWORD (docker run -e PASSWORD=<password> ...) or pass --password <password>.
-On an existing data volume, the user keeps the password it was created with.
+Error: no password was supplied. Set PASSWORD_FILE to a mounted secret file, set PASSWORD (docker run -e PASSWORD=<password> ...), or pass --password <password>.
+On an existing data volume, the supplied password replaces the user's current one.
 For short-lived local evaluation only, DOCUMENTDB_ALLOW_DEFAULT_PASSWORD=true gives a newly created user the public built-in password.
 EOF
             exit 1
         fi
+    fi
+
+    # Creating or resetting the user with it would store a password no client can send.
+    if [ "${CREATE_USER}" != "false" ] && setting_is_explicit PASSWORD && ! password_is_usable "$PASSWORD"; then
+        echo "Error: the password (PASSWORD, --password or PASSWORD_FILE) ${DOCUMENTDB_LOCAL_PASSWORD_RULE}" >&2
+        exit 1
     fi
 
     # The one computed default: the user this process runs as.
@@ -312,7 +385,12 @@ validate_settings() {
         case "${_setting_type}" in
             uint)
                 if ! [[ "${_setting_value}" =~ ^[0-9]+$ ]]; then
-                    echo "Invalid ${_setting_label} value ${_setting_value}, must be a number" >&2
+                    echo "Invalid ${_setting_label} value, must be a number" >&2
+                    exit 1
+                fi
+                # Only the ports are uint; $(( )) wraps a long value (18446744073709578633 is 27017) past the range check.
+                if ! [[ "${_setting_value}" =~ ^0*[0-9]{1,5}$ ]]; then
+                    echo "Error: ${_setting_var} is out of range; use 1-65535." >&2
                     exit 1
                 fi
                 export "${_setting_var}=$((10#${_setting_value}))" ;;
@@ -327,13 +405,13 @@ validate_settings() {
                 # an unusual spelling would make turning the feature off break
                 # the container instead.
                 if ! _setting_normalized="$(documentdb_local_parse_boolish "${_setting_value}")"; then
-                    echo "Warning: unrecognized ${_setting_label} value '${_setting_value}'; treating it as false. Use true or false." >&2
+                    echo "Warning: unrecognized ${_setting_label} value; treating it as false. Use true or false." >&2
                 fi
                 export "${_setting_var}=${_setting_normalized}" ;;
             enum:*)
                 # One member, not a run of them: "allowTLS,requireTLS" is a substring of the list.
                 if [[ "${_setting_value}" == *,* || ",${_setting_type#enum:}," != *",${_setting_value},"* ]]; then
-                    echo "Invalid ${_setting_label} value '${_setting_value}', must be one of: $(documentdb_local_setting_allowed "${_setting_var}")" >&2
+                    echo "Invalid ${_setting_label} value, must be one of: $(documentdb_local_setting_allowed "${_setting_var}")" >&2
                     exit 1
                 fi ;;
         esac
@@ -346,6 +424,22 @@ validate_settings() {
         echo "Error: Both CERT_PATH and KEY_FILE must be set together, or neither should be set." >&2
         exit 1
     fi
+    # Caught here, a bad port fails in a second instead of after the 60 s gateway wait or as a gateway panic.
+    for _port_var in DOCUMENTDB_PORT POSTGRESQL_PORT; do
+        if [ "${!_port_var}" -lt 1 ] || [ "${!_port_var}" -gt 65535 ]; then
+            echo "Error: $_port_var is out of range; use 1-65535." >&2
+            exit 1
+        fi
+    done
+    unset _port_var
+    # --start-pg false still expects PostgreSQL on localhost at the PostgreSQL port.
+    if [ "$DOCUMENTDB_PORT" -eq "$POSTGRESQL_PORT" ]; then
+        echo "Error: the gateway port and the PostgreSQL port must differ." >&2
+        exit 1
+    fi
+
+    # prepare_data_path checks it again after the repair, which can expose it.
+    init_data_path_awaits_repair || check_init_data_path
 
     # SKIP_INIT_DATA is the legacy negative spelling of INIT_DATA. Reconcile
     # once, then only INIT_DATA is consulted: an unset INIT_DATA follows
@@ -408,6 +502,7 @@ check_credentials() {
     # with an empty/new data volume.
     INIT_MARKER_DIR="$DATA_PATH/.documentdb-local"
     custom_attempt_marker="$INIT_MARKER_DIR/custom_data_attempted"
+    custom_success_marker="$INIT_MARKER_DIR/custom_data_succeeded"
     sample_init_marker="$INIT_MARKER_DIR/sample_data_initialized"
 
     # Reject a username the gateway would refuse at authentication time (a
@@ -425,9 +520,68 @@ check_credentials() {
 check_username_in_use() {
     if [ "$CREATE_USER" != "false" ] \
             || { [ "$INIT_DATA" = "true" ] && [ ! -f "$sample_init_marker" ]; } \
-            || { [ -n "$(ls -A "$INIT_DATA_PATH"/*.js 2>/dev/null)" ] \
-                && [ ! -f "$custom_attempt_marker" ]; }; then
+            || { has_init_scripts && [ ! -f "$custom_attempt_marker" ] && [ ! -f "$custom_success_marker" ]; }; then
         USERNAME_IN_USE=true bash "$entrypoint_dir/documentdb_validate_username.sh" \
             "$USERNAME" "$CONFIG_DIR/SetupConfiguration.json" || exit 1
+    fi
+}
+
+# A typo'd path used to load nothing and say only "No initialization data loaded."
+# An unreadable one loaded nothing either.
+check_init_data_path() {
+    # The default may simply be absent; a mount there has to be usable.
+    [ "$INIT_DATA_PATH" != "$(documentdb_local_setting_default INIT_DATA_PATH)" ] || [ -e "$INIT_DATA_PATH" ] || return 0
+    [ -d "$INIT_DATA_PATH" ] && [ -r "$INIT_DATA_PATH" ] && [ -x "$INIT_DATA_PATH" ] && return 0
+    echo "Error: --init-data-path / INIT_DATA_PATH '$INIT_DATA_PATH' is not a readable directory in this container; mount your scripts there or fix the path." >&2
+    exit 1
+}
+
+# The repair can only make usable a path inside the data directory, and only when
+# part of it cannot be searched or read yet. Both paths are resolved first: either
+# may reach the data directory through a symlink, and -m resolves past a
+# directory that cannot be searched yet.
+init_data_path_awaits_repair() {
+    [ "$START_POSTGRESQL" = "true" ] || return 1
+    local real init p
+    real="$(readlink -m -- "$DATA_PATH" 2>/dev/null)" || real="$DATA_PATH"
+    init="$(readlink -m -- "$INIT_DATA_PATH" 2>/dev/null)" || init="$INIT_DATA_PATH"
+    toast_path_inside "$real" "$init" || return 1
+    p="$init"
+    while [ ! -e "$p" ]; do p="$(dirname "$p")"; done
+    [ ! -x "$p" ] || { [ "$p" = "$init" ] && [ ! -r "$p" ]; }
+}
+
+DOCUMENTDB_LOCAL_PASSWORD_RULE="must be one line of UTF-8 text without control characters."
+
+# As documentdb_check_password in the packaged tools: the backend passes pure ASCII
+# through SASLprep unchecked and clients refuse ASCII controls, so refuse controls
+# (C0, DEL, C1) and invalid UTF-8, which jq would turn into U+FFFD. iconv to UTF-16,
+# as glibc's UTF-8 to UTF-8 passes code points above U+10FFFF; it starts with an
+# empty environment, as an exported variable may hold the password.
+password_is_usable() {
+    local LC_ALL=C
+    [[ -n "$1" && "$1" != *[[:cntrl:]]* && "$1" != *$'\xc2'[$'\x80'-$'\x9f']* ]] || return 1
+    [[ "$1" != *[![:print:]]* ]] && return 0
+    printf '%s' "$1" | (exec -c iconv -f UTF-8 -t UTF-16) >/dev/null 2>&1
+}
+
+# A glob loop, not ls: a large script directory would exceed the argument limit and look empty.
+# Regular files only, like init_documentdb_data.sh.
+has_init_scripts() {
+    local f
+    for f in "$INIT_DATA_PATH"/*.js; do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
+# With --create-user false only a supplied password is the user's, never the opt-in default; a data load
+# without one has to stop before anything starts. Called, like check_username_in_use, once the data directory is readable.
+refuse_passwordless_pending_load() {
+    { [ "$CREATE_USER" = "false" ] && ! setting_is_explicit PASSWORD; } || return 0
+    if { [ "$INIT_DATA" = "true" ] && [ ! -f "$sample_init_marker" ]; } \
+            || { has_init_scripts && [ ! -f "$custom_attempt_marker" ] && [ ! -f "$custom_success_marker" ]; }; then
+        echo "Error: loading data needs the password of '$USERNAME', which --create-user false does not set. Supply it with PASSWORD_FILE, PASSWORD or --password." >&2
+        exit 1
     fi
 }

@@ -26,9 +26,9 @@ generator works in its place).
 ```bash
 cd documentdb-local/examples/docker-compose
 
-# 1. Generate credentials for this run. They live only in your shell
-#    environment -- nothing is written to disk, and you get a fresh secret
-#    every time rather than reusing one committed to a file.
+# 1. Generate credentials for this run: a fresh secret every time rather
+#    than one committed to a file. Docker keeps them in the container's
+#    configuration, where `docker inspect` shows them.
 export DOCUMENTDB_USERNAME=appuser
 export DOCUMENTDB_PASSWORD="$(openssl rand -base64 24)"
 
@@ -104,12 +104,34 @@ Pick any username that does not start with a reserved role prefix —
 The gateway would refuse such a name at authentication time, so the container
 rejects it at startup rather than coming up with a login that can never work.
 
-Because the password is generated per run, treat the stack as disposable: to
-rotate credentials, tear it down (`docker compose down -v`, which also clears
-the data volume — use the placeholder form above if the variables are gone)
-and repeat step 1. Restarting an existing stack with a new password will not
-change the already-provisioned user — that user is created once, on a fresh
-data volume.
+To change the password, export the new one and run `docker compose up -d`
+again: that recreates the container, which resets the user's password on boot
+and keeps the data (`docker compose restart` keeps the old one). Every boot
+does this, so a password changed from a client is reset at the next start; to
+manage it from a client, replace the `PASSWORD` line with
+`CREATE_USER: "false"` (`--create-user false`) once the user exists. To start
+from scratch instead, tear it down with `docker compose down -v` (which also
+clears the data volume; use the placeholder form above if the variables are
+gone) and repeat steps 1 and 2.
+
+`docker inspect` shows a password passed as `PASSWORD`. To keep it out, put
+it in a file the container's user can read and replace the `PASSWORD` line
+with a Compose secret:
+
+```yaml
+services:
+  documentdb:
+    environment:
+      PASSWORD_FILE: /run/secrets/documentdb_password
+    secrets:
+      - documentdb_password
+secrets:
+  documentdb_password:
+    file: ./documentdb_password.txt
+```
+
+Compose does not notice a change to that file: after editing it, run
+`docker compose up -d --force-recreate` to apply the new password.
 
 To move to a newer release, `docker compose pull && docker compose up -d`
 keeps the volume, and the container updates the extensions on it at start.
@@ -135,9 +157,9 @@ healthy only when all of the following hold:
    settings to `/tmp/documentdb-local-runtime.env` only after initialization
    (including sample/custom data seeding) finishes. Services gated on
    `depends_on: condition: service_healthy` therefore never start against a
-   database that is still initializing. (One deliberate exception: after a
-   *failed* custom seed, a restarted container comes up — and reports
-   healthy — without re-running the scripts; see "Seeding data".)
+   database that is still initializing. After a *failed* custom seed, a
+   restarted container comes up without re-running the scripts but keeps
+   reporting unhealthy; see "Seeding data".
 2. **PostgreSQL accepts connections** on `localhost`, where the gateway in
    this image always dials it. This is probed whether PostgreSQL runs inside
    this container (the default) or is started externally and shared into its
@@ -225,8 +247,9 @@ Each seeding path runs on the first boot of a fresh data volume and is
 skipped on later boots once it succeeded. On failure the container exits,
 and the two paths then differ: a failed **custom** seed is *not* retried on
 restart — the scripts may have partially applied and are not assumed
-idempotent, so the container comes back up (and reports healthy) without
-them; a failed **sample-data** seed is retried on every boot until it
+idempotent, so the container comes back up without them but reports
+unhealthy until you recreate the volume or remove the init scripts; a
+failed **sample-data** seed is retried on every boot until it
 succeeds. Either way, recreate the volume (`down -v`) to re-seed from
 scratch.
 
