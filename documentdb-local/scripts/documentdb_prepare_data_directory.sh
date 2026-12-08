@@ -171,6 +171,16 @@ binary_pg_major() {
     printf '%s\n' "$out"
 }
 
+# template_matches_image_major <dir>: a template of another major would only be
+# copied to be refused below, leaving the copy behind; an empty path then gets a
+# clean initialization instead. An indeterminate image major does not block it.
+template_matches_image_major() {
+    local image tpl=""
+    image=$(binary_pg_major) || return 0
+    [ -f "$1/PG_VERSION" ] && tpl=$({ tr -d '[:space:]' < "$1/PG_VERSION"; } 2>/dev/null)
+    [ "$tpl" = "$image" ]
+}
+
 if [ -f "$data_path/$template_marker_rel" ]; then
     # data_pg_major stays empty unless PG_VERSION is readable AND numeric, so
     # a garbage file can never be echoed back as "a PostgreSQL <garbage>
@@ -222,7 +232,8 @@ elif [ "$data_path" != "$template_path" ] && \
      [ -f "$template_path/$template_marker_rel" ] && \
      [ ! -f "$data_path/PG_VERSION" ] && \
      [ -z "$(ls -A "$data_path" 2>/dev/null)" ] && \
-     template_is_pristine "$template_path"; then
+     template_is_pristine "$template_path" && \
+     template_matches_image_major "$template_path"; then
     # A custom, still-empty data path: instantiate it from the pristine baked
     # template instead of running full initialization.
     echo "Populating empty data directory $data_path from the pre-initialized template."
@@ -253,5 +264,18 @@ fi
 
 if [ "$needs_reinit" = "true" ]; then
     exit 10
+fi
+
+# Otherwise PostgreSQL fails with a reason only pglog.log inside the volume shows.
+# A regular file only: reading a FIFO would block the boot.
+data_pg_major=""
+if [ -f "$data_path/PG_VERSION" ]; then
+    data_pg_major=$({ tr -d '[:space:]' < "$data_path/PG_VERSION"; } 2>/dev/null) || data_pg_major=""
+fi
+image_pg_major=$(binary_pg_major) || image_pg_major=""
+case "$data_pg_major" in ''|*[!0-9]*) data_pg_major="" ;; esac
+if [ -n "$data_pg_major" ] && [ -n "$image_pg_major" ] && [ "$data_pg_major" != "$image_pg_major" ]; then
+    echo "Error: $data_path holds a PostgreSQL ${data_pg_major} cluster, but this image runs PostgreSQL ${image_pg_major}. Start it with the PostgreSQL ${data_pg_major} image (tag pg${data_pg_major}-<version>), or dump the data with that image and restore it into a new volume." >&2
+    exit 1
 fi
 exit 0

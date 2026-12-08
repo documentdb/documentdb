@@ -13,9 +13,9 @@
 #      settings to $DOCUMENTDB_RUNTIME_STATE_FILE only after initialization
 #      (including sample/custom data seeding) completes, so orchestrators
 #      gated on `service_healthy` never start against a database that is
-#      still initializing. (A custom seed that failed on an earlier boot is
-#      deliberately skipped on restart and the container reports healthy
-#      without it — see the entrypoint's one-shot marker handling.)
+#      still initializing. A custom seed that failed on an earlier boot is
+#      skipped on restart (see the entrypoint's one-shot markers) and keeps
+#      the container unhealthy, since its data may be missing.
 #   2. PostgreSQL accepts connections on localhost. Probed unconditionally:
 #      the gateway in this image always dials localhost — its PostgresHostName
 #      config key is absent from SetupConfiguration.json and defaults to
@@ -87,9 +87,15 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
     case "${line%%=*}" in
         DOCUMENTDB_PORT) documentdb_port="$value" ;;
         POSTGRESQL_PORT) postgresql_port="$value" ;;
+        CUSTOM_INIT_DATA_FAILED) custom_init_data_failed="$value" ;;
     esac
 done
 exec 3<&-
+
+if [ "${custom_init_data_failed:-false}" = "true" ]; then
+    echo "unhealthy: the init scripts failed on an earlier boot of this data volume and are not re-run; start with a fresh volume to retry, or without the init scripts to use it as it is"
+    exit 1
+fi
 
 if [ "$#" -ge 1 ] && [ -n "$1" ]; then
     documentdb_port="$1"
@@ -126,7 +132,8 @@ if ! command -v pg_isready >/dev/null 2>&1; then
     echo "unhealthy: pg_isready not found, cannot probe PostgreSQL on localhost:$postgresql_port"
     exit 1
 fi
-if ! pg_isready -q -h localhost -p "$postgresql_port"; then
+# -d postgres: the default database is the user's, and each probe logged a FATAL for it.
+if ! pg_isready -q -h localhost -p "$postgresql_port" -d postgres; then
     echo "unhealthy: PostgreSQL is not accepting connections on localhost:$postgresql_port"
     exit 1
 fi

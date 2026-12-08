@@ -23,6 +23,7 @@ DOCUMENTDB_PORT="$(documentdb_local_setting_default DOCUMENTDB_PORT)"
 # before the first user script runs, so a non-idempotent init that fails partway is not
 # re-run on a restart and cannot loop. Empty for built-in sample data, which is idempotent.
 ATTEMPT_MARKER=""
+COUNT_COLLECTIONS="false"
 
 # Print usage information
 usage() {
@@ -43,6 +44,7 @@ Options:
                                user script runs, making custom initialization one-shot per
                                data volume. If it cannot be written, initialization is aborted
                                before any data is touched. Omit for idempotent built-in data.
+  --count-collections          Internal: print how many databases hold collections, and exit.
 
 Password handling:
   The password MUST be supplied via the DOCUMENTDB_PASSWORD environment
@@ -89,6 +91,10 @@ while [[ $# -gt 0 ]]; do
         --attempt-marker)
             ATTEMPT_MARKER="$2"
             shift 2
+            ;;
+        --count-collections)
+            COUNT_COLLECTIONS="true"
+            shift
             ;;
         -p|--password)
             # The -p / --password flag was intentionally removed because it
@@ -147,6 +153,9 @@ db = connect(uri);
 
 if (initMode === 'ping') {
     db.runCommand({ ping: 1 });
+} else if (initMode === 'count') {
+    // The gateway lists only databases that hold a collection.
+    print(db.adminCommand({ listDatabases: 1, nameOnly: true }).databases.length);
 } else if (initFile) {
     // Preserve the historical default database ('test') for user-supplied
     // init scripts that reference the ambient `db` without calling use().
@@ -281,6 +290,11 @@ main() {
     # Wait for DocumentDB to be ready
     if ! wait_for_documentdb; then
         exit 1
+    fi
+
+    if [ "$COUNT_COLLECTIONS" = "true" ]; then
+        run_mongosh_script "" "count"
+        exit
     fi
     
     # Use custom initialization data

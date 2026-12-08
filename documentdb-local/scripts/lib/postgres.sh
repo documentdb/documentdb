@@ -42,13 +42,16 @@ prepare_data_path() {
     fi
 
     # Again after the repair, which can expose markers or seed scripts.
-    if [ "$CREATE_USER" = "false" ]; then
-        local refusal
-        refusal=$(check_username_in_use 2>&1) || {
-            printf '%s\n' "$refusal" | tee -a "$ENTRYPOINT_LOG" >&6
-            exit 1
-        }
-    fi
+    local refusal
+    refusal=$({
+        check_init_data_path
+        if [ "$CREATE_USER" = "false" ]; then
+            check_username_in_use && refuse_passwordless_pending_load
+        fi
+    } 2>&1) || {
+        printf '%s\n' "$refusal" | tee -a "$ENTRYPOINT_LOG" >&6
+        exit 1
+    }
 
     # Adopt the image-baked, pre-initialized data directory when one is present
     # so first boot skips initdb + CREATE EXTENSION. See that script for the
@@ -57,13 +60,15 @@ prepare_data_path() {
     # major and the server bootstrap must force a clean re-initialization;
     # any other nonzero status is a real failure.
     force_reinit_args=()
-    bash "$entrypoint_dir/documentdb_prepare_data_directory.sh" "$DATA_PATH"
-    prepare_data_dir_rc=$?
+    # Its refusals (another major) end the boot, so they bypass the stderr tee like the ones above.
+    { bash "$entrypoint_dir/documentdb_prepare_data_directory.sh" "$DATA_PATH" 2>&1 1>&3 \
+        | tee -a "$ENTRYPOINT_LOG" >&6; } 3>&1
+    prepare_data_dir_rc=${PIPESTATUS[0]}
     case "$prepare_data_dir_rc" in
         0) ;;
         10) force_reinit_args+=(-c) ;;
         *)
-            echo "Error: preparing the data directory failed (status ${prepare_data_dir_rc})." >&2
+            echo "Error: preparing the data directory failed (status ${prepare_data_dir_rc})." | tee -a "$ENTRYPOINT_LOG" >&6
             exit "$prepare_data_dir_rc" ;;
     esac
 }
@@ -119,6 +124,10 @@ run_start_oss_server() {
     kill "$record_watch_pid" 2>/dev/null
     wait "$record_watch_pid" 2>/dev/null
     if [ "$start_oss_server_rc" -ne 0 ]; then
+        # start_oss_server.sh's advice for this case (pass -c) is not something a container user can do.
+        if [ ! -f "$DATA_PATH/PG_VERSION" ] && [ -n "$(ls -A "$DATA_PATH" 2>/dev/null)" ]; then
+            echo "Error: $DATA_PATH is not empty but holds no PostgreSQL data directory (no PG_VERSION); ignore the -c advice above. Mount an empty directory or an existing documentdb-local data volume there, or choose another --data-path." | tee -a "$ENTRYPOINT_LOG" >&6
+        fi
         # $? here is tee's, so the script's own status has to be read
         # explicitly. A setup step that fails *after* the postmaster
         # daemonized (e.g. CREATE EXTENSION) otherwise leaves postmaster.pid
@@ -207,9 +216,10 @@ wait_until_accepting_connections() {
 }
 
 # A newer image on an older data volume runs the new libraries against the old
-# extension catalog, where some commands fail with InternalError. Update the
-# catalog before the gateway starts, in one transaction so a failure leaves it
-# as it was.
+# extension catalog, where some commands fail with InternalError. A first boot
+# killed before start_oss_server.sh's CREATE EXTENSION finished leaves a cluster
+# it never sets up again. Update the catalog, then create what is missing,
+# before the gateway starts, in one transaction so a failure leaves it as it was.
 update_documentdb_extensions() {
     local pending name installed default updates="" sql=""
     if ! pending="$(psql -p "$POSTGRESQL_PORT" -U "$OWNER" -d postgres -X -tA -v ON_ERROR_STOP=1 <<'SQL'
@@ -232,15 +242,41 @@ SQL
         updates="${updates:+$updates, }$name $installed -> $default"
         sql="${sql}ALTER EXTENSION $name UPDATE;"$'\n'
     done <<< "$pending"
-    [ -n "$sql" ] || return 0
 
-    echo "Updating the DocumentDB extensions on this data volume: $updates"
-    if ! printf 'BEGIN;\n%sCOMMIT;\n' "$sql" \
+    [ -z "$updates" ] || echo "Updating the DocumentDB extensions on this data volume: $updates"
+    if ! { printf 'BEGIN;\n%s' "$sql"; missing_documentdb_extensions_sql; printf 'COMMIT;\n'; } \
             | psql -p "$POSTGRESQL_PORT" -U "$OWNER" -d postgres -X -q -v ON_ERROR_STOP=1; then
-        echo "Error: updating the DocumentDB extensions failed and was rolled back; the data volume is unchanged. See $DATA_PATH/pglog.log." >&2
+        echo "Error: updating the DocumentDB extensions failed and was rolled back; the data volume is unchanged. See $DATA_PATH/pglog.log. If it says documentdb_core must be in shared_preload_libraries, the volume lacks the preload settings; one whose first boot stopped early and holds no data can be recreated." >&2
         exit 1
     fi
-    echo "DocumentDB extensions updated."
+    [ -z "$updates" ] || echo "DocumentDB extensions updated."
+}
+
+# After the updates: the extended_rum install SQL needs the current documentdb.
+# Without the preloaded library its CREATE fails, so such volumes stay on plain rum.
+missing_documentdb_extensions_sql() {
+    cat <<'SQL'
+DO $create_documentdb$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'documentdb') THEN
+        RAISE WARNING 'documentdb is not created on this data volume (an interrupted first boot?); creating it now.';
+        CREATE EXTENSION documentdb CASCADE;
+    END IF;
+END;
+$create_documentdb$;
+DO $extended_rum$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'documentdb_extended_rum')
+          AND EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'documentdb_extended_rum')
+          AND 'pg_documentdb_extended_rum' IN (
+              SELECT regexp_replace(btrim(lib, E' \t\n"'), '^.*/|\.so$', '', 'g')
+              FROM unnest(string_to_array(current_setting('shared_preload_libraries'), ',')) AS lib) THEN
+        RAISE WARNING 'documentdb_extended_rum is not created on this data volume (an interrupted first boot?); creating it now.';
+        CREATE EXTENSION documentdb_extended_rum;
+    END IF;
+END;
+$extended_rum$;
+SQL
 }
 
 configure_running_postgresql() {
