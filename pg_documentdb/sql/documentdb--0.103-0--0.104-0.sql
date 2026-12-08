@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "udfs/query/bson_orderby--0.104-0.sql"
 #include "operators/bson_orderby_operators--0.104-0.sql"
 #include "operators/bson_btree_orderby_operators_family--0.104-0.sql"

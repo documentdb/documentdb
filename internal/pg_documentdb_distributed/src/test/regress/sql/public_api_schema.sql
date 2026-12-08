@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- show all functions exported in documentdb_api_distributed
 \df documentdb_api_distributed.*
 

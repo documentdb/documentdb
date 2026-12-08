@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 1500000;
 SET documentdb.next_collection_id TO 1500;
@@ -57,6 +59,8 @@ BEGIN;
 set local enable_seqscan = off;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/bson_dollar_ops_basic_text_ops_tests_explain_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 /* validate explain */
 EXPLAIN (COSTS OFF) SELECT object_id, document FROM documentdb_api.collection('db','queryregexopstest') WHERE document @~ '{ "a.b": "^.+$" }';
                                                         QUERY PLAN                                                         

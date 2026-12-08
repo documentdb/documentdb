@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_with_expr_accumulators_parallel_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_api_catalog,documentdb_api_internal,documentdb_core,pg_catalog;
 -- =============================================================================
 -- Regression: with-expr $min / $max / $first / $last accumulators under
@@ -159,7 +163,7 @@ SELECT COUNT(*) FROM (
     SELECT documentdb_api.insert_one('db','par_grp_pipeline',
         FORMAT('{ "_id": %s, "g": %s, "v": "val_%s" }', i, i % 3, lpad(i::text, 6, '0'))::documentdb_core.bson)
     FROM generate_series(1, 5000) i) ins;
-psql:sql/bson_with_expr_accumulators_parallel_tests.sql:109: NOTICE:  creating collection
+psql:sql/bson_with_expr_accumulators_parallel_tests.sql:112: NOTICE:  creating collection
  count 
 -------
   5000

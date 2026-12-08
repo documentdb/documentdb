@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_composite_or_group_count_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.next_collection_id TO 49400;
 SET documentdb.next_collection_index_id TO 49400;
@@ -32,7 +36,7 @@ SET enable_bitmapscan TO off;
 -- Non-multi-key composite index over the scalar (cat, sub, ord) predicate keys.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('grpq_db',
     '{ "createIndexes": "docs", "indexes": [ { "key": { "cat": 1, "sub": 1, "ord": -1 }, "name": "idx_cat_sub_ord", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_group_count_tests.sql:37: NOTICE:  creating collection
+psql:sql/bson_composite_or_group_count_tests.sql:40: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /*
  * __API_SCHEMA_V2__.update processes a documentdb update wire-protocol command.

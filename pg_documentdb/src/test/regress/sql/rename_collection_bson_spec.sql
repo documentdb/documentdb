@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for rename_collection BSON signature: rename_collection(bson)
 -- This is the new signature used by the Gateway
 SET search_path TO documentdb_api_catalog;

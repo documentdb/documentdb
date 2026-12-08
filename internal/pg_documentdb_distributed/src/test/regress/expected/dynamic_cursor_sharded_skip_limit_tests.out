@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 -- Tier 3 regression guard: dynamic cursors on a SHARDED collection.
 --
 -- These sharded queries fall back from dynamic cursors to legacy streaming

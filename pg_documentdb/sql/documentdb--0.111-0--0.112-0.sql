@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 ALTER TABLE __API_CATALOG_SCHEMA__.collections ADD COLUMN IF NOT EXISTS options __CORE_SCHEMA__.bson DEFAULT NULL;
 
 -- Revoke public execute on all functions, procedures and aggregates in documentdb_api_v2 schema

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION assert_count_regex5(expected_row_count int, query documentdb_core.bson)
  RETURNS void
  LANGUAGE plpgsql

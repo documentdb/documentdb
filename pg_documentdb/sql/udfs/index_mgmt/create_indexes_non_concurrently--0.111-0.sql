@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * This is nearly same as calling __API_SCHEMA__.create_indexes() within a
  * transaction block.

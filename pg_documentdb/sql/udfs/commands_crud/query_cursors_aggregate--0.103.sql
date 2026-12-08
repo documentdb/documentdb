@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- CODESYNC: See PostProcessCursorPage at src/commands/cursors.c when modifying the OUT variables
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.aggregate_cursor_first_page(
     database text, commandSpec __CORE_SCHEMA_V2__.bson, cursorId int8 DEFAULT 0, OUT cursorPage __CORE_SCHEMA_V2__.bson, OUT continuation __CORE_SCHEMA_V2__.bson, OUT persistConnection bool, OUT cursorId int8)

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.index_build_is_in_progress(
     p_index_id int)
  RETURNS boolean

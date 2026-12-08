@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 SET documentdb.next_collection_id TO 782500;
 SET documentdb.next_collection_index_id TO 782500;

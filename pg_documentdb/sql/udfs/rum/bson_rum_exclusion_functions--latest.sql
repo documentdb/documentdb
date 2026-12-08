@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_unique_exclusion_index_equal(
     __API_CATALOG_SCHEMA__.shard_key_and_document, __API_CATALOG_SCHEMA__.shard_key_and_document)
  RETURNS boolean

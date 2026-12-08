@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __CORE_SCHEMA__.bson_hash_int4(__CORE_SCHEMA__.bson)
  RETURNS int4

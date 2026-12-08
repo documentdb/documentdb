@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP TABLE IF EXISTS __API_CATALOG_SCHEMA__.__EXTENSION_OBJECT__(_index_queue);
 
 CREATE TABLE __API_CATALOG_SCHEMA__.__EXTENSION_OBJECT__(_index_queue)

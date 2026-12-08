@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OPERATOR __API_SCHEMA_INTERNAL_V2__.< (
     LEFTARG = __API_SCHEMA_INTERNAL_V2__.bsonindexterm,

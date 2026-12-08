@@ -1,7 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_collation_collection_aggregate_tests_dist.sql
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 782300000;
 SET documentdb.next_collection_id TO 78230000;
@@ -10,7 +11,7 @@ SET documentdb_core.enableCollation TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 SET citus.propagate_set_commands TO 'local';
 SELECT documentdb_api.create_collection('collation_aggregate_dist_db', 'source');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:14: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:13: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -334,42 +335,42 @@ SELECT documentdb_api.drop_collection('collation_aggregate_dist_db', 'source');
 
 -- Nested pipeline collection-default collation inheritance.
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'source');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:184: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:183: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'lookup_target');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:185: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:184: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'union_target');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:186: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:185: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'graph_target');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:187: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:186: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'binary_source');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:188: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:187: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_dist_db', 'defaulted_target');
-psql:sql/bson_collation_collection_aggregate_tests_dist.sql:189: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests_dist.sql:188: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t

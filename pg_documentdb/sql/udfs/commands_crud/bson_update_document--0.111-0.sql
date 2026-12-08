@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* Command: update */
 
 -- The bson_update_document is a legacy UDF which is going to deprecated soon in favor of new update_bson_document UDF.

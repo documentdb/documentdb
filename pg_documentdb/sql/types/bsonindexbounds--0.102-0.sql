@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE TYPE __API_SCHEMA_INTERNAL_V2__.bsonindexbounds;
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bsonindexbounds_in(cstring)

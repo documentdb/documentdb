@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * __API_SCHEMA_V2__.connection_status processes a connectionStatus command.
  */

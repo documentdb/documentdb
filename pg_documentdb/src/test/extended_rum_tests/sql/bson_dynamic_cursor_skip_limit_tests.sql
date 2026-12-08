@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 -- Tests for dynamic cursor pagination correctness across skip (offset) and
 -- limit, on a single-node unsharded collection. This is the Tier 1 suite from

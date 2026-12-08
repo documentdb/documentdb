@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE SCHEMA documentdb_api_distributed;
 GRANT USAGE ON SCHEMA documentdb_api_distributed TO __API_ADMIN_ROLE__;
 GRANT USAGE ON SCHEMA documentdb_api_distributed TO __API_READONLY_ROLE__;

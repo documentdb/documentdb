@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 SELECT name, setting, reset_val, boot_val FROM pg_settings WHERE name in ('documentdb_rum.fix_incomplete_split');
 

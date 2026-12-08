@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __CORE_SCHEMA__.bsonquery_compare(__CORE_SCHEMA__.bsonquery, __CORE_SCHEMA__.bsonquery)
  RETURNS int

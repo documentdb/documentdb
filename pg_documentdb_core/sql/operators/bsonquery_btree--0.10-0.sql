@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OPERATOR __CORE_SCHEMA__.= (
     LEFTARG = __CORE_SCHEMA__.bsonquery,
     RIGHTARG = __CORE_SCHEMA__.bsonquery,

@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, documentdb_core, public;
 SET documentdb.next_collection_id TO 500;
 SET documentdb.next_collection_index_id TO 500;
@@ -5,6 +7,8 @@ set documentdb_rum.enable_new_bulk_delete to on;
 set documentdb_rum.enable_new_bulk_delete_inline_data_pages to on;
 set documentdb_rum.prune_rum_empty_pages to off;
 \i sql/rum_vacuum_cleanup_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SELECT name, setting, reset_val, boot_val FROM pg_settings WHERE name in ('documentdb_rum.fix_incomplete_split');
                 name                 | setting | reset_val | boot_val
 -------------------------------------+---------+-----------+----------
@@ -18,7 +22,7 @@ SELECT documentdb_api.drop_collection('pvacuum_db', 'pclean');
 (1 row)
 
 SELECT documentdb_api.create_collection('pvacuum_db', 'pclean');
-psql:sql/rum_vacuum_cleanup_tests_core.sql:5: NOTICE:  creating collection
+psql:sql/rum_vacuum_cleanup_tests_core.sql:8: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -242,8 +246,8 @@ set documentdb_rum.prune_rum_empty_pages to on;
 set client_min_messages to DEBUG1;
 SELECT FORMAT('VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_%s;', :vacuum_col) \gexec
 VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_500;
-psql:sql/rum_vacuum_cleanup_tests_core.sql:86: LOG:  Vacuum[index=xxx,vacuumCleanup=0] emptyEntryPages=8, emptyEntries=28, emptyPostingTrees=0, prunedEntries=18, prunedPages=5,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=11, numDataPages=1, numVoidPages=0, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
-psql:sql/rum_vacuum_cleanup_tests_core.sql:86: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=4, emptyEntries=0, emptyPostingTrees=1, prunedEntries=1, prunedPages=2,prunedPostingTrees=1, postingPagesDeleted=0, emptyPostingPages=1, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=0, numVoidPages=5, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
+psql:sql/rum_vacuum_cleanup_tests_core.sql:89: LOG:  Vacuum[index=xxx,vacuumCleanup=0] emptyEntryPages=8, emptyEntries=28, emptyPostingTrees=0, prunedEntries=18, prunedPages=5,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=11, numDataPages=1, numVoidPages=0, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
+psql:sql/rum_vacuum_cleanup_tests_core.sql:89: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=4, emptyEntries=0, emptyPostingTrees=1, prunedEntries=1, prunedPages=2,prunedPostingTrees=1, postingPagesDeleted=0, emptyPostingPages=1, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=0, numVoidPages=5, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
 reset client_min_messages;
 -- delete one more row to ensure vacuum has a chance to clean up
 reset documentdb.forceDisableSeqScan;
@@ -259,7 +263,7 @@ CALL documentdb_test_helpers.wait_for_vacuum_horizon();
 set client_min_messages to DEBUG1;
 SELECT FORMAT('VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_%s;', :vacuum_col) \gexec
 VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_500;
-psql:sql/rum_vacuum_cleanup_tests_core.sql:96: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=2, emptyEntries=0, emptyPostingTrees=0, prunedEntries=0, prunedPages=0,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=0, numVoidPages=8, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
+psql:sql/rum_vacuum_cleanup_tests_core.sql:99: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=2, emptyEntries=0, emptyPostingTrees=0, prunedEntries=0, prunedPages=0,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=0, numVoidPages=8, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
 reset client_min_messages;
 set documentdb.forceDisableSeqScan to on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$ EXPLAIN (COSTS OFF, ANALYZE ON, VERBOSE OFF, BUFFERS OFF, SUMMARY OFF, TIMING OFF) SELECT document FROM bson_aggregation_count('pvacuum_db', '{ "count": "pclean", "query": { "a": { "$exists": true } } }') $cmd$);
@@ -349,7 +353,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$ EXPLAIN (COSTS OFF, AN
 reset documentdb.forceDisableSeqScan;
 -- call the repair function.
 SELECT documentdb_api_internal.rum_prune_empty_entries_on_index(('documentdb_data.documents_rum_index_' || :vacuum_index_id)::regclass);
-psql:sql/rum_vacuum_cleanup_tests_core.sql:127: INFO:  Vacuum found 12 empty pages, 12 empty entries, 0 pruned entries, 0 pruned pages, 0 pruned posting trees
+psql:sql/rum_vacuum_cleanup_tests_core.sql:130: INFO:  Vacuum found 12 empty pages, 12 empty entries, 0 pruned entries, 0 pruned pages, 0 pruned posting trees
  rum_prune_empty_entries_on_index 
 ----------------------------------
  
@@ -378,7 +382,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$ EXPLAIN (COSTS OFF, AN
 reset documentdb.forceDisableSeqScan;
 set documentdb_rum.prune_rum_empty_pages to on;
 SELECT documentdb_api_internal.rum_prune_empty_entries_on_index(('documentdb_data.documents_rum_index_' || :vacuum_index_id)::regclass);
-psql:sql/rum_vacuum_cleanup_tests_core.sql:135: INFO:  Vacuum found 12 empty pages, 12 empty entries, 0 pruned entries, 10 pruned pages, 0 pruned posting trees
+psql:sql/rum_vacuum_cleanup_tests_core.sql:138: INFO:  Vacuum found 12 empty pages, 12 empty entries, 0 pruned entries, 10 pruned pages, 0 pruned posting trees
  rum_prune_empty_entries_on_index 
 ----------------------------------
  
@@ -474,8 +478,8 @@ CALL documentdb_test_helpers.wait_for_vacuum_horizon();
 set client_min_messages to LOG;
 SELECT FORMAT('VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_%s;', :vacuum_col) \gexec
 VACUUM (FREEZE ON, INDEX_CLEANUP ON, DISABLE_PAGE_SKIPPING ON, PARALLEL 0) documentdb_data.documents_500;
-psql:sql/rum_vacuum_cleanup_tests_core.sql:174: LOG:  Vacuum[index=xxx,vacuumCleanup=0] emptyEntryPages=4, emptyEntries=999, emptyPostingTrees=0, prunedEntries=994, prunedPages=2,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=6, numDataPages=14, numVoidPages=0, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
-psql:sql/rum_vacuum_cleanup_tests_core.sql:174: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=2, emptyEntries=0, emptyPostingTrees=1, prunedEntries=0, prunedPages=0,prunedPostingTrees=0, postingPagesDeleted=9, emptyPostingPages=11, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=5, numVoidPages=2, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
+psql:sql/rum_vacuum_cleanup_tests_core.sql:177: LOG:  Vacuum[index=xxx,vacuumCleanup=0] emptyEntryPages=4, emptyEntries=999, emptyPostingTrees=0, prunedEntries=994, prunedPages=2,prunedPostingTrees=0, postingPagesDeleted=0, emptyPostingPages=0, numBacktracks=0, isNewBulkDelete=1, numEntryPages=6, numDataPages=14, numVoidPages=0, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
+psql:sql/rum_vacuum_cleanup_tests_core.sql:177: LOG:  Vacuum[index=xxx,vacuumCleanup=1] emptyEntryPages=2, emptyEntries=0, emptyPostingTrees=1, prunedEntries=0, prunedPages=0,prunedPostingTrees=0, postingPagesDeleted=9, emptyPostingPages=11, numBacktracks=0, isNewBulkDelete=1, numEntryPages=4, numDataPages=5, numVoidPages=2, fullScanPostingTreePrunes=0, targetedPostingTreePrunes=0, singlePassPostingTreePrunes=0, staleEmptyLeafRetries=0, cleanupRetryRuns=0, cleanupRetryPostingTrees=0, cleanupRetryPostingPagesDeleted=0, cleanupRetryEntryPagesPruned=0, cleanupRetryEntriesPruned=0
 WITH r1 AS (
     SELECT i,
            documentdb_api_internal.documentdb_rum_page_get_stats(

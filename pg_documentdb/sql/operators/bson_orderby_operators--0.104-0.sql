@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- These are the BSON ordering comparison operators that support collation.
 
 -- Used for ordering BSON values in ascending order

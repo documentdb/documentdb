@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregate_group_firstlast_sharded.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 19850000;
 SET documentdb.next_collection_id TO 19850;
@@ -9,7 +13,7 @@ SET documentdb.next_collection_index_id TO 19850;
 -- =============================================================================
 -- Setup and shard data
 SELECT documentdb_api.insert_one('db', 'fl_collation_test', '{ "_id": 1, "g": "A", "name": "cherry" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:13: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:16: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -106,7 +110,7 @@ SET documentdb_core.enableCollation TO off;
 -- as null in the final result.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db', 'fl_missing_test', '{ "_id": 1, "category": "electronics" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:55: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:58: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -148,7 +152,7 @@ SELECT documentdb_api.drop_collection('db', 'fl_missing_test');
 -- using both $first and $last in every query.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db', 'wfl_dist_test', '{ "_id": 1, "g": "A", "v": 10, "name": "alpha" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:77: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:80: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -285,7 +289,7 @@ SELECT documentdb_api.drop_collection('db', 'wfl_dist_test');
 -- ORDER BY instead.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db', 'fl_sortgroup_dist', '{ "_id": 1, "g": "X", "seq": 30, "val": "third" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:113: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:116: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -379,7 +383,7 @@ SELECT documentdb_api.drop_collection('db', 'fl_sortgroup_dist');
 -- regardless of shard-local row ordering.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db', 'fl_distinct_dist', '{ "_id": 1, "category": "A", "name": "alpha" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:146: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:149: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -431,7 +435,7 @@ SELECT documentdb_api.drop_collection('db', 'fl_distinct_dist');
 -- partial aggregation aborts.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db', 'fl_project_group_dist', '{ "_id": 1, "g": "A", "a": "alpha" }');
-psql:sql/bson_aggregate_group_firstlast_sharded.sql:171: NOTICE:  creating collection
+psql:sql/bson_aggregate_group_firstlast_sharded.sql:174: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

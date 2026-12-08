@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* get_shard_key_value returns the shard key value from the given document.
  * Returns the collection_id for non-sharded collections.
  */

@@ -1,13 +1,14 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_collation_collection_aggregate_tests.sql
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_api,documentdb_api_catalog,documentdb_core,pg_catalog;
 SET documentdb.next_collection_id TO 782300;
 SET documentdb.next_collection_index_id TO 782300;
 SET documentdb_core.enableCollation TO on;
 SELECT documentdb_api.create_collection('collation_aggregate_db', 'source');
-psql:sql/bson_collation_collection_aggregate_tests.sql:11: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:10: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -326,7 +327,7 @@ SELECT document FROM bson_aggregation_pipeline(
 
 -- A collection with no default collation keeps binary behavior.
 SELECT documentdb_api.create_collection('collation_aggregate_db', 'no_default');
-psql:sql/bson_collation_collection_aggregate_tests.sql:217: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:216: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -359,7 +360,7 @@ SELECT document FROM bson_aggregation_pipeline(
 
 -- A simple collection default also keeps binary behavior.
 SELECT documentdb_api.create_collection('collation_aggregate_db', 'simple_default');
-psql:sql/bson_collation_collection_aggregate_tests.sql:230: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:229: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -447,42 +448,42 @@ SELECT documentdb_api.drop_database('collation_aggregate_db');
 
 -- Nested pipeline collection-default collation inheritance.
 SELECT documentdb_api.create_collection('collation_nested_db', 'source');
-psql:sql/bson_collation_collection_aggregate_tests.sql:278: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:277: NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_db', 'lookup_target');
-psql:sql/bson_collation_collection_aggregate_tests.sql:279: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:278: NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_db', 'union_target');
-psql:sql/bson_collation_collection_aggregate_tests.sql:280: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:279: NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_db', 'graph_target');
-psql:sql/bson_collation_collection_aggregate_tests.sql:281: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:280: NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_db', 'binary_source');
-psql:sql/bson_collation_collection_aggregate_tests.sql:282: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:281: NOTICE:  creating collection
  create_collection 
 -------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('collation_nested_db', 'defaulted_target');
-psql:sql/bson_collation_collection_aggregate_tests.sql:283: NOTICE:  creating collection
+psql:sql/bson_collation_collection_aggregate_tests.sql:282: NOTICE:  creating collection
  create_collection 
 -------------------
  t

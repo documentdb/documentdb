@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Note that the functions here have the prefix 'gin' even though they may be used on the RUM index.
 -- This is because the RUM docs also use the same constants/functions as GIN extensibility for all existing functionality.
 -- Consequently we reuse the gin prefix for functionality shared with GIN.

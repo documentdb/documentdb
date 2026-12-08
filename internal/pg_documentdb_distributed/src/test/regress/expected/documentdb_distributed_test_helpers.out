@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 CREATE SCHEMA IF NOT EXISTS documentdb_distributed_test_helpers;
 NOTICE:  schema "documentdb_distributed_test_helpers" already exists, skipping
 CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.refresh_pg_stat_snapshot()

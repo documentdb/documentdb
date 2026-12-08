@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 -- Collation write tests in a true multi-node environment.
 -- Covers updateMany worker pushdown and remote findAndModify execution.
 SET citus.next_shard_id TO 198480000;

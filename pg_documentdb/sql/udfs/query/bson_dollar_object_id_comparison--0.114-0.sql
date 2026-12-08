@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_CATALOG_SCHEMA__.dollar_support_object_id(internal)
  RETURNS internal
  LANGUAGE c

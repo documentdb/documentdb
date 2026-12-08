@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "rbac/extension_schema_setup--0.110-0.sql"
 #include "types/bsonaggvalue--0.110-0.sql"
 

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests that shard/reshard/unshard validation errors are properly surfaced
 -- when commands are issued from a worker node (non-coordinator).
 -- The worker parses the request on the failure path to give a user-friendly error.

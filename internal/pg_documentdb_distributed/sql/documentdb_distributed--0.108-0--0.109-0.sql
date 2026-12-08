@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- version checks need this for secondary users
 GRANT ALL ON TABLE documentdb_api_distributed.documentdb_cluster_data TO __API_ADMIN_ROLE__;
 GRANT SELECT ON TABLE documentdb_api_distributed.documentdb_cluster_data TO __API_READONLY_ROLE__;

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE TYPE __CORE_SCHEMA__.bsonquery;
 
 CREATE OR REPLACE FUNCTION __CORE_SCHEMA__.bsonquery_in(cstring)

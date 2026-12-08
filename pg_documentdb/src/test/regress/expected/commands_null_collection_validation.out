@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api, documentdb_api_v2, documentdb_core, documentdb_api_catalog;
 SET documentdb.next_collection_id TO 2700;
 SET documentdb.next_collection_index_id TO 2700;

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 \i sql/documentdb_distributed_test_helpers.sql
 
 CREATE OR REPLACE PROCEDURE documentdb_distributed_test_helpers.place_collection_on_node(

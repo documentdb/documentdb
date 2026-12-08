@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Based on or9.js
 CREATE SCHEMA or9;
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal,public,or9;

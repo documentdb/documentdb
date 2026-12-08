@@ -1,6 +1,5 @@
-/* Copyright (c) Microsoft Corporation. All rights reserved.
- * Licensed under the MIT License. SPDX-License-Identifier: MIT
- */
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_firstn_with_expr_transition(__API_SCHEMA_INTERNAL_V2__.bsonfirstlastnstate /* state */, __CORE_SCHEMA__.bson /* document */, bigint /* n */, __CORE_SCHEMA__.bson /* expressionSpec */, __CORE_SCHEMA__.bson /* variableSpec */, text /* collation */)
 RETURNS __API_SCHEMA_INTERNAL_V2__.bsonfirstlastnstate
 LANGUAGE c STABLE PARALLEL RESTRICTED

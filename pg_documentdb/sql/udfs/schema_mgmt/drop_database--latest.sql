@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* db.dropDatabase(writeConcern) */
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.drop_database(
     p_database_name text,

@@ -1,9 +1,13 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_api_catalog,documentdb_api_internal,documentdb_core;
 SET citus.next_shard_id TO 6920000;
 SET documentdb.next_collection_id TO 69200;
 SET documentdb.next_collection_index_id TO 69200;
 set documentdb.enableOrderByIndexTerm to on;
 \i sql/bson_composite_order_by_index_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set documentdb.enableExtendedExplainPlans to on;
 set documentdb.enablePerCollectionPlannerStatistics to on;
 -- if documentdb_extended_rum exists, set alternate index handler
@@ -20,7 +24,7 @@ SELECT documentdb_api.drop_database('comp_ordind_db') IS NOT NULL;
 (1 row)
 
 SELECT documentdb_api.create_collection('comp_ordind_db', 'query_orderby');
-psql:sql/bson_composite_order_by_index_tests_core.sql:9: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:12: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -307,7 +311,7 @@ SELECT document FROM bson_aggregation_find('comp_ordind_db', '{ "find": "query_o
 
 -- validate that we use disjoint sets more efficiently
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf_arr", "indexes": [ { "key": { "a": 1, "_id": 1 }, "enableCompositeTerm": true, "name": "a_1_id_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:84: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:87: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -492,7 +496,7 @@ $cmd$);
 ---------------------------------------------------------------------
 -- validate that we use disjoint sets more efficiently
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf", "indexes": [ { "key": { "a": 1, "_id": 1 }, "enableCompositeTerm": true, "name": "a_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:138: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:141: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -880,7 +884,7 @@ $cmd$);
 (15 rows)
 
 EXPLAIN (ANALYZE ON, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$group": { "_id": "$a", "c": { "$count": {} } } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:228: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:231: ERROR:  Could not find any valid index to push down for query
 set enable_bitmapscan to off;
 -- for non-multi-key requires, prefix equality until the min order by key only.
 -- can't push this
@@ -907,7 +911,7 @@ $cmd$);
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:238: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:241: ERROR:  Could not find any valid index to push down for query
 -- can push this
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1032,7 +1036,7 @@ $cmd$);
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:271: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:274: ERROR:  Could not find any valid index to push down for query
 -- can push this
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
@@ -1144,11 +1148,11 @@ $cmd$);
 
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
     SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "query_orderby_perf_arr", "pipeline": [ { "$sort": { "_id": 1, "a": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:297: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:300: ERROR:  Could not find any valid index to push down for query
     
 -- now insert composite rows that cause truncation and assert that it gets ordered properly.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "query_orderby_perf2", "indexes": [ { "key": { "b": 1, "c": 1 }, "enableCompositeTerm": true, "name": "b_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:302: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:305: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -1262,7 +1266,7 @@ SELECT MIN(greater_check::int4), MAX(greater_check::int4) FROM s2;
 reset documentdb.forceDisableSeqScan;
 -- add the complex tests that were in the composite filter order by
 select * from documentdb_api.insert_one('comp_ordind_db', 'sortcoll', '{ "_id": 1, "a": { "b": 1 } }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:345: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:348: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1474,7 +1478,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 
 -- can't push this down (no equality prefix)
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$sort": { "_id": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:386: ERROR:  Could not find any valid index to push down for query
+psql:sql/bson_composite_order_by_index_tests_core.sql:389: ERROR:  Could not find any valid index to push down for query
 -- can't push order by down here:
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, ANALYZE ON, SUMMARY OFF, TIMING OFF, BUFFERS OFF) SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate": "sortcoll", "pipeline": [ { "$match": { "a.b": { "$exists": true } } }, { "$sort": { "_id": 1 } } ] }')
@@ -1652,7 +1656,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 -- test order by with primary key _id and composite index on _id with _id filter & order
 reset documentdb.forceDisableSeqScan;
 select COUNT(documentdb_api.insert_one('comp_ordind_db', 'idIndexOrder', FORMAT('{ "_id": %s, "a": %s }', i , i)::bson)) FROM generate_series(1, 100) AS i;
-psql:sql/bson_composite_order_by_index_tests_core.sql:427: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:430: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
@@ -1701,7 +1705,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 -- now repeat sort for nulls with 3 dotted paths
 set documentdb.forceDisableSeqScan to off;
 SELECT * FROM documentdb_api.insert_one('comp_ordind_db', 'sortcoll3', '{ "_id": 1, "a": { "b": { "c": 1 } } }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:440: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:443: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1809,7 +1813,7 @@ SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll3", "f
 -- with forced order by scans, recheck of the index on the runtime needs to happen.
 reset documentdb.forceDisableSeqScan;
 SELECT documentdb_api.insert_one('comp_ordind_db', 'large_keys', FORMAT('{ "_id": 1, "a": "%s" }', repeat('a', 9999) || 'bb')::bson);
-psql:sql/bson_composite_order_by_index_tests_core.sql:467: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:470: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2132,7 +2136,7 @@ SELECT * FROM bson_aggregation_find('comp_ordind_db', '{ "find": "sortcoll", "fi
 -- test order by functionality with group
 reset documentdb.forceDisableSeqScan;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "ordering_groups", "indexes": [ { "key": { "a": 1 }, "enableOrderedIndex": true, "name": "a_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:528: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:531: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2179,7 +2183,7 @@ SELECT document FROM bson_aggregation_pipeline('comp_ordind_db', '{ "aggregate":
 
 -- sorting on prefix with missing path is not allowed unless it's equality.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "compOrderSkip", "indexes": [ { "key": { "a": 1, "b": 1, "c": 1, "d": 1}, "name": "idx1", "enableOrderedIndex": true } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:544: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:547: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2263,7 +2267,7 @@ $cmd$);
 
 --composite index selection with order by.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "index_orderby_selection", "indexes": [ { "key": { "a": 1, "b": 1, "c": 1, "d": 1 }, "enableOrderedIndex": true, "name": "a_b_c_d_1" }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:565: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:568: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2403,7 +2407,7 @@ $cmd$);
 
 -- order by backward scan with unique index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('comp_ordind_db', '{ "createIndexes": "unique_sort", "indexes": [ { "key": { "a": 1, "b": 1 }, "enableOrderedIndex": true, "name": "a_b_1", "unique": true }] }', true);
-psql:sql/bson_composite_order_by_index_tests_core.sql:606: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:609: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -2625,7 +2629,7 @@ $cmd$);
 
 -- test filter pushdown with order by scan
 SELECT COUNT(documentdb_api.insert_one('comp_ordind_db', 'testbitmaponorder', FORMAT('{ "_id": %s, "a": "%s%s", "b": "%s%s" }', i, repeat('a', 10000), i, repeat('a', 10000), i)::bson)) FROM generate_series(1, 10000) i;
-psql:sql/bson_composite_order_by_index_tests_core.sql:682: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:685: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
  10000
@@ -2687,7 +2691,7 @@ SELECT COUNT(*) FROM r1;
 
 -- reverse walk with no prefix.
 SELECT documentdb_api.insert_one('comp_ordind_db', 'no_prefix_scan', '{ "_id": 1, "a": 1, "b": "a" }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:707: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:710: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2741,7 +2745,7 @@ SELECT document FROM bson_aggregation_find('comp_ordind_db', '{ "find": "no_pref
 (2 rows)
 
 SELECT documentdb_api.insert_one('comp_ordind_db', 'basic_sort_order', '{ "_id": 0, "data": [ { "value": { "$minKey": 1 } }, { "value": { "$maxKey": 1 } } ] }');
-psql:sql/bson_composite_order_by_index_tests_core.sql:722: NOTICE:  creating collection
+psql:sql/bson_composite_order_by_index_tests_core.sql:725: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3188,14 +3192,13 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('comp_ordind_db',
 \i sql/bson_composite_force_ordered_scan_tests_core.sql
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 -- A forced full-index scan must not replace the sort required across shards.
 reset enable_sort;
 reset documentdb_rum.forceRumOrderedIndexScan;
 reset documentdb.forceDisableSeqScan;
 set documentdb.enableExtendedExplainPlans to on;
 SELECT documentdb_api.shard_collection('comp_ordind_db', 'forced_order_sharded', '{ "_id": "hashed" }', false);
-psql:sql/bson_composite_force_ordered_scan_tests_core.sql:10: NOTICE:  creating collection
+psql:sql/bson_composite_force_ordered_scan_tests_core.sql:9: NOTICE:  creating collection
  shard_collection 
 ---------------------------------------------------------------------
  
@@ -3268,7 +3271,7 @@ SELECT documentdb_api.insert_one(
 	'comp_ordind_db',
 	'forced_order_regex',
 	'{ "_id": 1, "a": "prefix-middle-suffix" }');
-psql:sql/bson_composite_force_ordered_scan_tests_core.sql:41: NOTICE:  creating collection
+psql:sql/bson_composite_force_ordered_scan_tests_core.sql:40: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

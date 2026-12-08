@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- for Unique indexes, we need to add shard key into the unique index filter
 -- To ensure that we have these, we pull in the uuid operator class
 -- similar to the btree_gin extension.

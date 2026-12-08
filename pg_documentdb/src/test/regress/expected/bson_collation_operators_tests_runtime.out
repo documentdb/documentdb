@@ -1,14 +1,18 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 9300000;
 SET documentdb.next_collection_id TO 9300;
 SET documentdb.next_collection_index_id TO 9300;
 \i sql/bson_collation_operators_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb_core.enableCollation TO on;
 -- ======================================================================
 -- SECTION 1: Setup — single-field and compound indexes with collation
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','single_field', '{"_id": 1, "a": "apple"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:8: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:11: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -69,7 +73,7 @@ SELECT documentdb_api.insert_one('coll_op_db','single_field', '{"_id": 10, "a": 
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_op_db','compound_field', '{"_id": 1, "a": "DOG", "b": 10}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:19: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:22: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -499,7 +503,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "single_fiel
 -- SECTION 5: Multiple indexes with different collations
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','multi_coll', '{"_id": 1, "a": "Alpha"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:151: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:154: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -622,7 +626,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_op_db', '{ "aggregate": "si
 -- ======================================================================
 -- Setup: collection with mixed types for collation-insensitive operator tests
 SELECT documentdb_api.insert_one('coll_op_db','insensitive_ops', '{"_id": 1, "a": "hello"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:194: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:197: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2619,7 +2623,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_op_db', '{ "aggregate": "si
 -- ======================================================================
 -- Mixed-type fixture: 14 strings (with case-variant triples), 2 numerics, 1 bool, 1 null, 2 missing.
 SELECT documentdb_api.insert_one('coll_op_db','mixed_types', '{"_id": 1,  "a": "apple"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:748: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:751: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2964,7 +2968,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "compound_fi
 -- ======================================================================
 -- Collection with accented and non-accented variants
 SELECT documentdb_api.insert_one('coll_op_db','accent_coll', '{"_id": 1, "a": "cafe"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:824: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:827: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3213,7 +3217,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "compound_fi
 -- SECTION 20: Three-key composite index
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','three_key', '{"_id": 1,  "a": "apple",  "b": "red",    "c": "x"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:891: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:894: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3330,7 +3334,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "three_key",
 -- SECTION 21: Multi-key (array field) with collation
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','multikey_coll', '{"_id": 1, "tags": ["ABC", "def"]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:926: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:929: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3441,7 +3445,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "multikey_co
 -- ======================================================================
 -- ===== 22A: Spanish (es) locale — ñ sorts after n =====
 SELECT documentdb_api.insert_one('coll_op_db','es_locale', '{"_id": 1, "a": "napa"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:959: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:962: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3535,7 +3539,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "es_locale",
 
 -- ===== 22B: German (de) locale — ß equivalence with ss =====
 SELECT documentdb_api.insert_one('coll_op_db','de_locale', '{"_id": 1, "a": "straße"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:984: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:987: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3647,7 +3651,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "de_locale",
 -- Section 23: $elemMatch with collation — scalar arrays
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_coll', '{"_id": 1,  "items": ["Apple", "banana", "Cherry"]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1015: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1018: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3850,7 +3854,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_c
 -- Section 24: $elemMatch with collation — nested object arrays
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_obj', '{"_id": 1, "a": [{"name": "Apple", "qty": 5}, {"name": "banana", "qty": 10}]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1073: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1076: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3924,7 +3928,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_o
 -- Section 25: $elemMatch with collation — index variants
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_compound', '{"_id": 1, "tags": ["Apple", "banana"], "category": "Fruit"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1097: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1100: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3965,7 +3969,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_c
 (2 rows)
 
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_desc', '{"_id": 1, "v": ["Apple", "Cherry"]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1108: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1111: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4003,7 +4007,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_d
 -- Section 26: $elemMatch with collation — locale-specific equivalence
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_es', '{"_id": 1, "a": ["niño", "Niño"]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1123: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1126: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4028,7 +4032,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_e
 (0 rows)
 
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_de', '{"_id": 1, "a": ["straße", "STRASSE"]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1130: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1133: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4085,7 +4089,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "elemmatch_c
 (2 rows)
 
 SELECT documentdb_api.insert_one('coll_op_db','elemmatch_nested', '{"_id": 1, "matrix": [{"vals": ["Apple", "Banana"]}, {"vals": ["Cherry"]}]}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1151: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1154: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4552,7 +4556,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "three_key",
 -- ======================================================================
 -- Section 41: $in/$nin — write-path coverage (delete with collation)
 SELECT documentdb_api.insert_one('coll_op_db','write_in_coll', '{"_id": 1, "a": "apple", "v": 1}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1295: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1298: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4755,7 +4759,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "single_fiel
 -- ======================================================================
 -- Section 46: $in/$nin — nested field path with collation index
 SELECT documentdb_api.insert_one('coll_op_db','nested_path_coll', '{"_id": 1, "a": {"b": "apple"}}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1365: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1368: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4840,7 +4844,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "nested_path
 -- ======================================================================
 -- Section 47: $in/$nin — BSON type variety in array (non-string bypass)
 SELECT documentdb_api.insert_one('coll_op_db','bson_types_coll', '{"_id": 1, "a": "apple"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1387: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1390: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4965,7 +4969,7 @@ SELECT document FROM bson_aggregation_find('coll_op_db', '{ "find": "bson_types_
 -- Section 48: ORDER BY strategies with collation
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_db','ord_strategies', '{"_id": 1, "a": "item20"}', NULL);
-psql:sql/bson_collation_operators_tests_core.sql:1422: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_core.sql:1425: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

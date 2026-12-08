@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_in_sort_group_explain_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
 SET documentdb.next_collection_id TO 27120000;
 SET documentdb.next_collection_index_id TO 27120000;
@@ -15,7 +19,7 @@ SELECT COUNT(documentdb_api.insert_one(
         1704067200000 + (i * 60000),
         i * 10)::bson))
 FROM generate_series(1, 120) AS i;
-psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:18: NOTICE:  creating collection
+psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:21: NOTICE:  creating collection
  count 
 -------
    120
@@ -483,7 +487,7 @@ SELECT COUNT(documentdb_api.insert_one(
         i % 29,
         CASE WHEN i % 5 = 0 THEN 'true' ELSE 'false' END)::bson))
 FROM generate_series(1, 800) AS i;
-psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:396: NOTICE:  creating collection
+psql:sql/bson_aggregation_in_sort_group_explain_tests.sql:399: NOTICE:  creating collection
  count 
 -------
    800

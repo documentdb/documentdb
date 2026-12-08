@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- This function is used to get current feature usage statistics for reporting to 
 -- the telemetry pipeline
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.command_feature_counter_stats(

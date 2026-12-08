@@ -1,11 +1,15 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/cursors_basic_support.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, documentdb_api, documentdb_core, documentdb_api_internal, public;
 SET citus.next_shard_id TO 6700000;
 SET documentdb.next_collection_id TO 6700;
 SET documentdb.next_collection_index_id TO 6700;
 -- create a collection
 SELECT documentdb_api.create_collection('db', 'cursors_basic');
-psql:sql/cursors_basic_support.sql:7: NOTICE:  creating collection
+psql:sql/cursors_basic_support.sql:10: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -607,13 +611,13 @@ ROLLBACK;
 -- invalid cursor scans
 PREPARE q2(text, text, bson, bson) AS SELECT document FROM documentdb_api.collection($1, $2) WHERE documentdb_api_internal.cursor_state(document, $3) AND document @@ $4 ORDER BY bson_orderby(document, '{ "a": 1 }');
 EXECUTE q2('db', 'cursors_basic', '{}', '{}');
-psql:sql/cursors_basic_support.sql:147: ERROR:  Having continuations not supported for this type of query
+psql:sql/cursors_basic_support.sql:150: ERROR:  Having continuations not supported for this type of query
 DEALLOCATE q2;
 -- creates projectSet - not allowed.
 SET client_min_messages TO ERROR;
 PREPARE q2(text, text, bson, bson) AS SELECT bson_dollar_unwind(document, '{ "$a": 1 }') FROM documentdb_api.collection($1, $2) WHERE documentdb_api_internal.cursor_state(document, $3) AND document @@ $4;
 EXECUTE q2('db', 'cursors_basic', '{}', '{}');
-psql:sql/cursors_basic_support.sql:153: ERROR:  Unsupported combination of query with streaming cursors
+psql:sql/cursors_basic_support.sql:156: ERROR:  Unsupported combination of query with streaming cursors
 RESET client_min_messages;
 DEALLOCATE q2;
 PREPARE q2(text, text, bson, bson) AS SELECT bson_dollar_project(document, '{ "a": 1 }') FROM documentdb_api.collection($1, $2) WHERE documentdb_api_internal.cursor_state(document, $3) AND document @@ $4 OFFSET 1;

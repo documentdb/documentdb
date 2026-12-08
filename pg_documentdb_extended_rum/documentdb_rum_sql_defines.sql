@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 #define __API_OPCLASS_SCHEMA__ documentdb_extended_rum_catalog
 #define __API_CATALOG_SCHEMA__ documentdb_api_catalog

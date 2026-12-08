@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE AGGREGATE __API_SCHEMA_INTERNAL_V2__.BSONCOVARIANCEPOP(__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson)
 (
     SFUNC = __API_SCHEMA_INTERNAL_V2__.bson_covariance_pop_samp_transition,

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_orderby_reverse(__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson)
  RETURNS __CORE_SCHEMA__.bson

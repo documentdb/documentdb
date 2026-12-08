@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OPERATOR CLASS __API_SCHEMA_INTERNAL_V2__.bson_orderby_hash_ops
     FOR TYPE __CORE_SCHEMA__.bson USING hash AS

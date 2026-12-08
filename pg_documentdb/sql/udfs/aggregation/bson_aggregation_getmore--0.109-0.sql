@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP FUNCTION IF EXISTS __API_CATALOG_SCHEMA__.bson_aggregation_getmore;
 
 -- This function is the `aggregation get more` function.

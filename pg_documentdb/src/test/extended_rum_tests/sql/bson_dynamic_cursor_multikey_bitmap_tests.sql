@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Dynamic cursors over a non-wildcard composite (ordered) index that is multikey.
 -- An ordered (streaming) index scan yields one row per index entry, and a multikey
 -- document has several entries (one per array element) that can fall at different

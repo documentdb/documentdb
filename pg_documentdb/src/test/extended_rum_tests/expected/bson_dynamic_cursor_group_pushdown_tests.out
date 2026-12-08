@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Tests for streaming dynamic cursors over $group queries whose group keys can
 -- be provided in order by a composite (ordered) index. The planner produces a sorted
 -- GroupAggregate over an ordered index-only scan (no blocking Sort), which the

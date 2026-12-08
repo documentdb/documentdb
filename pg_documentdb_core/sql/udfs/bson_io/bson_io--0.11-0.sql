@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __CORE_SCHEMA__.bson_get_value(__CORE_SCHEMA__.bson, text)
  RETURNS __CORE_SCHEMA__.bson

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * __API_SCHEMA_V2__.revoke_roles_from_role processes a revokeRolesFromRole command.
  */

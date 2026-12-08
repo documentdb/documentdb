@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Drop the existing $geoNear operator and update the index strategy to be consistent with strategy defined in opclass/bson_gin_common.h
 ALTER OPERATOR FAMILY __API_CATALOG_SCHEMA__.bson_gist_geometry_ops_2d USING gist DROP OPERATOR 25 (__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson);
 ALTER OPERATOR FAMILY __API_CATALOG_SCHEMA__.bson_gist_geography_ops_2d USING gist DROP OPERATOR 25 (__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson);

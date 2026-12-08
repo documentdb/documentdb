@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Test $elemMatch query operator
 
 /* Insert with a being an array of elements*/

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 #ifdef __POSTGIS_SCHEMA_NAME__
 set search_path to pg_catalog,public,__POSTGIS_SCHEMA_NAME__;

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.db_stats(
     IN p_database_name text,
     IN p_scale float8 DEFAULT 1,

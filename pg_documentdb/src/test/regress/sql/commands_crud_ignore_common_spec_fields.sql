@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- These tests make sure that we ignore the common spec fields/actions that are not implemented for various commands
 
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;

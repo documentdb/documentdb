@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 430000;
 SET documentdb.next_collection_id TO 4300;
@@ -27,6 +29,8 @@ BEGIN;
 set local enable_seqscan TO off;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/bson_dollar_ops_query_array_size_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- top level
 SELECT documentdb_api.insert_one('db','arraysize','{"_id": 1, "a": []}', NULL);
                               insert_one                              

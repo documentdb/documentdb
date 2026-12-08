@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 -- A forced full-index scan must not replace the sort required across shards.
 reset enable_sort;

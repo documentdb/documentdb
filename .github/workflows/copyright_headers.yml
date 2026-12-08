@@ -40,4 +40,4 @@ jobs:
       - name: Test copyright tooling
         run: python scripts/test_check_oss_copyright.py -v
       - name: Check copyright headers
-        run: python scripts/check_oss_copyright.py --languages shell makefile python
+        run: python scripts/check_oss_copyright.py --languages shell makefile python sql

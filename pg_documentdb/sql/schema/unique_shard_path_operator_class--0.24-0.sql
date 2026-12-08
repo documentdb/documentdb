@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OPERATOR CLASS __API_SCHEMA_INTERNAL_V2__.bson_rum_unique_shard_path_ops
     FOR TYPE __CORE_SCHEMA__.bson using __EXTENSION_OBJECT__(_rum) AS
         OPERATOR        1       __API_SCHEMA_INTERNAL_V2__.=#= (__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson),

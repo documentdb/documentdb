@@ -1,5 +1,9 @@
 NOTICE:  identifier "pg_regress/bson_composite_index_multi_key_per_path_query_tests_pg16" will be truncated to "pg_regress/bson_composite_index_multi_key_per_path_query_tests_"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_composite_index_multi_key_per_path_query_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.next_collection_id TO 13100;
 SET documentdb.next_collection_index_id TO 13100;
@@ -49,7 +53,7 @@ set enable_bitmapscan to off;
 -- pushdown, independent of multi-key state.
 -- ============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently('mkpq_db', '{ "createIndexes": "mkpq_coll", "indexes": [ { "key": { "a": 1, "b": 1 }, "name": "a_b_1", "enableOrderedIndex": 1 } ] }');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:56: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:59: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -159,7 +163,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
 -- multi-key. This is the case the per-path multi-key metadata is meant to preserve,
 -- distinguishing it from the multi-key sort column in Case A2.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('mkpq_db', '{ "createIndexes": "mkpq_coll_a3", "indexes": [ { "key": { "a": 1, "b": 1 }, "name": "a_b_1", "enableOrderedIndex": 1 } ] }');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:96: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:99: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -307,7 +311,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
 -- is pushed into the index bounds.)
 -- ============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently('mkpq_db', '{ "createIndexes": "mkpq_events", "indexes": [ { "key": { "contacts.ref_id": 1, "logged_at": 1 }, "name": "idx_ref_id_logged_at", "enableOrderedIndex": 1 } ] }');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:161: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:164: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -376,7 +380,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
 -- plus the "c" range -- is still pushed into the index bounds.)
 -- ============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently('mkpq_db', '{ "createIndexes": "mkpq_abc", "indexes": [ { "key": { "a": 1, "b": 1, "c": 1 }, "name": "a_b_c_1", "enableOrderedIndex": 1 } ] }');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:193: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:196: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -439,7 +443,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim( $cmd$
 -- they use, isolating the effect of per-path tracking.
 -- ============================================================================
 SELECT documentdb_api.insert_one('mkpq_db', 'mkpq_two_idx', '{ "_id": 1, "a": [ 1, 2 ], "b": 10, "c": 100 }');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:219: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:222: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -550,7 +554,7 @@ DELETE FROM documentdb_api_catalog.documentdb_index_queue;
 -- per-path metadata opclass option. "a" is multi-key (arrays); "b" is scalar.
 set documentdb.enableIndexMetadataGlobalTracking to off;
 SELECT documentdb_api.create_collection('mkpq_db', 'mkpq_reindex');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:277: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:280: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -701,7 +705,7 @@ set documentdb.enableCompositeUniqueHash to on;
 -- the per-path metadata opclass option. "a" is multi-key (arrays); "b" is scalar.
 set documentdb.enableIndexMetadataGlobalTracking to off;
 SELECT documentdb_api.create_collection('mkpq_db', 'mkpq_uniq_reindex');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:356: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:359: NOTICE:  creating collection
  create_collection 
 -------------------
  t
@@ -869,7 +873,7 @@ set documentdb.forceIndexOnlyScanIfAvailable to on;
 -- All indexed paths are scalar, so the opclass metadata records the index as
 -- non-multi-key and index-only scans are allowed.
 SELECT documentdb_api.create_collection('mkpq_db', 'mkpq_ios');
-psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:456: NOTICE:  creating collection
+psql:sql/bson_composite_index_multi_key_per_path_query_tests.sql:459: NOTICE:  creating collection
  create_collection 
 -------------------
  t

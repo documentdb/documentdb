@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP AGGREGATE IF EXISTS __API_CATALOG_SCHEMA__.bsonaverage(__CORE_SCHEMA__.bson);
 DROP AGGREGATE IF EXISTS __API_CATALOG_SCHEMA__.bsonmax(__CORE_SCHEMA__.bson);
 DROP AGGREGATE IF EXISTS __API_CATALOG_SCHEMA__.bsonmin(__CORE_SCHEMA__.bson);

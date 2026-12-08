@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Distributed heap skip reservoir sampling ($sample) coverage.
 --
 -- Verifies that on an unsharded collection heap skip engages when the shard

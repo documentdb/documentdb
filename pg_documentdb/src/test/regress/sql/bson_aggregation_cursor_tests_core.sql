@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE SCHEMA aggregation_cursor_test;
 CREATE SEQUENCE aggregation_cursor_test.cursor_id_seq

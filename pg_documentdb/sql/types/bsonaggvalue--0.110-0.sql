@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE TYPE __API_SCHEMA_INTERNAL_V2__.bsonaggvalue;
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bsonaggvalue_in(cstring)

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE PROCEDURE __API_SCHEMA_INTERNAL__.build_index_concurrently(IN p_job_index int)
  LANGUAGE C
 AS 'MODULE_PATHNAME', $procedure$command_build_index_concurrently$procedure$;

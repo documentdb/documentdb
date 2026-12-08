@@ -1,7 +1,8 @@
-/* Copyright (c) Microsoft Corporation. SPDX-License-Identifier: MIT */ \i sql/bson_first_last_n.sql
-/* Copyright (c) Microsoft Corporation. All rights reserved.
- * Licensed under the MIT License. SPDX-License-Identifier: MIT
- */
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+ \i sql/bson_first_last_n.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api, documentdb_api_catalog, documentdb_api_internal, documentdb_core, public;
 SET documentdb.next_collection_id TO 3700;
 SET documentdb.next_collection_index_id TO 3700;
@@ -160,10 +161,10 @@ FROM (VALUES ('{"v":0}'::bson), ('{"v":3}'::bson)) documents(document);
 
 -- === FirstN raises an error in a retained document ===
 SELECT bsonfirstnwithexpr('{"v":0}', 1, '{"":{"$divide":[12,"$v"]}}', NULL, NULL);
-psql:sql/bson_first_last_n.sql:113: ERROR:  $divide by zero is not allowed
+psql:sql/bson_first_last_n.sql:112: ERROR:  $divide by zero is not allowed
 -- === Internal lastN raises an error in a retained document ===
 SELECT bsonlastnwithexprinternal('{"v":0}', 1, '{"":{"$divide":[12,"$v"]}}', NULL, NULL);
-psql:sql/bson_first_last_n.sql:116: ERROR:  $divide by zero is not allowed
+psql:sql/bson_first_last_n.sql:115: ERROR:  $divide by zero is not allowed
 -- ============================================================================
 -- ========== Window Frames ==========
 -- ============================================================================
@@ -372,7 +373,7 @@ SELECT first_n_merge(state::bsonfirstlastnstate) FROM (
                             'input',json_build_object('','$v'),'variables',NULL,'collation',NULL,'documents',json_build_array(json_build_object('v',1)))::text state
     FROM (VALUES (2),(3)) limits(limit_value)
 ) partials;
-psql:sql/bson_first_last_n.sql:285: ERROR:  Cannot combine first/last N states with different limits
+psql:sql/bson_first_last_n.sql:284: ERROR:  Cannot combine first/last N states with different limits
 -- === FirstN combine discards a partial state's error-producing document ===
 WITH partials AS (
     SELECT position,first_n_partial(format('{"v":%s}',value)::bson,1,'{"":{"$divide":[12,"$v"]}}',NULL,NULL)::text state
@@ -415,37 +416,37 @@ RESET documentdb_core.bsonUseEJson;
 RESET documentdb_core.enableCollation;
 -- === Reject an unsupported state version ===
 SELECT '{"version":2}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:316: ERROR:  Unsupported first/last N state version
+psql:sql/bson_first_last_n.sql:315: ERROR:  Unsupported first/last N state version
 LINE 1: SELECT '{"version":2}'::bsonfirstlastnstate;
                ^
 -- === Reject more retained documents than N ===
 SELECT '{"version":1,"n":{"$numberLong":"1"},"input":{"":"$v"},"variables":null,"collation":null,"documents":[{},{}]}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:319: ERROR:  Invalid documents in first/last N state
+psql:sql/bson_first_last_n.sql:318: ERROR:  Invalid documents in first/last N state
 LINE 1: SELECT '{"version":1,"n":{"$numberLong":"1"},"input":{"":"$v...
                ^
 -- === Reject a missing state field ===
 SELECT '{"version":1}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:322: ERROR:  Invalid first/last N state field: n
+psql:sql/bson_first_last_n.sql:321: ERROR:  Invalid first/last N state field: n
 LINE 1: SELECT '{"version":1}'::bsonfirstlastnstate;
                ^
 -- === Reject a state field with the wrong type ===
 SELECT '{"version":1,"n":"2"}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:325: ERROR:  Invalid first/last N state field: n
+psql:sql/bson_first_last_n.sql:324: ERROR:  Invalid first/last N state field: n
 LINE 1: SELECT '{"version":1,"n":"2"}'::bsonfirstlastnstate;
                ^
 -- === Reject an empty input-expression specification ===
 SELECT '{"version":1,"n":{"$numberLong":"2"},"input":{},"variables":null,"collation":null,"documents":[]}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:328: ERROR:  invalid input BSON: Should not have empty document
+psql:sql/bson_first_last_n.sql:327: ERROR:  invalid input BSON: Should not have empty document
 LINE 1: SELECT '{"version":1,"n":{"$numberLong":"2"},"input":{},"var...
                ^
 -- === Reject a non-document, non-null retained entry ===
 SELECT '{"version":1,"n":{"$numberLong":"2"},"input":{"":"$v"},"variables":null,"collation":null,"documents":[1]}'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:331: ERROR:  Invalid documents in first/last N state
+psql:sql/bson_first_last_n.sql:330: ERROR:  Invalid documents in first/last N state
 LINE 1: SELECT '{"version":1,"n":{"$numberLong":"2"},"input":{"":"$v...
                ^
 -- === Reject truncated BSON state input ===
 SELECT 'BSONHEX05000000'::bsonfirstlastnstate;
-psql:sql/bson_first_last_n.sql:334: ERROR:  invalid input syntax for BSON: Unable to initialize for validate
+psql:sql/bson_first_last_n.sql:333: ERROR:  invalid input syntax for BSON: Unable to initialize for validate
 LINE 1: SELECT 'BSONHEX05000000'::bsonfirstlastnstate;
                ^
 -- ============================================================================
@@ -635,7 +636,7 @@ SHOW documentdb.enable_first_last_n_with_expr;
 
 -- Shared collection and helper for routing and visible pipeline plans.
 SELECT documentdb_api.insert_one('db', 'first_last_n_routing', '{"_id":1,"v":1}');
-psql:sql/bson_first_last_n.sql:485: NOTICE:  creating collection
+psql:sql/bson_first_last_n.sql:484: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -921,19 +922,19 @@ ALTER TABLE documentdb_api_catalog.collections SET (autovacuum_enabled = true);
 SAVEPOINT missing_aggregate;
 -- === Enabled firstN group rejects a missing aggregate signature ===
 SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":1,"pipeline":[{"$documents":[{"v":1},{"v":2},{"v":3}]},{"$group":{"_id":null,"first":{"$firstN":{"n":2,"input":"$v"}}}}]}');
-psql:sql/bson_first_last_n.sql:633: ERROR:  function documentdb_api_internal.bsonfirstnwithexpr(bson, bigint, bson, bson, text) does not exist
+psql:sql/bson_first_last_n.sql:632: ERROR:  function documentdb_api_internal.bsonfirstnwithexpr(bson, bigint, bson, bson, text) does not exist
 ROLLBACK TO SAVEPOINT missing_aggregate;
 -- === Enabled lastN group rejects a missing aggregate signature ===
 SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":1,"pipeline":[{"$documents":[{"v":1},{"v":2},{"v":3}]},{"$group":{"_id":null,"last":{"$lastN":{"n":2,"input":"$v"}}}}]}');
-psql:sql/bson_first_last_n.sql:637: ERROR:  function documentdb_api_internal.bsonlastnwithexpr(bson, bigint, bson, bson, text) does not exist
+psql:sql/bson_first_last_n.sql:636: ERROR:  function documentdb_api_internal.bsonlastnwithexpr(bson, bigint, bson, bson, text) does not exist
 ROLLBACK TO SAVEPOINT missing_aggregate;
 -- === Enabled firstN window rejects a missing aggregate signature ===
 SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":1,"pipeline":[{"$documents":[{"v":1},{"v":2},{"v":3}]},{"$setWindowFields":{"output":{"first":{"$firstN":{"n":2,"input":"$v"}}}}}]}');
-psql:sql/bson_first_last_n.sql:641: ERROR:  function documentdb_api_internal.bsonfirstnwithexpr(bson, bigint, bson, bson, text) does not exist
+psql:sql/bson_first_last_n.sql:640: ERROR:  function documentdb_api_internal.bsonfirstnwithexpr(bson, bigint, bson, bson, text) does not exist
 ROLLBACK TO SAVEPOINT missing_aggregate;
 -- === Enabled lastN window rejects a missing aggregate signature ===
 SELECT document FROM bson_aggregation_pipeline('db', '{"aggregate":1,"pipeline":[{"$documents":[{"v":1},{"v":2},{"v":3}]},{"$setWindowFields":{"output":{"last":{"$lastN":{"n":2,"input":"$v"}}}}}]}');
-psql:sql/bson_first_last_n.sql:645: ERROR:  function documentdb_api_internal.bsonlastnwithexpr(bson, bigint, bson, bson, text) does not exist
+psql:sql/bson_first_last_n.sql:644: ERROR:  function documentdb_api_internal.bsonlastnwithexpr(bson, bigint, bson, bson, text) does not exist
 ROLLBACK;
 -- ============================================================================
 -- ========== Pipeline Semantics and Validation ==========
@@ -1009,25 +1010,25 @@ SELECT document FROM bson_aggregation_pipeline('db','{"aggregate":1,"pipeline":[
 
 -- === Direct firstN rejects zero N ===
 SELECT bsonfirstnwithexpr('{}', 0, '{"":"$v"}', NULL, NULL);
-psql:sql/bson_first_last_n.sql:695: ERROR:  Invalid first/last N limit
+psql:sql/bson_first_last_n.sql:694: ERROR:  Invalid first/last N limit
 -- === Direct lastN rejects SQL NULL N ===
 SELECT bsonlastnwithexpr('{}', NULL, '{"":"$v"}', NULL, NULL);
-psql:sql/bson_first_last_n.sql:698: ERROR:  First/last N requires a limit and input expression
+psql:sql/bson_first_last_n.sql:697: ERROR:  First/last N requires a limit and input expression
 -- === Direct firstN rejects a SQL NULL input expression ===
 SELECT bsonfirstnwithexpr('{}', 1, NULL, NULL, NULL);
-psql:sql/bson_first_last_n.sql:701: ERROR:  First/last N requires a limit and input expression
+psql:sql/bson_first_last_n.sql:700: ERROR:  First/last N requires a limit and input expression
 -- === Group firstN requires N ===
 SELECT document FROM bson_aggregation_pipeline('db','{"aggregate":1,"pipeline":[{"$documents":[{"v":1}]},{"$group":{"_id":null,"first":{"$firstN":{"input":"$v"}}}}]}');
-psql:sql/bson_first_last_n.sql:704: ERROR:  $firstN requires an 'n' field
+psql:sql/bson_first_last_n.sql:703: ERROR:  $firstN requires an 'n' field
 -- === Group lastN rejects zero N ===
 SELECT document FROM bson_aggregation_pipeline('db','{"aggregate":1,"pipeline":[{"$documents":[{"v":1}]},{"$group":{"_id":null,"last":{"$lastN":{"n":0,"input":"$v"}}}}]}');
-psql:sql/bson_first_last_n.sql:707: ERROR:  The value of 'n' must be strictly greater than 0, but the current value is 0
+psql:sql/bson_first_last_n.sql:706: ERROR:  The value of 'n' must be strictly greater than 0, but the current value is 0
 -- === Window firstN requires an input expression ===
 SELECT document FROM bson_aggregation_pipeline('db','{"aggregate":1,"pipeline":[{"$documents":[{"v":1}]},{"$setWindowFields":{"output":{"first":{"$firstN":{"n":2}}}}}]}');
-psql:sql/bson_first_last_n.sql:710: ERROR:  $firstN needs to have an 'input' field
+psql:sql/bson_first_last_n.sql:709: ERROR:  $firstN needs to have an 'input' field
 -- === Window lastN rejects negative N ===
 SELECT document FROM bson_aggregation_pipeline('db','{"aggregate":1,"pipeline":[{"$documents":[{"v":1}]},{"$setWindowFields":{"output":{"last":{"$lastN":{"n":-1,"input":"$v"}}}}}]}');
-psql:sql/bson_first_last_n.sql:713: ERROR:  The value of 'n' must be strictly greater than 0, but the current value is -1
+psql:sql/bson_first_last_n.sql:712: ERROR:  The value of 'n' must be strictly greater than 0, but the current value is -1
 -- ============================================================================
 -- ========== Native Parallel Execution ==========
 -- ============================================================================

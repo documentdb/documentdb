@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.cursor_directory_cleanup(expiry_time_seconds int8 DEFAULT NULL)
 RETURNS void
 LANGUAGE c

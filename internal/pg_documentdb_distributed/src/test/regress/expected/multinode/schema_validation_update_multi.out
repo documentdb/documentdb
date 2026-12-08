@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Test schema validation with update multi:true (update all) in multinode environment
 --
 -- Schema validation is enforced for BOTH sharded and unsharded collections

@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_group_distinct_scan_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api, documentdb_core, documentdb_api_catalog, documentdb_api_internal, public;
 -- enableProjectPushUpBeforeUnwindWithGroup is enabled by default starting in v118.
 -- Pin it off here so the $unwind -> $group cases in this suite keep exercising the
@@ -10,7 +14,7 @@ SET documentdb.defaultUseCompositeOpClass TO on;
 -- Ensure database 'db' exists so that the system.dbSentinel collection
 -- does not consume a test collection ID when running in standalone mode.
 SELECT documentdb_api.insert_one('db', 'setup_sentinel', '{ "_id": 0 }');
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:14: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:17: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -26,7 +30,7 @@ SET documentdb.next_collection_id TO 20000;
 SET documentdb.next_collection_index_id TO 20000;
 -- Setup: create collection with repeated values for field "x"
 SELECT documentdb_api.insert_one('db', 'grp_dist', '{ "_id": 1, "x": "a", "y": 10 }', NULL);
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:21: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:24: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -84,7 +88,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('db',
 
 -- Companion collection with an array field for $unwind cases.
 SELECT documentdb_api.insert_one('db', 'grp_dist_arr', '{ "_id": 1, "x": "a", "tags": ["t1", "t2"] }', NULL);
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:35: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:38: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1202,7 +1206,7 @@ ROLLBACK;
 -- composite idx_xy_composite (for the compound-_id case).
 -- ------------------------------------------------------------
 SELECT documentdb_api.insert_one('db', 'grp_dist_more', '{ "_id": 1, "x": "a", "y": 10 }', NULL);
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:631: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:634: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1276,7 +1280,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('db',
 COMMIT;
 -- Companion collection: multikey (array) indexed field.
 SELECT documentdb_api.insert_one('db', 'grp_mk', '{ "_id": 1, "tags": ["a","b","c"] }', NULL);
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:656: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:659: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1313,7 +1317,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('db',
 -- tested; the divergent shape is a known hazard if the planner
 -- ever lets the partial index serve a non-subsuming predicate.
 SELECT documentdb_api.insert_one('db', 'grp_part', '{ "_id": 1, "x": "a", "y": 60 }', NULL);
-psql:sql/bson_aggregation_group_distinct_scan_tests.sql:668: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_distinct_scan_tests.sql:671: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

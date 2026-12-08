@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /* apply schema validation while data updating */
 /* Original version with bytea validator state - introduced in 0.24.0 */

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* 
  * Drop-in replacement for delete_expired_rows. This will be called periodically by the 
  * background worker framework and will coexist with the previous UDF until it reaches

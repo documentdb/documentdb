@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OPERATOR FAMILY __API_SCHEMA_INTERNAL_V2__.bsonindexbounds_pfe_btree_family USING btree;
 

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for roles reference table in a multinode/distributed environment
 -- This file verifies that the roles table is properly replicated as a
 -- reference table across all nodes in the cluster.

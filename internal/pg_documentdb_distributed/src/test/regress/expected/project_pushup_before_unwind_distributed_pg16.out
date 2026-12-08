@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/project_pushup_before_unwind_distributed.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 87100000;
 SET documentdb.next_collection_id TO 87100;
@@ -33,7 +37,7 @@ SELECT documentdb_api.insert_one('proj_pushup_dist_db', 'orders_coll',
     '{ "_id": 1, "regionId": "north", "ownerId": "A",
        "noise": "wide-payload-aaaaa",
        "items": [ {"kind": "x", "qty": 1}, {"kind": "y", "qty": 2} ] }');
-psql:sql/project_pushup_before_unwind_distributed.sql:38: NOTICE:  creating collection
+psql:sql/project_pushup_before_unwind_distributed.sql:41: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -163,7 +167,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- owns one group's full data; no cross-shard combine needed.
 SELECT documentdb_api.insert_one('proj_pushup_dist_db', 'orders_colocated',
     '{ "_id": 1, "ownerId": "A", "items": [ {"qty": 1}, {"qty": 2} ] }');
-psql:sql/project_pushup_before_unwind_distributed.sql:102: NOTICE:  creating collection
+psql:sql/project_pushup_before_unwind_distributed.sql:105: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -457,7 +461,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- fire — no synthetic $project between scan and $unwind.
 SELECT documentdb_api.insert_one('proj_pushup_dist_db', 'lookup_target',
     '{ "_id": 1, "ownerId": "A", "name": "Alice" }');
-psql:sql/project_pushup_before_unwind_distributed.sql:244: NOTICE:  creating collection
+psql:sql/project_pushup_before_unwind_distributed.sql:247: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -619,7 +623,7 @@ SELECT documentdb_api.insert_one('proj_pushup_dist_db', 'multi_unwind_coll',
        "noise": "wide-payload-aaaaa",
        "items": [ { "qty": 1 }, { "qty": 2 } ],
        "tags": [ "red", "blue" ] }');
-psql:sql/project_pushup_before_unwind_distributed.sql:286: NOTICE:  creating collection
+psql:sql/project_pushup_before_unwind_distributed.sql:289: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

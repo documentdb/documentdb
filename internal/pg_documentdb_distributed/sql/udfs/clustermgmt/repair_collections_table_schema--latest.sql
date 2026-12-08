@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE PROCEDURE __API_DISTRIBUTED_SCHEMA__.repair_collections_table_schema()
 LANGUAGE C
 AS 'MODULE_PATHNAME', $$command_repair_collections_table_schema$$;

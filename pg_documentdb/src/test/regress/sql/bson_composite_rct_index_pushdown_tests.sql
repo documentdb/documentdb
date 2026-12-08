@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for TrimSecondaryVariableBounds with reduced correlated terms.
 -- Verifies that only secondary paths sharing a common dotted prefix with
 -- the first correlated path in the index are trimmed, and non-dotted paths

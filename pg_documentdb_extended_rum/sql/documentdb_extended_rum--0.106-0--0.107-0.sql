@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 ALTER OPERATOR FAMILY documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops USING documentdb_extended_rum ADD OPERATOR 34 documentdb_api_internal.<>-|(documentdb_core.bson, documentdb_core.bson) FOR ORDER BY documentdb_core.bson_btree_ops;
 ALTER OPERATOR FAMILY documentdb_extended_rum_catalog.bson_extended_rum_composite_path_ops USING documentdb_extended_rum ADD FUNCTION 9 (documentdb_core.bson)documentdb_api_internal.bson_index_transform(bytea, bytea, int2, internal);

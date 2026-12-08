@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 -- these are runtime operators for specific functions that are compatible
 -- with partial filter expressions. For more details see comments on

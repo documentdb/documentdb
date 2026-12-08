@@ -4,7 +4,7 @@ Run from the DocumentDB source root with Python 3.8 or newer:
 
 ```sh
 python3 scripts/check_oss_copyright.py --check
-python3 scripts/check_oss_copyright.py --languages shell makefile python
+python3 scripts/check_oss_copyright.py --languages shell makefile python sql
 python3 scripts/check_oss_copyright.py --fix
 ```
 

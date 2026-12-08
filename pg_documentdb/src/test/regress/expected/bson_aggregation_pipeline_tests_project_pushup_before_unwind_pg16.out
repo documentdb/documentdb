@@ -1,5 +1,9 @@
 NOTICE:  identifier "pg_regress/bson_aggregation_pipeline_tests_project_pushup_before_unwind_pg16" will be truncated to "pg_regress/bson_aggregation_pipeline_tests_project_pushup_befor"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.next_collection_id TO 87000;
 SET documentdb.next_collection_index_id TO 87000;
@@ -33,7 +37,7 @@ SELECT documentdb_api.insert_one('proj_pushup_db', 'orders_coll',
        "noise": "wide-payload-aaaaa",
        "tag": "t1",
        "items": [ {"kind": "x", "qty": 1}, {"kind": "y", "qty": 2} ] }', NULL);
-psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:38: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:41: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1088,7 +1092,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- even though the unwind/group pair downstream looks otherwise eligible.
 SELECT documentdb_api.insert_one('proj_pushup_db', 'lookup_target',
     '{ "_id": 1, "ownerId": "A", "name": "Alice" }', NULL);
-psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:656: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:659: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1283,7 +1287,7 @@ SELECT documentdb_api.insert_one('proj_pushup_db', 'multi_unwind_coll',
        "noise": "wide-payload-aaaaa",
        "items": [ { "qty": 1 }, { "qty": 2 } ],
        "tags": [ "red", "blue" ] }', NULL);
-psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:770: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:773: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1812,7 +1816,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- Clean up
 -- ============================================================================
 SELECT documentdb_api.drop_collection('proj_pushup_db', 'orders_items_view');
-psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:1111: NOTICE:  table "documents_87004" does not exist, skipping
+psql:sql/bson_aggregation_pipeline_tests_project_pushup_before_unwind.sql:1114: NOTICE:  table "documents_87004" does not exist, skipping
  drop_collection 
 -----------------
  t

@@ -1,7 +1,11 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 731000;
 SET documentdb.next_collection_id TO 7310;
 SET documentdb.next_collection_index_id TO 7310;
 \i sql/bson_aggregation_stage_lookup_inner_join_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 SELECT documentdb_api.drop_collection('lookupdb', 'planes'), documentdb_api.drop_collection('lookupdb', 'gate_availability');
  drop_collection | drop_collection 
@@ -11,7 +15,7 @@ SELECT documentdb_api.drop_collection('lookupdb', 'planes'), documentdb_api.drop
 
 -- Insert data
 SELECT documentdb_api.insert_one('lookupdb','planes',' { "_id" : 1, "model" : "A380", "price" : 280, "quantity" : 20 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:6: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:9: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -36,7 +40,7 @@ SELECT documentdb_api.insert_one('lookupdb','planes',' { "_id" : 4, "model" : "7
 (1 row)
 
 SELECT documentdb_api.insert_one('lookupdb','gate_availability',' { "_id" : 1, "plane_model" : "A330", "gates" : 30 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:11: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:14: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -214,14 +218,14 @@ SELECT documentdb_api.drop_collection('lookupdb', 'Dishes'), documentdb_api.drop
 
 -- lookup with point read where inner plan depends on external param crash fix scenario
 SELECT documentdb_api.insert_one('lookupdb','Dishes',' { "_id" : 1, "dishId" : 1, "ingredients": [1, 2, 3, 4] }', NULL);
-psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:95: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:98: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.insert_one('lookupdb','Ingredients',' { "_id" : 1, "shopId" : 101, "name": "Salt" }', NULL);
-psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:96: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:99: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -246,7 +250,7 @@ SELECT documentdb_api.insert_one('lookupdb','Ingredients',' { "_id" : 4, "shopId
 (1 row)
 
 SELECT documentdb_api.insert_one('lookupdb','Shops',' { "_id" : 101, "name": "ABC Mart" }', NULL);
-psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:100: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_inner_join_core.sql:103: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

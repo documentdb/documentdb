@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for dynamic cursor behavior with aggregation pipelines, projections,
 -- $lookup joins, and subquery pushdown for $match on computed fields.
 -- Verifies cursor drain, explain plan shapes, and GUC-controlled behavior.

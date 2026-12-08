@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 510000;
 SET documentdb.next_collection_id TO 5100;
@@ -7,6 +9,8 @@ set local documentdb.enableGenerateNonExistsTerm to off;
 set local enable_seqscan to off;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/bson_dollar_ops_basic_compare_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 /* Insert with a.b being an object with various types*/
 SELECT documentdb_api.insert_one('db','querydollartest', '{"_id": 1, "a" : { "b" : 0 }}', NULL);
                               insert_one                              

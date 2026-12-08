@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_dollar_eq(__CORE_SCHEMA__.bson,__API_SCHEMA_INTERNAL_V2__.bsonindexbounds)
  RETURNS bool

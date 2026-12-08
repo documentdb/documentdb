@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "rbac/setup_root_role--1.1-0.sql"
 #include "udfs/aggregation/bson_unwind_functions--1.1-0.sql"
 #include "udfs/schema_mgmt/cursor_support--1.1-0.sql"

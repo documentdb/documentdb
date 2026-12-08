@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_composite_or_count_index_only_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.next_collection_id TO 29400;
 SET documentdb.next_collection_index_id TO 29400;
@@ -20,7 +24,7 @@ SET enable_bitmapscan TO off;
 -- Non-multi-key composite index over (zone, band).
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "records", "indexes": [ { "key": { "zone": 1, "band": 1 }, "name": "idx_zone_band", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:25: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:28: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -199,7 +203,7 @@ SET documentdb.enableIndexMetadataGlobalTracking TO off;
 SET documentdb.enableIndexOnlyScanForFindProject TO on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "emptyarr", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:113: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:116: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -339,7 +343,7 @@ SELECT documentdb_api_internal.orcount_mark_empty_array_counter() AS reset;
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_off", "indexes": [ { "key": { "val": 1, "n.x": 1 }, "name": "val_nx_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:200: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:203: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -401,7 +405,7 @@ SELECT documentdb_api_internal.orcount_mark_empty_array_counter() AS reset;
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_on", "indexes": [ { "key": { "val": 1, "n.x": 1 }, "name": "val_nx_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:218: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:221: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -482,7 +486,7 @@ SELECT documentdb_api_internal.orcount_empty_array_counter();
 -- counter.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_upd", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:241: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:244: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -547,7 +551,7 @@ SELECT documentdb_api_internal.orcount_empty_array_counter();
 -- Index build: with the kill switch on an existing empty array marks the new index
 -- multi-key and bumps the counter; with it off the new index stays non-multi-key.
 SELECT documentdb_api.insert_one('orcount_db', 'ea_build', '{ "_id": 1, "val": [] }');
-psql:sql/bson_composite_or_count_index_only_tests.sql:256: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:259: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -637,7 +641,7 @@ SELECT documentdb_api_internal.orcount_empty_array_counter();
 -- (see the end of this file).
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_repair", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:287: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:290: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -735,7 +739,7 @@ SELECT documentdb_api_internal.orcount_mark_empty_array_counter() AS reset;
 SET documentdb.enableIndexMetadataGlobalTracking TO on;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_mkp", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:316: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:319: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -756,7 +760,7 @@ SELECT documentdb_api_internal.orcount_multi_key_blob('ea_mkp', 'val_1');
 SET documentdb.enableIndexMetadataGlobalTracking TO off;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_wc", "indexes": [ { "key": { "$**": 1 }, "name": "wc_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:321: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:324: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -812,7 +816,7 @@ SELECT documentdb_api_internal.orcount_empty_array_counter();
 -- and leaves their state unchanged.
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_mkp', 'val_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:338: ERROR:  index "documents_rum_index_29417" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
+psql:sql/bson_composite_or_count_index_only_tests.sql:341: ERROR:  index "documents_rum_index_29417" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_mkp', 'val_1');
  orcount_multi_key_blob 
 ------------------------
@@ -821,7 +825,7 @@ SELECT documentdb_api_internal.orcount_multi_key_blob('ea_mkp', 'val_1');
 
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_wc', 'wc_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:341: ERROR:  index "documents_rum_index_29419" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
+psql:sql/bson_composite_or_count_index_only_tests.sql:344: ERROR:  index "documents_rum_index_29419" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_wc', 'wc_1');
  orcount_multi_key_blob 
 ------------------------
@@ -837,13 +841,13 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
 
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_wc', 'nc_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:346: ERROR:  index "documents_rum_index_29420" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
+psql:sql/bson_composite_or_count_index_only_tests.sql:349: ERROR:  index "documents_rum_index_29420" is not a composite index without wildcard paths or per-path multi-key tracking; reindex instead
 -- Repair rejects an index that is not valid.
 UPDATE pg_index SET indisvalid = false
 WHERE indexrelid = documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1');
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:352: ERROR:  index "documents_rum_index_29415" is not ready or not valid; reindex instead
+psql:sql/bson_composite_or_count_index_only_tests.sql:355: ERROR:  index "documents_rum_index_29415" is not ready or not valid; reindex instead
 UPDATE pg_index SET indisvalid = true
 WHERE indexrelid = documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1');
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_repair', 'val_1');
@@ -857,7 +861,7 @@ UPDATE pg_index SET indisready = false
 WHERE indexrelid = documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1');
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:361: ERROR:  index "documents_rum_index_29415" is not ready or not valid; reindex instead
+psql:sql/bson_composite_or_count_index_only_tests.sql:364: ERROR:  index "documents_rum_index_29415" is not ready or not valid; reindex instead
 UPDATE pg_index SET indisready = true
 WHERE indexrelid = documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1');
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_repair', 'val_1');
@@ -871,7 +875,7 @@ SELECT documentdb_api_internal.orcount_multi_key_blob('ea_repair', 'val_1');
 BEGIN;
 SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
     documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1'));
-psql:sql/bson_composite_or_count_index_only_tests.sql:370: ERROR:  clearing the multi-key status must run in its own transaction, after the array removal is committed
+psql:sql/bson_composite_or_count_index_only_tests.sql:373: ERROR:  clearing the multi-key status must run in its own transaction, after the array removal is committed
 ROLLBACK;
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_repair', 'val_1');
  orcount_multi_key_blob 
@@ -888,7 +892,7 @@ BEGIN
         documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1'));
 END
 $$;
-psql:sql/bson_composite_or_count_index_only_tests.sql:382: ERROR:  clearing the multi-key status must run in its own transaction, after the array removal is committed
+psql:sql/bson_composite_or_count_index_only_tests.sql:385: ERROR:  clearing the multi-key status must run in its own transaction, after the array removal is committed
 CONTEXT:  SQL statement "SELECT documentdb_api_internal.documentdb_rum_repair_unset_multi_key_status(
         documentdb_api_internal.orcount_index_oid('ea_repair', 'val_1'))"
 PL/pgSQL function inline_code_block line 4 at PERFORM
@@ -900,7 +904,7 @@ EXCEPTION WHEN OTHERS THEN
     RAISE NOTICE '%', SQLERRM;
 END
 $$;
-psql:sql/bson_composite_or_count_index_only_tests.sql:390: NOTICE:  clearing the multi-key status must run in its own transaction, after the array removal is committed
+psql:sql/bson_composite_or_count_index_only_tests.sql:393: NOTICE:  clearing the multi-key status must run in its own transaction, after the array removal is committed
 SELECT documentdb_api_internal.orcount_multi_key_blob('ea_repair', 'val_1');
  orcount_multi_key_blob 
 ------------------------
@@ -921,7 +925,7 @@ SELECT document FROM bson_aggregation_find('orcount_db',
 -- concurrent snapshot can keep VACUUM from removing, do not change the estimates.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_fix", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:401: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:404: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -1046,7 +1050,7 @@ SELECT document FROM bson_aggregation_find('orcount_db',
 -- index-only scan comes back and queries that don't match [] stay correct.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_ks", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:432: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:435: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -1131,7 +1135,7 @@ RESET documentdb.enable_empty_array_multi_key_marking;
 -- uniqueness.
 SELECT documentdb_api_internal.create_indexes_non_concurrently('orcount_db',
     '{ "createIndexes": "ea_uniq", "indexes": [ { "key": { "a": 1, "b": 1 }, "name": "a_b_1", "unique": true, "enableOrderedIndex": 1 } ] }', TRUE);
-psql:sql/bson_composite_or_count_index_only_tests.sql:455: NOTICE:  creating collection
+psql:sql/bson_composite_or_count_index_only_tests.sql:458: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }

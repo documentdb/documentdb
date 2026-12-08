@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- show all functions, procedures, aggregates and window aggregates exported in documentdb_api.
 \df documentdb_api.*
 

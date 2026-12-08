@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- top level
 SELECT documentdb_api.insert_one('db','dollaralltests','{"_id": 1, "a": "b"}', NULL);
 SELECT documentdb_api.insert_one('db','dollaralltests','{"_id": 2, "a": ["a", "b"]}', NULL);

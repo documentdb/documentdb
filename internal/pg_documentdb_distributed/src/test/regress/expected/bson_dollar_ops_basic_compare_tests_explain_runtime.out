@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 52000;
 SET documentdb.next_collection_id TO 5200;
@@ -18,6 +20,8 @@ NOTICE:  creating collection
 SET client_min_messages=WARNING;
 -- avoid plans that use primary key index
 \i sql/bson_dollar_ops_basic_compare_tests_explain_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 /* validate explain */
 EXPLAIN (COSTS OFF) SELECT object_id, document FROM documentdb_api.collection('db', 'querydollartest') WHERE document @= '{ "a.b": 1 }';
                                                       QUERY PLAN                                                       

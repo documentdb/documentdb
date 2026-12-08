@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * This function deletes a batch of documents from a collection with an active ttl index.
  *

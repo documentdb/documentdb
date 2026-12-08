@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * Returns true if index options provided by given two index specs are
  * equivalent, i.e.: compares everything except index names.

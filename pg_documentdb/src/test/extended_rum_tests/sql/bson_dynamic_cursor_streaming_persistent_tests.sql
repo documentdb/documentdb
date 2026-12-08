@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for dynamic cursor behavior with index scans: validates that streaming
 -- cursors are used for simple ordered index scans with filters, and that
 -- skip or a non-streamable plan causes a fallback to persistent cursors.

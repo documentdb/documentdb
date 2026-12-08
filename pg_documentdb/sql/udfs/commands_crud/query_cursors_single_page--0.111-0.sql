@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA__.count_query(database text, countSpec __CORE_SCHEMA__.bson, OUT document __CORE_SCHEMA__.bson)
 RETURNS __CORE_SCHEMA__.bson

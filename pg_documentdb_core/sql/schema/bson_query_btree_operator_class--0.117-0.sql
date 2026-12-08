@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * Non-default btree opclass holding the cross-type bson/bsonquery native-stats
  * operators, added to the existing bson_btree_ops family so (bson_column OP

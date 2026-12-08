@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 CREATE SCHEMA regex5;
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal,public,regex5;
 SET citus.next_shard_id TO 90000;
@@ -16,6 +18,8 @@ BEGIN;
 set local enable_seqscan TO OFF;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/regex5_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 CREATE OR REPLACE FUNCTION assert_count_regex5(expected_row_count int, query documentdb_core.bson)
  RETURNS void
  LANGUAGE plpgsql

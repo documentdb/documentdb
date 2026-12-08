@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 set search_path to documentdb_api_catalog, documentdb_core, documentdb_api_internal;
 

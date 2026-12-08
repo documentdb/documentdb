@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* db.collection.drop(writeConcern) */
 DROP FUNCTION IF EXISTS __API_SCHEMA_V2__.drop_collection CASCADE;
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.drop_collection(

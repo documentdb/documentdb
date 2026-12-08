@@ -1,11 +1,15 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 60000;
 SET documentdb.next_collection_id TO 6000;
 SET documentdb.next_collection_index_id TO 6000;
 \i sql/bson_aggregation_stage_lookup_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 -- Insert data
 SELECT documentdb_api.insert_one('db','customer_purchases',' { "_id" : 1, "item_name" : "shirt", "price" : 12, "order_quantity" : 2 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:4: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:7: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -48,7 +52,7 @@ SELECT documentdb_api.insert_one('db','customer_purchases',' { "_id" : 7, "item_
 (1 row)
 
 SELECT documentdb_api.insert_one('db','catalog_items',' { "_id" : 1, "item_code" : "shirt", "product_description": "product 1", "stock_quantity" : 120 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:12: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:15: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -193,7 +197,7 @@ WHERE bson_dollar_in(t2.document, t1.match)
 ROLLBACK;
 -- Insert data into a new collection to be sharded (shard key can't be an array, but can be null or object)
 SELECT documentdb_api.insert_one('db','customer_purchases_sharded',' { "_id" : 1, "item_name" : "shirt", "price" : 12, "order_quantity" : 2 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:68: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:71: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -300,7 +304,7 @@ FROM t1_0 LEFT JOIN LATERAL (
     WITH "LookupStage_0_0" as (SELECT * FROM documentdb_api.collection('db', 'catalog_items') AS t2_0 WHERE bson_dollar_in(t2_0.document, t1_0.lookup_filters) ) 
     SELECT COALESCE(array_agg("LookupStage_0_0".document::documentdb_core.bson), '{}'::bson[]) as matched_array FROM "LookupStage_0_0"
 ) t2_0_agg ON TRUE;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:110: ERROR:  CTEs that refer to other subqueries are not supported in multi-shard queries
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:113: ERROR:  CTEs that refer to other subqueries are not supported in multi-shard queries
 -- Test lookup on sharded left collection (rewrite avoiding the the CTE error)
 WITH                                                                                            
 t1 AS (SELECT document, bson_dollar_lookup_extract_filter_expression(document, '{"item_code" : "item_name"}') 
@@ -412,7 +416,7 @@ FROM t1_0 LEFT JOIN LATERAL (
     WITH "LookupStage_0_0" as (SELECT * FROM documentdb_api.collection('db', 'catalog_items') AS t2_0 WHERE bson_dollar_in(t2_0.document, t1_0.lookup_filters) ) 
     SELECT COALESCE(array_agg("LookupStage_0_0".document::documentdb_core.bson), '{}'::bson[]) as matched_array FROM "LookupStage_0_0"
 ) t2_0_agg ON TRUE;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:191: ERROR:  CTEs that refer to other subqueries are not supported in multi-shard queries
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:194: ERROR:  CTEs that refer to other subqueries are not supported in multi-shard queries
 -- Test lookup on sharded left collection (rewrite avoiding the the CTE error)
 WITH                                                                                            
 t1 AS (SELECT document, bson_dollar_lookup_extract_filter_expression(document, '{"item_code" : "item_name"}') 
@@ -517,7 +521,7 @@ GROUP BY subpipeline_stage1.document;
 set citus.enable_local_execution to on;
 -- Test coalesce path, return empty array when no match found 
 SELECT documentdb_api.insert_one('db','coalesce_source','{"_id": 0, "a": 1}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:265: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:268: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -536,7 +540,7 @@ SELECT documentdb_api.insert_one('db','coalesce_source','{"_id": 2}', NULL);
 (1 row)
 
 SELECT documentdb_api.insert_one('db','coalesce_foreign','{"_id": 0, "b": 1}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:268: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:271: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -581,7 +585,7 @@ LEFT JOIN LATERAL (
 
 -- Test dotted path
 SELECT documentdb_api.insert_one('db','dotted_path_source','{"_id": 0, "a": 1}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:286: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:289: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -606,7 +610,7 @@ SELECT documentdb_api.insert_one('db','dotted_path_source','{"_id": 3, "a": {"c"
 (1 row)
 
 SELECT documentdb_api.insert_one('db','dotted_path_foreign','{"_id": 0, "b": 1}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:291: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:294: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -689,7 +693,7 @@ LEFT JOIN LATERAL (
 
 -- Dotted path on mathched array name (some.documents)
 SELECT documentdb_api.insert_one('db','dotted_as_source2','{"_id": 0, "a": {"b" : 1}}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:327: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:330: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -702,7 +706,7 @@ SELECT documentdb_api.insert_one('db','dotted_as_source2','{"_id": 1}', NULL);
 (1 row)
 
 SELECT documentdb_api.insert_one('db','dotted_as_foreign2','{"_id": 0, "target": 1}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:329: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:332: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -733,14 +737,14 @@ LEFT JOIN LATERAL (
 
 -- Dotted path that goes through objects and arrays 
 SELECT documentdb_api.insert_one('db','dotted_source','{"_id": 0, "a": [{"b": 1}, {"b": 2}]}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:345: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:348: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.insert_one('db','dotted_foreign','{"_id": 0}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:346: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:349: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -766,7 +770,7 @@ SELECT bson_dollar_lookup_extract_filter_expression(document, '{"_id" : "a.b"}')
 
 -- Dotted AS path that is already present in the left document 
 SELECT documentdb_api.insert_one('db','dotted_as_source','{"_id": 0, "a": [{"b": 1}, {"b": 2}]}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:353: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:356: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -804,7 +808,7 @@ LEFT JOIN LATERAL (
 -- (B) Lookup with pipeline support
 -- (B).1 Data Ingestion
 SELECT documentdb_api.insert_one('db','establishments',' {"_id": 1, "establishment_name": "The Grand Diner", "dishes": ["burger", "fries"], "order_quantity": 100 , "drinks": ["soda", "juice"]}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:372: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:375: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -817,7 +821,7 @@ SELECT documentdb_api.insert_one('db','establishments','{ "_id": 2, "establishme
 (1 row)
 
 SELECT documentdb_api.insert_one('db','menu','{ "_id": 1, "item_name": "burger", "establishment_name": "The Grand Diner"}', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:375: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:378: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1211,7 +1215,7 @@ EXPLAIN(costs off) SELECT document from bson_aggregation_pipeline('db',
 ROLLBACK;
 -- Lookup Tests for array index-based paths
 SELECT documentdb_api.insert_one('db','array_path_purchases',' { "_id" : 1, "a" : [{"x" : 1}] }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:525: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:528: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1266,7 +1270,7 @@ SELECT documentdb_api.insert_one('db','array_path_purchases',' { "_id" : 9, "a" 
 (1 row)
 
 SELECT documentdb_api.insert_one('db','array_path_items',' { "_id" : 1, "b" : 1 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:535: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:538: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1398,14 +1402,14 @@ LEFT JOIN LATERAL (
 
 -- test lookup with operator type document contents
 SELECT documentdb_api.insert_one('db', 'operator_lookup_left', '{ "_id": 1, "a": 1, "b": { "$isArray": 1, "OtherField": 1 }}');
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:570: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:573: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.insert_one('db', 'operator_lookup_right', '{ "_id": 1, "a": 1, "b": { "$isArray": 1, "OtherField": 1 }}');
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:571: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:574: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1461,7 +1465,7 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('db', '{ "agg
 
 -- Test for Index push down crash when Foreign Field = '_id' and the target collection is sharded 
 SELECT documentdb_api.insert_one('db','purchases_pushdown_test',' { "_id" : 1, "item_name" : "itemA", "price" : 12, "order_quantity" : 2 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:581: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:584: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1504,7 +1508,7 @@ SELECT documentdb_api.insert_one('db','purchases_pushdown_test',' { "_id" : 7, "
 (1 row)
 
 SELECT documentdb_api.insert_one('db','items_pushdown_test',' { "_id" :  "itemA", "item_description": "product 1", "in_stock" : 120 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:589: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:592: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2059,28 +2063,28 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
 ROLLBACK;
 -- do a multi layer lookup that matches on _id
 SELECT COUNT(documentdb_api.insert_one('db', 'source1', FORMAT('{ "_id": %s, "field1": "value%s", "fieldsource1": "foo" }', i, i)::bson)) FROM generate_series(1, 100) i;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:696: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:699: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
 (1 row)
 
 SELECT COUNT(documentdb_api.insert_one('db', 'source2', FORMAT('{ "_id": "value%s", "field2": "othervalue%s", "fieldsource2": "foobar" }', i, i)::bson)) FROM generate_series(1, 100) i;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:697: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:700: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
 (1 row)
 
 SELECT COUNT(documentdb_api.insert_one('db', 'source3', FORMAT('{ "_id": "othervalue%s", "field3": "someothervalue%s", "fieldsource3": "foobarfoo" }', i, i)::bson)) FROM generate_series(1, 100) i;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:698: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:701: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
 (1 row)
 
 SELECT COUNT(documentdb_api.insert_one('db', 'source4', FORMAT('{ "_id": "someothervalue%s", "field4": "yetsomeothervalue%s", "fieldsource4": "foobarbaz" }', i, i)::bson)) FROM generate_series(1, 100) i;
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:699: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:702: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
    100
@@ -2192,14 +2196,14 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 (25 rows)
 
 SELECT documentdb_api.create_collection('db', 'tenantCollection');
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:745: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:748: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
 (1 row)
 
 SELECT documentdb_api.create_collection('db', 'candidateRequest');
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:746: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:749: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -2345,7 +2349,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline(
 ROLLBACK;
 -- Test nested lookup with multiple levels
 SELECT documentdb_api.insert_one('db','users','{ "_id" : 1, "customerCode": "C100", "name": "Nimisha Doshi" }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:832: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:835: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2358,7 +2362,7 @@ SELECT documentdb_api.insert_one('db','users','{ "_id" : 2, "customerCode": "C10
 (1 row)
 
 SELECT documentdb_api.insert_one('db','orders','{ "_id" : 1,  "orderId": 1, "customerCode": "C100", "productCode": "P200" }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:835: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:838: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2377,7 +2381,7 @@ SELECT documentdb_api.insert_one('db','orders','{ "_id" : 3, "orderId": 3, "cust
 (1 row)
 
 SELECT documentdb_api.insert_one('db','products','{ "_id" : 1, "productCode": "P200", "title": "Laptop", "price": 55000 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:839: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:842: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3168,7 +3172,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 ROLLBACK;
 -- 11 Bug Fix 2 : Should pass foreign fields to lookupinline functions
 SELECT documentdb_api.insert_one('dbAddField','users','{ "_id": 1, "name": "user1", "age": 28 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:1249: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:1252: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3181,7 +3185,7 @@ SELECT documentdb_api.insert_one('dbAddField','users','{ "_id": 2, "name": "user
 (1 row)
 
 SELECT documentdb_api.insert_one('dbAddField','orders','{ "_id": 101, "userId": 1, "item": "Laptop", "price": 50000 }', NULL);
-psql:sql/bson_aggregation_stage_lookup_tests_core.sql:1252: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_lookup_tests_core.sql:1255: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
