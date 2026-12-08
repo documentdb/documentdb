@@ -227,7 +227,8 @@ Options:
   --admin-user NAME     Bootstrap the first admin user (optional;
                         requires --admin-password-file or
                         --admin-password-stdin)
-  --admin-password-file FILE  Password file for --admin-user
+  --admin-password-file FILE  Password file for --admin-user (same rules as
+                        --admin-password-stdin)
   --admin-password-stdin  Read --admin-user password from stdin: one
                         line of UTF-8 text without control characters; one
                         trailing newline (LF or CRLF) is removed. Use
@@ -953,10 +954,6 @@ write_connection_secret() {
 }
 
 create_admin_user() {
-    if [[ -z "${ADMIN_PASSWORD}" && ! -r "${ADMIN_PASSWORD_FILE}" ]]; then
-        die "Admin password file not readable: ${ADMIN_PASSWORD_FILE}"
-    fi
-
     log "Creating admin user '${ADMIN_USER}' in database '${TARGET_DB}'."
     # Delegate to documentdb-gateway-admin create-user if available.
     # --target-db is threaded through so the bootstrap user lands in the
@@ -972,12 +969,11 @@ create_admin_user() {
     # branch on success vs. Failure and print the right remediation.
     # Previously the wizard printed a happy connect URI even when the
     # bootstrap had warned-and-continued.
-    local pw_args=(--password-file "${ADMIN_PASSWORD_FILE}")
-    [[ -z "${ADMIN_PASSWORD}" ]] || pw_args=(--password-stdin)
+    # parse_arguments read and checked the password, from stdin or the file.
     if command -v documentdb-gateway-admin >/dev/null 2>&1; then
         if ! printf '%s' "${ADMIN_PASSWORD}" | documentdb-gateway-admin create-user \
             --username "${ADMIN_USER}" \
-            "${pw_args[@]}" \
+            --password-stdin \
             --socket-dir "${SOCKET_DIR}" \
             --pg-port "${PG_PORT}" \
             --pg-owner "${PG_OWNER}" \
@@ -1598,7 +1594,7 @@ parse_arguments() {
                 [[ $# -ge 2 ]] || die "--pg-owner requires a value."
                 PG_OWNER="$2"; shift 2 ;;
             --admin-user)
-                [[ $# -ge 2 ]] || die "--admin-user requires a value."
+                [[ $# -ge 2 && -n "$2" ]] || die "--admin-user requires a value."
                 ADMIN_USER="$2"; shift 2 ;;
             --admin-password-file)
                 [[ $# -ge 2 && -n "$2" ]] || die "--admin-password-file requires a value."
@@ -1747,6 +1743,12 @@ parse_arguments() {
     fi
 
     if [[ "${RESTORE}" != "true" ]]; then
+        # The name, then the password source, before any change, so a dry run
+        # refuses what a live run would.
+        if [[ -n "${ADMIN_USER}" ]]; then
+            documentdb_validate_username "${ADMIN_USER}" \
+                || die "Admin username '${ADMIN_USER}' is not allowed (see above). Choose a different --admin-user."
+        fi
         if [[ "${_stdin_pw}" == "true" ]]; then
             # A terminal would echo the secret; the documented form pipes it:
             #  printf '%s' "$PW" | sudo documentdb-register-gateway ... --admin-password-stdin --yes
@@ -1764,6 +1766,23 @@ parse_arguments() {
 
         if [[ -n "${ADMIN_USER}" && -z "${ADMIN_PASSWORD_FILE}${ADMIN_PASSWORD}" ]]; then
             die "--admin-password-file or --admin-password-stdin is required when --admin-user is set."
+        fi
+
+        # Read once, as setup does: a pipe or FIFO would be empty on a second read.
+        if [[ -n "${ADMIN_PASSWORD_FILE}" ]]; then
+            [[ -r "${ADMIN_PASSWORD_FILE}" ]] || die "--admin-password-file ${ADMIN_PASSWORD_FILE} is not readable."
+            local file_perms=""
+            [[ ! -f "${ADMIN_PASSWORD_FILE}" ]] \
+                || file_perms="$(stat -L -c '%a' "${ADMIN_PASSWORD_FILE}" 2>/dev/null || true)"
+            if [[ -n "${file_perms}" && "${file_perms}" != "600" && "${file_perms}" != "400" ]]; then
+                log "WARNING: Password file ${ADMIN_PASSWORD_FILE} has permissions ${file_perms} (recommended: 0600)."
+            fi
+            # A terminal would echo what is typed, as --admin-password-stdin refuses.
+            { [[ ! -t 0 ]] || die "--admin-password-file ${ADMIN_PASSWORD_FILE} is a terminal. Give a file, or pipe the password to --admin-password-stdin."
+              documentdb_read_password ADMIN_PASSWORD "Password file ${ADMIN_PASSWORD_FILE}"; } \
+                < "${ADMIN_PASSWORD_FILE}" \
+                || die "Cannot use --admin-password-file ${ADMIN_PASSWORD_FILE} (see above)."
+            export -n ADMIN_PASSWORD
         fi
 
         if [[ -z "${ADMIN_USER}" && "${DRY_RUN}" != "true" ]]; then

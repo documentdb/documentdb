@@ -4087,6 +4087,27 @@ exec "{real}" "$@"
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("is reserved by PostgreSQL", output)
 
+    def test_built_in_role_names_are_refused_only_on_creation(self):
+        # Older images created these names, and a seed logs in as the existing
+        # user, so only creating one is refused.
+        markers = self.data_dir / ".documentdb-local"
+        for env, starts in (({"CREATE_USER": "false", "INIT_DATA": "true"}, True),
+                            ({"CREATE_USER": "true"}, False)):
+            with self.subTest(env=env):
+                if markers.exists():
+                    shutil.rmtree(markers)
+                result = self._run_entrypoint(
+                    "--password", _TEST_PW, extra_env={"USERNAME": "root", **env}
+                )
+                output = result.stdout + result.stderr
+                if starts:
+                    self.assertEqual(result.returncode, 0, msg=output)
+                    self.assertNotIn("is reserved", output)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is reserved by PostgreSQL or DocumentDB", output)
+                    self.assertIn("--create-user false", output)
+
     def test_all_configured_blocked_prefixes_are_rejected(self):
         prefixes = ["documentdb", "citus", "pg", "internal_role"]
         self._set_blocked_role_prefixes(prefixes)
@@ -4573,6 +4594,33 @@ raise SystemExit('Unsupported jq expression: ' + expr)
         result = self._run("citus", gateway_home=gw)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("uses reserved prefix 'citus'", result.stdout + result.stderr)
+
+    def test_backend_built_in_role_names_are_rejected_on_creation(self):
+        # The backend's create_user refuses these only once PostgreSQL is up.
+        # Exact match, as the backend's: "Root" is a valid user.
+        def run(username, **env):
+            base = {k: v for k, v in os.environ.items()
+                    if k not in ("CREATE_USER", "USERNAME_IN_USE")}
+            return subprocess.run(
+                ["bash", str(self.VALIDATOR), username, str(self.config)],
+                capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                env={**base, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", **env})
+
+        for create_user in ({}, {"CREATE_USER": "true"}):
+            for username in ("root", "readWrite", "__system"):
+                with self.subTest(username=username, **create_user):
+                    result = run(username, **create_user)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("is reserved by PostgreSQL or DocumentDB", result.stderr)
+                    self.assertIn("--create-user false", result.stderr)
+            for username in ("Root", "READWRITE", "rooter", "reader"):
+                with self.subTest(username=username, **create_user):
+                    self.assertEqual(run(username, **create_user).returncode, 0)
+        # A seed logs in as an existing user: only PostgreSQL's names stop it.
+        result = run("root", CREATE_USER="false", USERNAME_IN_USE="true")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertNotEqual(run("public", CREATE_USER="false").returncode, 0)
+        self.assertEqual(run("root", USERNAME_IN_USE="false").returncode, 0)
 
 
 class EntrypointUxTextTests(unittest.TestCase):
