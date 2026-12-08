@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 95300000;
 SET documentdb.next_collection_id TO 95300;
 SET documentdb.next_collection_index_id TO 95300;
@@ -99,6 +101,8 @@ NOTICE:  creating collection
 (1 row)
 
 \i sql/bson_collation_operators_tests_dist_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 -- ======================================================================
 -- SECTION 1: Setup — sharded single-field collection
@@ -560,7 +564,7 @@ RESET documentdb.defaultUseCompositeOpClass;
 -- SECTION 10: $elemMatch on sharded collection with collation
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_op_dist_db','elemmatch_d', '{"_id": 1, "items": ["Apple", "banana", "Cherry"]}', NULL);
-psql:sql/bson_collation_operators_tests_dist_core.sql:241: NOTICE:  creating collection
+psql:sql/bson_collation_operators_tests_dist_core.sql:244: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

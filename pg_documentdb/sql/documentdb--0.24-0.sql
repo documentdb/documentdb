@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE SCHEMA documentdb_api;
 CREATE SCHEMA documentdb_api_internal;

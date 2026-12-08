@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.generate_unique_shard_document(p_document __CORE_SCHEMA__.bson, p_shard_key_value bigint, p_unique_spec __CORE_SCHEMA__.bson, p_sparse boolean)
  RETURNS __CORE_SCHEMA__.bson

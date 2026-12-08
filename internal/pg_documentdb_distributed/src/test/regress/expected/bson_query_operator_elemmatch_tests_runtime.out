@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 SET citus.next_shard_id TO 260000;
 SET documentdb.next_collection_id TO 2600;
@@ -25,6 +27,8 @@ SELECT documentdb_distributed_test_helpers.drop_primary_key('db','elemmatchtest'
 BEGIN;
 set local enable_seqscan TO on;
 \i sql/bson_query_operator_elemmatch_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Test $elemMatch query operator
 /* Insert with a being an array of elements*/
 SELECT documentdb_api.insert_one('db','elemmatchtest', '{"_id": 1, "a" : [ 1, 2 ] }', NULL);

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 ALTER TABLE __API_CATALOG_SCHEMA__.collections 
         ADD COLUMN validator __CORE_SCHEMA__.bson DEFAULT null,

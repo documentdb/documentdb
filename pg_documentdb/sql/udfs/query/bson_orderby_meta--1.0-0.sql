@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Order by function that computes the text score ($meta: "textScore") for a
 -- document from an explicitly supplied text index options blob and TSQuery.
 -- Declared non-strict so that null options or query surface a descriptive

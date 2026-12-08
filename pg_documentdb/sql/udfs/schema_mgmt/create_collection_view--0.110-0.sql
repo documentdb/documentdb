@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * __API_SCHEMA_V2__.create_collection_view processes a wire protocol create command.
  */

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* Command: update */
 
 -- Drop the legacy composite-returning bson_update_document UDF.

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 -- top level
 SELECT documentdb_api.insert_one('db','arraysize','{"_id": 1, "a": []}', NULL);

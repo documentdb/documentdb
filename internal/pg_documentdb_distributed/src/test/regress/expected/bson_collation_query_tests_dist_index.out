@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 95100000;
 SET documentdb.next_collection_id TO 95100;
 SET documentdb.next_collection_index_id TO 95100;
@@ -169,6 +171,8 @@ NOTICE:  creating collection
 (1 row)
 
 \i sql/bson_collation_query_tests_dist_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 -- ======================================================================
 -- SECTION 1: $lookup on sharded collection (collation aware)
@@ -531,7 +535,7 @@ SELECT documentdb_api.drop_collection('coll_q_dist_db', 'coll_qm_d');
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_qm_d', '{ "_id": "cAt", "a": "cAt" }');
-psql:sql/bson_collation_query_tests_dist_core.sql:162: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:165: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -618,7 +622,7 @@ SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
 SET LOCAL enable_seqscan TO OFF;
 SELECT document FROM bson_aggregation_pipeline('coll_q_dist_db',
     '{ "aggregate": "coll_graph_src_d", "pipeline": [ { "$graphLookup": { "from": "coll_graph_dst_d", "startWith": "$pet", "connectFromField": "name", "connectToField": "_id", "as": "destinations", "depthField": "depth" } } ],  "collation": { "locale": "en", "strength" : 1} }');
-psql:sql/bson_collation_query_tests_dist_core.sql:201: ERROR:  $graphLookup using 'from' on a sharded collection is currently unsupported
+psql:sql/bson_collation_query_tests_dist_core.sql:204: ERROR:  $graphLookup using 'from' on a sharded collection is currently unsupported
 END;
 -- ======================================================================
 -- SECTION: collation-aware query and count on a string _id (sharded)
@@ -728,7 +732,7 @@ END;
 -- SECTION: $max/$min/$maxN/$minN expression honors collation across shards
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_minmax_d', '{ "_id": 1, "vals": ["a", "A", "á", "b"] }');
-psql:sql/bson_collation_query_tests_dist_core.sql:257: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:260: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -825,7 +829,7 @@ SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_d', '{ "_id": 
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_distinct_visible_d', '{ "_id": 1, "a": "cafe" }');
-psql:sql/bson_collation_query_tests_dist_core.sql:300: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:303: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1036,7 +1040,7 @@ SELECT document FROM documentdb_api.collection('coll_q_dist_db', 'coll_update_un
 CALL documentdb_api.update_bulk(
     'coll_q_dist_db',
     '{ "update": "coll_update_unsharded_d", "ordered": false, "updates": [ { "q": { "_id": 1 }, "u": { "$set": { "beforeError": true } }, "multi": false }, { "q": { "_id": 1 }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": 2 }, "u": { "$set": { "afterError": true } }, "multi": false } ] }');
-psql:sql/bson_collation_query_tests_dist_core.sql:401: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_dist_core.sql:404: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 RESET documentdb.useLocalExecutionShardQueries;
 RESET documentdb_core.enableCollation;
 -- A collation-sensitive shard-key equality must fan out rather than prune to
@@ -1124,7 +1128,7 @@ BEGIN;
 SET LOCAL documentdb_core.enableCollation TO on;
 SET LOCAL documentdb.enable_update_many_worker_pushdown TO on;
 SELECT documentdb_api.update('coll_q_dist_db', '{ "update": "coll_update_select_d", "ordered": false, "updates": [ { "q": { "name": "CaT" }, "u": { "$set": { "workerBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "name": "CaT" }, "u": { "$set": { "workerInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "name": "cat" }, "u": { "$set": { "workerAfterError": true } }, "multi": true } ] }');
-psql:sql/bson_collation_query_tests_dist_core.sql:445: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_dist_core.sql:448: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 ROLLBACK;
 -- The global _id lookup applies the requested sort before choosing a shard.
 BEGIN;
@@ -1399,7 +1403,7 @@ ROLLBACK;
 -- Exact _id values can repeat on different shards, so candidate selection
 -- must apply the requested sort before choosing a shard.
 SELECT documentdb_api.insert_one('coll_q_dist_db', 'coll_update_duplicate_id_d', '{ "_id": "duplicate", "name": 1, "rank": 10 }');
-psql:sql/bson_collation_query_tests_dist_core.sql:575: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:578: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1584,7 +1588,7 @@ SELECT documentdb_api.drop_collection('coll_q_dist_db', 'single_field_d');
 SELECT documentdb_api.insert_one(
   'coll_q_dist_db', 'coll_find_modify_d',
   '{"_id": 1, "group": "pet", "name": "Zulu", "state": "old"}');
-psql:sql/bson_collation_query_tests_dist_core.sql:633: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:636: NOTICE:  creating collection
                               insert_one
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1613,7 +1617,7 @@ ROLLBACK;
 SELECT documentdb_api.insert_one(
   'coll_q_dist_db', 'coll_find_modify_sharded_d',
   '{"_id": 1, "tenant": 1, "name": "cat", "state": "old"}');
-psql:sql/bson_collation_query_tests_dist_core.sql:647: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:650: NOTICE:  creating collection
                               insert_one
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1660,7 +1664,7 @@ ROLLBACK;
 SELECT documentdb_api.insert_one(
   'coll_q_dist_db', 'coll_find_modify_string_shard_d',
   '{"_id": 1, "tenant": "alpha", "state": "old"}');
-psql:sql/bson_collation_query_tests_dist_core.sql:669: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_dist_core.sql:672: NOTICE:  creating collection
                               insert_one
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1678,14 +1682,14 @@ SET LOCAL documentdb_core.enableCollation TO on;
 SELECT documentdb_api.find_and_modify(
   'coll_q_dist_db',
   '{"findAndModify": "coll_find_modify_string_shard_d", "query": {"tenant": "ALPHA"}, "update": {"$set": {"state": "updated"}}, "collation": {"locale": "en", "strength": 1}}');
-psql:sql/bson_collation_query_tests_dist_core.sql:676: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
+psql:sql/bson_collation_query_tests_dist_core.sql:679: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
 ROLLBACK;
 BEGIN;
 SET LOCAL documentdb_core.enableCollation TO on;
 SELECT documentdb_api.find_and_modify(
   'coll_q_dist_db',
   '{"findAndModify": "coll_find_modify_string_shard_d", "query": {"tenant": "ALPHA"}, "remove": true, "collation": {"locale": "en", "strength": 1}}');
-psql:sql/bson_collation_query_tests_dist_core.sql:682: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
+psql:sql/bson_collation_query_tests_dist_core.sql:685: ERROR:  findAndModify on a sharded collection cannot be routed to a single shard when the shard key value is collation-sensitive (string type).
 ROLLBACK;
 -- Explicit simple collation retains exact string shard-key routing.
 BEGIN;

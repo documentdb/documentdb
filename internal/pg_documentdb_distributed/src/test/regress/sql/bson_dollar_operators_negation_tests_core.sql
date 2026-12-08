@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 SELECT documentdb_api.insert_one('db','simple_negation_tests', '{"_id": 1, "a" : { "b" : 0 }}', NULL);
 SELECT documentdb_api.insert_one('db','simple_negation_tests', '{"_id": 2, "a" : { "b" : 1 }}', NULL);

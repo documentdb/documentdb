@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Index options function for bson_gist_geometry_ops_2d operator class family
 CREATE OR REPLACE FUNCTION __API_CATALOG_SCHEMA__.bson_gist_geometry_2d_options(internal)
  RETURNS void

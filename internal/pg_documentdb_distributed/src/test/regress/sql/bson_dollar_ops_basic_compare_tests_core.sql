@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /* Insert with a.b being an object with various types*/
 SELECT documentdb_api.insert_one('db','querydollartest', '{"_id": 1, "a" : { "b" : 0 }}', NULL);

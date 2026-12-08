@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Distributed coverage for subquery pushdown of $match on computed fields when
 -- the query is served by persisted cursors (dynamic cursors disabled), gated by
 -- the enable_subquery_pushdown_for_match_on_persisted_cursors GUC.

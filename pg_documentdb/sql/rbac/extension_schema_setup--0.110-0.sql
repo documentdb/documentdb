@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Creating new schemas
 CREATE SCHEMA documentdb_api_v2;
 REVOKE ALL ON SCHEMA documentdb_api_v2 FROM PUBLIC;

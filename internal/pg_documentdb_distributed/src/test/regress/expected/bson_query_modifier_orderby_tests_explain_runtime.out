@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_api_catalog;
 SET citus.next_shard_id TO 3400000;
 SET documentdb.next_collection_id TO 3400;
@@ -19,6 +21,8 @@ BEGIN;
 set enable_seqscan to on;
 set local citus.enable_local_execution TO OFF;
 \i sql/bson_query_modifier_orderby_tests_explain_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_api_catalog, documentdb_core, documentdb_api_internal;
 /* insert paths with nested objects arrays */
 SELECT documentdb_api.insert_one('db','bsoexplainnorderby', '{"_id": 9, "a" : { "b" : 1 } }', NULL);

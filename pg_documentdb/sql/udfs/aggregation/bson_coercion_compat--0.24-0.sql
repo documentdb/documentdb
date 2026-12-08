@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.__EXTENSION_OBJECT_V2__(_core_bson_to_bson)(__CORE_SCHEMA_V2__.bson)
  RETURNS __CORE_SCHEMA__.bson
  LANGUAGE c

@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 8500000;
 SET documentdb.next_collection_id TO 8500;
 SET documentdb.next_collection_index_id TO 8500;
@@ -245,6 +247,8 @@ NOTICE:  creating collection
 -- Source the core body so all queries run against indexed collections.
 -- ======================================================================
 \i sql/bson_collation_query_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb_core.enableCollation TO on;
 -- ==============================================================================
@@ -410,13 +414,13 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_strings', '{ "_id": 26, "a":
 SET documentdb_core.enableCollation TO off;
 -- enableCollation = off, skipFailOnCollation = off (default): collation is rejected.
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_strings", "pipeline": [ { "$sort": { "_id": 1 } }, { "$match": { "a": { "$eq": "cat" } } } ], "cursor": {}, "collation": { "locale": "en", "strength" : 1}  }');
-psql:sql/bson_collation_query_tests_core.sql:39: ERROR:  Collation support is disabled. Enable it to use 'aggregate.collation'.
+psql:sql/bson_collation_query_tests_core.sql:42: ERROR:  Collation support is disabled. Enable it to use 'aggregate.collation'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "b": { "$eq": "cat" } }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:40: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
+psql:sql/bson_collation_query_tests_core.sql:43: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_strings", "key":"a", "collation":{"locale":"en","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:41: ERROR:  Collation support is disabled. Enable it to use 'distinct.collation'.
+psql:sql/bson_collation_query_tests_core.sql:44: ERROR:  Collation support is disabled. Enable it to use 'distinct.collation'.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"locale":"en","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:42: ERROR:  Collation support is disabled. Enable it to use 'count.collation'.
+psql:sql/bson_collation_query_tests_core.sql:45: ERROR:  Collation support is disabled. Enable it to use 'count.collation'.
 -- enableCollation = off, skipFailOnCollation = on: collation is accepted but ignored (binary match).
 SET documentdb.skipFailOnCollation TO on;
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_strings", "pipeline": [ { "$sort": { "_id": 1 } }, { "$match": { "a": { "$eq": "cat" } } } ], "cursor": {}, "collation": { "locale": "en", "strength" : 1}  }');
@@ -865,15 +869,15 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_order_t
 -- $setWindowFields uses the sortBy collation when ordering.
 SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('coll_q_db',
     '{ "aggregate": "coll_order_tests1", "pipeline":  [{"$setWindowFields": { "sortBy": {"b": -1}, "output": {"res": { "$push": "$b", "window": {"documents": ["unbounded", "unbounded"]}}}}}], "collation": { "locale": "en", "numericOrdering" : false } }');
-psql:sql/bson_collation_query_tests_core.sql:136: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:139: ERROR:  collation is not supported in the $setWindowFields stage yet.
 SELECT document FROM documentdb_api_catalog.bson_aggregation_pipeline('coll_q_db',
     '{ "aggregate": "coll_order_tests1", "pipeline":  [{"$setWindowFields": { "sortBy": {"b": -1}, "output": {"res": { "$push": "$b", "window": {"documents": ["unbounded", "unbounded"]}}}}}], "collation": { "locale": "en", "numericOrdering" : true } }');
-psql:sql/bson_collation_query_tests_core.sql:138: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:141: ERROR:  collation is not supported in the $setWindowFields stage yet.
 -- ==============================================================================
 -- SECTION 4: find — _id filters under collation
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_string_ids', '{ "_id": "Cat" }');
-psql:sql/bson_collation_query_tests_core.sql:144: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:147: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1573,7 +1577,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": 1, "
 
 -- $sortArray — element ordering inside an array uses command collation (and numericOrdering).
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_sortArray', '{"_id":1,"a":"one", "b":["10","1"]}', NULL);
-psql:sql/bson_collation_query_tests_core.sql:285: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:288: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1682,7 +1686,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_agg_pro
 
 -- $redact — $$KEEP / $$PRUNE / $$DESCEND decisions made under collation.
 SELECT documentdb_api.insert_one('coll_q_db','coll_redact','{ "_id": 1, "level": "public", "content": "content 1", "details": { "level": "public", "value": "content 1.1", "moreDetails": { "level": "restricted", "info": "content 1.1.1" } } }', NULL);
-psql:sql/bson_collation_query_tests_core.sql:319: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:322: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2435,7 +2439,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 
 -- $graphLookup — traversal across `connectFromField`/`connectToField` uses command collation.
 SELECT documentdb_api.insert_one('coll_q_db','coll_graph_src', '{"_id": "alice", "pet" : "dog" }', NULL);
-psql:sql/bson_collation_query_tests_core.sql:456: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:459: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2697,7 +2701,7 @@ SELECT documentdb_api_internal.bson_query_match('{"a": ["cat"]}', '{ "a": {"$in"
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays', '{ "_id": 1, "a": ["dog"] }');
-psql:sql/bson_collation_query_tests_core.sql:539: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:542: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2747,7 +2751,7 @@ SELECT documentdb_api_internal.bson_query_match('{"a": {"b": {"c": "cat"}}}', '{
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_docs', '{ "_id": 1, "a": { "b": "cat" } }');
-psql:sql/bson_collation_query_tests_core.sql:551: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:554: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2802,7 +2806,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "nested_docs"
 
 -- Mix of nested arrays and documents.
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays_docs', '{ "_id": 1, "a": { "b": ["cat"] } }');
-psql:sql/bson_collation_query_tests_core.sql:565: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:568: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3331,7 +3335,7 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete', '{"_id": "CAT", "a"
 SET documentdb_core.enableCollation TO off;
 BEGIN;
 SELECT documentdb_api.delete('coll_q_db', '{ "delete": "coll_delete", "deletes": [ {"q": {"_id": "DoG" }, "limit": 0, "collation": { "locale": "fr", "strength" : 2}} ]}');
-psql:sql/bson_collation_query_tests_core.sql:821: ERROR:  Collation support is disabled. Enable it to use 'delete.deletes.collation'.
+psql:sql/bson_collation_query_tests_core.sql:824: ERROR:  Collation support is disabled. Enable it to use 'delete.deletes.collation'.
 ROLLBACK;
 -- enableCollation = on for the rest of the section.
 SET documentdb_core.enableCollation TO on;
@@ -3586,25 +3590,25 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_delete_sort');
 -- ==============================================================================
 -- Each query exercises a different invalid combination (alternate, locale, caseFirst, strength).
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "none"} }');
-psql:sql/bson_collation_query_tests_core.sql:919: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'none'.
+psql:sql/bson_collation_query_tests_core.sql:922: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'none'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en_DB", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "shifted"} }');
-psql:sql/bson_collation_query_tests_core.sql:920: ERROR:  Unsupported collation locale 'en_DB'
+psql:sql/bson_collation_query_tests_core.sql:923: ERROR:  Unsupported collation locale 'en_DB'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:921: ERROR:  Collation caseFirst must be 'upper', 'lower', or 'off', got 'bad'
+psql:sql/bson_collation_query_tests_core.sql:924: ERROR:  Collation caseFirst must be 'upper', 'lower', or 'off', got 'bad'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 0, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:922: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
+psql:sql/bson_collation_query_tests_core.sql:925: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : -1, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:923: ERROR:  Collation strength must resolve to a value from 1 to 5, got -1
+psql:sql/bson_collation_query_tests_core.sql:926: ERROR:  Collation strength must resolve to a value from 1 to 5, got -1
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 6, "caseLevel": true, "caseFirst": "bad", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:924: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
+psql:sql/bson_collation_query_tests_core.sql:927: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "abcd", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:925: ERROR:  Unsupported collation locale 'abcd'
+psql:sql/bson_collation_query_tests_core.sql:928: ERROR:  Unsupported collation locale 'abcd'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "fr_FR", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true} }');
-psql:sql/bson_collation_query_tests_core.sql:926: ERROR:  Unsupported collation locale 'fr_FR'
+psql:sql/bson_collation_query_tests_core.sql:929: ERROR:  Unsupported collation locale 'fr_FR'
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "upper", "numericOrdering": true, "alternate": "shifted", "backwards" : "0"} }');
-psql:sql/bson_collation_query_tests_core.sql:927: ERROR:  Collation backwards must have type bool, got string
+psql:sql/bson_collation_query_tests_core.sql:930: ERROR:  Collation backwards must have type bool, got string
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true, "alternate": "non-ignorable", "backwards" : true, "normalization" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:928: ERROR:  Collation normalization must have type bool, got int
+psql:sql/bson_collation_query_tests_core.sql:931: ERROR:  Collation normalization must have type bool, got int
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 1, "caseLevel": true, "caseFirst": "lower", "numericOrdering": true, "alternate": "non-ignorable", "backwards" : true, "normalization" : true} }');
                     document                     
 -------------------------------------------------
@@ -3612,13 +3616,13 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_c
 (1 row)
 
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_multi_collation", "filter": { "$or" : [{ "a": { "$eq": "cat" } }, { "b": { "$eq": "DOG" } }] }, "sort": { "_id": 1 }, "skip": 0, "limit": 5, "collation": { "locale": "en", "strength" : 0.9 } }');
-psql:sql/bson_collation_query_tests_core.sql:930: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0.9
+psql:sql/bson_collation_query_tests_core.sql:933: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0.9
 -- ==============================================================================
 -- SECTION 15: collation parsing
 -- ==============================================================================
 -- Missing locale: must be rejected.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "sort": { "_id": 1 }, "limit": 1, "collation": { "strength": 1 } }');
-psql:sql/bson_collation_query_tests_core.sql:937: ERROR:  Collation specification is missing the required 'locale' field.
+psql:sql/bson_collation_query_tests_core.sql:940: ERROR:  Collation specification is missing the required 'locale' field.
 -- alternate / maxVariable / backwards: parse, validate, and apply.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "a": "cat" }, "sort": { "_id": 1 }, "limit": 1, "collation": { "locale": "en", "alternate": "shifted" } }');
                     document                     
@@ -3647,11 +3651,11 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
 
 -- Invalid enums and wrong types: rejected at parse time.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "alternate": "bogus" } }');
-psql:sql/bson_collation_query_tests_core.sql:948: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'bogus'.
+psql:sql/bson_collation_query_tests_core.sql:951: ERROR:  Collation field 'alternate' must be one of 'non-ignorable' or 'shifted', got 'bogus'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "alternate": "shifted", "maxVariable": "bogus" } }');
-psql:sql/bson_collation_query_tests_core.sql:949: ERROR:  Collation field 'maxVariable' must be one of 'punct' or 'space', got 'bogus'.
+psql:sql/bson_collation_query_tests_core.sql:952: ERROR:  Collation field 'maxVariable' must be one of 'punct' or 'space', got 'bogus'.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": {}, "collation": { "locale": "en", "backwards": "true" } }');
-psql:sql/bson_collation_query_tests_core.sql:950: ERROR:  Collation backwards must have type bool, got string
+psql:sql/bson_collation_query_tests_core.sql:953: ERROR:  Collation backwards must have type bool, got string
 -- Locale lookup table entries.
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings", "filter": { "a": "cat" }, "sort": { "_id": 1 }, "limit": 1, "collation": { "locale": "sr_Latn", "strength": 1 } }');
                     document                     
@@ -3673,7 +3677,7 @@ SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "coll_strings
 
 -- @collation= suffix is stripped from the ICU language tag (see explain output).
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_phonebook', '{ "_id": 1, "name": "Mueller" }');
-psql:sql/bson_collation_query_tests_core.sql:958: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:961: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3726,7 +3730,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
     ],
     "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:992: ERROR:  Collation is currently unsupported in the $bucket stage.
+psql:sql/bson_collation_query_tests_core.sql:995: ERROR:  Collation is currently unsupported in the $bucket stage.
 -- $geoNear
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3742,7 +3746,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1008: ERROR:  collation is not supported in the $geoNear stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1011: ERROR:  collation is not supported in the $geoNear stage yet.
 -- $fill
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', 
 '{
@@ -3764,7 +3768,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
     ],
     "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1030: ERROR:  collation is not supported in the $fill stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1033: ERROR:  collation is not supported in the $fill stage yet.
 -- $setWindowFields
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3778,7 +3782,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1044: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1047: ERROR:  collation is not supported in the $setWindowFields stage yet.
 -- $sortByCount
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -3794,7 +3798,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1060: ERROR:  collation is not supported in the $sortByCount stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1063: ERROR:  collation is not supported in the $sortByCount stage yet.
 -- ==============================================================================
 -- SECTION 20: count command
 -- ==============================================================================
@@ -3916,7 +3920,7 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct', '{ "_id": 16, "ty
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_visible', '{ "_id": 1, "value": "cafe" }');
-psql:sql/bson_collation_query_tests_core.sql:1095: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1098: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4087,25 +4091,25 @@ SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"co
 
 -- Command-level collation validation.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1146: ERROR:  Collation specification is missing the required 'locale' field.
+psql:sql/bson_collation_query_tests_core.sql:1149: ERROR:  Collation specification is missing the required 'locale' field.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","unknown":true}}');
-psql:sql/bson_collation_query_tests_core.sql:1147: ERROR:  Unknown collation field 'unknown'
+psql:sql/bson_collation_query_tests_core.sql:1150: ERROR:  Unknown collation field 'unknown'
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"not-a-real-locale"}}');
-psql:sql/bson_collation_query_tests_core.sql:1148: ERROR:  Unsupported collation locale 'not-a-real-locale'
+psql:sql/bson_collation_query_tests_core.sql:1151: ERROR:  Unsupported collation locale 'not-a-real-locale'
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":0}}');
-psql:sql/bson_collation_query_tests_core.sql:1149: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
+psql:sql/bson_collation_query_tests_core.sql:1152: ERROR:  Collation strength must resolve to a value from 1 to 5, got 0
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":6}}');
-psql:sql/bson_collation_query_tests_core.sql:1150: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
+psql:sql/bson_collation_query_tests_core.sql:1153: ERROR:  Collation strength must resolve to a value from 1 to 5, got 6
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":{"locale":"en","strength":"1"}}');
-psql:sql/bson_collation_query_tests_core.sql:1151: ERROR:  Collation strength must be numeric, got string
+psql:sql/bson_collation_query_tests_core.sql:1154: ERROR:  Collation strength must be numeric, got string
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":[]}');
-psql:sql/bson_collation_query_tests_core.sql:1152: ERROR:  The BSON field 'collation' has an incorrect type 'array'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1155: ERROR:  The BSON field 'collation' has an incorrect type 'array'; it should be of type 'object'.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":"en"}');
-psql:sql/bson_collation_query_tests_core.sql:1153: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1156: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":true}');
-psql:sql/bson_collation_query_tests_core.sql:1154: ERROR:  The BSON field 'collation' has an incorrect type 'bool'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1157: ERROR:  The BSON field 'collation' has an incorrect type 'bool'; it should be of type 'object'.
 SELECT document FROM documentdb_api.distinct_query('coll_q_db', '{"distinct":"coll_distinct","key":"value","collation":1}');
-psql:sql/bson_collation_query_tests_core.sql:1155: ERROR:  The BSON field 'collation' has an incorrect type 'int'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1158: ERROR:  The BSON field 'collation' has an incorrect type 'int'; it should be of type 'object'.
 -- Strength 3 and simple collation retain case-sensitive matching.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"locale":"en","strength":3}}');
                              count_query                              
@@ -4163,9 +4167,9 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_order_tests1", "q
 -- 20.5: Command validation.
 -- Count uses the shared collation validation.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":"en"}');
-psql:sql/bson_collation_query_tests_core.sql:1177: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1180: ERROR:  The BSON field 'collation' has an incorrect type 'string'; it should be of type 'object'.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_strings", "query":{"a":"cat"}, "collation":{"strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1178: ERROR:  Collation specification is missing the required 'locale' field.
+psql:sql/bson_collation_query_tests_core.sql:1181: ERROR:  Collation specification is missing the required 'locale' field.
 -- 20.6: Locales other than "en".
 -- Equality under collation is locale dependent, so the same query and strength
 -- return different counts per locale. The values cover Turkish dotted and
@@ -4174,7 +4178,7 @@ psql:sql/bson_collation_query_tests_core.sql:1178: ERROR:  Collation specificati
 -- string in a nested field and in an array so that dotted paths, $elemMatch,
 -- and $expr can be compared under the same collation.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_locale', '{ "_id": 1, "s": "i", "n": { "s": "i" }, "arr": [ "i" ] }');
-psql:sql/bson_collation_query_tests_core.sql:1187: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1190: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4505,7 +4509,7 @@ SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_locale", "query":
 
 -- An unknown locale is rejected.
 SELECT documentdb_api.count_query('coll_q_db', '{"count":"coll_locale", "query":{"s":"a"}, "collation":{"locale":"xx","strength":1}}');
-psql:sql/bson_collation_query_tests_core.sql:1263: ERROR:  Unsupported collation locale 'xx'
+psql:sql/bson_collation_query_tests_core.sql:1266: ERROR:  Unsupported collation locale 'xx'
 -- ==============================================================================
 -- SECTION 21: aggregation $count and collation-aware index fixtures
 -- ==============================================================================
@@ -4964,7 +4968,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "col
 -- ==============================================================================
 -- $merge: collation propagation through writes is not supported.
 SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_lookup_src", "pipeline": [{"$merge" : { "into": "coll_merge_target", "whenMatched" : "replace" }} ], "collation": { "locale": "en", "strength" : 1} }');
-psql:sql/bson_collation_query_tests_core.sql:1436: ERROR:  collation is not supported with $merge yet
+psql:sql/bson_collation_query_tests_core.sql:1439: ERROR:  collation is not supported with $merge yet
 -- $bucketAuto
 SELECT document FROM bson_aggregation_pipeline('coll_q_db',
 '{ "aggregate": "coll_strings",
@@ -4973,7 +4977,7 @@ SELECT document FROM bson_aggregation_pipeline('coll_q_db',
    ],
    "collation": { "locale": "en", "strength": 1 }
 }');
-psql:sql/bson_collation_query_tests_core.sql:1445: ERROR:  collation is not supported in the $bucketAuto stage yet.
+psql:sql/bson_collation_query_tests_core.sql:1448: ERROR:  collation is not supported in the $bucketAuto stage yet.
 -- findAndModify with collation.
 SELECT documentdb_api.find_and_modify('fam', '{"findAndModify": "coll_multi_collation", "query": {"a": 1}, "update": {"_id": 1, "b": 1}, "collation" : {"locale" : "en", "strength": 1} }');
                                                                          find_and_modify
@@ -5026,7 +5030,7 @@ SELECT documentdb_api.insert_one('coll_q_db', 'coll_update_select', '{"_id": "DO
 BEGIN;
 SET LOCAL documentdb_core.enableCollation TO off;
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "updates": [ { "q": { "_id": "DoG" }, "u": { "$set": { "disabled": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1468: ERROR:  Collation support is disabled. Enable it to use 'update.updates.collation'.
+psql:sql/bson_collation_query_tests_core.sql:1471: ERROR:  Collation support is disabled. Enable it to use 'update.updates.collation'.
 ROLLBACK;
 -- Collation applies when selecting documents by string _id and non-_id fields.
 BEGIN;
@@ -5059,7 +5063,7 @@ SET LOCAL plan_cache_mode TO force_generic_plan;
 SELECT documentdb_api.update(
     'coll_q_db',
     '{ "update": "coll_update_select", "updates": [ { "q": { "$expr": { "$eq": [ "$name", "$$target" ] } }, "u": { "$set": { "letSelected": true } }, "multi": false } ], "let": { "target": "cat" } }');
-psql:sql/bson_collation_query_tests_core.sql:1484: NOTICE:  using bson_query_match implementation
+psql:sql/bson_collation_query_tests_core.sql:1487: NOTICE:  using bson_query_match implementation
                                                                update                                                               
 ------------------------------------------------------------------------------------------------------------------------------------
  ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
@@ -5170,7 +5174,7 @@ SELECT documentdb_api.insert_one(
   'coll_q_db',
   'coll_update_effects',
   '{ "_id": 1, "minValue": "10", "maxValue": "CAT", "maxDocument": { "label": "CAT" }, "setValues": [ "cat", { "label": "dog" }, "resume" ], "pullValues": [ "cat", "CAT", "dog" ], "pullDocuments": [ { "label": "dog" }, { "label": "cat" } ], "pullPredicateDocuments": [ { "label": "dog" }, { "label": "cat" } ], "pushValues": [ "10", "2" ], "pushDocuments": [ { "name": "10" }, { "name": "2" } ], "positionalValues": [ "cat", "DOG" ], "filteredValues": [ { "name": "cat", "matched": false }, { "name": "DOG", "matched": false } ], "pipelineValue": "cat" }');
-psql:sql/bson_collation_query_tests_core.sql:1528: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1531: NOTICE:  creating collection
                               insert_one
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5189,7 +5193,7 @@ SELECT documentdb_api.insert_one(
   'coll_q_db',
   'coll_update_operator_matrix',
   '{ "_id": 1, "setValue": "cat", "incValue": 2, "unsetValue": true, "appendValues": [ "cat" ], "popFront": [ 1, 2, 3 ], "popBack": [ 1, 2, 3 ], "oldName": "value", "mulValue": 3, "bitValue": 5, "ascending": [ "10", "2" ], "descending": [ "10", "2" ], "compound": [ { "group": "b", "name": "10", "sequence": 0 }, { "group": "A", "name": "2", "sequence": 1 }, { "group": "a", "name": "10", "sequence": 2 } ], "stableTies": [ "cat", "CAT" ], "positioned": [ "a", "d" ], "negativeSlice": [ "a", "b", "c" ], "combinedModifiers": [ "10", "2" ], "allValues": [ { "matched": false }, { "matched": false } ], "groups": [ { "name": "CAT", "values": [ "10", "2" ] }, { "name": "dog", "values": [ "1", "20" ] } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1537: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1540: NOTICE:  creating collection
                               insert_one
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5703,28 +5707,28 @@ ROLLBACK;
 -- Invalid collation fails the entire unordered command without applying
 -- either the preceding or following updates.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "beforeErrors": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "CAT" }, "u": { "$set": { "missingLocale": true } }, "multi": false, "collation": { "strength": 1 } }, { "q": { "_id": "DOG" }, "u": { "$set": { "afterErrors": true } }, "multi": false } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1771: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_core.sql:1774: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 -- An invalid collation also fails the entire ordered command.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": true, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "beforeError": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "DOG" }, "u": { "$set": { "afterError": true } }, "multi": false } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1774: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_core.sql:1777: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 -- A non-document collation remains a command-level type error, so no write
 -- operation starts.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "_id": "dog" }, "u": { "$set": { "shouldNotRun": true } }, "multi": false }, { "q": { "_id": "cat" }, "u": { "$set": { "invalidType": true } }, "multi": false, "collation": "en" } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1778: ERROR:  The BSON field 'update.updates.collation' has an incorrect type 'string'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1781: ERROR:  The BSON field 'update.updates.collation' has an incorrect type 'string'; it should be of type 'object'.
 -- Collation parsing fails the command even when the collection does not exist.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_missing", "ordered": false, "updates": [ { "q": { "_id": "cat" }, "u": { "$set": { "invalidLocale": true } }, "multi": false, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "_id": "dog" }, "u": { "$set": { "validNoop": true } }, "multi": false } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1781: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_core.sql:1784: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 -- Update-many also fails the entire unordered command on invalid collation.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": false, "updates": [ { "q": { "group": "PeT" }, "u": { "$set": { "multiBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiMissingLocale": true } }, "multi": true, "collation": { "strength": 1 } }, { "q": { "group": "pet" }, "u": { "$set": { "multiAfterErrors": true } }, "multi": true } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1784: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_core.sql:1787: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 -- An invalid collation also fails the entire ordered update-many command.
 SELECT documentdb_api.update('coll_q_db', '{ "update": "coll_update_select", "ordered": true, "updates": [ { "q": { "group": "PeT" }, "u": { "$set": { "multiBeforeError": true } }, "multi": true, "collation": { "locale": "en", "strength": 1 } }, { "q": { "group": "PeT" }, "u": { "$set": { "multiInvalidLocale": true } }, "multi": true, "collation": { "locale": "invalid_locale_xyz" } }, { "q": { "group": "pet" }, "u": { "$set": { "multiAfterError": true } }, "multi": true } ] }');
-psql:sql/bson_collation_query_tests_core.sql:1787: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
+psql:sql/bson_collation_query_tests_core.sql:1790: ERROR:  Unsupported collation locale 'invalid_locale_xyz'
 -- ==============================================================================
 -- SECTION 28: shard-key targeting under explicit simple
 -- ==============================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_delete_simple', '{"_id": 1, "a": "cat"}');
-psql:sql/bson_collation_query_tests_core.sql:1792: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1795: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5980,7 +5984,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_sortArray');
 SELECT documentdb_api.insert_one(
   'coll_q_db', 'coll_find_modify',
   '{"_id": 1, "group": "pet", "name": "Zulu", "state": "old", "tags": ["cat"], "items": [{"label": "dog"}]}');
-psql:sql/bson_collation_query_tests_core.sql:1853: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_core.sql:1856: NOTICE:  creating collection
                               insert_one
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -6008,7 +6012,7 @@ SET LOCAL documentdb_core.enableCollation TO off;
 SELECT documentdb_api.find_and_modify(
   'coll_q_db',
   '{"findAndModify": "coll_find_modify", "query": {"group": "PeT"}, "update": {"$set": {"state": "disabled"}}, "collation": {"locale": "en", "strength": 1}}');
-psql:sql/bson_collation_query_tests_core.sql:1866: ERROR:  Collation support is disabled. Enable it to use 'findAndModify.collation'.
+psql:sql/bson_collation_query_tests_core.sql:1869: ERROR:  Collation support is disabled. Enable it to use 'findAndModify.collation'.
 ROLLBACK;
 -- Compatibility mode preserves the existing binary behavior while the feature is disabled.
 BEGIN;
@@ -6027,11 +6031,11 @@ ROLLBACK;
 SELECT documentdb_api.find_and_modify(
   'coll_q_db',
   '{"findAndModify": "coll_find_modify", "query": {"group": "pet"}, "update": {"$set": {"state": "invalid"}}, "collation": 1}');
-psql:sql/bson_collation_query_tests_core.sql:1881: ERROR:  The BSON field 'findAndModify.collation' has an incorrect type 'int'; it should be of type 'object'.
+psql:sql/bson_collation_query_tests_core.sql:1884: ERROR:  The BSON field 'findAndModify.collation' has an incorrect type 'int'; it should be of type 'object'.
 SELECT documentdb_api.find_and_modify(
   'coll_q_db',
   '{"findAndModify": "coll_find_modify", "query": {"group": "pet"}, "update": {"$set": {"state": "invalid"}}, "collation": {"strength": 1}}');
-psql:sql/bson_collation_query_tests_core.sql:1884: ERROR:  Collation specification is missing the required 'locale' field.
+psql:sql/bson_collation_query_tests_core.sql:1887: ERROR:  Collation specification is missing the required 'locale' field.
 BEGIN;
 -- Without a collation, mixed-case matching remains binary.
 SELECT documentdb_api.find_and_modify(

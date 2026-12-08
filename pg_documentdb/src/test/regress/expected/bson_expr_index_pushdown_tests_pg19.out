@@ -1,9 +1,13 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_expr_index_pushdown_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_api_catalog,documentdb_core;
 SET documentdb.next_collection_id TO 200;
 SET documentdb.next_collection_index_id TO 200;
 SELECT COUNT(documentdb_api.insert_one('exprdb', 'exprcoll', bson_build_document('_id'::text, i, 'a'::text, i, 'b'::text, i))) FROM generate_series(1, 1000) i;
-psql:sql/bson_expr_index_pushdown_tests.sql:6: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:9: NOTICE:  creating collection
  count 
 -------
   1000
@@ -252,7 +256,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 
 -- now try with $lookup
 SELECT COUNT(documentdb_api.insert_one('exprdb', 'exprcollright', bson_build_document('_id'::text, i, 'a'::text, i, 'b'::text, i))) FROM generate_series(1, 1000) i;
-psql:sql/bson_expr_index_pushdown_tests.sql:59: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:62: NOTICE:  creating collection
  count 
 -------
   1000
@@ -309,7 +313,7 @@ SELECT documentdb_api.insert_one(
     'lookup_orders',
     '{ "_id": 1, "itemCode": 42 }'
 );
-psql:sql/bson_expr_index_pushdown_tests.sql:75: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:78: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -325,7 +329,7 @@ SELECT COUNT(documentdb_api.insert_one(
     )
 ))
 FROM generate_series(1, 1000) i;
-psql:sql/bson_expr_index_pushdown_tests.sql:86: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:89: NOTICE:  creating collection
  count 
 -------
   1000
@@ -340,7 +344,7 @@ SELECT COUNT(documentdb_api.insert_one(
     )
 ))
 FROM generate_series(1, 1000) i;
-psql:sql/bson_expr_index_pushdown_tests.sql:96: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:99: NOTICE:  creating collection
  count 
 -------
   1000
@@ -1001,30 +1005,30 @@ SELECT documentdb_api.insert_one('exprdb', 'exprcoll', '{ "_id": "array", "a": [
 -- cannot push down any of these
 set documentdb.forceDisableSeqScan to on;
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$eq": [ "$a", 10 ] } } }');
-psql:sql/bson_expr_index_pushdown_tests.sql:520: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$eq": [ 10, "$a" ] } } }');
-psql:sql/bson_expr_index_pushdown_tests.sql:521: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gt": [ "$a", 10 ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:523: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gt": [ 10, "$a" ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$eq": [ 10, "$a" ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:524: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gte": [ "$a", 10 ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gt": [ "$a", 10 ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:526: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gte": [ 10, "$a" ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gt": [ 10, "$a" ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:527: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lt": [ "$a", 10 ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gte": [ "$a", 10 ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:529: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lt": [ 10, "$a" ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$gte": [ 10, "$a" ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:530: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lte": [ "$a", 10 ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lt": [ "$a", 10 ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:532: ERROR:  Could not find any valid index to push down for query
-EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lte": [ 10, "$a" ] } } }');
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lt": [ 10, "$a" ] } } }');
 psql:sql/bson_expr_index_pushdown_tests.sql:533: ERROR:  Could not find any valid index to push down for query
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lte": [ "$a", 10 ] } } }');
+psql:sql/bson_expr_index_pushdown_tests.sql:535: ERROR:  Could not find any valid index to push down for query
+EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('exprdb', '{ "find": "exprcoll", "filter": { "$expr": { "$lte": [ 10, "$a" ] } } }');
+psql:sql/bson_expr_index_pushdown_tests.sql:536: ERROR:  Could not find any valid index to push down for query
 -- Commuting a comparison must preserve whether its boundary is inclusive.
 BEGIN;
 SET LOCAL documentdb.forceDisableSeqScan TO off;
 SELECT insert_one('exprdb', 'expr_boundaries', '{"_id":1,"value":3}');
-psql:sql/bson_expr_index_pushdown_tests.sql:539: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:542: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1233,7 +1237,7 @@ SET LOCAL documentdb.forceDisableSeqScan TO off;
 SET LOCAL documentdb_core.enableCollation TO on;
 SET LOCAL documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
 SELECT insert_one('exprdb', 'expr_collated_boundaries', '{"_id":1,"value":"a"}');
-psql:sql/bson_expr_index_pushdown_tests.sql:604: NOTICE:  creating collection
+psql:sql/bson_expr_index_pushdown_tests.sql:607: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

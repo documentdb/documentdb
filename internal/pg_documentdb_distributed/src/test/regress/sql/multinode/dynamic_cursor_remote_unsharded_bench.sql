@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- ===========================================================================
 -- First-page latency micro-benchmark for the remote-unsharded path, run inside
 -- the multinode harness (where the secondary-index ordered sort actually

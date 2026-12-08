@@ -1,4 +1,6 @@
 NOTICE:  identifier "pg_regress/commands_create_indexes_background_unique_failure_tests" will be truncated to "pg_regress/commands_create_indexes_background_unique_failure_te"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET documentdb.next_collection_id TO 25820000;
 SET documentdb.next_collection_index_id TO 25820000;
 SET search_path to documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;

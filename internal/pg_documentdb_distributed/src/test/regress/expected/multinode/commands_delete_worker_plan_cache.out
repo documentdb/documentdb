@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal,public;
 -- Only workers are eligible for placement, including the shared sharded cases.
 SELECT shouldhaveshards AS coordinator_had_shards FROM pg_dist_node
@@ -38,7 +37,6 @@ CALL documentdb_distributed_test_helpers.wait_for_command_result_on_all_nodes(
 \i sql/commands_delete_worker_plan_cache.sql
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal,public;
 SET citus.next_shard_id TO 981000000;
 SET documentdb.next_collection_id TO 9810000;
@@ -54,7 +52,7 @@ SELECT documentdb_api.insert('delete_plan_cache', '{"insert":"sharded","document
     {"_id":7,"sk":7,"label":"keep","zero":0},
     {"_id":8,"sk":8,"label":"keep","zero":0}
 ]}');
-psql:sql/commands_delete_worker_plan_cache.sql:20: NOTICE:  creating collection
+psql:sql/commands_delete_worker_plan_cache.sql:19: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""8"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -67,7 +65,7 @@ SELECT documentdb_api.shard_collection('delete_plan_cache', 'sharded', '{"sk":"h
 (1 row)
 
 SELECT documentdb_api.create_collection('delete_plan_cache', 'empty');
-psql:sql/commands_delete_worker_plan_cache.sql:22: NOTICE:  creating collection
+psql:sql/commands_delete_worker_plan_cache.sql:21: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -396,7 +394,7 @@ SELECT documentdb_api.drop_collection('delete_plan_cache', 'sharded');
 (1 row)
 
 SELECT documentdb_api.insert_one('delete_plan_cache', 'sharded', '{"_id":91,"sk":91,"fresh":true}');
-psql:sql/commands_delete_worker_plan_cache.sql:137: NOTICE:  creating collection
+psql:sql/commands_delete_worker_plan_cache.sql:136: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

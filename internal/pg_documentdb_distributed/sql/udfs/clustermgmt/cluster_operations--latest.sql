@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_DISTRIBUTED_SCHEMA__.initialize_cluster()
 RETURNS void

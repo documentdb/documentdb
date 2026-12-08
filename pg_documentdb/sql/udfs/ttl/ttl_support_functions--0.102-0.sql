@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP FUNCTION IF EXISTS __API_SCHEMA_INTERNAL_V2__.delete_expired_rows_for_index(
     IN collection_id bigint,
     IN index_id bigint,

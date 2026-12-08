@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET search_path to documentdb_core,documentdb_api,documentdb_api_catalog;
 SELECT documentdb_distributed_test_helpers.change_index_jobs_status(true);
 

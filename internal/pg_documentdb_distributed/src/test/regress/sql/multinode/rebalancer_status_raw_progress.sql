@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET citus.next_shard_id TO 87500;
 SET documentdb.next_collection_id TO 8750;
 SET documentdb.next_collection_index_id TO 8750;

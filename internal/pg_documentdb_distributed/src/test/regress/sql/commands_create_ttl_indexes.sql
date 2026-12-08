@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 SET citus.next_shard_id TO 2000000;
 SET documentdb.next_collection_id TO 20000;

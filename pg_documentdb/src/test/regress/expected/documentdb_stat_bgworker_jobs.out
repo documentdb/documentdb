@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- documentdb_stat_bgworker_jobs surfaces the background worker job registry. The
 -- registry is populated during shared_preload_libraries (in the postmaster, before any
 -- backend is forked), so every backend inherits it and can read the view from a normal

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * __API_SCHEMA_V2__.create_user processes a wire protocol createUser command.
  */

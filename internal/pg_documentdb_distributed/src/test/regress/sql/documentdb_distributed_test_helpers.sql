@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE SCHEMA IF NOT EXISTS documentdb_distributed_test_helpers;
 
 CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.refresh_pg_stat_snapshot()

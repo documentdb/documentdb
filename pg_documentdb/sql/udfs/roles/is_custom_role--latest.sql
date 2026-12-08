@@ -1,5 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
--- SPDX-License-Identifier: MIT
+-- Licensed under the MIT License.
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.is_custom_role(
     p_role_name text)

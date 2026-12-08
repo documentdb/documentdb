@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OPERATOR __API_CATALOG_SCHEMA__.=
 (
     LEFTARG = __API_CATALOG_SCHEMA__.shard_key_and_document,

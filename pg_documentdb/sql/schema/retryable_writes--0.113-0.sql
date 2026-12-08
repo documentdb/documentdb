@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Global local retryable writes table, replacing per-collection retry tables.
 CREATE TABLE __API_DATA_SCHEMA__.retryable_writes (
     collection_id bigint NOT NULL,

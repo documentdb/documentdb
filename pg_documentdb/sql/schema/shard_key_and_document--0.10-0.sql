@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE TYPE __API_CATALOG_SCHEMA__.shard_key_and_document AS
 (
     shard_key_value int8,

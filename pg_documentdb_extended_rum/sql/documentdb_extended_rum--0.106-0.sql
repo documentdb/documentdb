@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE FUNCTION documentdb_extended_rumhandler(internal)
 RETURNS index_am_handler
 AS 'MODULE_PATHNAME'

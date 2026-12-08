@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- This is a variant of public.rum_tsvector_ops. However, this takes 'bson' as an input so we can hook it up against our
 -- index selection and handling of array paths etc. We override the extract tsvector where we take the bson, generate the tsvector
 -- and generate the 'text' terms for the index (just like rum would). The query path remains identical. Note that the terms in the

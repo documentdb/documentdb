@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_CATALOG_SCHEMA__.bson_dollar_unwind(__CORE_SCHEMA__.bson, text)
  RETURNS SETOF __CORE_SCHEMA__.bson

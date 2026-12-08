@@ -1,1 +1,4 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 GRANT USAGE ON SCHEMA __CORE_SCHEMA_V2__ TO __API_ADMIN_ROLE__;

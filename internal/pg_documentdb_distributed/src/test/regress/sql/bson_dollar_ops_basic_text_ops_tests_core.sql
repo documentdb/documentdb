@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 SELECT documentdb_api.insert_one('db','queryregexopstest', '{"_id": 1, "address" : "sfo0001", "comment" : "This     is a dentist     clinic"}', NULL);
 SELECT documentdb_api.insert_one('db','queryregexopstest', '{"_id": 2, "address" : "sfo0010", "comment" : "Here you can get\nthe most delicious food\nin the world"}', NULL);

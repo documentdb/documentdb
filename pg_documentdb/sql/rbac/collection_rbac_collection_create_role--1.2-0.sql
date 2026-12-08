@@ -1,11 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * This source code is licensed under the MIT license found in the
- * LICENSE file in the root directory of this source tree.
- *
- *-------------------------------------------------------------------------
- */
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 
 /*
  * Writing to a namespace that does not exist yet has to bring that namespace

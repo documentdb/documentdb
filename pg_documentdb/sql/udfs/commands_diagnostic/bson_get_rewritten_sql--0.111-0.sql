@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bson_get_rewritten_sql(
     p_collection_name text,

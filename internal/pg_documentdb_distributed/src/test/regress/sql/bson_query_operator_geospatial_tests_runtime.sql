@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET search_path TO documentdb_api_catalog, postgis_public;
 SET citus.next_shard_id TO 168300;
 SET documentdb.next_collection_id TO 16830;

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Add role table grants and schema USAGE WITH GRANT OPTION for the root role,
 -- so it can manage custom roles via createRole/dropRole.
 DO $$

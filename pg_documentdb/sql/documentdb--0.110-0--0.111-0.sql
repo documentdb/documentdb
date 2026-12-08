@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "udfs/commands_crud/bson_update_document--0.111-0.sql"
 #include "udfs/commands_diagnostic/bson_get_rewritten_sql--0.111-0.sql"
 

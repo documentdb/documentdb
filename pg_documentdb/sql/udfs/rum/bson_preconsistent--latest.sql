@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_CATALOG_SCHEMA__.gin_bson_pre_consistent(internal,smallint,__CORE_SCHEMA__.bson,int,internal,internal,internal,internal)
  RETURNS void

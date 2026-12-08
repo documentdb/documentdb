@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* Authenticate using SCRAM SHA256 with postgresql db for a specific user name */
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.authenticate_with_scram_sha256(
     p_user_name text, p_auth_msg text, p_client_proof text)

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OPERATOR FAMILY __API_CATALOG_SCHEMA__.bsonquery_btree_family USING btree;
 

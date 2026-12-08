@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- this release repeats what's deployed between 0.101 and 0.102,
 -- but handles the case where a partial upgrade may have happened to 0.102
 -- due to a specific concern raised for this release as a one-off.

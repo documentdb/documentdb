@@ -1,5 +1,9 @@
 NOTICE:  identifier "pg_regress/bson_aggregation_group_scalar_index_pushdown_tests_pg16" will be truncated to "pg_regress/bson_aggregation_group_scalar_index_pushdown_tests_p"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_group_scalar_index_pushdown_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal,public;
 -- =============================================================================
 -- Scalar aggregate index pushdown: for $group with a constant _id (e.g.
@@ -13,7 +17,7 @@ SET documentdb.next_collection_id TO 21300;
 SET documentdb.next_collection_index_id TO 21300;
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'scalar_agg_db', '{ "createIndexes": "scalar_agg_push", "indexes": [ { "name": "a_1", "key": { "a": 1 } }, { "name": "b_c_1", "key": { "b": 1, "c": 1 } }, { "name": "e_f_1", "key": { "e.f": 1 } } ] }', TRUE);
-psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:17: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:20: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "4" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -398,7 +402,7 @@ set documentdb.enable_scalar_aggregate_index_pushdown to off;
 -- =============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'scalar_agg_db', '{ "createIndexes": "scalar_agg_few", "indexes": [ { "name": "a_1", "key": { "a": 1 } } ] }', TRUE);
-psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:167: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:170: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -616,7 +620,7 @@ BEGIN
     RAISE NOTICE 'field-cap group top-level field count: %',
         (bson_dollar_project(v_doc, '{ "n": { "$size": { "$objectToArray": "$$ROOT" } } }') ->> 'n');
 END $prj$;
-psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:293: NOTICE:  field-cap group top-level field count: 41
+psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:296: NOTICE:  field-cap group top-level field count: 41
 set documentdb.enable_scalar_aggregate_index_pushdown to off;
 -- =============================================================================
 -- Cursor coverage.  A constant _id $group is a single group with no ordered
@@ -711,7 +715,7 @@ SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 -- =============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'scalar_agg_db', '{ "createIndexes": "scalar_agg_multi", "indexes": [ { "name": "x_y_z_1", "key": { "x": 1, "y": 1, "z": 1 } } ] }', TRUE);
-psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:369: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:372: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -775,7 +779,7 @@ set documentdb.enable_scalar_aggregate_index_pushdown to off;
 -- =============================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'scalar_agg_db', '{ "createIndexes": "scalar_agg_sep", "indexes": [ { "name": "x_1", "key": { "x": 1 } }, { "name": "y_1", "key": { "y": 1 } }, { "name": "z_1", "key": { "z": 1 } } ] }', TRUE);
-psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:401: NOTICE:  creating collection
+psql:sql/bson_aggregation_group_scalar_index_pushdown_tests.sql:404: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "4" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }

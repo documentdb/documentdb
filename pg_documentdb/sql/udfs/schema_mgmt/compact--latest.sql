@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- compact database command implementation for the wire protocol
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.compact(
     IN p_spec __CORE_SCHEMA_V2__.bson)

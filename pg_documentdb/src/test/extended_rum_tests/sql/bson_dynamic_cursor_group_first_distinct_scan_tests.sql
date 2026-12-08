@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Coverage for the group-first distinct scan under dynamic (streaming) cursors.
 --
 -- A pipeline of the shape

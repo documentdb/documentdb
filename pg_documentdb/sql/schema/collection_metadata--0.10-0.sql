@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /* table that records committed writes and their logical transaction IDs */
 CREATE SEQUENCE __API_CATALOG_SCHEMA__.collections_collection_id_seq AS bigint;

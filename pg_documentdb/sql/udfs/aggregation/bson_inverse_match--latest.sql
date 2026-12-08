@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- drop the public schema function and move it to __API_SCHEMA_INTERNAL_V2__
 DROP FUNCTION IF EXISTS __API_CATALOG_SCHEMA_V2__.bson_dollar_inverse_match;
 

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 set search_path to documentdb_core;
 
 -- show all functions exported in documentdb_core.

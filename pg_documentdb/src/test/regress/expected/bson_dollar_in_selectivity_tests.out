@@ -1,8 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
- *-------------------------------------------------------------------------
- */
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Regression coverage for $in/$nin selectivity against real per-collection
 -- statistics (MCV/histogram), the same statistics used for $eq/$gt/$gte/
 -- $lt/$lte/$ne/$exists. GetCustomStatisticsSelectivity() now has a dedicated

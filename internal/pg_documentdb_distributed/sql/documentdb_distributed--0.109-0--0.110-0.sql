@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Admin role needs LOGIN privilege to run move collection functions
 ALTER ROLE __API_ADMIN_ROLE__ WITH LOGIN;
 

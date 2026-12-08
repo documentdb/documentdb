@@ -1,5 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
--- SPDX-License-Identifier: MIT
+-- Licensed under the MIT License.
 
 DO
 $do$

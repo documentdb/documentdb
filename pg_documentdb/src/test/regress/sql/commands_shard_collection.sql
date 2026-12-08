@@ -1,6 +1,5 @@
--- Copyright (c) Microsoft Corporation. All rights reserved.
--- Licensed under the MIT License. See LICENSE in the project root for license information.
--- SPDX-License-Identifier: MIT
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 
 SET search_path TO documentdb_api, documentdb_api_catalog,documentdb_core;
 SET documentdb.next_collection_id TO 5000;

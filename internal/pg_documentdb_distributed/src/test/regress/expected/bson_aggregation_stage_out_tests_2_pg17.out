@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_stage_out_tests_2.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog;
 SET citus.next_shard_id TO 9830000;
 SET documentdb.next_collection_id TO 9830;
@@ -12,14 +16,14 @@ SELECT documentdb_api.insert('db', '{"insert":"source", "documents":[
    { "_id" : 5, "movie": "Iron Man 2", "Budget": 140000000, "year": 2013 },
    { "_id" : 6, "movie": "Iron Man 1", "Budget": 130000000, "year": 2013 }
 ]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:16: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:19: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""6"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('db', '{ "aggregate": "source", "pipeline": [  {"$out" : "target"} ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:19: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:22: NOTICE:  creating collection
                                                            cursorpage                                                           | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -37,7 +41,7 @@ SELECT document FROM documentdb_api.collection('db', 'target');
 (6 rows)
 
 SELECT * FROM aggregate_cursor_first_page('db', '{ "aggregate": "source", "pipeline": [  {"$out" : { "db" : "db", "coll" : "target2" }  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:22: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:25: NOTICE:  creating collection
                                                            cursorpage                                                           | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "db.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -81,14 +85,14 @@ SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[
    { "_id" : 5, "movie": "Iron Man 2", "Budget": 140000000, "year": 2013 },
    { "_id" : 6, "movie": "Iron Man 1", "Budget": 130000000, "year": 2013 }
 ]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:37: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:40: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""6"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [  {"$out" : "target"} ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:39: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:42: NOTICE:  creating collection
                                                             cursorpage                                                             | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -106,7 +110,7 @@ SELECT document FROM documentdb_api.collection('newdb', 'target');
 (6 rows)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [  {"$out" : { "db" : "newdb", "coll" : "target2" }  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:42: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:45: NOTICE:  creating collection
                                                             cursorpage                                                             | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -143,14 +147,14 @@ SELECT documentdb_api.drop_collection('newdb','target2');
 
 -- when source and target collection are same 
 SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[{ "_id" : 1, "data": "This is source collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:50: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:53: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$project" : {"data" : "updating same"} } ,{"$out" : { "db" : "newdb", "coll" : "source" }  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:51: ERROR:  The target collection cannot be the same as the source collection in $out stage.
+psql:sql/bson_aggregation_stage_out_tests_2.sql:54: ERROR:  The target collection cannot be the same as the source collection in $out stage.
 SELECT document FROM documentdb_api.collection('newdb', 'source');
                                  document                                 
 ---------------------------------------------------------------------
@@ -165,14 +169,14 @@ SELECT documentdb_api.drop_collection('newdb','source');
 
 -- case where target collection already exist:
 SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[{ "_id" : 1, "data": "This is source collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:56: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:59: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.insert('newdb', '{"insert":"target", "documents":[{ "_id" : 1, "data": "This is target collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:57: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:60: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -204,14 +208,14 @@ SELECT documentdb_api.drop_collection('newdb','target');
 
 -- when target db is different:
 SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[{ "_id" : 1, "data": "This is source collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:64: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:67: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [  {"$out" : { "db" : "db2", "coll" : "target" }  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:65: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:68: NOTICE:  creating collection
                                                             cursorpage                                                             | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -238,7 +242,7 @@ SELECT documentdb_api.drop_collection('db2','target');
 -- index validation: 
 -- 1. If source and target are same collection, only data will get updated index should remain
 SELECT documentdb_api.insert('newdb', '{"insert":"src", "documents":[{ "_id" : 1, "data": "This is source collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:73: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:76: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -265,7 +269,7 @@ SELECT bson_dollar_unwind(cursorpage, '$cursor.firstBatch') FROM documentdb_api.
 (3 rows)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "src", "pipeline": [ {"$project" : {"data" : "updating data"} }, {"$out" : { "db" : "newdb", "coll" : "src" }  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:79: ERROR:  The target collection cannot be the same as the source collection in $out stage.
+psql:sql/bson_aggregation_stage_out_tests_2.sql:82: ERROR:  The target collection cannot be the same as the source collection in $out stage.
 SELECT bson_dollar_unwind(cursorpage, '$cursor.firstBatch') FROM documentdb_api.list_indexes_cursor_first_page('newdb', '{ "listIndexes": "src" }') ORDER BY 1;
                                                                                                                                   bson_dollar_unwind                                                                                                                                  
 ---------------------------------------------------------------------
@@ -288,14 +292,14 @@ SELECT documentdb_api.drop_collection('newdb','src');
 
 -- 2. if target already exist only data will get updated index should remain
 SELECT documentdb_api.insert('newdb', '{"insert":"src", "documents":[{ "_id" : 1, "data": "This is source collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:86: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:89: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
 (1 row)
 
 SELECT documentdb_api.insert('newdb', '{"insert":"tar", "documents":[{ "_id" : 1, "data": "This is target collection"}]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:87: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:90: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -355,7 +359,7 @@ SELECT documentdb_api.drop_collection('newdb','tar');
 
 -- complex query with last stage $out:
 SELECT documentdb_api.insert_one('newdb','source',' {"_id": 1, "company": "Company A", "products": ["product1", "product2"], "amount": 100 , "services": ["service1", "service2"]}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:98: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:101: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -368,7 +372,7 @@ SELECT documentdb_api.insert_one('newdb','source','{ "_id": 2, "company": "Compa
 (1 row)
 
 SELECT documentdb_api.insert_one('newdb','target','{ "_id": 1, "item": "product1", "company_name": "Company A"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:101: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:104: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -430,14 +434,14 @@ SELECT documentdb_api.drop_collection('newdb','target');
 
 -- case when _id is missing from last stage:
 SELECT documentdb_api.insert_one('newdb','source',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:130: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:133: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$project" : {"_id" : 0} } ,{"$out" : "target"  } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:131: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:134: NOTICE:  creating collection
                                                             cursorpage                                                             | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -463,7 +467,7 @@ SELECT documentdb_api.drop_collection('newdb','target');
 
 -- test when source collection is view
 SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[{ "_id" : 1, "a" : 1, "b" : 1  }]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:137: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:140: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -476,7 +480,7 @@ SELECT documentdb_api.create_collection_view('newdb', '{ "create": "sourceView",
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "sourceView", "pipeline": [  {"$out" : "target" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:139: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:142: NOTICE:  creating collection
                                                               cursorpage                                                               | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.sourceView", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -502,7 +506,7 @@ SELECT documentdb_api.drop_collection('newdb','target');
 
 -- test when source is sharded:
 SELECT documentdb_api.insert_one('newdb','source',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:145: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:148: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -515,7 +519,7 @@ SELECT documentdb_api.shard_collection('newdb', 'source', '{ "a": "hashed" }', f
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : "target" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:147: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:150: NOTICE:  creating collection
                                                             cursorpage                                                             | continuation | persistconnection | cursorid 
 ---------------------------------------------------------------------
  { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "newdb.source", "firstBatch" : [  ] }, "ok" : { "$numberDouble" : "1.0" } } |              | f                 |        0
@@ -541,26 +545,26 @@ SELECT documentdb_api.drop_collection('newdb','target');
 
 -- Negative test cases
 SELECT documentdb_api.insert_one('newdb','source',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:153: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:156: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : 1 } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:154: ERROR:  Expected 'string' or 'document' type but found 'int' type
+psql:sql/bson_aggregation_stage_out_tests_2.sql:157: ERROR:  Expected 'string' or 'document' type but found 'int' type
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {} } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:155: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
-SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:156: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
-SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"coll" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:157: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
-SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : "a", "coll" : "a", "other" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
 psql:sql/bson_aggregation_stage_out_tests_2.sql:158: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
+SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
+psql:sql/bson_aggregation_stage_out_tests_2.sql:159: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
+SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"coll" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
+psql:sql/bson_aggregation_stage_out_tests_2.sql:160: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
+SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : "a", "coll" : "a", "other" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
+psql:sql/bson_aggregation_stage_out_tests_2.sql:161: ERROR:  If an object is passed to $out it must have exactly 2 fields: 'db' and 'coll'
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : "a", "coll" : 1} } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:159: ERROR:  Field type mismatch in (coll): int expected string
+psql:sql/bson_aggregation_stage_out_tests_2.sql:162: ERROR:  Field type mismatch in (coll): int expected string
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : {"db" : 1, "coll" : "a"} } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:160: ERROR:  wrong type for field (db) int != string
+psql:sql/bson_aggregation_stage_out_tests_2.sql:163: ERROR:  wrong type for field (db) int != string
 -- test when target is view:
 SELECT documentdb_api.insert('newdb', '{"insert":"source", "documents":[{ "_id" : 1, "a" : 1, "b" : 1  }]}');
                                                                                                                                            insert                                                                                                                                            
@@ -575,7 +579,7 @@ SELECT documentdb_api.create_collection_view('newdb', '{ "create": "targetView",
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [  {"$out" :  "targetView" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:165: ERROR:  The namespace newdb.targetView refers to a view object rather than a collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:168: ERROR:  The namespace newdb.targetView refers to a view object rather than a collection
 SELECT documentdb_api.drop_collection('newdb','source');
  drop_collection 
 ---------------------------------------------------------------------
@@ -584,14 +588,14 @@ SELECT documentdb_api.drop_collection('newdb','source');
 
 -- test when target is sharded:
 SELECT documentdb_api.insert_one('newdb','source',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:169: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:172: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.insert_one('newdb','target',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:170: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:173: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -604,7 +608,7 @@ SELECT documentdb_api.shard_collection('newdb', 'target', '{ "a": "hashed" }', f
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "source", "pipeline": [ {"$out" : "target" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:172: ERROR:  newdb.target cannot be sharded
+psql:sql/bson_aggregation_stage_out_tests_2.sql:175: ERROR:  newdb.target cannot be sharded
 SELECT documentdb_api.drop_collection('newdb','source');
  drop_collection 
 ---------------------------------------------------------------------
@@ -620,30 +624,30 @@ SELECT documentdb_api.drop_collection('newdb','target');
 -- let's verify we insert or update proper data in database.
 --try to insert 16 MB Document
 SELECT documentdb_api.insert_one('newdb','sourceDataValidation','{ "_id": 1, "item": "a" }' , NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:178: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:181: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT * FROM aggregate_cursor_first_page('newdb', FORMAT('{ "aggregate": "sourceDataValidation", "pipeline": [ {"$addFields" : { "newLargeField": "%s"} }, {"$out" : "targetDataValidation"} ], "cursor": { "batchSize": 1 } }',repeat('a', 16*1024*1024) )::bson, 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:179: NOTICE:  creating collection
-psql:sql/bson_aggregation_stage_out_tests_2.sql:179: ERROR:  Size 16777262 is larger than MaxDocumentSize 16777216
+psql:sql/bson_aggregation_stage_out_tests_2.sql:182: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:182: ERROR:  Size 16777262 is larger than MaxDocumentSize 16777216
 --try to insert bad _id field
 SELECT * FROM aggregate_cursor_first_page('newdb', '{ "aggregate": "sourceDataValidation", "pipeline": [ {"$project" : {"_id" : [1,2,3]}}, {"$out" : "targetDataValidation"} ], "cursor": { "batchSize": 1 } }');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:182: NOTICE:  creating collection
-psql:sql/bson_aggregation_stage_out_tests_2.sql:182: ERROR:  The '_id' field value must not be a type of array
+psql:sql/bson_aggregation_stage_out_tests_2.sql:185: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:185: ERROR:  The '_id' field value must not be a type of array
 -- Let's take a look at explain plan
 --1) colocated tables , single shard distributed
 SELECT documentdb_api.insert_one('newdb','explainsrc',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:187: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:190: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_pipeline('newdb', '{ "aggregate": "explainsrc", "pipeline": [{"$out" :  "target"} ] }');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:188: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:191: NOTICE:  creating collection
                                                QUERY PLAN                                               
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)
@@ -666,14 +670,14 @@ psql:sql/bson_aggregation_stage_out_tests_2.sql:188: NOTICE:  creating collectio
 
 --2) non colocated tables, hash shard distributed
 SELECT documentdb_api.insert_one('db','explainsrc',' {"_id": 1, "name": "Test Case"}', NULL);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:191: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:194: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "explainsrc", "pipeline": [{"$out" :  "target"} ] }');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:192: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:195: NOTICE:  creating collection
                                                                                                                                                                                                                                                                                                       QUERY PLAN                                                                                                                                                                                                                                                                                                      
 ---------------------------------------------------------------------
  Custom Scan (Citus MERGE INTO ...)
@@ -728,7 +732,7 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
 SELECT documentdb_api.insert('db', '{"insert":"source", "documents":[
    { "_id" : 11, "movie": "Thor", "Budget": 123456, "year": 1987 }
 ]}');
-psql:sql/bson_aggregation_stage_out_tests_2.sql:201: NOTICE:  creating collection
+psql:sql/bson_aggregation_stage_out_tests_2.sql:204: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -736,12 +740,12 @@ psql:sql/bson_aggregation_stage_out_tests_2.sql:201: NOTICE:  creating collectio
 
 --validate empty collection check
 SELECT * FROM aggregate_cursor_first_page('db', '{ "aggregate": "source", "pipeline": [  {"$out" : ""} ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:204: ERROR:  An invalid and empty namespace has been specified
+psql:sql/bson_aggregation_stage_out_tests_2.sql:207: ERROR:  An invalid and empty namespace has been specified
 -- out should fail when query has mutable function, if query non existent collection or query has $sample stage
 SELECT * FROM  aggregate_cursor_first_page('db', '{ "aggregate": "nonImmutable", "pipeline": [ {"$lookup": {"from": "bar", "as": "x", "localField": "f_id", "foreignField": "_id"}}, {"$out" :  "bar" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:207: ERROR:  The query references collections that do not exist. Create the missing collections and retry.
+psql:sql/bson_aggregation_stage_out_tests_2.sql:210: ERROR:  The query references collections that do not exist. Create the missing collections and retry.
 SELECT * FROM  aggregate_cursor_first_page('db', '{ "aggregate": "nonImmutable", "pipeline": [ { "$sample": { "size": 1000000 } }, {"$out" :  "bar" } ], "cursor": { "batchSize": 1 } }', 4294967294);
-psql:sql/bson_aggregation_stage_out_tests_2.sql:208: ERROR:  The $out stage is not yet supported with the $sample aggregation stage.
+psql:sql/bson_aggregation_stage_out_tests_2.sql:211: ERROR:  The $out stage is not yet supported with the $sample aggregation stage.
 -- Documents pruned at the root by $redact are not written by $out.
 SELECT documentdb_api.insert('db', '{"insert":"source", "documents":[
    { "_id" : 12, "level": 1 },

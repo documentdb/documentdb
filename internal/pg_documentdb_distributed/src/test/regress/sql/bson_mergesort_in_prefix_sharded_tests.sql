@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Sharded coverage for merge-sort pushdown when an $in filter is an equality
 -- prefix of the sort key on a composite (order-capable) index.
 --

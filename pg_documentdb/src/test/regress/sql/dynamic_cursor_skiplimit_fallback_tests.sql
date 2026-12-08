@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- ============================================================================
 -- Dynamic Cursor Skip/Limit Untracked-Offset Fallback Tests
 -- ============================================================================

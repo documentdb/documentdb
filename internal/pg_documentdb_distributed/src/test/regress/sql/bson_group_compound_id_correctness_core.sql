@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Core correctness tests for composite group-by.
 -- Included by the compound document group-key correctness tests.
 

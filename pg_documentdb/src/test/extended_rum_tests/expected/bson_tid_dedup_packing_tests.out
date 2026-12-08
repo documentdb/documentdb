@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Packed heap TID de-duplication keys. First a bitmap-level guard that adjacent
 -- pages share Roaring containers, then end-to-end cross-page duplicate
 -- suppression. The guard declares a test-only function in this file; it is not

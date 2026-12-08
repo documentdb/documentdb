@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 SET documentdb.next_collection_id TO 42000;
 SET documentdb.next_collection_index_id TO 42000;
 

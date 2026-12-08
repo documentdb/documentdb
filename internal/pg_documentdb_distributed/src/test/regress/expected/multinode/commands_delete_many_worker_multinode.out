@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 -- Tests for deleteMany worker pushdown in a true multi-node environment.
 -- Validates that delete_worker calls are correctly routed to remote
 -- worker nodes and deleted counts are aggregated back on the coordinator.

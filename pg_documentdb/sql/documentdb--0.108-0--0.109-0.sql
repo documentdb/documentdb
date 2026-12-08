@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 #include "udfs/query/bson_dollar_evaluation--0.109-0.sql"
 #include "udfs/commands_diagnostic/kill_op--0.109-0.sql"

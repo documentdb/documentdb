@@ -1,5 +1,9 @@
 NOTICE:  identifier "pg_regress/bson_dynamic_cursor_group_first_distinct_scan_tests_pg16" will be truncated to "pg_regress/bson_dynamic_cursor_group_first_distinct_scan_tests_"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_dynamic_cursor_group_first_distinct_scan_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Coverage for the group-first distinct scan under dynamic (streaming) cursors.
 --
 -- A pipeline of the shape
@@ -35,7 +39,7 @@ SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 SELECT COUNT(documentdb_api.insert_one('dc_group_first_db', 'dc_group_first',
     bson_build_document('_id', i, 'a', i % 5, 'b', i % 7, 'c', i, 'g', i % 50)))
 FROM generate_series(1, 500) AS i;
-psql:sql/bson_dynamic_cursor_group_first_distinct_scan_tests.sql:40: NOTICE:  creating collection
+psql:sql/bson_dynamic_cursor_group_first_distinct_scan_tests.sql:43: NOTICE:  creating collection
  count 
 -------
    500

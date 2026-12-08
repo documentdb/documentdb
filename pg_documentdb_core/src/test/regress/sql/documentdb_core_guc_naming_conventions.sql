@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- documentdb_core GUC snake_case naming convention enforcement.
 --
 -- All GUCs registered under the 'documentdb_core.' prefix must be snake_case, i.e. match

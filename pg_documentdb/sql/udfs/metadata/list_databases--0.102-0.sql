@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.list_databases(
     p_list_databases_spec __CORE_SCHEMA__.bson)
  RETURNS __CORE_SCHEMA__.bson

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "udfs/commands_crud/bson_update_document--0.106-0.sql"
 #include "udfs/ttl/delete_expired_rows_background--0.106-0.sql"
 #include "udfs/index_mgmt/build_index_background--0.106-0.sql"

@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 410000;
 SET documentdb.next_collection_id TO 4100;
@@ -9,6 +11,8 @@ BEGIN;
 set local enable_seqscan TO OFF;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/bson_dollar_ops_query_mod_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 -- Basic
 SELECT documentdb_api.insert_one('db','dollarmodtests','{"_id": 100, "a": 10}', NULL);
@@ -983,9 +987,9 @@ SELECT document FROM documentdb_api.collection('db', 'dollarmodtests') where doc
 -- dividend side is covered by _id 138 above, which every $mod query in this file now
 -- also evaluates: it must match on the runtime path exactly as it does on the index one.
 SELECT document FROM documentdb_api.collection('db', 'dollarmodtests') where document @@ '{ "a" : {"$mod" : [{"$numberDouble" : "-9223372036854775808"}, 0]} }';
-psql:sql/bson_dollar_ops_query_mod_tests_core.sql:162: ERROR:  malformed mod, divisor value is invalid :: caused by :: Out of bounds coercing to integral value
+psql:sql/bson_dollar_ops_query_mod_tests_core.sql:165: ERROR:  malformed mod, divisor value is invalid :: caused by :: Out of bounds coercing to integral value
 SELECT document FROM documentdb_api.collection('db', 'dollarmodtests') where document @@ '{ "a" : {"$mod" : [{"$numberLong" : "-9223372036854775808"}, 1]} }';
-psql:sql/bson_dollar_ops_query_mod_tests_core.sql:163: ERROR:  current transaction is aborted, commands ignored until end of transaction block
+psql:sql/bson_dollar_ops_query_mod_tests_core.sql:166: ERROR:  current transaction is aborted, commands ignored until end of transaction block
 ROLLBACK;
 -- Error case : Divisor Zero
 SELECT document FROM documentdb_api.collection('db', 'dollarmodtests') WHERE document @@ '{ "a" : {"$mod" : [0,2]} }';

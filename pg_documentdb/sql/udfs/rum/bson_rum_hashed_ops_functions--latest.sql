@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE FUNCTION __API_SCHEMA_INTERNAL_V2__.gin_bson_hashed_extract_value(__CORE_SCHEMA__.bson, internal)
  RETURNS internal
  LANGUAGE C STRICT IMMUTABLE

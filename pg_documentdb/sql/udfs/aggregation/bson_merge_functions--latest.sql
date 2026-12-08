@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
 Description: This function is use in $merge stage aggregation pipeline to perform action in case of a match.
 Arguments:

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * __API_SCHEMA__.collection() can be used to query collections, e.g.:
  * SELECT * FROM __API_SCHEMA__.collection('db','collection')

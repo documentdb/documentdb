@@ -1,5 +1,5 @@
--- Copyright (c) Microsoft Corporation. All rights reserved.
--- SPDX-License-Identifier: MIT
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 

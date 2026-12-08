@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Shared reset entry point for the documentdb_stat_* statistics family,
 -- mirroring the shape of Postgres core pg_stat_reset_shared(text). The only
 -- supported target this iteration is 'bgworker', which resets the node-local

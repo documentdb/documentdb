@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Cross-page deduplication for streaming (ordered) index scans over a multikey
 -- (array-path) composite index.
 --

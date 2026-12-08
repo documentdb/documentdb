@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_collation_query_tests_explain_index.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET citus.next_shard_id TO 8460000;
 SET documentdb.next_collection_id TO 8800;
 SET documentdb.next_collection_index_id TO 8800;
@@ -12,7 +16,7 @@ SET enable_seqscan TO OFF;
 -- SECTION 1: Setup — coll_array_filter inserts
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_array_filter', '{ "_id": 1, "a": "Cat" }');
-psql:sql/bson_collation_query_tests_explain_index.sql:15: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:18: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -200,7 +204,7 @@ $cmd$);
 -- ======================================================================
 -- $expr
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_agg_proj', '{ "_id": 1, "a": "cat" }');
-psql:sql/bson_collation_query_tests_explain_index.sql:55: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:58: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1130,7 +1134,7 @@ $cmd$);
 
 -- $sortArray
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_sortArray', '{"_id":1,"a":"one", "b":["10","1"]}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:231: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:234: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1342,7 +1346,7 @@ $cmd$);
 
 -- $redact
 SELECT documentdb_api.insert_one('coll_q_db','coll_redact','{ "_id": 1, "level": "public", "content": "content 1", "details": { "level": "public", "value": "content 1.1", "moreDetails": { "level": "restricted", "info": "content 1.1.1" } } }', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:285: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:288: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1976,7 +1980,7 @@ $cmd$);
 -- ======================================================================
 -- find with positional queries
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_find_positional', '{"_id":1, "a":"cat", "b":[{"a":"cat"},{"a":"caT"}], "c": ["cat"]}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:421: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:424: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2092,7 +2096,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_find_positional');
 
 -- $in: []
 SELECT documentdb_api.insert_one('coll_q_db', 'collTest', '{"_id": 1, "name": "cat", "sound": "meow"}');
-psql:sql/bson_collation_query_tests_explain_index.sql:464: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:467: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2387,7 +2391,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'collTest');
 -- SECTION 7: Setup — single-field and compound indexes with collation
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_db','single_field', '{"_id": 1, "a": "apple"}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:629: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:632: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2448,7 +2452,7 @@ SELECT documentdb_api.insert_one('coll_q_db','single_field', '{"_id": 10, "a": n
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db','compound_field', '{"_id": 1, "a": "DOG", "b": 10}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:640: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:643: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2761,7 +2765,7 @@ SELECT documentdb_test_helpers.run_explain_and_trim(format($cmd$
 -- ======================================================================
 -- nested pipleline tests
 SELECT documentdb_api.insert_one('coll_q_db','coll_lookup', '{"_id": "DOG", "a" : { "b" : "DOG" }}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:730: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:733: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2964,7 +2968,7 @@ $cmd$);
 
 -- $graphLookup 
 SELECT documentdb_api.insert_one('coll_q_db','coll_graph_src', '{"_id": "alice", "pet" : "dog" }', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:768: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:771: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -2977,7 +2981,7 @@ SELECT documentdb_api.insert_one('coll_q_db','coll_graph_src', '{"_id": "bob", "
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db','coll_graph_dst', '{"_id": "DOG", "name" : "DOG" }', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:771: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:774: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3403,7 +3407,7 @@ ROLLBACK;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('coll_q_db', '{ "aggregate": "coll_lookup", "pipeline": [{"$merge" : { "into": "coll_merge_target", "whenMatched" : "replace" }} ], "collation": { "locale": "en", "strength" : 1} }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:817: ERROR:  collation is not supported with $merge yet
+psql:sql/bson_collation_query_tests_explain_index.sql:820: ERROR:  collation is not supported with $merge yet
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- ======================================================================
 -- SECTION 10: $in with deeply nested arrays — collection-backed find plans
@@ -3411,7 +3415,7 @@ CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,bo
 -- Verifies plans for $in matches against deeply nested array fields under
 -- collation, exercised through bson_aggregation_find.
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays', '{ "_id": 1, "a": ["dog"] }');
-psql:sql/bson_collation_query_tests_explain_index.sql:825: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:828: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3496,7 +3500,7 @@ $cmd$);
 (15 rows)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_docs', '{ "_id": 1, "a": { "b": "cat" } }');
-psql:sql/bson_collation_query_tests_explain_index.sql:839: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:842: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3616,7 +3620,7 @@ $cmd$);
 (15 rows)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'nested_arrays_docs', '{ "_id": 1, "a": { "b": ["cat"] } }');
-psql:sql/bson_collation_query_tests_explain_index.sql:860: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:863: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3728,7 +3732,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     "collation": { "locale": "en", "strength": 1 }
 }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:906: ERROR:  Collation is currently unsupported in the $bucket stage.
+psql:sql/bson_collation_query_tests_explain_index.sql:909: ERROR:  Collation is currently unsupported in the $bucket stage.
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $geoNear
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -3747,7 +3751,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    "collation": { "locale": "en", "strength": 1 }
 }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:924: ERROR:  collation is not supported in the $geoNear stage yet.
+psql:sql/bson_collation_query_tests_explain_index.sql:927: ERROR:  collation is not supported in the $geoNear stage yet.
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $fill
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -3772,7 +3776,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     "collation": { "locale": "en", "strength": 1 }
 }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:948: ERROR:  collation is not supported in the $fill stage yet.
+psql:sql/bson_collation_query_tests_explain_index.sql:951: ERROR:  collation is not supported in the $fill stage yet.
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $setWindowFields
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -3789,7 +3793,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    "collation": { "locale": "en", "strength": 1 }
 }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:964: ERROR:  collation is not supported in the $setWindowFields stage yet.
+psql:sql/bson_collation_query_tests_explain_index.sql:967: ERROR:  collation is not supported in the $setWindowFields stage yet.
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- unsupported: $sortByCount
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
@@ -3808,7 +3812,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
    "collation": { "locale": "en", "strength": 1 }
 }')
 $cmd$);
-psql:sql/bson_collation_query_tests_explain_index.sql:982: ERROR:  collation is not supported in the $sortByCount stage yet.
+psql:sql/bson_collation_query_tests_explain_index.sql:985: ERROR:  collation is not supported in the $sortByCount stage yet.
 CONTEXT:  PL/pgSQL function documentdb_test_helpers.run_explain_and_trim(text,boolean,boolean,boolean) line 5 at FOR over EXECUTE statement
 -- ======================================================================
 -- TODO_COLLATION: $expr / $lookup must not use a collation-aware secondary index,
@@ -3911,14 +3915,14 @@ $cmd$);
 -- (an empty target falls back to a join filter); collation+unique is disallowed so
 -- the unique index always co-exists.
 SELECT documentdb_api.insert_one('coll_q_db','coll_merge_src', '{"_id": 1, "k": "a"}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:1016: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1019: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db','coll_merge_dst', '{"_id": 1, "k": "a"}', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:1017: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1020: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -3981,7 +3985,7 @@ SELECT documentdb_api.drop_collection('coll_q_db','coll_merge_dst');
 SET enable_bitmapscan TO off;
 -- coll_ios: scalar `country` values with a compound {country, _id} collation index.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_ios', '{ "_id": 1, "country": "usa", "provider": "aws" }');
-psql:sql/bson_collation_query_tests_explain_index.sql:1038: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1041: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4040,7 +4044,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
 
 -- coll_id_ios: scalar string `_id` values with a collation-aware index led by `_id`.
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_id_ios', '{ "_id": "cat", "v": 1 }');
-psql:sql/bson_collation_query_tests_explain_index.sql:1052: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1055: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4249,7 +4253,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_id_ios');
 -- SECTION: $max/$min/$maxN/$minN
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_db','coll_minmax_idx', '{ "_id": 1, "grp": "r", "vals": ["apple", "Banana"] }', NULL);
-psql:sql/bson_collation_query_tests_explain_index.sql:1113: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1116: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4361,7 +4365,7 @@ SELECT documentdb_api.drop_collection('coll_q_db','coll_minmax_idx');
 -- SECTION: distinct with a collation-aware index
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'coll_distinct_explain', '{ "_id": 1, "a": "cafe" }');
-psql:sql/bson_collation_query_tests_explain_index.sql:1146: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1149: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -4505,7 +4509,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_distinct_explain');
 -- ======================================================================
 SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
   '{ "createIndexes": "coll_update_explain_idx", "indexes": [ { "key": { "a": 1 }, "name": "idx_update_a_en_s1", "collation": { "locale": "en", "strength": 1 } }, { "key": { "simpleA": 1 }, "name": "idx_update_simple_a_binary" } ] }', TRUE);
-psql:sql/bson_collation_query_tests_explain_index.sql:1197: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1200: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "3" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -5037,7 +5041,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'coll_update_explain_idx');
 -- SECTION: binary $expr index pushdown
 -- ======================================================================
 SELECT documentdb_api.insert_one('coll_q_db', 'single_field_binary', '{"_id": 1, "a": "apple", "b": "apple"}');
-psql:sql/bson_collation_query_tests_explain_index.sql:1361: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1364: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5287,7 +5291,7 @@ $cmd$);
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
   '{ "createIndexes": "single_field_binary", "indexes": [{ "key": {"a": 1, "b": 1}, "name": "gate_disabled_support", "collation": {"locale": "simple"} }] }', TRUE);
-psql:sql/bson_collation_query_tests_explain_index.sql:1415: ERROR:  Error in specification { "key" : { "a" : 1, "b" : 1 }, "name" : "gate_disabled_support", "collation" : { "locale" : "simple" } }:Collation support for indexes is disabled. Enable it to use 'createIndexes.indexes.collation'.
+psql:sql/bson_collation_query_tests_explain_index.sql:1418: ERROR:  Error in specification { "key" : { "a" : 1, "b" : 1 }, "name" : "gate_disabled_support", "collation" : { "locale" : "simple" } }:Collation support for indexes is disabled. Enable it to use 'createIndexes.indexes.collation'.
 CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
@@ -5295,7 +5299,7 @@ SET documentdb.enableCollationWithNonUniqueOrderedIndexes TO on;
 SET documentdb_core.enableCollation TO off;
 SET documentdb.skipFailOnCollation TO off;
 SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"b": "apple"}, "collation": {"locale": "simple"} }');
-psql:sql/bson_collation_query_tests_explain_index.sql:1421: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
+psql:sql/bson_collation_query_tests_explain_index.sql:1424: ERROR:  Collation support is disabled. Enable it to use 'find.collation'.
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_find('coll_q_db', '{ "find": "single_field_binary", "filter": {"$expr": {"$eq": ["$a", "apple"]}} }')
 $cmd$);
@@ -5325,7 +5329,7 @@ SELECT documentdb_api.drop_collection('coll_q_db', 'single_field_binary');
 -- Simple must not bypass unsupported single-path, hashed, or wildcard indexes.
 SET documentdb.defaultUseCompositeOpClass TO off;
 SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_single', '{"_id": 1, "a": "apple"}');
-psql:sql/bson_collation_query_tests_explain_index.sql:1432: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1435: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5345,7 +5349,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_hashed', '{"_id": 1, "a": "apple"}');
-psql:sql/bson_collation_query_tests_explain_index.sql:1436: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1439: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5365,7 +5369,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
 (1 row)
 
 SELECT documentdb_api.insert_one('coll_q_db', 'simple_gate_wildcard', '{"_id": 1, "a": "apple"}');
-psql:sql/bson_collation_query_tests_explain_index.sql:1440: NOTICE:  creating collection
+psql:sql/bson_collation_query_tests_explain_index.sql:1443: NOTICE:  creating collection
                               insert_one                              
 ----------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -5386,15 +5390,15 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
 
 SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
   '{ "createIndexes": "simple_gate_single", "indexes": [{ "key": {"a": 1}, "name": "gate_single_collation", "collation": {"locale": "simple"} }] }', TRUE);
-psql:sql/bson_collation_query_tests_explain_index.sql:1445: ERROR:  Index already exists with a different name: gate_single
+psql:sql/bson_collation_query_tests_explain_index.sql:1448: ERROR:  Index already exists with a different name: gate_single
 CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
   '{ "createIndexes": "simple_gate_hashed", "indexes": [{ "key": {"a": "hashed"}, "name": "gate_hashed_collation", "collation": {"locale": "simple"} }] }', TRUE);
-psql:sql/bson_collation_query_tests_explain_index.sql:1447: ERROR:  Index already exists with a different name: gate_hashed
+psql:sql/bson_collation_query_tests_explain_index.sql:1450: ERROR:  Index already exists with a different name: gate_hashed
 CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SELECT documentdb_api_internal.create_indexes_non_concurrently('coll_q_db',
   '{ "createIndexes": "simple_gate_wildcard", "indexes": [{ "key": {"$**": 1}, "name": "gate_wildcard_collation", "wildcardProjection": {"a": 1}, "collation": {"locale": "simple"} }] }', TRUE);
-psql:sql/bson_collation_query_tests_explain_index.sql:1449: ERROR:  Index already exists with a different name: gate_wildcard
+psql:sql/bson_collation_query_tests_explain_index.sql:1452: ERROR:  Index already exists with a different name: gate_wildcard
 CONTEXT:  SQL statement "SELECT documentdb_api_internal.create_indexes_dispatch($1, $2, $3, $4)"
 SET documentdb.defaultUseCompositeOpClass TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /* apply schema validation while data updating */
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.schema_validation_against_update(

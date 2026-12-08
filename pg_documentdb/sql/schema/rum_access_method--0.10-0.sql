@@ -1,1 +1,4 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE ACCESS METHOD __EXTENSION_OBJECT__(_rum) TYPE INDEX HANDLER __API_CATALOG_SCHEMA__.__EXTENSION_OBJECT__(rumhandler);

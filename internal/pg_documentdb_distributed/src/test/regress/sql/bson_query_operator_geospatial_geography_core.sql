@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Insert multiple items
 -- Old format legacy points are valid for geography
 SELECT documentdb_api.insert_one('db','geoquerytest','{ "_id" : 1, "geo" : { "loc": [2.1, 2.2] } }', NULL);

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- collMod database command implementation for the wire protocol
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.coll_mod(
     IN p_database_name text,

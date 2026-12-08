@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* returns a bson object for given index spec */
 
 DROP FUNCTION IF EXISTS __API_SCHEMA_INTERNAL__.index_spec_as_bson;

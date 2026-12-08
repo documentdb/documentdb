@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for subquery pushdown of $match on computed fields when the query uses
 -- persisted cursors (i.e. dynamic cursors are disabled). Gated by the
 -- enable_subquery_pushdown_for_match_on_persisted_cursors GUC. Verifies explain plan

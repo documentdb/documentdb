@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Tests for Index Only Scan (IOS) dynamic cursor continuation with compound
 -- and multi-path indexes. Verifies that getMore correctly advances past the
 -- continuation point for all sort-direction combinations and various batch sizes.

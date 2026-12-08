@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP OPERATOR IF EXISTS	__API_CATALOG_SCHEMA__.=?=(__CORE_SCHEMA__.bson, __CORE_SCHEMA__.bson);
 CREATE OPERATOR __API_CATALOG_SCHEMA__.=?= (
     LEFTARG = __CORE_SCHEMA__.bson,

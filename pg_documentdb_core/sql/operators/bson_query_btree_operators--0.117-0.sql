@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * Native-stats btree operators (*=, *<, *<=, *>, *>=): cross-type bson OP
  * bsonquery. The '*' prefix marks them as cost-estimation-only. They mirror the

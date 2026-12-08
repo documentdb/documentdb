@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_aggregation_pipeline_tests_maxmin_group.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;
 SET citus.next_shard_id TO 1117000;
 SET documentdb.next_collection_id TO 11170;
@@ -7,7 +11,7 @@ SET documentdb.next_collection_index_id TO 11170;
 -- Test 1: $group + $max/$min on string fields (with and without collations)
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_string_test','{ "_id": 1, "category": "A", "name": "apple" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:11: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:14: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -71,7 +75,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_str
 -- Test 2: $group + $max/$min on different types
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_types_test','{ "_id": 1, "group": "mixed", "val": null }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:32: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:35: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -220,7 +224,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_typ
 -- Test 3: Behavior when $match filters all documents before $group
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_empty_test','{ "_id": 1, "category": "A", "value": 10 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:67: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:70: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -254,7 +258,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_emp
 -- Test 4: Behavior when all documents have null/missing field
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_null_test','{ "_id": 1, "group": "allnull", "val": null }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:81: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:84: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -321,7 +325,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_nul
 -- Test 5: Extreme Int64 and Decimal128 values
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_extreme_test','{ "_id": 1, "group": "int64", "val": { "$numberLong": "9223372036854775807" } }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:98: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:101: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -441,7 +445,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_ext
 -- Test 6: Using $$variable in $max/$min expression
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_variable_test','{ "_id": 1, "group": "A", "val": 10 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:134: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:137: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -515,7 +519,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_var
 -- Test 7: Expression evaluation within accumulator ($max: { "$add": ["$a", "$b"] })
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_expr_test','{ "_id": 1, "group": "A", "a": 10, "b": 5 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:159: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:162: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -596,7 +600,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_exp
 -- Test 8: Conditional logic in accumulator input ($max: { "$cond": [...] })
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_cond_test','{ "_id": 1, "group": "A", "val": 10, "active": true }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:185: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:188: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -693,7 +697,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_con
 -- Test 9: Different type values on different shards (type coercion across shards)
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_shard_types_test','{ "_id": 1, "group": "mixed", "val": 42 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:213: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:216: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -873,7 +877,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 -- but $min/$max comparisons within each group respect collation.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_collation_test','{ "_id": 1, "group": "A", "name": "cherry" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:251: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:254: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1040,7 +1044,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_col
 -- Test 13: collation with $min/$max on mixed types
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_collation_mixed','{ "_id": 1, "group": "G", "val": "banana" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:296: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:299: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1083,7 +1087,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_col
 -- With numericOrdering: "item2" < "item10" (numeric), without: "item10" < "item2" (lexical)
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_numeric_order','{ "_id": 1, "val": "item1" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:312: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:315: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1136,7 +1140,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "maxmin_num
 
 -- numericOrdering with non-constant group _id
 SELECT documentdb_api.insert_one('db','maxmin_numeric_grp','{ "_id": 1, "cat": "A", "val": "item1" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:327: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:330: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1270,7 +1274,7 @@ RESET citus.enable_local_execution;
 -- =============================================================================
 -- Group "x": numbers as strings where binary vs numeric orderings disagree
 SELECT documentdb_api.insert_one('db','maxmin_numord_dist_test','{ "_id": 1,  "grp": "x", "val": "10" }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:387: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:390: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1429,7 +1433,7 @@ SET documentdb_core.enableCollation TO off;
 -- the WithExpr aggregate signature or the distributed partial aggregation aborts.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_project_group_test','{ "_id": 1, "g": "A", "a": 5, "b": 1 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:437: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:440: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1494,7 +1498,7 @@ SELECT documentdb_api.drop_collection('db', 'maxmin_project_group_test');
 -- =============================================================================
 -- Group "mixed": explicit null + missing + numbers. Min 5, max 100.
 SELECT documentdb_api.insert_one('db','maxmin_null_prop_dist_test','{ "_id": 1,  "grp": "mixed", "val": 50 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:463: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:466: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1678,7 +1682,7 @@ SELECT documentdb_api.drop_collection('db', 'maxmin_null_prop_dist_test');
 -- exercising the window-function transition path separately from $group.
 -- =============================================================================
 SELECT documentdb_api.insert_one('db','maxmin_null_prop_window_dist_test','{ "_id": 1, "grp": "mixed", "val": 50 }');
-psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:511: NOTICE:  creating collection
+psql:sql/bson_aggregation_pipeline_tests_maxmin_group.sql:514: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

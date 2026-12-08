@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __CORE_SCHEMA__.bsonsequence_from_bytea(bytea)
  RETURNS __CORE_SCHEMA__.bsonsequence

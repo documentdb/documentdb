@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 -- Creating a hash operator class for index type hash is used by the postgres planner
 -- if there's a GROUP BY, DISTINCT, or grouping operations in general. If a hashable

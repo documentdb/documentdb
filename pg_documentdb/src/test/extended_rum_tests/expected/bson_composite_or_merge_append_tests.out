@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Tests for the BitmapOr -> MergeAppend rewrite that removes a blocking Sort when
 -- an $or of ordered per-branch composite-index scans shares the requested order as
 -- a suffix.

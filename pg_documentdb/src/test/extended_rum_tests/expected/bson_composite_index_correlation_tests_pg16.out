@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_composite_index_correlation_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.next_collection_id TO 21200;
 SET documentdb.next_collection_index_id TO 21200;
@@ -44,7 +48,7 @@ $$;
 -- scrambled (uncorrelated with physical order).
 SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'corr_idb', '{ "createIndexes": "index_correlation", "indexes": [ { "name": "seq_tag_1", "key": { "seq": 1, "tag": 1 } } ] }', TRUE);
-psql:sql/bson_composite_index_correlation_tests.sql:51: NOTICE:  creating collection
+psql:sql/bson_composite_index_correlation_tests.sql:54: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -193,6 +197,6 @@ SELECT documentdb_api.drop_collection('corr_idb', 'index_correlation');
 (1 row)
 
 DROP SCHEMA index_correlation_tests CASCADE;
-psql:sql/bson_composite_index_correlation_tests.sql:159: NOTICE:  drop cascades to 2 other objects
+psql:sql/bson_composite_index_correlation_tests.sql:162: NOTICE:  drop cascades to 2 other objects
 DETAIL:  drop cascades to function index_correlation_tests.classify_index_correlation(text,text)
 drop cascades to function index_correlation_tests.classify_signed_index_correlation(text,text)

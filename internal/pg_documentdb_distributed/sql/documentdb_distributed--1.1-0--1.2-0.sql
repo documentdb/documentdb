@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * A table created through the collection owner role stays owned by it, and the
  * tooling that relocates a shard connects as the owner of the table it is

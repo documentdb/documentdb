@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 SET citus.next_shard_id TO 3500000;
 SET documentdb.next_collection_id TO 3500;
@@ -28,6 +30,8 @@ set local enable_seqscan to off;
 set local enable_bitmapscan to off;
 set local documentdb.forceUseIndexIfAvailable to on;
 \i sql/bson_query_modifier_orderby_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 /* insert paths with nested objects arrays */
 SELECT documentdb_api.insert_one('db','bsonorderby', '{"_id": 9, "a" : { "b" : 1 } }', NULL);
@@ -288,7 +292,7 @@ SELECT object_id, document FROM documentdb_api.collection('db', 'bsonorderby') O
 
 -- sort order across types (see sorta.js).
 SELECT documentdb_api.insert_one('db', 'sortordertests', '{ "_id": 0, "a": { "$minKey": 1 } }');
-psql:sql/bson_query_modifier_orderby_tests_core.sql:61: NOTICE:  creating collection
+psql:sql/bson_query_modifier_orderby_tests_core.sql:64: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }

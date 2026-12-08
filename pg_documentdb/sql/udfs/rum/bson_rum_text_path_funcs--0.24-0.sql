@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 DROP FUNCTION IF EXISTS __API_SCHEMA_INTERNAL_V2__.rum_bson_single_path_extract_tsvector;
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.rum_bson_single_path_extract_tsvector(__CORE_SCHEMA__.bson, internal, internal, internal, internal)

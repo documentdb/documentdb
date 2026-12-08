@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 DROP FUNCTION IF EXISTS __API_SCHEMA_INTERNAL__.create_builtin_id_index;
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.create_builtin_id_index(

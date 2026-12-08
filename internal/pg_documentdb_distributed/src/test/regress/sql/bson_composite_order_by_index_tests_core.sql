@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 set documentdb.enableExtendedExplainPlans to on;
 set documentdb.enablePerCollectionPlannerStatistics to on;
 

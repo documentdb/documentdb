@@ -1,11 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
- *
- *-------------------------------------------------------------------------
- */
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 
 /*
  * The ordinary create_indexes_dispatch remains invoker-security because it is

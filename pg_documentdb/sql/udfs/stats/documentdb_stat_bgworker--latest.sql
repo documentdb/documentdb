@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- The documentdb_stat_bgworker_jobs view lists the background worker jobs
 -- registered during shared_preload_libraries, one row per job. It is backed by
 -- the bgworker_job_registry() function. Fields from the base job definition

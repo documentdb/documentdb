@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /*
  * __API_SCHEMA_V2__.find_and_modify processes a mongo wire protocol findAndModify command.

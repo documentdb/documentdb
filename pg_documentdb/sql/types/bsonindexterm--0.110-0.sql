@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 CREATE TYPE __API_SCHEMA_INTERNAL_V2__.bsonindexterm;
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.bsonindexterm_in(cstring)

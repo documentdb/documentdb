@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * This function returns rows from an empty table that mimics a documentdb collection data table
  * w.r.t. the data types of the columns.

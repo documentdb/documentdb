@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 #include "udfs/metadata/list_databases--0.102-0.sql"
 #include "udfs/ttl/ttl_support_functions--0.102-0.sql"
 #include "udfs/commands_diagnostic/current_op--0.102-0.sql"

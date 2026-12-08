@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Tests for merge-sort pushdown when an $in filter is an equality prefix of the
 -- sort key on a composite index. The optimization issues one ordered index scan
 -- per $in value (cartesian product across multiple $in prefix columns) and merges

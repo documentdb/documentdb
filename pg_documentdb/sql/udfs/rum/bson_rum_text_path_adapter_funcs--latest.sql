@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.rum_extract_tsquery(tsquery,internal,smallint,internal,internal,internal,internal)
 RETURNS internal

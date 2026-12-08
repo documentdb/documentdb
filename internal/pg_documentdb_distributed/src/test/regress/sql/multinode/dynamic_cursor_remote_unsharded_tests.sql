@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 -- Tests for dynamic cursor behavior with index scans: validates that streaming
 -- cursors are used for simple ordered index scans with filters, and that

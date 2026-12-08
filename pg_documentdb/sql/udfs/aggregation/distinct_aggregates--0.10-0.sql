@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.bson_distinct_array_agg_transition(bytea, __CORE_SCHEMA__.bson)
  RETURNS bytea

@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Characterizes how distinct index pushdown
 -- interacts with parallel composite index scans on the extended RUM access method.
 --

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 
 -- dummy function that accepts the query planner phase, and exists only to handle the support function handling

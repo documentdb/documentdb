@@ -1,4 +1,8 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/documentdb_dist_explain_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, documentdb_api, documentdb_core, documentdb_api_internal, public;
 SET citus.next_shard_id TO 655000;
 SET documentdb.next_collection_id TO 6550;
@@ -44,7 +48,7 @@ CREATE OR REPLACE FUNCTION documentdb_distributed_test_helpers.explain_and_mask_
  $$ LANGUAGE plpgsql;
 -- test index scan with a RUM index - here we print the extended details.
 SELECT documentdb_api.insert_one('expdb', 'coll1', '{ "_id": 1, "a": 1, "b": 2 }');
-psql:sql/documentdb_dist_explain_tests.sql:47: NOTICE:  creating collection
+psql:sql/documentdb_dist_explain_tests.sql:50: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -126,8 +130,8 @@ SELECT documentdb_distributed_test_helpers.explain_and_mask_numbers('{ "explain"
 set citus.enable_local_execution to off;
 set documentdb.useLocalExecutionShardQueries to off;
 SELECT documentdb_distributed_test_helpers.explain_and_mask_numbers('{ "explain": { "find": "coll1", "projection": { "c": 1 }, "filter": { "a": { "$gt": 1 }, "d": 1 }, "sort": { "a": 1 }, "limit": 2 }, "$db": "expdb", "verbosity": "executionStats" }'::bson);
-psql:sql/documentdb_dist_explain_tests.sql:63: NOTICE:  Handling custom distributed explain
-psql:sql/documentdb_dist_explain_tests.sql:63: NOTICE:  Handling custom distributed explain
+psql:sql/documentdb_dist_explain_tests.sql:66: NOTICE:  Handling custom distributed explain
+psql:sql/documentdb_dist_explain_tests.sql:66: NOTICE:  Handling custom distributed explain
                                                                               explain_and_mask_numbers                                                                               
 ---------------------------------------------------------------------
  { "explainVersion" : { "$numberDouble" : "2.0" }, "queryPlanner" : { "namespace" : "expdb.coll1", "winningPlan" : {  } },

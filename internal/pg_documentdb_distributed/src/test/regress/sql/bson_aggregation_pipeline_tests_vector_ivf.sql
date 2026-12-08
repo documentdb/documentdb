@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- init a test user and set vector pre-filtering on
 SELECT current_user as original_test_user \gset
 CREATE ROLE test_filter_user_ivf WITH LOGIN INHERIT SUPERUSER CREATEDB CREATEROLE IN ROLE :original_test_user;

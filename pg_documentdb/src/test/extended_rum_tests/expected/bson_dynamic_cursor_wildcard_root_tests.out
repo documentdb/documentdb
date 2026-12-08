@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Dynamic cursors over a collection whose only usable index is a wildcard index
 -- on the root ("$**"). A filter that pushes down to the wildcard root index must
 -- stream correctly: the leading column of a root wildcard has an empty index

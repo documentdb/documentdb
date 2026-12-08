@@ -1,6 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
 -- Licensed under the MIT License.
--- SPDX-License-Identifier: MIT
 
 -- Hiding an index when every shard of the collection lives on the coordinator
 -- and the worker node holds no placement for it.

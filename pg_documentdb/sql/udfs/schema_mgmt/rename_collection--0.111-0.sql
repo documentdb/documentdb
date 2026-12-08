@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* API that renames a collection given a database and a collection to the specified target name. */
 DROP FUNCTION IF EXISTS __API_SCHEMA_V2__.rename_collection(text, text, text, bool);
 CREATE OR REPLACE FUNCTION __API_SCHEMA_V2__.rename_collection(

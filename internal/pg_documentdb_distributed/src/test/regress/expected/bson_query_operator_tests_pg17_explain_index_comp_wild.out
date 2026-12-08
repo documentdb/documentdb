@@ -1,5 +1,9 @@
 NOTICE:  identifier "pg_regress/bson_query_operator_tests_pg17_explain_index_comp_wild" will be truncated to "pg_regress/bson_query_operator_tests_pg17_explain_index_comp_wi"
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_query_operator_tests_explain_index_comp_wild.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
 SET citus.next_shard_id TO 1100000;
 SET documentdb.next_collection_id TO 1100;
@@ -12,7 +16,7 @@ SELECT documentdb_api.drop_collection('db', 'queryoperator') IS NOT NULL;
 (1 row)
 
 SELECT documentdb_api.create_collection('db', 'queryoperator');
-psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:9: NOTICE:  creating collection
+psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:12: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -25,7 +29,7 @@ SELECT documentdb_api.drop_collection('db', 'queryoperatorIn') IS NOT NULL;
 (1 row)
 
 SELECT documentdb_api.create_collection('db', 'queryoperatorIn');
-psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:12: NOTICE:  creating collection
+psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:15: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -38,7 +42,7 @@ SELECT documentdb_api.drop_collection('db', 'nullfield') IS NOT NULL;
 (1 row)
 
 SELECT documentdb_api.create_collection('db', 'nullfield');
-psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:15: NOTICE:  creating collection
+psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:18: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -51,7 +55,7 @@ SELECT documentdb_api.drop_collection('db', 'singlepathindexexists') IS NOT NULL
 (1 row)
 
 SELECT documentdb_api.create_collection('db', 'singlepathindexexists');
-psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:18: NOTICE:  creating collection
+psql:sql/bson_query_operator_tests_explain_index_comp_wild.sql:21: NOTICE:  creating collection
  create_collection 
 ---------------------------------------------------------------------
  t
@@ -119,7 +123,11 @@ set local enable_seqscan TO off;
 set local documentdb.forceUseIndexIfAvailable to on;
 set local documentdb.enableExtendedExplainPlans to on;
 \i sql/bson_query_operator_tests_explain_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 \i sql/bson_query_operator_tests_insert.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SELECT documentdb_api.insert_one('db','queryoperator', '{"_id": 1, "a" : { "b" : 0 }}', NULL);
                               insert_one                              
 ---------------------------------------------------------------------

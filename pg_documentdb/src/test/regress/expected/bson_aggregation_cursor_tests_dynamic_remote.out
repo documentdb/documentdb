@@ -1,9 +1,13 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, documentdb_api, documentdb_core, public;
 SET documentdb.next_collection_id TO 13200;
 SET documentdb.next_collection_index_id TO 13200;
 SET documentdb.enableDynamicCursors TO on;
 SET documentdb.useLocalExecutionShardQueries TO off;
 \i sql/bson_aggregation_cursor_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 CREATE SCHEMA aggregation_cursor_test;
 CREATE SEQUENCE aggregation_cursor_test.cursor_id_seq
     AS bigint START WITH 5000000000;
@@ -16,7 +20,7 @@ PERFORM documentdb_api.insert_one('db', 'get_aggregation_cursor_test', FORMAT('{
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:14: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:17: NOTICE:  creating collection
 DO $$
 DECLARE i int;
 BEGIN
@@ -25,7 +29,7 @@ PERFORM documentdb_api.insert_one('db', 'get_aggregation_cursor_smalldoc_test', 
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:23: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:26: NOTICE:  creating collection
 CREATE TYPE aggregation_cursor_test.drain_result AS (filteredDoc bson, docSize int, continuationFiltered bson, persistConnection bool);
 CREATE FUNCTION aggregation_cursor_test.drain_find_query(
     loopCount int, pageSize int, project bson DEFAULT NULL, skipVal int4 DEFAULT NULL, limitVal int4 DEFAULT NULL,
@@ -522,7 +526,7 @@ ROLLBACK;
 -- inside a transaction block
 BEGIN;
 SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize => 100000, skipVal => 2);
-psql:sql/bson_aggregation_cursor_tests_core.sql:201: NOTICE:  There are open held portals. Closing them
+psql:sql/bson_aggregation_cursor_tests_core.sql:204: NOTICE:  There are open held portals. Closing them
                                                                                                                 filtereddoc                                                                                                                 | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------
  { "cursor" : { "id" : { "$numberLong" : "5000000037" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" } ] } | 11307968 | { "qi" : { "$numberLong" : "5000000037" }, "qp" : true, "qk" : { "$numberInt" : "1" }, "qn" : "cursor_5000000037", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
@@ -580,7 +584,7 @@ SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize 
 (6 rows)
 
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 100000, pipeline => '{ "": [{ "$skip": 2 }]}');
-psql:sql/bson_aggregation_cursor_tests_core.sql:207: NOTICE:  There are open held portals. Closing them
+psql:sql/bson_aggregation_cursor_tests_core.sql:210: NOTICE:  There are open held portals. Closing them
                                                                                                                 filtereddoc                                                                                                                 | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------
  { "cursor" : { "id" : { "$numberLong" : "5000000043" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" } ] } | 11307968 | { "qi" : { "$numberLong" : "5000000043" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_5000000043", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
@@ -932,7 +936,7 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 6, pa
 -- inside a transaction block
 BEGIN;
 SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize => 100000, skipVal => 2);
-psql:sql/bson_aggregation_cursor_tests_core.sql:259: NOTICE:  There are open held portals. Closing them
+psql:sql/bson_aggregation_cursor_tests_core.sql:262: NOTICE:  There are open held portals. Closing them
                                                                                                                 filtereddoc                                                                                                                 | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection
 --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------
  { "cursor" : { "id" : { "$numberLong" : "5000000076" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" } ] } | 11307968 | { "qi" : { "$numberLong" : "5000000076" }, "qp" : true, "qk" : { "$numberInt" : "1" }, "qn" : "cursor_5000000076", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
@@ -979,7 +983,7 @@ SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 1, pageSize 
 (2 rows)
 
 SELECT * FROM aggregation_cursor_test.drain_find_query(loopCount => 5, pageSize => 100000, sort => '{ "_id": -1 }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:264: NOTICE:  There are open held portals. Closing them
+psql:sql/bson_aggregation_cursor_tests_core.sql:267: NOTICE:  There are open held portals. Closing them
                                                                                                                  filtereddoc                                                                                                                 | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------
  { "cursor" : { "id" : { "$numberLong" : "5000000081" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "10" }, { "$numberInt" : "9" } ] } | 11307968 | { "qi" : { "$numberLong" : "5000000081" }, "qp" : true, "qk" : { "$numberInt" : "1" }, "qn" : "cursor_5000000081", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
@@ -1037,7 +1041,7 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 1, pa
 (2 rows)
 
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 5, pageSize => 100000, pipeline => '{ "": [{ "$sort": { "_id": -1 } }]}');
-psql:sql/bson_aggregation_cursor_tests_core.sql:270: NOTICE:  There are open held portals. Closing them
+psql:sql/bson_aggregation_cursor_tests_core.sql:273: NOTICE:  There are open held portals. Closing them
                                                                                                                  filtereddoc                                                                                                                 | docsize  |                                                                                                continuationfiltered                                                                                                | persistconnection
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------
  { "cursor" : { "id" : { "$numberLong" : "5000000087" }, "ns" : "db.get_aggregation_cursor_test" }, "ok" : { "$numberDouble" : "1.0" }, "batchCount" : { "$numberInt" : "2" }, "ids" : [ { "$numberInt" : "10" }, { "$numberInt" : "9" } ] } | 11307968 | { "qi" : { "$numberLong" : "5000000087" }, "qp" : true, "qk" : { "$numberInt" : "2" }, "qn" : "cursor_5000000087", "numIters" : { "$numberInt" : "0" }, "sn" : NOW_SYS_VARIABLE } | f
@@ -1129,7 +1133,7 @@ SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 6, pa
 ROLLBACK;
 -- test for errors when returnKey is set to true
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "returnKey" : true, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:282: ERROR:  The key returnKey is currently not supported
+psql:sql/bson_aggregation_cursor_tests_core.sql:285: ERROR:  The key returnKey is currently not supported
 -- test for no errors when returnKey is set to false
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "returnKey" : false, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
                                                            cursorpage
@@ -1139,10 +1143,10 @@ SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "
 
 -- test for errors when returnKey and showRecordId are set to true
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "filter" : { "title" : "a" }, "limit" : 1, "singleBatch" : true, "batchSize" : 1, "showRecordId": true, "returnKey" : true, "lsid" : { "id" : { "$binary" : { "base64": "apfUje6LTzKH9YfO3smIGA==", "subType" : "04" } } }, "$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:288: ERROR:  The key showRecordId is currently not supported
+psql:sql/bson_aggregation_cursor_tests_core.sql:291: ERROR:  The key showRecordId is currently not supported
 -- test for ntoreturn in find command with unset documentdb.version
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies",  "limit" : 1,  "batchSize" : 1, "ntoreturn":1 ,"$db" : "db" }');
-psql:sql/bson_aggregation_cursor_tests_core.sql:291: ERROR:  'limit' or 'batchSize' fields can not be set with 'ntoreturn' field
+psql:sql/bson_aggregation_cursor_tests_core.sql:294: ERROR:  'limit' or 'batchSize' fields can not be set with 'ntoreturn' field
 SELECT cursorPage FROM documentdb_api.find_cursor_first_page('db', '{ "find" : "movies", "ntoreturn":1 ,"$db" : "db" }');
                                                            cursorpage
 --------------------------------------------------------------------------------------------------------------------------------
@@ -1214,7 +1218,7 @@ PERFORM documentdb_api.insert_one('db', 'bitmap_cursor_continuation', FORMAT('{ 
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:326: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:329: NOTICE:  creating collection
 -- create an index on field 'a'
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "bitmap_cursor_continuation", "indexes": [{"key": {"a": 1}, "name": "a_1" }]}', TRUE);
                                                                                                    create_indexes_non_concurrently
@@ -1499,7 +1503,7 @@ PERFORM documentdb_api.insert_one('db', 'partial_final_batch_coll', FORMAT('{ "_
 END LOOP;
 END;
 $$;
-psql:sql/bson_aggregation_cursor_tests_core.sql:477: NOTICE:  creating collection
+psql:sql/bson_aggregation_cursor_tests_core.sql:480: NOTICE:  creating collection
 -- Streaming aggregate: 7 docs with batchSize=3 → batches of [3, 3, 1] then empty
 SELECT * FROM aggregation_cursor_test.drain_aggregation_query(loopCount => 4, pageSize => 3, collection_name => 'partial_final_batch_coll');
                                                                                                                            filtereddoc                                                                                                                           | docsize |                                                                                                                                                                                                                                                                                            continuationfiltered                                                                                                                                                                                                                                                                                             | persistconnection
@@ -1607,7 +1611,7 @@ SELECT documentdb_api.drop_collection('db', 'bitmap_cursor_continuation');
 (1 row)
 
 DROP SCHEMA aggregation_cursor_test CASCADE;
-psql:sql/bson_aggregation_cursor_tests_core.sql:508: NOTICE:  drop cascades to 4 other objects
+psql:sql/bson_aggregation_cursor_tests_core.sql:511: NOTICE:  drop cascades to 4 other objects
 DETAIL:  drop cascades to sequence aggregation_cursor_test.cursor_id_seq
 drop cascades to type aggregation_cursor_test.drain_result
 drop cascades to function aggregation_cursor_test.drain_find_query(integer,integer,bson,integer,integer,bson,bson,boolean)

@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /*
  * Cross-type bson (left) OP bsonquery (right) comparison functions. bsonquery is
  * binary-identical to bson, so these reuse the raw bson comparison entrypoints;

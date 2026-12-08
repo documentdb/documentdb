@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 CREATE OR REPLACE FUNCTION __API_DISTRIBUTED_SCHEMA__.rebalancer_status(p_spec __CORE_SCHEMA_V2__.bson)
  RETURNS __CORE_SCHEMA_V2__.bson

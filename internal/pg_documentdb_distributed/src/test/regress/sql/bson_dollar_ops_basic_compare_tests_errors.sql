@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 
 /* Insert with a.b being an object with various types*/
 set search_path to documentdb_core,documentdb_api,documentdb_api_catalog,pg_catalog;

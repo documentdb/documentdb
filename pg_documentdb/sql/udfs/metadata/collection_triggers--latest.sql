@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 /* Trigger function to validate dbname before a create collection */
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.trigger_validate_dbname()
  RETURNS trigger

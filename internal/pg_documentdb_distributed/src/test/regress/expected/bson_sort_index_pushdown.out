@@ -1,5 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
--- SPDX-License-Identifier: MIT
+-- Licensed under the MIT License.
 -- tests specific to pushing down to the right index the $sort
 -- at the moment $sort is not pushed down to index unless it is a $sort on the _id field
 -- on an unsharded collection or we have a shard key filter and all the filters can be pushed to the _id index.

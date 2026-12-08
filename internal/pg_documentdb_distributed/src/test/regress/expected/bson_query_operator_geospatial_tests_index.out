@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 SET search_path TO documentdb_api_catalog, postgis_public;
 SET citus.next_shard_id TO 168300;
 SET documentdb.next_collection_id TO 16830;
@@ -10,6 +12,8 @@ NOTICE:  creating collection
 BEGIN;
 set local enable_seqscan TO off;
 \i sql/bson_query_operator_geospatial_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Insert multiple items
 SELECT documentdb_api.insert_one('db','geoquerytest','{ "_id" : 1, "a" : { "b": [10, 10] } }', NULL);
                               insert_one                              
@@ -486,6 +490,8 @@ ROLLBACK;
 BEGIN;
 set local enable_seqscan TO on;
 \i sql/bson_query_operator_geospatial_geography_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Insert multiple items
 -- Old format legacy points are valid for geography
 SELECT documentdb_api.insert_one('db','geoquerytest','{ "_id" : 1, "geo" : { "loc": [2.1, 2.2] } }', NULL);
@@ -1171,6 +1177,8 @@ SELECT documentdb_api.shard_collection('db', 'geoquerytest', '{ "_id": "hashed" 
 BEGIN;
 set local enable_seqscan TO off;
 \i sql/bson_query_operator_geospatial_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Insert multiple items
 SELECT documentdb_api.insert_one('db','geoquerytest','{ "_id" : 1, "a" : { "b": [10, 10] } }', NULL);
                               insert_one                              
@@ -1647,6 +1655,8 @@ ROLLBACK;
 BEGIN;
 set local enable_seqscan TO on;
 \i sql/bson_query_operator_geospatial_geography_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Insert multiple items
 -- Old format legacy points are valid for geography
 SELECT documentdb_api.insert_one('db','geoquerytest','{ "_id" : 1, "geo" : { "loc": [2.1, 2.2] } }', NULL);

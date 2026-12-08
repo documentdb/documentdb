@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 -- Integration coverage for the end-to-end cursor path: a first-page call
 -- followed by getMore continuations, for both find and aggregate, with and
 -- without an explicit database argument. All first-page / getMore calls go

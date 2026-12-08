@@ -1,3 +1,6 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+
 DROP FUNCTION IF EXISTS __API_SCHEMA_INTERNAL_V2__.apply_extension_data_table_upgrade;
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL_V2__.apply_extension_data_table_upgrade(int4, int4, int4)
 RETURNS void

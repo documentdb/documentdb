@@ -1,5 +1,5 @@
 -- Copyright (c) Microsoft Corporation.
--- SPDX-License-Identifier: MIT
+-- Licensed under the MIT License.
 
 CREATE OR REPLACE FUNCTION __API_SCHEMA_INTERNAL__.is_reserved_user(
     p_user_name text)

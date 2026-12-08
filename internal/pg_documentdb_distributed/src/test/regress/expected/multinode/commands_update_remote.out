@@ -1,3 +1,5 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
 -- Empty and non-empty $in updateMany/deleteMany on a REMOTE UNSHARDED collection.
 -- The collection is placed on a worker node so the modifying update executes
 -- against a remote shard placement (the remote unsharded update path). Both the
