@@ -1124,24 +1124,27 @@ do_apply() {
 print_restart_instruction() {
     [[ "${PRINT_NEXT_STEPS}" == "true" ]] || return 0
 
-    # Every restart command below is written with sudo. Say once that a host
-    # without it needs a root shell instead; the extension recipe that follows
-    # renders its own runner and reports that separately.
-    if ! command -v sudo >/dev/null 2>&1; then
-        log "This host has no sudo: run the restart command below as root, without the 'sudo' prefix."
-    fi
-
+    # Pasted into the operator's shell, so a host without sudo gets the
+    # commands a root shell runs; the extension recipe renders its own runner.
+    local sudo="sudo "
     if [[ -n "${PG_VERSION}" ]]; then
+        if ! command -v sudo >/dev/null 2>&1; then
+            sudo=""
+            # Only where a command follows, not the generic hint.
+            if has_working_systemd || [[ "${IS_DEBIAN}" == "true" || -n "${PGDATA}" ]]; then
+                log "This host has no sudo: run the restart command below as root."
+            fi
+        fi
         if has_working_systemd; then
             if [[ "${IS_DEBIAN}" == "true" && -z "${PGDATA}" ]]; then
-                log "Restart the cluster to apply: sudo systemctl restart postgresql@${PG_VERSION}-${CLUSTER_NAME}"
+                log "Restart the cluster to apply: ${sudo}systemctl restart postgresql@${PG_VERSION}-${CLUSTER_NAME}"
             else
-                log "Restart PostgreSQL to apply the new settings (e.g. sudo systemctl restart postgresql-${PG_VERSION})."
+                log "Restart PostgreSQL to apply the new settings (e.g. ${sudo}systemctl restart postgresql-${PG_VERSION})."
             fi
         else
             # No systemd → fall back to pg_ctlcluster / pg_ctl
             if [[ "${IS_DEBIAN}" == "true" && -z "${PGDATA}" ]]; then
-                log "Restart the cluster to apply (no systemd detected): sudo pg_ctlcluster ${PG_VERSION} ${CLUSTER_NAME} restart"
+                log "Restart the cluster to apply (no systemd detected): ${sudo}pg_ctlcluster ${PG_VERSION} ${CLUSTER_NAME} restart"
             elif [[ -n "${PGDATA}" ]]; then
                 # PG bin layout differs between Debian (/usr/lib/postgresql/N/bin)
                 # and RHEL family (/usr/pgsql-N/bin). Probe the shared candidate
@@ -1154,11 +1157,14 @@ print_restart_instruction() {
                         break
                     fi
                 done < <(documentdb_pg_bindir_candidates "${PG_VERSION}")
-                if [[ -n "${pg_ctl_path}" ]]; then
-                    log "Restart PostgreSQL to apply (no systemd detected): sudo -u postgres ${pg_ctl_path} -D ${PGDATA} restart"
-                else
-                    log "Restart PostgreSQL to apply (no systemd detected): sudo -u postgres <pg_ctl> -D ${PGDATA} restart"
-                fi
+                # pg_ctl runs as the data directory's owner, which need not be postgres.
+                local owner
+                local -a runner
+                owner="$(stat -L -c '%U' "${PGDATA}" 2>/dev/null || true)"
+                [[ -n "${owner}" && "${owner}" != root && "${owner}" != UNKNOWN ]] || owner=postgres
+                runner=(sudo -u "${owner}")
+                [[ -n "${sudo}" ]] || runner=(runuser -u "${owner}" --)
+                log "Restart PostgreSQL to apply (no systemd detected): $(documentdb_shell_quote "${runner[@]}" "${pg_ctl_path:-<pg_ctl>}" -D "${PGDATA}" restart)"
             else
                 log "Restart PostgreSQL to apply the new settings (your distro's preferred command)."
             fi

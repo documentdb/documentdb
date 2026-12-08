@@ -652,25 +652,79 @@ class InputValidationContractTests(unittest.TestCase):
     def test_entry_points_use_the_username_policy(self):
         # The full matrix runs once in test_shared_username_policy; this proves
         # each entry point calls it before its dry-run preview.
+        pw_file = self.root / "pw"
+        pw_file.write_text("ValidPass123!", encoding="utf-8")
         entry_points = {
             "setup": ([str(SETUP_SCRIPT), "--admin-user"], "is not allowed"),
             "create-user": ([str(GATEWAY_ADMIN_SCRIPT), "create-user", "--username"],
                             "Refusing to create user"),
+            "register-gateway": ([str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(self.root),
+                                  "--admin-password-file", str(pw_file), "--admin-user"],
+                                 "is not allowed"),
         }
         for name, (argv, refusal) in entry_points.items():
-            def run(username):
-                return subprocess.run(["bash", *argv, username, "--dry-run"],
+            def run(username, *mode):
+                return subprocess.run(["bash", *argv, username, *mode],
                                       stdin=subprocess.DEVNULL, capture_output=True,
                                       text=True, timeout=30)
 
             with self.subTest(entry_point=name):
-                r = run("public")
+                r = run("public", "--dry-run")
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn("is reserved by PostgreSQL or DocumentDB", r.stderr)
                 self.assertIn(refusal, r.stderr)
                 self.assertNotIn("[dry-run]", r.stdout + r.stderr)
+                self.assertNotIn("Would ", r.stdout + r.stderr)
                 # Only setup's prompt limits the character set.
-                self.assertNotIn(refusal, run("first.last").stderr)
+                self.assertNotIn(refusal, run("first.last", "--dry-run").stderr)
+
+            if name == "register-gateway":
+                # A live run refuses it too, before its root and package checks.
+                r = run("readWrite")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("is reserved by PostgreSQL or DocumentDB", r.stderr)
+                self.assertIn(refusal, r.stderr)
+
+    def test_register_gateway_checks_the_password_file_before_any_change(self):
+        # gateway-admin refused these only after pg_hba, pg_ident and the
+        # gateway role had changed, and a preview promised to create the user.
+        pgdata = self.root / "data"
+        pgdata.mkdir()
+        files = [self.root / "missing"]
+        for i, data in enumerate((b"", b"\n", b"\r\n", b"ValidPass123!\nsecond", b"Valid\tPass")):
+            files.append(self.root / f"pw{i}")
+            files[-1].write_bytes(data)
+        for pw_file in files:
+            for mode in (["--dry-run"], []):
+                with self.subTest(file=pw_file.name, mode=mode):
+                    r = subprocess.run(
+                        ["bash", str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(pgdata),
+                         "--admin-user", "admin", "--admin-password-file", str(pw_file), *mode],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(r.returncode, 0)
+                    refusal = ("is not readable" if pw_file.name == "missing"
+                               else "Cannot use --admin-password-file")
+                    self.assertIn(refusal, r.stderr)
+                    self.assertNotIn("Would ", r.stdout + r.stderr)
+                    self.assertEqual(list(pgdata.iterdir()), [])
+
+        # A terminal would echo what is typed, so it is refused unread.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        r = subprocess.run(
+            ["bash", str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(pgdata), "--admin-user", "admin",
+             "--admin-password-file", os.ttyname(slave), "--dry-run"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is a terminal", r.stderr)
+
+        # An empty name, say an unset installer variable, must not skip the admin.
+        r = subprocess.run(
+            ["bash", str(GATEWAY_SETUP_SCRIPT), "--pgdata", str(pgdata), "--admin-user", "",
+             "--dry-run"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--admin-user requires a value", r.stderr)
 
     def test_printed_commands_quote_the_admin_name(self):
         # --admin-user takes names like first.last, so any shell or URI
@@ -837,11 +891,13 @@ class InputValidationContractTests(unittest.TestCase):
             f"source {shlex.quote(str(TOOLS_LIB))}\n"
             'die() { echo "DIE: $*" >&2; exit 1; }\n'
             "log() { :; }\n"
+            f"{self._function(GATEWAY_ADMIN_SCRIPT, 'new_temp_file')}\n"
             f"{self._function(GATEWAY_ADMIN_SCRIPT, 'resolve_password_to_file')}\n"
             f"PASSWORD_FILE={shlex.quote(file_arg)}; PASSWORD_FROM_STDIN={from_stdin}\n"
-            '_TEMP_FILES=(); PG_OWNER=""\n'
+            f'PROG=t; TMPDIR={shlex.quote(str(self.root))}; _TEMP_DIR=""; PG_OWNER=""\n'
+            'trap \'rm -rf "$_TEMP_DIR"\' EXIT\n'
             "resolve_password_to_file\n"
-            'cat "$RESOLVED_PASSWORD_FILE"; rm -f "$RESOLVED_PASSWORD_FILE"\n'
+            'cat "$RESOLVED_PASSWORD_FILE"\n'
         )
         return self._bash(script, stdin=data if source == "stdin" else b"")
 
@@ -878,6 +934,48 @@ class InputValidationContractTests(unittest.TestCase):
                          "SHELLOPTS": "allexport", "line": "x", "raw": "x"})
                 self.assertIn(b"Cannot create temp file", r.stderr)
                 self.assertNotIn(b"ValidPass123!", env_dump.read_bytes())
+
+    def test_register_gateway_password_file_is_read_once(self):
+        # A pipe or FIFO is empty on a second read, so the checked password
+        # itself goes to gateway-admin, on stdin, and to no child's environment.
+        script = self.root / "rgf" / "documentdb-register-gateway.sh"
+        script.parent.mkdir()
+        script.write_text(re.sub(r'(?m)^main "\$@"$', "",
+                                 GATEWAY_SETUP_SCRIPT.read_text(encoding="utf-8")), encoding="utf-8")
+        stage_tools_lib(script.parent)
+        pw_file = self.root / "rgf-pw"
+        pw_file.write_bytes(b"ValidPass123!\r\n")
+        pw_file.chmod(0o600)
+        pw_link = self.root / "rgf-link"
+        pw_link.symlink_to(pw_file)
+        sources = {"file": shlex.quote(str(pw_file)), "symlink": shlex.quote(str(pw_link)),
+                   "pipe": "<(printf 'ValidPass123!\\n')"}
+        for name, source in sources.items():
+            with self.subTest(source=name):
+                case = self.root / f"rgf-{name}"
+                (case / "bin").mkdir(parents=True)
+                stub = case / "bin" / "documentdb-gateway-admin"
+                q = shlex.quote(str(case))
+                stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "$@" > {q}/argv\ncat > {q}/stdin\n'
+                                f'printf %s "${{ADMIN_PASSWORD-unset}}" > {q}/env\n', encoding="utf-8")
+                stub.chmod(0o755)
+                harness = (f"source {shlex.quote(str(script))}\n"
+                           f'parse_arguments --pgdata "$1" --admin-user admin '
+                           f'--admin-password-file {source} --dry-run\n'
+                           "create_admin_user\n")
+                r = subprocess.run(
+                    ["bash", "-c", harness, "rg", str(case)], stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=30,
+                    env={**os.environ, "PATH": f"{case / 'bin'}:{os.environ['PATH']}",
+                         "ADMIN_PASSWORD": "inherited", "SHELLOPTS": "allexport"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual((case / "stdin").read_bytes(), b"ValidPass123!", r.stderr)
+                argv = (case / "argv").read_text().split("\n")
+                self.assertIn("--password-stdin", argv)
+                self.assertNotIn("--password-file", argv)
+                self.assertEqual((case / "env").read_bytes(), b"unset")
+                # The mode of a 0600 file, not of its link or of the pipe.
+                self.assertNotIn(b"WARNING: Password file", r.stdout + r.stderr)
 
     def test_register_gateway_password_stdin_uses_the_contract(self):
         # The password reaches gateway-admin on its stdin; no file holds it, and
@@ -985,6 +1083,9 @@ class InputValidationContractTests(unittest.TestCase):
         lib = names(TOOLS_LIB, "DOCUMENTDB_RESERVED_USER_NAMES")
         self.assertEqual(lib, names(OSS_ROOT / "packaging" / "install.sh",
                                     "RESERVED_ADMIN_NAMES"))
+        # The container image does not ship the library either.
+        self.assertEqual(lib, names(TOOLS_LIB.parent / "documentdb_validate_username.sh",
+                                    "RESERVED_USER_NAMES"))
 
         # PostgreSQL's two plus the backend's built-in roles, from the header.
         header = (OSS_ROOT / "pg_documentdb" / "include" / "utils"
@@ -12710,3 +12811,355 @@ class RerunKeepsAdminUsersTests(unittest.TestCase):
                         main.index("Admin username ["))
         # --admin-user on an existing install still sets that user's password.
         self.assertIn('if [[ -z "${USERNAME}" && "${RESTORE}" != "true" ]] && existing_install_named; then', main)
+
+
+class GatewayAdminPrivateTempDirTests(unittest.TestCase):
+    """documentdb-gateway-admin keeps the password and the requests built from
+    it in one private directory per run, on tmpfs /run when it can, and
+    removes it on every exit path (documentdb/documentdb#785)."""
+
+    def setUp(self):
+        # As root, under /tmp: another account must traverse every ancestor.
+        self.tmp = tempfile.TemporaryDirectory(dir="/tmp" if os.geteuid() == 0 else None)
+        self.root = Path(self.tmp.name)
+        # As root, psql runs as another account and must reach its stub and
+        # write its record; it can write those two files but replace nothing.
+        self.root.chmod(0o755)
+        self.admin = self.root / "ga" / "documentdb-gateway-admin.sh"
+        self.admin.parent.mkdir()
+        self.admin.write_text(
+            "\n".join(l for l in GATEWAY_ADMIN_SCRIPT.read_text(encoding="utf-8").splitlines()
+                      if l != 'main "$@"') + "\n", encoding="utf-8")
+        stage_tools_lib(self.admin.parent)
+        self.tmpdir = self.root / "tmp"
+        self.tmpdir.mkdir()
+        self.tmpdir.chmod(0o755)
+        run_fs = subprocess.run(["stat", "-f", "-c", "%T", "/run"], capture_output=True,
+                                text=True).stdout.strip()
+        self.run_tmpfs = os.access("/run", os.W_OK) and run_fs == "tmpfs"
+        self.log = self.root / "psql.log"
+        self.ready = self.root / "ready"
+        for f in (self.log, self.ready):
+            f.touch()
+            f.chmod(0o666)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.bin.chmod(0o755)
+        self.pw = self.root / "pw"
+        self.pw.write_text("ValidPass123!\n", encoding="utf-8")
+        self.pw.chmod(0o600)
+        # Records which directory the request came from and whether its
+        # account could read it, then answers like psql.
+        self.psql = self._stub("psql",
+                   'f="${USER_BSON_FILE:-${BSON_FILE:-}}"\n'
+                   'cat >/dev/null\n'
+                   f'if [ -n "$f" ]; then {{ echo "dir=$(dirname "$f")"; '
+                   f'echo "read=$(cat "$f" >/dev/null 2>&1 && echo ok || echo denied)"; '
+                   f'echo "user=$(id -un)"; }} >> {shlex.quote(str(self.log))}\n'
+                   f'  if [ -e {shlex.quote(str(self.root / "block"))} ]; then '
+                   f'echo x > {shlex.quote(str(self.ready))}; sleep 30; fi\n'
+                   'fi\n'
+                   'echo 1\n'
+                   f'[ ! -e {shlex.quote(str(self.root / "fail"))} ]\n')
+        if os.geteuid() == 0 and pwd_entry("nobody"):
+            # The real runuser, so the request is read as another account.
+            self.owner = "nobody"
+        else:
+            self._stub("runuser", 'shift 3\nexec "$@"\n')
+            self.owner = self.root.owner()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _stub(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _start(self, *args, password=None, tmpdir=True):
+        # The script's own psql lookup prefers an installed PostgreSQL.
+        argv = ["bash", "-c", 'source "$0"; find_psql() { printf "%s" "$PSQL_STUB"; }; main "$@"',
+                str(self.admin), *args, "--username", "app",
+                "--socket-dir", str(self.root), "--pg-port", "5432",
+                "--pg-owner", self.owner, "--yes"]
+        argv += (["--password-stdin"] if password is not None
+                 else ["--password-file", str(self.pw)])
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "PSQL_STUB": str(self.psql)}
+        env.pop("TMPDIR", None)
+        if tmpdir:
+            env["TMPDIR"] = str(self.tmpdir)
+        stdin = subprocess.PIPE if password is not None else subprocess.DEVNULL
+        return subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, start_new_session=True)
+
+    def _run(self, *args, password=None, tmpdir=True):
+        proc = self._start(*args, password=password, tmpdir=tmpdir)
+        out, err = proc.communicate(
+            input=password.encode() if password is not None else None, timeout=30)
+        return proc.returncode, out.decode() + err.decode()
+
+    def _requests(self):
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        return [dict(kv.split("=", 1) for kv in lines[i:i + 3])
+                for i in range(0, len(lines), 3)]
+
+    def _wait_ready(self):
+        deadline = time.time() + 20
+        while self.ready.stat().st_size == 0 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertGreater(self.ready.stat().st_size, 0)
+
+    def test_requests_come_from_one_private_directory_that_is_removed(self):
+        run = Path("/run") if self.run_tmpfs else None
+        for args, password, tmpdir in ((["create-user"], None, True),
+                                       (["create-user"], "ValidPass123!", True),
+                                       (["reset-password"], None, True),
+                                       (["drop-user"], None, True),
+                                       (["create-user"], None, False)):
+            with self.subTest(args=args, stdin=password is not None, tmpdir=tmpdir):
+                self.log.write_text("", encoding="utf-8")
+                rc, output = self._run(*args, password=password, tmpdir=tmpdir)
+                self.assertEqual(rc, 0, output)
+                requests = self._requests()
+                self.assertTrue(requests, output)
+                for request in requests:
+                    directory = Path(request["dir"])
+                    self.assertEqual(directory.parent,
+                                     run or (self.tmpdir if tmpdir else Path("/tmp")))
+                    self.assertTrue(directory.name.startswith("documentdb-gateway-admin."))
+                    self.assertEqual(request["read"], "ok", "psql's account must reach the request")
+                    self.assertEqual(request["user"], self.owner)
+                    self.assertFalse(directory.exists(), "removed on exit")
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_directory_mode_admits_only_the_psql_account(self):
+        (self.root / "block").touch()
+        proc = self._start("create-user")
+        try:
+            self._wait_ready()
+            directory = Path(self._requests()[0]["dir"])
+            st = directory.stat()
+            if os.geteuid() == 0:
+                # Root writes here, so the psql account may enter but not write.
+                self.assertEqual(stat_mode(st), 0o710)
+                self.assertEqual(st.st_gid, pwd_entry(self.owner).pw_gid)
+            else:
+                self.assertEqual(stat_mode(st), 0o700)
+            self.assertEqual(st.st_uid, os.geteuid())
+            files = list(directory.iterdir())
+            self.assertEqual(len(files), 2, "password and request")
+            for f in files:
+                self.assertEqual(stat_mode(f.stat()), 0o600, f.name)
+        finally:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.communicate(timeout=30)
+
+    @unittest.skipUnless(os.geteuid() == 0, "only root hands the directory to a group")
+    def test_directory_group_follows_the_psql_account(self):
+        cases = [("", 0o700, 0), ("root", 0o710, 0), ("no-such-account", 0o700, 0),
+                 ("nobody", 0o710, pwd_entry("nobody").pw_gid)]
+        for owner, mode, gid in cases:
+            with self.subTest(owner=owner):
+                script = (
+                    f"{_shell_function(self, GATEWAY_ADMIN_SCRIPT, 'new_temp_file')}\n"
+                    f'PROG=t; TMPDIR={shlex.quote(str(self.tmpdir))}; _TEMP_DIR=""\n'
+                    'trap \'rm -rf "$_TEMP_DIR"\' EXIT\n'
+                    f"PG_OWNER={shlex.quote(owner)}\n"
+                    'new_temp_file f || exit 1\n'
+                    'stat -c "%a %g" "$_TEMP_DIR" "$f"\n')
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                   timeout=30)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.split(), [f"{mode:o}", str(gid), "600", "0"])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_directory_is_removed_on_failure_and_signals(self):
+        (self.root / "fail").touch()
+        self.log.write_text("", encoding="utf-8")
+        rc, output = self._run("create-user")
+        self.assertNotEqual(rc, 0, output)
+        self.assertFalse(Path(self._requests()[0]["dir"]).exists())
+        (self.root / "fail").unlink()
+
+        (self.root / "block").touch()
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                self.ready.write_text("", encoding="utf-8")
+                self.log.write_text("", encoding="utf-8")
+                proc = self._start("reset-password")
+                self._wait_ready()
+                directory = Path(self._requests()[0]["dir"])
+                self.assertTrue(directory.exists())
+                os.killpg(proc.pid, sig)
+                proc.communicate(timeout=30)
+                self.assertFalse(directory.exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+
+def pwd_entry(name):
+    import pwd
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        return None
+
+
+def stat_mode(st):
+    import stat as stat_module
+    return stat_module.S_IMODE(st.st_mode)
+
+
+class TuneRestartInstructionTests(unittest.TestCase):
+    """documentdb-tune's restart line is pasted into the operator's shell, so
+    on a host without sudo it must run from a root shell exactly as printed
+    (documentdb/documentdb#771)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bindir = self.root / "pgbin"
+        self.bindir.mkdir()
+        self.calls = self.root / "calls"
+        self.bash = shutil.which("bash") or "/bin/bash"
+        # A data directory whose path a shell would split, reached through a
+        # symlink the owner lookup must follow; PostgreSQL never runs as root,
+        # so a root-owned directory keeps postgres.
+        target = self.root / "pg data's"
+        target.mkdir()
+        if os.geteuid() == 0 and pwd_entry("nobody"):
+            # The link stays root's, so only the directory names the owner.
+            os.chown(target, pwd_entry("nobody").pw_uid, -1)
+        self.pgdata = self.root / "link to pg data's"
+        self.pgdata.symlink_to(target)
+        user = target.owner()
+        self.owner = "postgres" if user == "root" else user
+        self.cases = [  # (systemd, debian, pgdata, argv the pasted command runs)
+            (True, True, "", [["systemctl", "restart", "postgresql@18-main"]]),
+            (True, False, "", [["systemctl", "restart", "postgresql-18"]]),
+            (False, True, "", [["pg_ctlcluster", "18", "main", "restart"]]),
+            (False, False, str(self.pgdata), None),
+        ]
+        self.function = "\n".join(
+            _shell_function(self, path, name) for path, name in (
+                (TUNE_SCRIPT, "print_restart_instruction"),
+                (TOOLS_LIB, "documentdb_shell_quote")))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _stubs(self, name, *commands):
+        directory = self.root / name
+        directory.mkdir(exist_ok=True)
+        # The real stat, for the owner lookup.
+        (directory / "stat").symlink_to(shutil.which("stat"))
+        for command in commands:
+            path = directory / command
+            # Records its argv; runuser then runs what follows "--".
+            path.write_text(
+                f"#!{self.bash}\n"
+                f'printf "%s\\n" "{command}" "$@" "--end--" >> {shlex.quote(str(self.calls))}\n'
+                + ('shift 3; exec "$@"\n' if command == "runuser" else ""),
+                encoding="utf-8")
+            path.chmod(0o755)
+        return directory
+
+    def _print(self, path, systemd, debian, pgdata, pg_version="18"):
+        script = (
+            'log() { printf "%s\\n" "$*"; }\n'
+            f"has_working_systemd() {{ {'true' if systemd else 'false'}; }}\n"
+            f"documentdb_pg_bindir_candidates() {{ printf '%s\\n' {shlex.quote(str(self.bindir))}; }}\n"
+            f"{self.function}\n"
+            f"PRINT_NEXT_STEPS=true PG_VERSION={pg_version} CLUSTER_NAME=main "
+            f"IS_DEBIAN={'true' if debian else 'false'} "
+            f"PGDATA={shlex.quote(pgdata)}\n"
+            "print_restart_instruction\n")
+        r = subprocess.run([self.bash, "-c", script], capture_output=True, text=True,
+                           timeout=30, env={"PATH": str(path)}, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def _pasted(self, output):
+        line = next(l for l in output.splitlines() if l.startswith("Restart"))
+        starts = [line.find(w) for w in ("sudo ", "systemctl ", "pg_ctlcluster ", "runuser ")
+                  if w in line]
+        command = line[min(starts):]
+        return command[:-2] if command.endswith(").") else command
+
+    def _run_pasted(self, command, path):
+        self.calls.write_text("", encoding="utf-8")
+        r = subprocess.run([self.bash, "-c", command], capture_output=True, text=True,
+                           timeout=30, env={"PATH": str(path)}, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.calls.read_text(encoding="utf-8").split("\n--end--\n")
+        return [a.split("\n") for a in argv if a.strip()]
+
+    def test_without_sudo_the_printed_commands_run_from_a_root_shell(self):
+        # The printed pg_ctl path is absolute, so its stub records itself.
+        pg_ctl = self.bindir / "pg_ctl"
+        pg_ctl.write_text(
+            f"#!{self.bash}\n"
+            f'printf "%s\\n" pg_ctl "$@" "--end--" >> {shlex.quote(str(self.calls))}\n',
+            encoding="utf-8")
+        pg_ctl.chmod(0o755)
+        tools = self._stubs("tools", "systemctl", "pg_ctlcluster", "runuser")
+        host = self._stubs("host-no-sudo", "runuser")
+        for systemd, debian, pgdata, expected in self.cases:
+            with self.subTest(systemd=systemd, debian=debian, pgdata=pgdata):
+                output = self._print(host, systemd, debian, pgdata)
+                self.assertIn("This host has no sudo", output)
+                self.assertNotIn("sudo ", output.replace("This host has no sudo", ""))
+                if expected is None:
+                    restart = ["-D", pgdata, "restart"]
+                    expected = [["runuser", "-u", self.owner, "--", str(pg_ctl), *restart],
+                                ["pg_ctl", *restart]]
+                self.assertEqual(self._run_pasted(self._pasted(output), tools), expected)
+        # No major, no restart line, so nothing to run as root either.
+        self.assertEqual(self._print(host, False, False, str(self.pgdata), pg_version=""), "")
+
+    def test_with_sudo_the_commands_keep_it(self):
+        host = self._stubs("host-sudo", "sudo")
+        for systemd, debian, pgdata, _ in self.cases:
+            with self.subTest(systemd=systemd, debian=debian, pgdata=pgdata):
+                output = self._print(host, systemd, debian, pgdata)
+                self.assertNotIn("no sudo", output)
+                self.assertTrue(self._pasted(output).startswith("sudo "), output)
+        self.assertIn(f"sudo -u {self.owner} '<pg_ctl>' -D ",
+                      self._print(host, False, False, str(self.pgdata)))
+
+
+class SetupAdminCreationFailureTests(unittest.TestCase):
+    """A password the backend refuses fails after the cluster exists; setup
+    must say what to do next (documentdb/documentdb#731)."""
+
+    def _create(self, backend_output, backend_rc):
+        script = (
+            f"{_shell_function(self, SETUP_SCRIPT, 'create_documentdb_user')}\n"
+            f"{_shell_function(self, SETUP_SCRIPT, 'log_info')}\n"
+            'create_temp_file() { printf -v "$1" "%s" "$(mktemp "$TMPDIR/t.XXXXXX")"; }\n'
+            'chown() { :; }\n'
+            f'run_as_user() {{ cat >/dev/null; printf "%s\\n" {shlex.quote(backend_output)} >&2; '
+            f'return {backend_rc}; }}\n'
+            'PSQL=psql PG_SOCKET_DIR=/tmp VERBOSE=false\n'
+            'create_documentdb_user postgres 5432 admin "Valid\U0001f9eaPass123!"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  timeout=30, stdin=subprocess.DEVNULL,
+                                  env={**os.environ, "TMPDIR": tmp})
+
+    def test_a_refused_password_names_the_next_step(self):
+        r = self._create("ERROR:  Password contains prohibited characters. "
+                         "Use a different password.", 3)
+        self.assertEqual(r.returncode, 3)
+        lines = r.stderr.strip().splitlines()
+        self.assertIn("Password contains prohibited characters", lines[-2])
+        # A rerun without --admin-user would keep the install's (missing) admins.
+        self.assertIn("Creating admin user 'admin' failed", lines[-1])
+        self.assertIn("Re-run the same documentdb-setup command "
+                      "(add --admin-user admin if it had none)", lines[-1])
+
+    def test_an_existing_user_is_still_success(self):
+        r = self._create('ERROR:  User "admin" already exists', 3)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Creating admin user", r.stdout + r.stderr)

@@ -15,8 +15,9 @@
 #                 merges an operator's existing shared_preload_libraries
 #   RH-BROWNFIELD adoption of a /var/lib/pgsql/<N>/data cluster whose
 #                 config files live inside the data dir
-#   RH-HYGIENE    RPM scriptlet lifecycle: reinstall, erase residue audit
-#                 (no private key, no gateway user, no binaries)
+#   RH-HYGIENE    RPM scriptlet lifecycle: reinstall, gateway erase and
+#                 reinstall serving retained TLS state, erase residue audit
+#                 (no private key, kept gateway account, no binaries)
 #   RH-GREENFIELD greenfield setup + special-character password + CRUD
 #   RH-PORTKEEP   bare re-run preserves --listen-port (day-2 state)
 #   RH-DRYRUN     --dry-run and --restore --dry-run mutate nothing
@@ -485,6 +486,110 @@ scenario_brownfield_rhel() {
 }
 
 # ── RH-HYGIENE: RPM scriptlet lifecycle + erase residue ────────────────
+stop_gateway() {
+    pkill -u documentdb-gateway 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        pgrep -u documentdb-gateway >/dev/null || return 0
+        sleep 1
+    done
+    return 1
+}
+
+# As documentdb-gateway-local@N.service would; setup's no-systemd fallback
+# keeps its TLS state elsewhere.
+start_gateway_like_unit() {
+    local state="/var/lib/documentdb-local/${PG_MAJOR}/gateway" out
+    (cd "${state}" && DOCUMENTDB_TLS_STATE_DIR="${state}/tls" \
+        setsid documentdb-gateway run > /tmp/rh-gw-unit.log 2>&1 &)
+    for _ in $(seq 1 60); do
+        out="$(mongo_eval admin "$(cat "${PW_FILE}")" "${GATEWAY_PORT_DEFAULT}" \
+            'print(JSON.stringify(db.runCommand({ping:1})));')"
+        grep -q '"ok":1' <<<"${out}" && return 0
+        sleep 1
+    done
+    tail -20 /tmp/rh-gw-unit.log >&2
+    return 1
+}
+
+served_cert_sha256() {
+    openssl s_client -connect "127.0.0.1:${GATEWAY_PORT_DEFAULT}" </dev/null 2>/dev/null \
+        | openssl x509 -noout -fingerprint -sha256 2>/dev/null
+}
+
+# Erasing the gateway alone keeps per-major TLS state (#735): a reinstall must
+# find it owned by the same account and serve the same certificate.
+hygiene_gateway_reinstall() {
+    local tls="/var/lib/documentdb-local/${PG_MAJOR}/gateway/tls"
+    local uid_before cert_before passwd shadow left
+    local -a global=(/var/lib/documentdb-gateway /run/documentdb-gateway
+                     /etc/documentdb/gateway/gateway.env)
+    if ! documentdb-setup --pg-version "${PG_MAJOR}" --admin-user admin \
+            --admin-password-file "${PW_FILE}" --yes \
+            > /tmp/rh-gw-setup.log 2>&1; then
+        tail -30 /tmp/rh-gw-setup.log >&2
+        fail "RH-HYGIENE: setup before the gateway reinstall failed"
+        return
+    fi
+    if ! stop_gateway || ! start_gateway_like_unit; then
+        fail "RH-HYGIENE: gateway did not serve TLS from ${tls} before the erase"
+        return
+    fi
+    cert_before="$(served_cert_sha256)"
+    uid_before="$(id -u documentdb-gateway)"
+    if [[ -z "${cert_before}" \
+            || "${cert_before}" != "$(openssl x509 -in "${tls}/cert.pem" -noout -fingerprint -sha256 2>/dev/null)" ]]; then
+        fail "RH-HYGIENE: no served certificate from ${tls} before the erase"
+        return
+    fi
+    # Otherwise the old listener could answer for the reinstalled gateway.
+    if ! stop_gateway; then
+        fail "RH-HYGIENE: gateway still running before the erase"
+        return
+    fi
+    # Workflow B's env file, so the erase has all of its global state to remove.
+    : >> /etc/documentdb/gateway/gateway.env
+    if ! ls -d "${global[@]}" > /dev/null; then
+        fail "RH-HYGIENE: global gateway state missing before the erase"
+        return
+    fi
+
+    log "Erasing and reinstalling documentdb-gateway alone"
+    if ! rpm -e --nodeps documentdb-gateway > /tmp/rh-gw-erase.log 2>&1; then
+        tail -25 /tmp/rh-gw-erase.log >&2
+        fail "RH-HYGIENE: documentdb-gateway erase failed"
+        return
+    fi
+    left="$(ls -d "${global[@]}" 2>/dev/null || true)"
+    [[ -z "${left}" ]] \
+        && pass "RH-HYGIENE: gateway erase removed its global runtime and config state" \
+        || fail "RH-HYGIENE: gateway erase left ${left//$'\n'/ }"
+    [[ "$(id -u documentdb-gateway 2>/dev/null)" == "${uid_before}" ]] \
+        && pass "RH-HYGIENE: documentdb-gateway account kept across the gateway erase" \
+        || fail "RH-HYGIENE: documentdb-gateway account removed or renumbered by the gateway erase"
+    if ! rpm -i /tmp/documentdb-gateway.rpm > /tmp/rh-gw-install.log 2>&1; then
+        tail -25 /tmp/rh-gw-install.log >&2
+        fail "RH-HYGIENE: documentdb-gateway reinstall failed"
+        return
+    fi
+
+    passwd="$(getent passwd documentdb-gateway || true)"
+    shadow="$(getent shadow documentdb-gateway | cut -d: -f2)"
+    if [[ "$(cut -d: -f3 <<<"${passwd}")" == "${uid_before}" \
+            && "$(stat -c '%u %U' "${tls}")" == "${uid_before} documentdb-gateway" \
+            && "$(cut -d: -f6 <<<"${passwd}")" == /nonexistent \
+            && "$(cut -d: -f7 <<<"${passwd}")" == */nologin \
+            && ( "${shadow}" == '!'* || "${shadow}" == '*'* ) ]]; then
+        pass "RH-HYGIENE: reinstalled gateway account keeps uid ${uid_before}, owns ${tls}, stays locked without login"
+    else
+        fail "RH-HYGIENE: after reinstall got '${passwd}', shadow '${shadow:0:1}', ${tls} owned by '$(stat -c '%u %U' "${tls}")'"
+    fi
+    if start_gateway_like_unit && [[ "$(served_cert_sha256)" == "${cert_before}" ]]; then
+        pass "RH-HYGIENE: reinstalled gateway serves the retained certificate"
+    else
+        fail "RH-HYGIENE: reinstalled gateway does not serve the retained certificate from ${tls}"
+    fi
+}
+
 scenario_rpm_hygiene() {
     reset_install_state
     log "Reinstalling every RPM (exercises %pre/%post upgrade scriptlets)"
@@ -502,6 +607,11 @@ scenario_rpm_hygiene() {
             || fail "RH-HYGIENE: ${cmd} missing after reinstall"
     done
     pass "RH-HYGIENE: all commands present after reinstall"
+
+    hygiene_gateway_reinstall
+    # The audits below expect no instance state.
+    stop_gateway
+    reset_install_state
 
     log "Erasing every DocumentDB RPM"
     local gw_uid_before gw_passwd

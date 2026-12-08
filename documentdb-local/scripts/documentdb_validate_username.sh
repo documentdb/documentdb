@@ -20,6 +20,16 @@
 username="$1"
 gateway_setup_config="${2:-$GATEWAY_HOME/pg_documentdb_gw/SetupConfiguration.json}"
 
+# The image does not ship documentdb-tools-lib.sh, so this copies its
+# DOCUMENTDB_RESERVED_USER_NAMES; a unit test keeps the two equal.
+RESERVED_USER_NAMES="public none
+    __system autoCompact backup backupAndRestore
+    clusterAdmin clusterManager clusterMonitor dbAdmin dbAdminAnyDatabase
+    dbOwner directShardOperations enableSharding killOpSession
+    manageShardBalancer MongodbAutomationAgentUserRole read readAnyDatabase
+    readWrite readWriteAnyDatabase restore root searchCoordinator userAdmin
+    userAdminAnyDatabase"
+
 # Names PostgreSQL truncates or reserves, checked only when the caller creates
 # or logs in as the user (USERNAME_IN_USE, default true). The packaged tools'
 # other rules are skipped: this runs on every start, and existing volumes may
@@ -36,6 +46,17 @@ if [ "${USERNAME_IN_USE:-true}" = "true" ]; then
             exit 1
             ;;
     esac
+    # Only creation refuses the rest: older images created built-in names, and
+    # a seed logs in as the existing user. lib/cli.sh exports CREATE_USER.
+    if [ "${CREATE_USER:-true}" != "false" ]; then
+        for reserved in $RESERVED_USER_NAMES; do
+            if [ "$username" = "$reserved" ]; then
+                echo "Error: username '$username' is reserved by PostgreSQL or DocumentDB." >&2
+                echo "If this volume already has that user, start with --create-user false to keep it." >&2
+                exit 1
+            fi
+        done
+    fi
 fi
 
 if [ ! -f "$gateway_setup_config" ]; then
