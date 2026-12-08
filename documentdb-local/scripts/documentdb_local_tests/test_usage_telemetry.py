@@ -438,6 +438,7 @@ class WiringTests(unittest.TestCase):
                 env = dict(os.environ, CERT_PATH="/nope", PASSWORD="test-pw",
                            DOCUMENTDB_USAGE_TELEMETRY=value)
                 env.pop("KEY_FILE", None)
+                env.pop("PASSWORD_FILE", None)
                 r = subprocess.run(["bash", str(ENTRYPOINT)], env=env,
                                    stdin=subprocess.DEVNULL, capture_output=True,
                                    text=True, timeout=60)

@@ -73,6 +73,19 @@ class HealthcheckTests(unittest.TestCase):
             timeout=30,
         )
 
+    def test_failed_init_scripts_report_unhealthy_without_probing(self):
+        self._write_state(DOCUMENTDB_PORT=12345, POSTGRESQL_PORT=9712,
+                          CUSTOM_INIT_DATA_FAILED="true")
+        result = self._run()
+        self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+        self.assertIn("init scripts failed on an earlier boot", result.stdout)
+        self.assertFalse(self.openssl_args.exists())
+        self.assertFalse(self.pg_isready_args.exists())
+
+        self._write_state(DOCUMENTDB_PORT=12345, POSTGRESQL_PORT=9712,
+                          CUSTOM_INIT_DATA_FAILED="false")
+        self.assertEqual(self._run().returncode, 0)
+
     def test_missing_state_file_reports_unhealthy_without_probing(self):
         result = self._run()
 
@@ -148,7 +161,7 @@ class HealthcheckTests(unittest.TestCase):
         )
         self.assertEqual(
             self.pg_isready_args.read_text(encoding="utf-8").strip(),
-            "-q -h localhost -p 9876",
+            "-q -h localhost -p 9876 -d postgres",
         )
 
     def test_state_file_port_beats_exec_environment(self):

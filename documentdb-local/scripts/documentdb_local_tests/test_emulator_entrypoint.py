@@ -155,7 +155,7 @@ fi
 exec "$@"
 """,
         )
-        self._write_exec(self.bin_dir / "nc", "#!/bin/sh\nexit 0\n")
+        self._write_exec(self.bin_dir / "openssl", "#!/bin/sh\nexit 0\n")
         self._write_exec(self.bin_dir / "tail", "#!/bin/sh\nexit 0\n")
         # Deterministic pg_config for the TOAST lz4 probe. Without a stub,
         # any test that starts the (stubbed) server consults whatever
@@ -180,6 +180,8 @@ exit 0
         # wait (CREATE_USER=true path) does not block; individual tests override
         # this to exercise the timeout path.
         self._write_exec(self.bin_dir / "pg_isready", "#!/bin/sh\nexit 0\n")
+        # Else the PG-major guard reads the host's PostgreSQL (14 on Ubuntu 22.04 runners).
+        self._write_exec(self.bin_dir / "pg_controldata", PG_CONTROLDATA_STUB)
         self._write_exec(
             self.bin_dir / "jq",
             """#!/usr/bin/env python3
@@ -223,6 +225,10 @@ if expr == 'all(.BlockedRolePrefixes[]; type == "string")':
 if expr in ('.BlockedRolePrefixes[]', '.BlockedRolePrefixes[]?'):
     for item in data.get('BlockedRolePrefixes', []):
         print(item)
+    raise SystemExit(0)
+if expr == '.PostgresHostName // "localhost"':
+    host = data.get('PostgresHostName')
+    print('localhost' if host is None or host is False else host)
     raise SystemExit(0)
 if expr.startswith('.GatewayListenPort = '):
     data['GatewayListenPort'] = int(expr.split('=', 1)[1].strip())
@@ -305,6 +311,7 @@ json.dump(data, sys.stdout)
         env.pop("DOCUMENTDB_PGDATA_TEMPLATE", None)
         env.pop("TLS_MODE", None)
         env.pop("DOCUMENTDB_ALLOW_DEFAULT_PASSWORD", None)
+        env.pop("PASSWORD_FILE", None)
         env.update(
             {
                 "PATH": f"{self.bin_dir}:{env['PATH']}",
@@ -576,6 +583,7 @@ exit 7
             self.gateway_release_dir / "documentdb_gateway", f"#!/bin/sh\n{gateway_body}\n"
         )
         self.pg_ctl_calls = self.root / "pg-ctl-calls"
+        self.pg_ctl_calls.unlink(missing_ok=True)
         self._write_exec(
             self.bin_dir / "pg_ctl",
             f'#!/bin/sh\necho "$*" >> "{self.pg_ctl_calls}"\n{pg_ctl_body}\n',
@@ -874,7 +882,7 @@ exit 0
         self.assertIn("getParameter rejection stub", result.stderr)
         self.assertIn(self._fast_stop(), self._recorded_pg_ctl_calls())
 
-    def _run_extension_update(self, rows, query_rc=0, alter_rc=0):
+    def _run_extension_update(self, rows, query_rc=0, alter_rc=0, create_rc=0):
         """Boot with a catalog whose out-of-date extensions are `rows`
         (name|installed|default); returns the run and every SQL text psql read."""
         self._configure_lifecycle_stubs()
@@ -888,11 +896,12 @@ case "$*" in
   *enumvals*) echo t; exit 0 ;;
 esac
 sql="$(cat)"
-printf '%s\\n' "$sql" >> "{sql_log}"
+printf -- '--- psql %s\\n%s\\n' "$*" "$sql" >> "{sql_log}"
 case "$sql" in
   *"<> a.default_version"*) printf '{answer}'; exit {query_rc} ;;
-  *"ALTER EXTENSION"*) exit {alter_rc} ;;
 esac
+case "$sql" in *"ALTER EXTENSION"*) [ {alter_rc} -eq 0 ] || exit {alter_rc} ;; esac
+case "$sql" in *"CREATE EXTENSION documentdb CASCADE"*) exit {create_rc} ;; esac
 exit 0
 """,
         )
@@ -917,13 +926,23 @@ exit 0
             result.stdout,
         )
         self.assertIn("DocumentDB extensions updated.", result.stdout)
-        # One transaction, core first: documentdb is built against it.
+        # One transaction, core first: documentdb is built against it. Missing
+        # extensions are created in it after the updates (#773).
         self.assertIn(
             "BEGIN;\nALTER EXTENSION documentdb_core UPDATE;\n"
             "ALTER EXTENSION documentdb UPDATE;\n"
-            "ALTER EXTENSION documentdb_extended_rum UPDATE;\nCOMMIT;\n",
+            "ALTER EXTENSION documentdb_extended_rum UPDATE;\nDO $create_documentdb$",
             sql,
         )
+        order = [sql.index(s) for s in (
+            "CREATE EXTENSION documentdb CASCADE;",
+            "CREATE EXTENSION documentdb_extended_rum;",
+            "COMMIT;",
+        )]
+        self.assertEqual(order, sorted(order))
+        writes = [call for call in sql.split("--- psql ")[1:] if "EXTENSION" in call]
+        self.assertEqual(len(writes), 1, writes)
+        self.assertIn("ON_ERROR_STOP=1", writes[0].splitlines()[0])
         self.assertLess(sql.index("ALTER EXTENSION"), sql.index("get_parameter"))
         self.assertLess(
             result.stdout.index("DocumentDB extensions updated."),
@@ -952,6 +971,8 @@ exit 0
     def test_a_failed_extension_update_stops_the_boot(self):
         for name, kwargs, message in (
             ("update", {"alter_rc": 3}, "updating the DocumentDB extensions failed and was rolled back"),
+            # The updates roll back with it, so an older image can still run the volume.
+            ("creation", {"create_rc": 3}, "updating the DocumentDB extensions failed and was rolled back"),
             ("version query", {"query_rc": 2}, "could not read the DocumentDB extension versions"),
         ):
             with self.subTest(name):
@@ -1089,18 +1110,52 @@ exec {shutil.which("chmod")} "$@"
 
     @unittest.skipUnless(Path("/proc/self/exe").is_symlink(), "requires Linux procfs")
     def test_a_bare_exit_after_the_gateway_starts_stops_the_gateway(self):
-        # The readiness timeout is a plain `exit 1`, not a signal.
+        # A failed collections probe is a plain `exit 1`, not a signal.
         pid_file = self.root / "gateway.pid"
         self._write_exec(
             self.gateway_release_dir / "documentdb_gateway",
             f"#!/bin/sh\necho $$ > '{pid_file}'\nexec {shutil.which('sleep')} 60\n",
         )
-        self._write_exec(self.bin_dir / "nc", "#!/bin/sh\nexit 1\n")
-        self._write_exec(self.bin_dir / "sleep", "#!/bin/sh\nexit 0\n")
-        result = self._run_entrypoint()
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        self._write_exec(
+            self.gateway_scripts / "init_documentdb_data.sh",
+            f"#!/bin/sh\nwhile [ ! -s '{pid_file}' ]; do {shutil.which('sleep')} 0.05; done\nexit 1\n",
+        )
+        result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(init_dir)})
 
         self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
-        self.assertIn("Gateway failed to start within 60 seconds", result.stdout)
+        self.assertIn("cannot tell whether this data volume already holds collections", result.stderr)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        while self._pid_running(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self._pid_running(pid), "the gateway outlived the entrypoint")
+
+    @unittest.skipUnless(Path("/proc/self/exe").is_symlink(), "requires Linux procfs")
+    def test_a_gateway_that_never_answers_times_out_and_is_stopped(self):
+        # A wall-clock deadline: utils.sh's timeout moves the clock 28 s per probe.
+        pid_file = self.root / "gateway.pid"
+        probes = self.root / "probes"
+        self._write_exec(
+            self.gateway_release_dir / "documentdb_gateway",
+            f"#!/bin/sh\necho $$ > '{pid_file}'\nexec {shutil.which('sleep')} 60\n",
+        )
+        self._write_exec(
+            self.gateway_scripts / "utils.sh",
+            "#!/bin/sh\nSetupCustomAdminUser() { :; }\n"
+            f"timeout() {{ while [ ! -s '{pid_file}' ]; do {shutil.which('sleep')} 0.05; done\n"
+            f"  echo \"$*\" >> '{probes}'; SECONDS=$((SECONDS + 28)); return 1; }}\n",
+        )
+        result = self._run_entrypoint(extra_env={"CREATE_USER": "true"})
+
+        self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+        self.assertIn("Gateway failed to start within 60 seconds", result.stderr)
+        calls = probes.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls[0].startswith("5 openssl s_client -connect localhost:10260"), calls)
+        # The last probe gets only the time left, never more than 5 s.
+        self.assertIn(int(calls[-1].split()[0]), range(1, 5), calls)
         pid = int(pid_file.read_text(encoding="utf-8"))
         deadline = time.monotonic() + 5
         while self._pid_running(pid) and time.monotonic() < deadline:
@@ -1166,7 +1221,7 @@ exec {shutil.which("chmod")} "$@"
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "Invalid TOAST compression value 'zstd'",
+            "Invalid TOAST compression value, must be one of",
             result.stdout + result.stderr,
         )
 
@@ -1200,7 +1255,7 @@ exec {shutil.which("chmod")} "$@"
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "Invalid TOAST compression value 'snappy'",
+            "Invalid TOAST compression value, must be one of",
             result.stdout + result.stderr,
         )
 
@@ -1234,7 +1289,7 @@ exec {shutil.which("chmod")} "$@"
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "Invalid TOAST compression value 'snappy'",
+            "Invalid TOAST compression value, must be one of",
             result.stdout + result.stderr,
         )
 
@@ -1245,7 +1300,7 @@ exec {shutil.which("chmod")} "$@"
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "Invalid TOAST compression value 'snappy'",
+            "Invalid TOAST compression value, must be one of",
             result.stdout + result.stderr,
         )
 
@@ -3226,6 +3281,31 @@ exit 0
         self.assertNotIn("stub-user-created", result.stdout)
         self.assertNotIn("gateway-daemon-stub-started", result.stdout)
 
+    def _run_failing_boot_with_owned_postgres(self, extra_env=None):
+        self._configure_postgres_stubs()
+        pg_ctl_args = self.root / "pg-ctl-args"
+        self._write_exec(
+            self.bin_dir / "pg_ctl", f'#!/bin/sh\nprintf "%s " "$@" >> "{pg_ctl_args}"\n'
+        )
+        env = {"START_POSTGRESQL": "true"}
+        env.update(extra_env or {})
+        result = self._run_entrypoint(extra_env=env)
+        stop_args = pg_ctl_args.read_text(encoding="utf-8") if pg_ctl_args.exists() else ""
+        return result, stop_args
+
+    def test_gateway_that_exits_before_listening_fails_fast(self):
+        self._write_exec(self.bin_dir / "openssl", "#!/bin/sh\nexit 1\n")
+        self._write_exec(
+            self.gateway_release_dir / "documentdb_gateway", "#!/bin/sh\nexit 3\n"
+        )
+        started = time.monotonic()
+        result, stop_args = self._run_failing_boot_with_owned_postgres()
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the gateway exited with status 3 before accepting connections", result.stderr)
+        self.assertNotIn("within 60 seconds", result.stderr)
+        self.assertIn("-m fast", stop_args)
+
     def test_admin_user_wait_rejects_invalid_readiness_overrides(self):
         # Non-integer DOCUMENTDB_PG_READY_TIMEOUT/_INTERVAL overrides must fall
         # back to the defaults (with a warning) rather than making the wait loop
@@ -3449,7 +3529,7 @@ exit 0
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "Invalid tlsMode value 'maybe', must be one of: disabled, allowTLS, requireTLS",
+            "Invalid tlsMode value, must be one of: disabled, allowTLS, requireTLS",
             result.stdout + result.stderr,
         )
 
@@ -3463,7 +3543,8 @@ exit 0
             with self.subTest(var=var):
                 result = self._run_entrypoint("--password", _TEST_PW, extra_env={var: value})
                 self.assertNotEqual(result.returncode, 0, msg=result.stdout + result.stderr)
-                self.assertIn(f"value '{value}', must be one of", result.stderr)
+                self.assertIn("value, must be one of", result.stderr)
+                self.assertNotIn(value, result.stderr)
 
     def _gateway_log_level(self, *args, extra_env=None):
         """The DOCUMENTDB_LOG_LEVEL the gateway process inherits, or "<unset>"."""
@@ -3526,6 +3607,34 @@ exit 0
         self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
         self.assertIn("TLS_MODE is set but empty", result.stderr)
         self.assertNotIn("gateway-daemon-stub-started", result.stdout)
+
+    def test_gateway_output_is_prefixed_once(self):
+        # It used to appear twice: raw, and again from a tail of gateway.log (#773).
+        self._write_exec(
+            self.gateway_release_dir / "documentdb_gateway",
+            "#!/bin/sh\necho gw-line\nprintf gw-last-unterminated\n",
+        )
+        result = self._run_entrypoint("--password", _TEST_PW)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("gw-line"), 1, result.stdout)
+        self.assertIn("[GATEWAY] gw-line", result.stdout)
+        self.assertIn("[GATEWAY] gw-last-unterminated", result.stdout)
+        self.assertNotIn("GATEWAY-FILE", result.stdout)
+        self.assertIn("gw-line", (self.logs_dir / "gateway.log").read_text(encoding="utf-8"))
+
+    def test_pg_isready_names_an_existing_database(self):
+        # Without -d it probes the database named after the user, and the server logs a FATAL.
+        self._configure_postgres_stubs()
+        args = self.root / "pg-isready-args"
+        self._write_exec(self.bin_dir / "pg_isready", f'#!/bin/sh\necho "$*" >> "{args}"\n')
+        result = self._run_entrypoint(
+            "--password", _TEST_PW, extra_env={"START_POSTGRESQL": "true", "CREATE_USER": "true"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = args.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(calls), 2, calls)
+        for call in calls:
+            self.assertIn("-d postgres", call)
 
     def test_other_empty_settings_still_mean_unset(self):
         result = self._run_entrypoint(
@@ -3742,6 +3851,27 @@ exec "{real}" "$@"
         self.assertIn("Password for the DocumentDB user. REQUIRED.", result.stdout)
         self.assertIn("DOCUMENTDB_ALLOW_DEFAULT_PASSWORD=true", result.stdout)
 
+    def test_argument_errors_never_echo_a_value(self):
+        secret = "S3cret" + secrets.token_hex(6)
+        cases = (
+            (("--password=" + secret,), "--password takes its value as the next argument"),
+            (("--bogus=" + secret,), "Unknown option (not shown)"),
+            (("--password", "first", "-" + secret), "Unknown option (not shown)"),
+            (("--log-level", "--password=" + secret), "--log-level requires a value"),
+            (("--username", "--password", secret), "--username requires a value"),
+            (("--password", "--username", "u"), "--password requires a value"),
+            (("--password", "two", secret), "Unexpected argument"),
+            (("--skip-init-data=" + secret,), "--skip-init-data takes no value"),
+            (("--password", "--help=" + secret), "from the PASSWORD environment variable or PASSWORD_FILE"),
+            (("--password", _TEST_PW, "--documentdb-port", secret), "Invalid port value, must be a number"),
+        )
+        for args, message in cases:
+            with self.subTest(args=args[0]):
+                result = self._run_entrypoint(*args)
+                self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn(secret, result.stdout + result.stderr)
+
     def test_create_user_false_needs_no_password(self):
         result = self._run_entrypoint(extra_env={"PASSWORD": None, "CREATE_USER": "false"})
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
@@ -3749,18 +3879,85 @@ exec "{real}" "$@"
         self.assertNotIn("built-in", result.stderr)
         self.assertIn("gateway-daemon-stub-started", result.stdout)
 
-    def test_create_user_false_loading_data_without_password_fails_fast(self):
+    def test_create_user_false_loading_data_without_password_fails_before_startup(self):
         (self.sample_data_dir / "01-sample.js").write_text("// sample\n", encoding="utf-8")
-        real_init = REPO_ROOT / "documentdb-local" / "scripts" / "init_documentdb_data.sh"
-        self._write_exec(self.gateway_scripts / "init_documentdb_data.sh",
-                         f'#!/bin/sh\nexec bash "{real_init}" "$@"\n')
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        counter = self._write_counting_init_stub()
+        # The opt-in default password is not the unmanaged user's either.
+        for start_postgresql, allow_default in (("true", None), ("false", None), ("false", "true")):
+            for env in ({"INIT_DATA": "true"}, {"INIT_DATA": "false", "INIT_DATA_PATH": str(init_dir)}):
+                with self.subTest(start_postgresql=start_postgresql, allow_default=allow_default, env=env):
+                    result = self._run_entrypoint(extra_env={
+                        "PASSWORD": None, "CREATE_USER": "false", "SKIP_INIT_DATA": "",
+                        "START_POSTGRESQL": start_postgresql,
+                        "DOCUMENTDB_ALLOW_DEFAULT_PASSWORD": allow_default, **env,
+                    })
+                    self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+                    self.assertIn("loading data needs the password of 'default_user'", result.stderr)
+                    self.assertNotIn("oss-server-stub-started", result.stdout)
+                    self.assertNotIn("gateway-daemon-stub-started", result.stdout)
+                    self.assertFalse((self.root / "probe-args").exists(), "the collections probe must not run")
+                    self.assertFalse(counter.exists(), "the seed must not run")
+                    self.assertFalse(
+                        (self.data_dir / ".documentdb-local" / "sample_data_initialized").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_create_user_false_preflight_and_an_unsearchable_data_directory(self):
+        env = {"PASSWORD": None, "CREATE_USER": "false", "INIT_DATA": "true", "SKIP_INIT_DATA": ""}
+        markers = self.data_dir / ".documentdb-local"
+        markers.mkdir()
+        (markers / "sample_data_initialized").touch()
+        self._write_counting_init_stub()
+        self._configure_postgres_stubs()
+        try:
+            # With an external server nothing repairs it, so the seed would run without a password.
+            self.data_dir.chmod(0o600)
+            external = self._run_entrypoint(extra_env=env)
+            self.assertEqual(external.returncode, 1, msg=external.stdout + external.stderr)
+            self.assertIn("loading data needs the password", external.stderr)
+            self.assertNotIn("gateway-daemon-stub-started", external.stdout)
+
+            # Locally run PostgreSQL repairs ownership first, then sees the marker.
+            local = self._run_entrypoint(extra_env={**env, "START_POSTGRESQL": "true"})
+            self.assertNotIn("loading data needs the password", local.stderr)
+            self.assertIn("gateway-daemon-stub-started", local.stdout)
+
+            # No marker behind the repair: the check after it refuses before PostgreSQL starts.
+            (markers / "sample_data_initialized").unlink()
+            markers.chmod(0o000)
+            self._configure_postgres_stubs()
+            pending = self._run_entrypoint(extra_env={**env, "START_POSTGRESQL": "true"})
+            self.assertEqual(pending.returncode, 1, msg=pending.stdout + pending.stderr)
+            self.assertIn("loading data needs the password", pending.stderr)
+            self.assertNotIn("oss-server-stub-started", pending.stdout)
+        finally:
+            self.data_dir.chmod(0o755)
+            markers.chmod(0o755)
+
+    def test_create_user_false_preflight_sees_a_large_script_directory(self):
+        # Enough long names to pass the argument limit, where an ls of the glob fails and looks empty.
+        big = self.root / "big_init"
+        big.mkdir()
+        for i in range(30000):
+            (big / f"{i:06d}-{'x' * 80}.js").touch()
+        self._write_counting_init_stub()
         result = self._run_entrypoint(extra_env={
-            "PASSWORD": None, "CREATE_USER": "false", "INIT_DATA": "true", "SKIP_INIT_DATA": "",
+            "PASSWORD": None, "CREATE_USER": "false", "INIT_DATA_PATH": str(big),
         })
-        self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
-        self.assertIn("Error: Password is required.", result.stdout)
-        self.assertNotIn("Starting DocumentDB data initialization", result.stdout)
-        self.assertFalse((self.data_dir / ".documentdb-local" / "sample_data_initialized").exists())
+        self.assertEqual(result.returncode, 1, msg=result.stdout[-2000:] + result.stderr)
+        self.assertIn("loading data needs the password", result.stderr)
+        self.assertNotIn("gateway-daemon-stub-started", result.stdout)
+
+    def test_create_user_false_ignores_a_directory_named_like_a_script(self):
+        init_dir = self.root / "custom_init"
+        (init_dir / "empty.js").mkdir(parents=True)
+        result = self._run_entrypoint(extra_env={
+            "PASSWORD": None, "CREATE_USER": "false", "INIT_DATA_PATH": str(init_dir),
+        })
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        self.assertIn("gateway-daemon-stub-started", result.stdout)
 
     def test_create_user_false_restart_after_seeding_needs_no_password(self):
         init_dir = self.root / "custom_init"
@@ -3771,6 +3968,8 @@ exec "{real}" "$@"
             ({"INIT_DATA": "true"}, ("sample_data_initialized",)),
             ({"INIT_DATA": "false", "INIT_DATA_PATH": str(init_dir)},
              ("custom_data_attempted", "custom_data_succeeded")),
+            # A used volume's skip records only the success marker.
+            ({"INIT_DATA": "false", "INIT_DATA_PATH": str(init_dir)}, ("custom_data_succeeded",)),
         )
         for env, names in cases:
             with self.subTest(markers=names):
@@ -3786,6 +3985,150 @@ exec "{real}" "$@"
                 self.assertIn("already initialized", result.stdout)
                 self.assertFalse(counter.exists(), "the seed must not run")
 
+    def _capture_admin_password(self):
+        received = self.root / "admin-password"
+        self._write_exec(
+            self.gateway_scripts / "utils.sh",
+            f'#!/bin/sh\nSetupCustomAdminUser() {{ printf "%s" "$2" > "{received}"; }}\n',
+        )
+        return received
+
+    def test_password_file_supplies_the_password(self):
+        received = self._capture_admin_password()
+        secret_file = self.root / "pw"
+        windows_file = self.root / "pw-crlf"
+        windows_file.write_bytes(_TEST_PW.encode() + b"\r\n")
+        secret_file.write_text(_TEST_PW + "\n", encoding="utf-8")
+        for args, env in (((), {"PASSWORD_FILE": str(secret_file)}),
+                          (("--password-file", str(secret_file)), {}),
+                          ((), {"PASSWORD_FILE": str(windows_file)})):
+            with self.subTest(args=args, env=env):
+                received.unlink(missing_ok=True)
+                result = self._run_entrypoint(*args, extra_env={
+                    "PASSWORD": None, "CREATE_USER": "true", **env})
+                self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+                # The trailing newline a text editor or `echo` leaves is dropped.
+                self.assertEqual(received.read_text(encoding="utf-8"), _TEST_PW)
+                self.assertNotIn("no password was supplied", result.stderr)
+
+    def test_ownership_repair_rerun_keeps_credential_provenance(self):
+        # The repair re-runs the entrypoint with everything the first pass exported.
+        env_dump, explicit_file = self.root / "env", self.root / "explicit"
+        self._write_exec(
+            self.gateway_scripts / "utils.sh",
+            "#!/bin/sh\nSetupCustomAdminUser() {\n"
+            f'  env -0 > "{env_dump}"\n'
+            f'  if setting_is_explicit PASSWORD; then echo yes; else echo no; fi > "{explicit_file}"\n'
+            "}\n",
+        )
+        secret_file = self.root / "pw"
+        secret_file.write_text(_TEST_PW, encoding="utf-8")
+        cases = (
+            ({"PASSWORD": None, "PASSWORD_FILE": str(secret_file)}, "yes"),
+            # The public default must not pass as supplied and overwrite a real password.
+            ({"PASSWORD": None, "DOCUMENTDB_ALLOW_DEFAULT_PASSWORD": "true"}, "no"),
+        )
+        for env, explicit in cases:
+            with self.subTest(env=env):
+                first = self._run_entrypoint(extra_env={"CREATE_USER": "true", **env})
+                self.assertEqual(first.returncode, 0, msg=first.stdout + first.stderr)
+                inherited = dict(item.split("=", 1) for item in
+                                 env_dump.read_text(encoding="utf-8").split("\0") if "=" in item)
+                second = subprocess.run(
+                    ["bash", str(ENTRYPOINT)], cwd=REPO_ROOT, env=inherited, text=True,
+                    capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+                self.assertEqual(second.returncode, 0, msg=second.stdout + second.stderr)
+                self.assertEqual(explicit_file.read_text(encoding="utf-8").strip(), explicit)
+
+    def test_password_file_errors(self):
+        empty = self.root / "empty-pw"
+        empty.write_text("\n", encoding="utf-8")
+        present = self.root / "pw"
+        present.write_text(_TEST_PW, encoding="utf-8")
+        nul = self.root / "nul-pw"
+        nul.write_bytes(b"abc\0xyz\n")
+        two_lines = self.root / "two-lines-pw"
+        two_lines.write_text("abc\ncomment\n", encoding="utf-8")
+        cases = (
+            ({"PASSWORD": None, "PASSWORD_FILE": str(nul)}, "contains a NUL byte"),
+            ({"PASSWORD": None, "PASSWORD_FILE": str(two_lines)}, "must be one line of UTF-8 text without control characters"),
+            ({"PASSWORD_FILE": str(present)}, "not both"),
+            ({"PASSWORD": None, "PASSWORD_FILE": str(self.root / "missing")}, "not a readable file"),
+            ({"PASSWORD": None, "PASSWORD_FILE": str(self.root)}, "not a readable file"),
+            ({"PASSWORD": None, "PASSWORD_FILE": str(empty)}, "is empty"),
+        )
+        for env, message in cases:
+            with self.subTest(message=message):
+                result = self._run_entrypoint(extra_env={"CREATE_USER": "true", **env})
+                self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("gateway-daemon-stub-started", result.stdout)
+
+    def test_bad_ports_fail_fast(self):
+        cases = (
+            ({"DOCUMENTDB_PORT": "0"}, "DOCUMENTDB_PORT is out of range"),
+            ({"DOCUMENTDB_PORT": "65536"}, "DOCUMENTDB_PORT is out of range"),
+            ({"POSTGRESQL_PORT": "70000"}, "POSTGRESQL_PORT is out of range"),
+            ({"DOCUMENTDB_PORT": "18446744073709578633"}, "DOCUMENTDB_PORT is out of range"),
+            ({"POSTGRESQL_PORT": "18446744073709561328"}, "POSTGRESQL_PORT is out of range"),
+            ({"DOCUMENTDB_PORT": "9712", "POSTGRESQL_PORT": "09712"}, "PostgreSQL port must differ"),
+        )
+        for env, message in cases:
+            with self.subTest(message=message):
+                result = self._run_entrypoint(
+                    "--password", _TEST_PW, extra_env={"START_POSTGRESQL": "true", **env})
+                self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Starting PostgreSQL server", result.stdout)
+                # Any digit string may be a misplaced secret.
+                error = next(line for line in result.stderr.splitlines() if line.startswith("Error:"))
+                for value in env.values():
+                    self.assertNotIn(value, error)
+
+    def test_equal_ports_are_refused_with_an_external_postgresql_too(self):
+        # --start-pg false expects PostgreSQL on localhost at --pg-port, where the gateway would listen.
+        result = self._run_entrypoint("--password", _TEST_PW, extra_env={
+            "START_POSTGRESQL": "false", "DOCUMENTDB_PORT": "9712", "POSTGRESQL_PORT": "9712"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("PostgreSQL port must differ", result.stderr)
+
+    def test_password_that_no_client_can_send_is_refused_before_it_is_stored(self):
+        bad_file = self.root / "latin1-pw"
+        bad_file.write_bytes(b"p\xe4sswort\n")
+        cases = (
+            ({"PASSWORD": _TEST_PW + "\r", "CREATE_USER": "true"}, "the password (PASSWORD, --password or PASSWORD_FILE) must be one line"),
+            ({"PASSWORD": _TEST_PW + "\u0085x", "CREATE_USER": "true"}, "the password (PASSWORD, --password or PASSWORD_FILE) must be one line"),
+            ({"PASSWORD": None, "PASSWORD_FILE": str(bad_file), "CREATE_USER": "true"}, "must be one line of UTF-8 text"),
+        )
+        for env, message in cases:
+            with self.subTest(message=message, env=sorted(env)):
+                result = self._run_entrypoint(extra_env=env)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("gateway-daemon-stub-started", result.stdout)
+        # Not stored when no user is created or reset.
+        result = self._run_entrypoint(extra_env={"PASSWORD": _TEST_PW + "\r", "CREATE_USER": "false"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_the_default_password_warning_never_prints_a_supplied_password(self):
+        # A pre-set record that omits PASSWORD must not make the real one look like the public default.
+        secret = "S3cret" + secrets.token_hex(6)
+        result = self._run_entrypoint(extra_env={
+            "PASSWORD": secret, "DOCUMENTDB_ALLOW_DEFAULT_PASSWORD": "true",
+            "DOCUMENTDB_LOCAL_EXPLICIT": " USERNAME ", "CREATE_USER": "true"})
+        self.assertNotIn(secret, result.stdout + result.stderr)
+
+    def test_foreign_data_directory_gets_container_advice(self):
+        self._configure_postgres_stubs()
+        self._write_exec(
+            self.gateway_scripts / "start_oss_server.sh",
+            "#!/bin/sh\necho 'Use -c flag to force cleanup'\nexit 1\n",
+        )
+        (self.data_dir / "notes.txt").write_text("not a cluster\n", encoding="utf-8")
+        result = self._run_entrypoint(extra_env={"START_POSTGRESQL": "true"})
+        self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+        self.assertIn("holds no PostgreSQL data directory (no PG_VERSION)", result.stderr)
+
     def _write_counting_init_stub(self, fail_on_second=False, fail_always=False):
         """Replace the init-data stub with one that records each invocation.
 
@@ -3796,6 +4139,8 @@ exec "{real}" "$@"
         so the entrypoint's one-shot skip behaves as in production (#612).
         """
         counter = self.data_dir / "init_invocations"
+        # The external-mode collections probe: answers from this file (default 0, "fail" exits 1).
+        collections = self.root / "stub-collections"
         # The two failure modes generate conflicting stub logic, so disallow combining them.
         assert not (
             fail_on_second and fail_always
@@ -3814,9 +4159,14 @@ exec "{real}" "$@"
             self.gateway_scripts / "init_documentdb_data.sh",
             f"#!/bin/sh\n"
             f'attempt_marker=""\n'
+            f'probe_args="$*"\n'
             f"while [ $# -gt 0 ]; do\n"
             f'  case "$1" in\n'
             f'    --attempt-marker) attempt_marker="$2"; shift 2 ;;\n'
+            f'    --count-collections)\n'
+            f'      printf "%s pw=%s\\n" "$probe_args" "$DOCUMENTDB_PASSWORD" > "{self.root}/probe-args"\n'
+            f'      c=$(cat "{collections}" 2>/dev/null || echo 0); [ "$c" = fail ] && exit 1\n'
+            f'      echo "DocumentDB is ready!"; echo "$c"; exit 0 ;;\n'
             f"    *) shift ;;\n"
             f"  esac\n"
             f"done\n"
@@ -3957,6 +4307,258 @@ exec "{real}" "$@"
         self.assertIn("attempted but its success was not recorded", second.stdout)
         self.assertIn("fresh data volume", second.stdout)
         self.assertNotIn("already initialized", second.stdout)
+        # Skipped, but the healthcheck must not report a volume missing its data as healthy.
+        state = (self.root / "runtime-state.env").read_text(encoding="utf-8")
+        self.assertIn("CUSTOM_INIT_DATA_FAILED=true\n", state)
+
+    def test_init_scripts_skip_a_volume_that_already_holds_collections(self):
+        # A volume used before the markers existed has none; its collections say it is not fresh.
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        counter = self._write_counting_init_stub()
+        collections = self.root / "stub-collections"
+        url_file = self.root / "pg-url"
+        url_file.write_text("postgresql://other@db.example:6543/postgres\n", encoding="utf-8")
+        # Both modes ask through the gateway (the seeder's own path), whatever server its
+        # connection override picks; a direct psql answer must not decide.
+        (self.data_dir / "PG_VERSION").write_text("17\n", encoding="utf-8")
+        for start_pg, url, count, runs in (("false", url_file, "2", "0"), ("false", url_file, "0", "1"),
+                                           ("true", url_file, "2", "0"), ("true", url_file, "0", "1"),
+                                           ("true", None, "2", "0")):
+            with self.subTest(start_postgresql=start_pg, url=url, collections=count):
+                shutil.rmtree(self.data_dir / ".documentdb-local", ignore_errors=True)
+                collections.write_text(count, encoding="utf-8")
+                other = "0" if count == "2" else "2"
+                self._configure_postgres_stubs()
+                self._write_exec(
+                    self.bin_dir / "psql",
+                    f'#!/bin/sh\ncase "$(cat)" in *"<> a.default_version"*) exit 0 ;; esac\necho {other}\n',
+                )
+                counter.unlink(missing_ok=True)
+                (self.root / "probe-args").unlink(missing_ok=True)
+                result = self._run_entrypoint(extra_env={
+                    "INIT_DATA_PATH": str(init_dir), "DOCUMENTDB_PG_URL_FILE": url and str(url),
+                    "START_POSTGRESQL": start_pg,
+                })
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(counter.read_text().strip() if counter.exists() else "0", runs)
+                self.assertEqual("already holds collections" in result.stdout, runs == "0")
+                self.assertEqual((self.root / "probe-args").read_text(encoding="utf-8"),
+                                 f"-H localhost -P 10260 -u default_user --count-collections pw={_TEST_PW}\n")
+                state = (self.root / "runtime-state.env").read_text(encoding="utf-8")
+                self.assertIn("CUSTOM_INIT_DATA_FAILED=false\n", state)
+                # Recorded only when the gateway reached this container's own server, as one marker:
+                # a later boot neither probes again nor seeds it, and no attempt is claimed that never ran.
+                markers = self.data_dir / ".documentdb-local"
+                if runs == "0":
+                    self.assertEqual((markers / "custom_data_succeeded").exists(),
+                                     start_pg == "true" and url is None)
+                    self.assertFalse((markers / "custom_data_attempted").exists())
+
+        # A failed probe is not an empty volume, with our own PostgreSQL or an external one.
+        collections.write_text("fail", encoding="utf-8")
+        for start_pg in ("false", "true"):
+            with self.subTest(start_postgresql=start_pg):
+                shutil.rmtree(self.data_dir / ".documentdb-local", ignore_errors=True)
+                self._configure_postgres_stubs()
+                counter.unlink(missing_ok=True)
+                result = self._run_entrypoint(
+                    extra_env={
+                        "INIT_DATA_PATH": str(init_dir), "START_POSTGRESQL": start_pg, "CREATE_USER": "true",
+                    }
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("cannot tell whether this data volume already holds collections", result.stderr)
+                self.assertFalse(counter.exists(), "the init scripts must not run")
+
+    def test_init_data_path_that_is_not_a_directory_fails_fast(self):
+        result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(self.root / "typo")})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not a readable directory in this container", result.stderr)
+        self.assertNotIn("Starting gateway", result.stdout)
+
+        empty = self.root / "empty"
+        empty.mkdir()
+        result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(empty)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_an_unreadable_init_data_path_fails_fast(self):
+        # It loaded nothing, like a typo.
+        hidden = self.root / "hidden"
+        hidden.mkdir()
+        (hidden / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        hidden.chmod(0o000)
+        try:
+            result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(hidden)})
+        finally:
+            hidden.chmod(0o755)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not a readable directory in this container", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_init_data_path_inside_an_unsearchable_data_directory_is_checked_after_repair(self):
+        # Main boots seed scripts kept in the data directory; the repair makes them visible.
+        self._configure_postgres_stubs()
+        seeds = self.data_dir / "seed"
+        seeds.mkdir()
+        (seeds / "00-seed.js").write_text("// seed\n", encoding="utf-8")
+        counter = self._write_counting_init_stub()
+        user = getpass.getuser()
+        env = {
+            "START_POSTGRESQL": "true",
+            "DOCUMENTDB_RUNTIME_USER": user,
+            "DOCUMENTDB_RUNTIME_GROUP": user,
+            "DOCUMENTDB_FORCE_OWNERSHIP_REPAIR": "true",
+        }
+        for path, found in ((seeds, True), (self.data_dir / "typo", False)):
+            with self.subTest(path=path.name):
+                (self.data_dir / "postmaster.pid").unlink(missing_ok=True)
+                self.data_dir.chmod(0o600)
+                try:
+                    result = self._run_entrypoint(extra_env={**env, "INIT_DATA_PATH": str(path)})
+                finally:
+                    self.data_dir.chmod(0o750)
+                output = result.stdout + result.stderr
+                if found:
+                    self.assertEqual(result.returncode, 0, output)
+                    self.assertEqual(counter.read_text().strip(), "1")
+                else:
+                    self.assertEqual(result.returncode, 1, output)
+                    self.assertIn("is not a readable directory in this container", output)
+                    self.assertNotIn("oss-server-stub-started", output)
+
+        # The same data directory written with a trailing slash.
+        (self.data_dir / "postmaster.pid").unlink(missing_ok=True)
+        self.data_dir.chmod(0o600)
+        try:
+            result = self._run_entrypoint(extra_env={
+                **env, "DATA_PATH": f"{self.data_dir}/", "INIT_DATA_PATH": str(seeds)})
+        finally:
+            self.data_dir.chmod(0o750)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Under a data directory that can already be searched, a typo is refused before the repair.
+        result = self._run_entrypoint(extra_env={**env, "INIT_DATA_PATH": str(self.data_dir / "typo")})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not a readable directory in this container", result.stderr)
+        self.assertNotIn("Ensuring proper permissions", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_init_data_path_deferral_follows_what_the_repair_can_change(self):
+        real = self.root / "real-data"
+        (real / "seed").mkdir(parents=True)
+        (real / "seed" / "00-seed.js").write_text("// seed\n", encoding="utf-8")
+        link = self.root / "data-link"
+        link.symlink_to(real)
+        default = self.root / "default-init"
+        default.mkdir()
+        script = (
+            f'. "{ENTRYPOINT.with_name("documentdb_local_settings.sh")}"\n'
+            f'. "{LIB_DIR / "cli.sh"}"\n'
+            f'. "{LIB_DIR / "toast.sh"}"\n'
+            f"documentdb_local_setting_default() {{ echo '{default}'; }}\n"
+            "START_POSTGRESQL=true\n"
+            'DATA_PATH="$1" INIT_DATA_PATH="$2"\n'
+            "if init_data_path_awaits_repair; then echo defer; else echo now; fi\n"
+            '( check_init_data_path ) 2>/dev/null && echo usable || echo refused\n'
+        )
+
+        def run(data_path, init_path):
+            r = subprocess.run(["bash", "-c", script, "_", str(data_path), str(init_path)],
+                               text=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+            return r.stdout.split()
+
+        try:
+            # The seed directory can be searched but not read: the requested repair fixes that.
+            (real / "seed").chmod(0o100)
+            self.assertEqual(run(real, real / "seed")[0], "defer")
+            (real / "seed").chmod(0o755)
+            # A data directory named through a symlink still contains the real path.
+            real.chmod(0o600)
+            self.assertEqual(run(link, real / "seed")[0], "defer")
+            # So does an init path that is itself a symlink into it.
+            alias = self.root / "seed-alias"
+            alias.symlink_to(real / "seed")
+            self.assertEqual(run(real, alias)[0], "defer")
+            real.chmod(0o755)
+            # Searchable and absent: the repair cannot help, so refuse now.
+            self.assertEqual(run(real, real / "typo"), ["now", "refused"])
+            # An unusable mount at the default path is refused; an absent default is fine.
+            default.chmod(0o000)
+            self.assertEqual(run(self.root / "elsewhere", default), ["now", "refused"])
+            default.chmod(0o755)
+            default.rmdir()
+            self.assertEqual(run(self.root / "elsewhere", default), ["now", "usable"])
+        finally:
+            for path in (real, real / "seed"):
+                path.chmod(0o755)
+
+    def test_a_failed_collections_probe_shows_why(self):
+        # The seeder reports on stdout, which the count captures.
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        self._write_exec(
+            self.gateway_scripts / "init_documentdb_data.sh",
+            '#!/bin/sh\necho "Error: DocumentDB did not become ready within 60 seconds"\nexit 1\n',
+        )
+        result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(init_dir)})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("did not become ready within 60 seconds", result.stderr)
+        self.assertIn("cannot tell whether this data volume already holds collections", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_a_used_volume_whose_skip_cannot_be_recorded_fails_the_boot(self):
+        # Otherwise a later boot could run the init scripts once the collections are gone.
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        counter = self._write_counting_init_stub()
+        (self.root / "stub-collections").write_text("2", encoding="utf-8")
+        self._configure_postgres_stubs()
+        markers = self.data_dir / ".documentdb-local"
+        markers.mkdir(exist_ok=True)
+        markers.chmod(0o500)
+        try:
+            # As the runtime user, so no ownership repair makes the marker directory writable again.
+            user = getpass.getuser()
+            result = self._run_entrypoint(extra_env={
+                "INIT_DATA_PATH": str(init_dir), "START_POSTGRESQL": "true",
+                "DOCUMENTDB_RUNTIME_USER": user, "DOCUMENTDB_RUNTIME_GROUP": user})
+        finally:
+            markers.chmod(0o755)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not record", result.stderr)
+        self.assertFalse(counter.exists(), "the init scripts must not run")
+        self.assertFalse((self.root / "runtime-state.env").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "directory access permissions do not restrict root")
+    def test_custom_data_whose_success_cannot_be_recorded_fails_the_boot(self):
+        # Otherwise this boot reports healthy and every later one reports the seed failed.
+        init_dir = self.root / "custom_init"
+        init_dir.mkdir()
+        (init_dir / "00-custom.js").write_text("// custom\n", encoding="utf-8")
+        markers = self.data_dir / ".documentdb-local"
+        self._write_exec(
+            self.gateway_scripts / "init_documentdb_data.sh",
+            "#!/bin/sh\n"
+            "while [ $# -gt 0 ]; do case \"$1\" in\n"
+            "  --count-collections) echo 0; exit 0 ;;\n"
+            "  --attempt-marker) m=\"$2\"; shift 2 ;;\n"
+            "  *) shift ;;\n"
+            "esac; done\n"
+            "mkdir -p \"$(dirname \"$m\")\" && touch \"$m\" && chmod 500 \"$(dirname \"$m\")\"\n",
+        )
+        try:
+            result = self._run_entrypoint(extra_env={"INIT_DATA_PATH": str(init_dir)})
+        finally:
+            if markers.exists():
+                markers.chmod(0o755)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not be written, so later boots would report it failed", result.stderr)
+        self.assertFalse((self.root / "runtime-state.env").exists())
 
     def test_custom_failure_then_sample_runs_on_next_boot(self):
         # Custom init runs before sample. If custom fails on the first boot the container
@@ -3974,6 +4576,7 @@ exec "{real}" "$@"
             "while [ $# -gt 0 ]; do\n"
             '  case "$1" in\n'
             '    --attempt-marker) attempt_marker="$2"; shift 2 ;;\n'
+            '    --count-collections) echo 0; exit 0 ;;\n'
             "    *) shift ;;\n"
             "  esac\n"
             "done\n"
@@ -4354,6 +4957,42 @@ class InitDataAttemptMarkerTests(unittest.TestCase):
             timeout=30,
             stdin=subprocess.DEVNULL,
         )
+
+    def test_count_mode_reports_collections_and_runs_no_script(self):
+        # The entrypoint's external-mode probe: the last stdout line is the count.
+        (self.bin_dir / "mongosh").write_text(
+            '#!/bin/sh\nif [ "$DOCUMENTDB_INIT_MODE" = count ]; then echo 3; fi\n'
+            f'if [ -n "$DOCUMENTDB_INIT_FILE" ]; then echo ran >> "{self.file_runs}"; fi\nexit 0\n',
+            encoding="utf-8",
+        )
+        env = dict(os.environ, PATH=f"{self.bin_dir}{os.pathsep}{os.environ['PATH']}", DOCUMENTDB_PASSWORD="p")
+        result = subprocess.run(
+            ["bash", str(self.INIT_SCRIPT), "-H", "localhost", "-P", "10260", "-u", "u",
+             "-d", str(self.init_dir), "--count-collections"],
+            env=env, text=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], "3")
+        self.assertFalse(self.file_runs.exists())
+
+    def test_missing_password_is_rejected_before_any_script(self):
+        (self.bin_dir / "mongosh").write_text(
+            f'#!/bin/sh\necho ran >> "{self.file_runs}"\nexit 0\n', encoding="utf-8",
+        )
+        for password in (None, ""):
+            with self.subTest(password=password):
+                env = dict(os.environ, PATH=f"{self.bin_dir}{os.pathsep}{os.environ['PATH']}")
+                env.pop("DOCUMENTDB_PASSWORD", None)
+                if password is not None:
+                    env["DOCUMENTDB_PASSWORD"] = password
+                for mode in (["-d", str(self.init_dir)], ["--count-collections"]):
+                    result = subprocess.run(
+                        ["bash", str(self.INIT_SCRIPT), "-H", "localhost", "-P", "10260", "-u", "u", *mode],
+                        env=env, text=True, capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
+                    )
+                    self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+                    self.assertIn("Error: Password is required.", result.stdout)
+                    self.assertFalse(self.file_runs.exists())
 
     def test_marker_write_failure_aborts_before_running_scripts(self):
         # A parent path component is a regular file, so `mkdir -p` can never succeed
@@ -4777,6 +5416,14 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
     ADOPT_OR_NOOP = 0
     NEEDS_REINIT = 10
+    # User data of another major: refused before the server can fail on it.
+    WRONG_MAJOR = 1
+
+    def test_a_pg_version_that_is_not_a_file_does_not_block(self):
+        # A FIFO would block the read forever.
+        os.mkfifo(self.data_dir / "PG_VERSION")
+        result = self._run()
+        self.assertNotEqual(result.returncode, self.WRONG_MAJOR, result.stdout + result.stderr)
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -4845,7 +5492,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
         self._seed_template(self.data_dir, used=True)
         (self.data_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
         result = self._run()
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("stale pre-initialized template marker", result.stdout)
         self.assertNotIn(
             "Adopting pre-initialized data directory template", result.stdout,
@@ -4858,12 +5505,34 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
         )
 
     def test_plain_user_data_directory_is_left_alone(self):
-        """No marker, so a major mismatch is not the script's to act on."""
+        """No marker: a major mismatch is named and refused, never re-initialized (#773)."""
         (self.data_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
         result = self._run()
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertNotIn("Re-initializing", result.stdout)
+        self.assertIn("holds a PostgreSQL 16 cluster, but this image runs PostgreSQL 17", result.stderr)
+        self.assertIn("tag pg16-<version>", result.stderr)
         self.assertTrue((self.data_dir / "PG_VERSION").is_file())
+
+    def test_user_data_of_the_image_major_is_left_alone(self):
+        (self.data_dir / "PG_VERSION").write_text("17\n", encoding="utf-8")
+        result = self._run()
+        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_empty_custom_path_is_not_populated_from_a_template_of_another_major(self):
+        # The copy would only be refused, and left behind.
+        template = self.root / "template"
+        self._seed_template(template)
+        (template / "PG_VERSION").write_text("16\n", encoding="utf-8")
+        custom = self.root / "custom"
+        custom.mkdir()
+
+        result = self._run(data_dir=custom, template=template)
+
+        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stdout + result.stderr)
+        self.assertNotIn("Populating empty data directory", result.stdout)
+        self.assertEqual(list(custom.iterdir()), [])
 
     def test_empty_custom_path_is_populated_from_template(self):
         template = self.root / "template"
@@ -4929,7 +5598,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("cannot be verified", result.stdout)
         self.assertNotIn("Re-initializing", result.stdout)
         self.assertTrue((self.data_dir / "PG_VERSION").is_file())
@@ -4944,7 +5613,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("cannot be verified", result.stdout)
         self.assertNotIn("Re-initializing", result.stdout)
         self.assertFalse(self._marker_exists())
@@ -4993,7 +5662,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("cannot be verified", result.stdout)
         self.assertNotIn("Re-initializing", result.stdout)
         self.assertTrue((self.data_dir / "PG_VERSION").is_file())
@@ -5016,7 +5685,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("cannot be verified", result.stdout)
         self.assertNotIn("Re-initializing", result.stdout)
 
@@ -5033,7 +5702,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertNotIn("Re-initializing", result.stdout)
 
     def test_pristine_template_of_wrong_major_is_reinitialized(self):
@@ -5134,7 +5803,7 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
 
         result = self._run()
 
-        self.assertEqual(result.returncode, self.ADOPT_OR_NOOP, result.stderr)
+        self.assertEqual(result.returncode, self.WRONG_MAJOR, result.stderr)
         self.assertIn("cannot be verified", result.stdout)
         self.assertNotIn("Re-initializing", result.stdout)
 
@@ -5218,11 +5887,11 @@ class PrepareDataDirectoryScriptTests(unittest.TestCase):
         first = self._run()
         self.assertEqual(first.returncode, self.ADOPT_OR_NOOP, first.stderr)
 
-        # Marker consumed: even a major mismatch is now not the script's call.
+        # Marker consumed: a major mismatch is now refused, never wiped.
         (self.data_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
         second = self._run()
 
-        self.assertEqual(second.returncode, self.ADOPT_OR_NOOP, second.stderr)
+        self.assertEqual(second.returncode, self.WRONG_MAJOR, second.stderr)
         self.assertNotIn("Re-initializing", second.stdout)
         self.assertTrue((self.data_dir / "PG_VERSION").is_file())
 

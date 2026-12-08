@@ -514,7 +514,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
         # SQL goes to psql over stdin, never argv.
         self.assertRegex(
             text,
-            r"printf '%s\\n' \\\n(\s*\"SET [^\n]*\" \\\n)*\s*\"SELECT documentdb_api\.create_user\('\$\{doc_sql\}'\);\"\s*\\\n\s*\| psql",
+            r"printf '%s\\n' \\\n(\s*\"SET [^\n]*\" \\\n)*\s*\"SELECT documentdb_api\.\$\{user_fn\}\('\$\{doc_sql\}'\);\"\s*\\\n\s*\| psql",
         )
         # The single-quote doubling for the SQL literal.
         self.assertIn("doc_sql=${create_user_doc//\\'/\\'\\'}", text)
@@ -528,7 +528,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
         text = ENTRYPOINT.with_name("lib").joinpath("serve.sh").read_text(encoding="utf-8")
         shadow = text[text.index("SetupCustomAdminUser() {"):]
         shadow = shadow[:shadow.index("\n        }")]
-        create_stmt_idx = shadow.index("documentdb_api.create_user")
+        create_stmt_idx = shadow.index("documentdb_api.${user_fn}")
         self.assertIn(
             "-v ON_ERROR_STOP=1",
             shadow[create_stmt_idx:],
@@ -545,7 +545,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
     # ── Behavioral: run the entrypoint with the real utils.sh and a psql
     #    stub that records argv and stdin. ────────────────────────────────
 
-    def _build_fixture(self, root: Path):
+    def _build_fixture(self, root: Path, role_exists=False, update_fails=False, role_kind="documentdb"):
         gateway_home = root / "gateway"
         gateway_scripts = gateway_home / "scripts"
         gateway_config_dir = gateway_home / "pg_documentdb_gw"
@@ -580,6 +580,8 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
             exec "$@"
             """)
         write_exec(bin_dir / "nc", "#!/bin/sh\nexit 0\n")
+        # The gateway readiness probe is a TLS handshake.
+        write_exec(bin_dir / "openssl", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "tail", "#!/bin/sh\nexit 0\n")
         write_exec(bin_dir / "pg_isready", "#!/bin/sh\nexit 0\n")
 
@@ -589,10 +591,15 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
 
         argv_capture = root / "psql-argv.txt"
         stdin_capture = root / "psql-stdin.sql"
+        role_answer = f"case \"$sql\" in *pg_roles*) echo {role_kind} ;; esac" if role_exists else ""
+        if update_fails:
+            role_answer += "\n            case \"$sql\" in *update_user*) exit 1 ;; esac"
         write_exec(bin_dir / "psql", f"""\
             #!/bin/sh
             printf 'ARGS:%s\\n' "$*" >> {shlex.quote(str(argv_capture))}
-            cat >> {shlex.quote(str(stdin_capture))}
+            sql="$(cat)"
+            printf '%s\\n' "$sql" >> {shlex.quote(str(stdin_capture))}
+            {role_answer}
             exit 0
             """)
 
@@ -617,6 +624,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             fx = self._build_fixture(Path(td))
             env = os.environ.copy()
+            env.pop("PASSWORD_FILE", None)
             env.update({
                 "PATH": f"{fx['bin_dir']}:{env['PATH']}",
                 "GATEWAY_HOME": str(fx["gateway_home"]),
@@ -664,7 +672,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
             self.assertIn('"createUser":"default_user"', sql)
             self.assertIn('pa\\"ss\'\'wd', sql)
             # Role-existence probe also travels via stdin + psql variable.
-            self.assertIn("WHERE rolname = :'u';", sql)
+            self.assertIn("rolname = :'u';", sql)
             # psql prints a "LINE 1:" excerpt of a failing statement unless
             # VERBOSITY is terse, and stderr is tee'd into the entrypoint log.
             create_call = [a for a in argv.splitlines() if "ON_ERROR_STOP=1" in a]
@@ -685,6 +693,7 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
                 '#!/bin/sh\nSetupCustomAdminUser() { echo "stub-user-created"; }\n',
                 encoding="utf-8")
             env = os.environ.copy()
+            env.pop("PASSWORD_FILE", None)
             env.update({
                 "PATH": f"{fx['bin_dir']}:{env['PATH']}",
                 "GATEWAY_HOME": str(fx["gateway_home"]),
@@ -708,6 +717,121 @@ class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
             self.assertIn("stub-user-created", r.stdout)
             # The stub was honored, so no psql call was made at all.
             self.assertFalse(fx["argv_capture"].exists())
+
+    def _run_with_existing_role(self, extra_env, update_fails=False, role_kind="documentdb", pg_host=None,
+                                pg_host_after_copy=None):
+        if shutil.which("jq") is None:
+            self.skipTest("jq not available; behavioral hardening test needs real jq")
+        with tempfile.TemporaryDirectory() as td:
+            fx = self._build_fixture(Path(td), role_exists=True, update_fails=update_fails, role_kind=role_kind)
+            setup = fx["gateway_home"] / "pg_documentdb_gw" / "SetupConfiguration.json"
+            if pg_host is not None:
+                setup.write_text(json.dumps({**json.loads(setup.read_text(encoding="utf-8")),
+                                             "PostgresHostName": pg_host}), encoding="utf-8")
+            if pg_host_after_copy is not None:
+                # psql first runs after the gateway's copy is taken, so this edits only the template.
+                edited = Path(td) / "edited-setup.json"
+                edited.write_text(json.dumps({**json.loads(setup.read_text(encoding="utf-8")),
+                                              "PostgresHostName": pg_host_after_copy}), encoding="utf-8")
+                psql = fx["bin_dir"] / "psql"
+                psql.rename(fx["bin_dir"] / "psql.real")
+                psql.write_text(f"#!/bin/sh\ncp {shlex.quote(str(edited))} {shlex.quote(str(setup))}\n"
+                                f"exec {shlex.quote(str(fx['bin_dir'] / 'psql.real'))} \"$@\"\n", encoding="utf-8")
+                psql.chmod(0o755)
+            env = os.environ.copy()
+            env.pop("PASSWORD_FILE", None)
+            env.pop("DOCUMENTDB_ALLOW_DEFAULT_PASSWORD", None)
+            env.update({
+                "PATH": f"{fx['bin_dir']}:{env['PATH']}",
+                "GATEWAY_HOME": str(fx["gateway_home"]),
+                "DOCUMENTDB_LOG_DIR": str(fx["logs_dir"]),
+                "SYSTEM_POSTGRES_LOG": str(Path(td) / "postgres-system.log"),
+                "START_POSTGRESQL": "false",
+                "SKIP_INIT_DATA": "true",
+                "CREATE_USER": "true",
+                "USERNAME": "default_user",
+                "OWNER": "documentdb",
+                "DATA_PATH": str(fx["data_dir"]),
+                "DOCUMENTDB_CONFIG_FILE": str(fx["config_file"]),
+                "DOCUMENTDB_RUNTIME_STATE_FILE": str(Path(td) / "runtime-state.env"),
+            })
+            env.pop("PASSWORD", None)
+            env.update(extra_env)
+            r = subprocess.run(
+                ["bash", str(ENTRYPOINT)],
+                cwd=str(OSS_ROOT), env=env, text=True,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            )
+            return (r, fx["stdin_capture"].read_text(encoding="utf-8"),
+                    fx["argv_capture"].read_text(encoding="utf-8"))
+
+    def test_supplied_password_replaces_an_existing_users_password(self):
+        # #774/#773: a new password on an old volume used to start healthy and fail every login.
+        password = "new\"pa'ss" + secrets.token_hex(4)
+        r, sql, argv = self._run_with_existing_role({"PASSWORD": password})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("setting its password to the supplied one", r.stdout)
+        expected_doc = json.dumps({"updateUser": "default_user", "pwd": password, "$db": "admin"},
+                                  separators=(",", ":")).replace("'", "''")
+        self.assertIn(
+            "SET log_min_error_statement = 'panic';\n"
+            f"SELECT documentdb_api.update_user('{expected_doc}');",
+            sql,
+        )
+        self.assertNotIn("create_user", sql)
+        self.assertNotIn(password, argv)
+        self.assertNotIn(password, r.stdout + r.stderr)
+        # Sampled logging would log it, and escape processing would change it.
+        for setting in ("SET standard_conforming_strings = on;", "SET log_min_duration_sample = -1;",
+                        "SET log_transaction_sample_rate = 0;"):
+            self.assertIn(setting, sql)
+
+    def test_a_refused_password_change_stops_the_boot(self):
+        # The old password would keep working while the container reports healthy.
+        r, sql, _ = self._run_with_existing_role({"PASSWORD": "pw" + secrets.token_hex(4)}, update_fails=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("could not set the password of existing role default_user", r.stderr)
+        self.assertIn("--create-user false", r.stderr)
+        self.assertIn("update_user", sql)
+
+    def test_a_role_that_is_not_a_documentdb_user_keeps_its_password(self):
+        r, sql, _ = self._run_with_existing_role({"PASSWORD": "pw" + secrets.token_hex(4)}, role_kind="other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("is not a DocumentDB user; its password is left unchanged", r.stderr)
+        self.assertNotIn("update_user", sql)
+
+    def test_a_password_change_is_refused_when_the_gateway_may_use_another_server(self):
+        for var in ("DOCUMENTDB_PG_URL_FILE", "PGHOST", "PGSERVICE"):
+            with self.subTest(var=var):
+                r, sql, _ = self._run_with_existing_role({"PASSWORD": "pw" + secrets.token_hex(4), var: "x"})
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("cannot tell which server the gateway uses", r.stderr)
+                self.assertNotIn("update_user", sql)
+
+    def test_a_password_change_follows_the_gateways_postgres_host(self):
+        for host, refused in (("localhost", False), ("127.0.0.1", False), ("::1", False), ("[::1]", True),
+                              ("db.example", True), ("", True), ("::2", True)):
+            with self.subTest(host=host):
+                r, sql, _ = self._run_with_existing_role({"PASSWORD": "pw" + secrets.token_hex(4)}, pg_host=host)
+                self.assertEqual(r.returncode != 0, refused, r.stdout + r.stderr)
+                self.assertEqual("update_user" in sql, not refused, sql)
+                if refused:
+                    self.assertIn("PostgresHostName", r.stderr)
+
+    def test_a_password_change_follows_the_gateways_copy_not_the_template(self):
+        for host, later, refused in (("localhost", "db.example", False), ("db.example", "localhost", True)):
+            with self.subTest(host=host, later=later):
+                r, sql, _ = self._run_with_existing_role({"PASSWORD": "pw" + secrets.token_hex(4)},
+                                                         pg_host=host, pg_host_after_copy=later)
+                self.assertEqual(r.returncode != 0, refused, r.stdout + r.stderr)
+                self.assertEqual("update_user" in sql, not refused, sql)
+
+    def test_default_password_opt_in_keeps_an_existing_users_password(self):
+        r, sql, _ = self._run_with_existing_role({"DOCUMENTDB_ALLOW_DEFAULT_PASSWORD": "true"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("keeping its password", r.stdout)
+        self.assertNotIn("update_user", sql)
+        self.assertNotIn("create_user", sql)
 
 
 if __name__ == "__main__":

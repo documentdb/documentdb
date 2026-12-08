@@ -545,6 +545,17 @@ class DefaultContainerTests(_ContainerTestBase):
             + "\n".join(combined.splitlines()[-40:]),
         )
 
+    def test_boot_and_probes_log_no_known_noise(self):
+        # Each of these used to repeat on every boot or probe (#773).
+        probe = _docker("exec", self.container, "documentdb-healthcheck", check=False, timeout=60)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        combined = _combined_logs(_docker("logs", self.container))
+        # A gateway record, not the banner line that explains the prefix.
+        self.assertRegex(combined, r"(?m)^\[GATEWAY\] (?!- Gateway application logs)")
+        for noise in ("[GATEWAY-FILE]", 'database "documentdb" does not exist',
+                      "Connection closed"):
+            self.assertNotIn(noise, combined)
+
     def test_password_flag_is_not_in_any_process_argv(self):
         # Covers the Dockerfile's `bash -c` wrapper, which the unit test bypasses.
         result = _docker("exec", self.container, "sh", "-c",
@@ -1381,6 +1392,32 @@ class NoPasswordTests(unittest.TestCase):
 
 
 @_SKIP_UNLESS_IMAGE
+class PasswordFileTests(unittest.TestCase):
+    """PASSWORD_FILE keeps the password out of docker inspect (#774)."""
+
+    def test_password_file_secret_logs_in_and_stays_out_of_inspect(self):
+        password = _random_password()
+        secret_dir = pathlib.Path(tempfile.mkdtemp(prefix="docdb-image-secret-"))
+        self.addCleanup(shutil.rmtree, secret_dir, ignore_errors=True)
+        secret = secret_dir / "pw"
+        secret.write_text(password + "\n", encoding="utf-8")
+        os.chmod(secret_dir, 0o755)
+        os.chmod(secret, 0o644)
+        container = _start_container(
+            os.environ["DOCUMENTDB_LOCAL_IMAGE"],
+            extra_run_args=["-v", f"{secret}:/run/secrets/docdb_pw:ro",
+                            "-e", "PASSWORD_FILE=/run/secrets/docdb_pw"],
+            entrypoint_flags=["--username", DEFAULT_USERNAME, "--skip-init-data"],
+        )
+        self.addCleanup(_cleanup_container, container)
+        _wait_for_ready(container)
+        result = _mongosh_exec(container, "db.runCommand({ping: 1}).ok",
+                               username=DEFAULT_USERNAME, password=password)
+        self.assertEqual(_last_nonempty_line(result.stdout), "1", _combined_logs(result))
+        self.assertNotIn(password, _docker("inspect", container).stdout)
+
+
+@_SKIP_UNLESS_IMAGE
 class FailingCustomInitDataTests(unittest.TestCase):
     """A seed that throws or does not parse must fail the container (#759)."""
 
@@ -1605,6 +1642,166 @@ print(r.acknowledged ? 'ack' : 'noack');""",
             f"document with _id={PERSISTENCE_DOC_ID!r} not found on "
             f"second container; --data-path persistence is broken.",
         )
+
+
+@_SKIP_UNLESS_IMAGE
+class PasswordChangeOnExistingVolumeTests(_VolumeTestBase):
+    """A new password on an existing volume used to be ignored silently (#773, #774)."""
+
+    NAME_TAG = "pwchange"
+
+    def _ping(self, container: str, password: str) -> subprocess.CompletedProcess:
+        return _mongosh_exec(container, "db.runCommand({ping: 1}).ok",
+                             username=DEFAULT_USERNAME, password=password)
+
+    def test_new_password_replaces_the_old_one(self):
+        first = self._start("a")
+        _wait_for_ready(first)
+        self._stop(first)
+
+        old_password, self.password = self.password, _random_password()
+        second = self._start("b")
+        _wait_for_ready(second)
+        result = self._ping(second, self.password)
+        self.assertEqual(_last_nonempty_line(result.stdout), "1", _combined_logs(result))
+        self.assertNotEqual(self._ping(second, old_password).returncode, 0,
+                            "the old password still logs in")
+
+
+@_SKIP_UNLESS_IMAGE
+class InitScriptsVolumeStateTests(_VolumeTestBase):
+    """Init scripts run only on a fresh volume, and a failed run stays visible (#773)."""
+
+    NAME_TAG = "seedstate"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.init_dir = tempfile.mkdtemp(prefix="docdb-image-seedstate-")
+        self.addCleanup(shutil.rmtree, self.init_dir, ignore_errors=True)
+        os.chmod(self.init_dir, 0o755)
+
+    def _write_seed(self, script: str) -> None:
+        seed = pathlib.Path(self.init_dir) / "00-seed.js"
+        seed.write_text(script, encoding="utf-8")
+        os.chmod(seed, 0o644)
+
+    def _start_seeded(self, tag: str) -> str:
+        self.ENTRYPOINT_FLAGS = ["--skip-init-data", "--init-data-path", "/init_doc_db.d"]
+        return self._start(tag, run_args=["-v", f"{self.init_dir}:/init_doc_db.d:ro"])
+
+    def _assert_used_volume_skips_the_scripts(self, db: str) -> None:
+        first = self._start("plain")
+        _wait_for_ready(first)
+        res = _mongosh_exec(first, f"db.getSiblingDB('{db}').c.insertOne({{_id: 1}}).acknowledged",
+                            username=DEFAULT_USERNAME, password=self.password)
+        self.assertEqual(_last_nonempty_line(res.stdout), "true", res.stdout + res.stderr)
+        self._stop(first)
+
+        self._write_seed("db.getSiblingDB('seeded').c.insertOne({_id: 1});\n")
+        second = self._start_seeded("seeded")
+        _wait_for_ready(second)
+        self.assertIn("already holds collections", _combined_logs(_docker("logs", second)))
+        self.assertEqual(self._count("seeded", "c", second), "0")
+        probe = _docker("exec", second, "documentdb-healthcheck", check=False, timeout=60)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+
+    def test_used_volume_skips_the_scripts(self):
+        self._assert_used_volume_skips_the_scripts("used")
+
+    def test_volume_used_only_in_admin_skips_the_scripts(self):
+        self._assert_used_volume_skips_the_scripts("admin")
+
+    def test_failed_scripts_keep_later_boots_unhealthy(self):
+        self._write_seed("db.getSiblingDB('seeded').c.insertOne({_id: 1});\n"
+                         "throw new Error('seed failed on purpose');\n")
+        first = self._start_seeded("fail")
+        deadline = time.monotonic() + DEFAULT_READY_TIMEOUT
+        while _docker("inspect", "-f", "{{.State.Running}}", first).stdout.strip() == "true":
+            self.assertLess(time.monotonic(), deadline, "the failing seed did not stop the container")
+            time.sleep(2)
+        self.containers.remove(first)
+        _cleanup_container(first)
+
+        second = self._start_seeded("restart")
+        _wait_for_ready(second)
+        probe = _docker("exec", second, "documentdb-healthcheck", check=False, timeout=60)
+        self.assertEqual(probe.returncode, 1, probe.stdout + probe.stderr)
+        self.assertIn("init scripts failed on an earlier boot", probe.stdout)
+
+
+@_SKIP_UNLESS_IMAGE
+class ExtensionLifecycleTests(_VolumeTestBase):
+    """The boot brings a volume's extensions to this image's versions (#773)."""
+
+    NAME_TAG = "ext"
+
+    def _psql(self, container: str, sql: str) -> str:
+        res = _docker("exec", container, "psql", "-p", _container_pg_socket_port(container),
+                      "-d", "postgres", "-XtAq", "-v", "ON_ERROR_STOP=1", "-c", sql,
+                      check=False, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def _assert_at_default_versions(self, container: str) -> None:
+        stale = self._psql(container, "SELECT string_agg(e.extname, ',') FROM pg_extension e "
+                           "JOIN pg_available_extensions a ON a.name = e.extname "
+                           "WHERE e.extname LIKE 'documentdb%' AND e.extversion <> a.default_version")
+        self.assertEqual(stale, "")
+
+    def test_volume_without_extensions_is_set_up(self):
+        # What a first boot killed during CREATE EXTENSION leaves behind.
+        first = self._start("a")
+        _wait_for_ready(first)
+        self._psql(first, "DROP EXTENSION documentdb_extended_rum; DROP EXTENSION documentdb CASCADE; "
+                          "DROP EXTENSION documentdb_core CASCADE")
+        self._stop(first)
+
+        second = self._start("b")
+        _wait_for_ready(second)
+        self.assertIn("documentdb is not created on this data volume",
+                      _combined_logs(_docker("logs", second)))
+        self._assert_at_default_versions(second)
+        self.assertEqual(self._psql(second, "SELECT count(*) FROM pg_extension "
+                                            "WHERE extname LIKE 'documentdb%'"), "3")
+        res = _mongosh_exec(second, "db.getSiblingDB('setup').c.insertOne({_id: 1}).acknowledged",
+                            username=DEFAULT_USERNAME, password=self.password)
+        self.assertEqual(_last_nonempty_line(res.stdout), "true", res.stdout + res.stderr)
+
+    def test_volume_without_extended_rum_is_set_up(self):
+        # What a first boot killed between the two CREATE EXTENSIONs leaves behind.
+        first = self._start("a")
+        _wait_for_ready(first)
+        self._psql(first, "DROP EXTENSION documentdb_extended_rum")
+        self._stop(first)
+
+        second = self._start("b")
+        _wait_for_ready(second)
+        self.assertIn("documentdb_extended_rum is not created on this data volume",
+                      _combined_logs(_docker("logs", second)))
+        self.assertEqual(self._psql(second, "SELECT count(*) FROM pg_extension "
+                                            "WHERE extname = 'documentdb_extended_rum'"), "1")
+
+    @unittest.skipUnless(os.environ.get("DOCUMENTDB_LOCAL_UPGRADE_FROM_IMAGE"),
+                         "Set DOCUMENTDB_LOCAL_UPGRADE_FROM_IMAGE to an older image of the same PostgreSQL major.")
+    def test_older_volume_is_updated(self):
+        new_image = self.image
+        self.image = os.environ["DOCUMENTDB_LOCAL_UPGRADE_FROM_IMAGE"]
+        old = self._start("old")
+        _wait_for_ready(old)
+        res = _mongosh_exec(old, "db.getSiblingDB('upgrade').c.insertOne({_id: 1}).acknowledged",
+                            username=DEFAULT_USERNAME, password=self.password)
+        self.assertEqual(_last_nonempty_line(res.stdout), "true", res.stdout + res.stderr)
+        version_sql = "SELECT extversion FROM pg_extension WHERE extname = 'documentdb'"
+        old_version = self._psql(old, version_sql)
+        self._stop(old)
+
+        self.image = new_image
+        new = self._start("new")
+        _wait_for_ready(new)
+        self._assert_at_default_versions(new)
+        # Same versions on both sides would pass without any update having run.
+        self.assertNotEqual(self._psql(new, version_sql), old_version)
+        self.assertEqual(self._count("upgrade", "c", new), "1")
 
 
 # ---------------------------------------------------------------------------

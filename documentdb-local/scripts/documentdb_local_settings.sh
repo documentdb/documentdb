@@ -31,6 +31,7 @@ DOCUMENTDB_LOCAL_SETTINGS=(
     "--pg-port|POSTGRESQL_PORT|9712|uint|PostgreSQL port"
     "--username|USERNAME|default_user|string|username"
     "--password|PASSWORD|Admin100|string|password"
+    "--password-file|PASSWORD_FILE||string|password file"
     "--owner|OWNER||string|owner"
     "--data-path|DATA_PATH|/data|string|data path"
     "--init-data-path|INIT_DATA_PATH|/init_doc_db.d|string|init-data-path"

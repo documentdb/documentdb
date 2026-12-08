@@ -36,7 +36,6 @@ hostConfigFile=""
 PG_LOG_TAIL_PID=""
 SYSTEM_PG_LOG_TAIL_PID=""
 OSS_LOG_TAIL_PID=""
-GATEWAY_LOG_TAIL_PID=""
 USAGE_TELEMETRY_PID=""
 # Set just before this boot starts PostgreSQL, so a postmaster.pid this boot
 # did not create is never stopped.
@@ -72,7 +71,7 @@ cleanup() {
         echo "Shutting down DocumentDB components..."
     fi
 
-    for pid_var in PG_LOG_TAIL_PID SYSTEM_PG_LOG_TAIL_PID OSS_LOG_TAIL_PID GATEWAY_LOG_TAIL_PID; do
+    for pid_var in PG_LOG_TAIL_PID SYSTEM_PG_LOG_TAIL_PID OSS_LOG_TAIL_PID; do
         pid_value="${!pid_var:-}"
         if [ -n "$pid_value" ]; then
             echo "Stopping log streaming process $pid_var (PID: $pid_value)"
@@ -165,6 +164,7 @@ if [ "$START_POSTGRESQL" != "true" ] || [ "$CREATE_USER" != "false" ] \
         || [ ! -e "$DATA_PATH" ] \
         || { [ -x "$DATA_PATH" ] && { [ ! -d "$INIT_MARKER_DIR" ] || [ -x "$INIT_MARKER_DIR" ]; }; }; then
     check_username_in_use
+    refuse_passwordless_pending_load
 fi
 resolve_toast_request
 
