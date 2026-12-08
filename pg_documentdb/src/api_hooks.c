@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/api_hooks.c
  *
@@ -78,6 +78,7 @@ TryGetExtendedVersionRefreshQuery_HookType try_get_extended_version_refresh_quer
 	NULL;
 TryGetExtendedVersionRefreshQuery_HookType
 	try_get_extended_initialized_version_refresh_query_hook = NULL;
+AppendDocumentDBServerStatus_HookType append_documentdb_server_status_hook = NULL;
 GetShardIdsAndNamesForCollection_HookType get_shard_ids_and_names_for_collection_hook =
 	NULL;
 CreateUserWithExernalIdentityProvider_HookType
@@ -722,6 +723,16 @@ TryGetExtendedInitializedVersionRefreshQuery(void)
 	}
 
 	return NULL;
+}
+
+
+void
+AppendDocumentDBServerStatus(pgbson_writer *writer)
+{
+	if (append_documentdb_server_status_hook != NULL)
+	{
+		append_documentdb_server_status_hook(writer);
+	}
 }
 
 

@@ -1001,6 +1001,46 @@ impl PgDataClient for DocumentDBDataClient {
         .await
     }
 
+    async fn execute_server_status(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+        additional_info: &RawDocument,
+    ) -> Result<Option<Response>> {
+        if !connection_context
+            .dynamic_configuration()
+            .is_cluster_version_at_least(1, 4, 0)
+        {
+            return Ok(None);
+        }
+
+        let query = self.service_context.query_catalog().server_status();
+        let run = |conn: Arc<Connection>| async move {
+            let rows = conn
+                .query(
+                    query,
+                    &[Type::BYTEA, Type::BYTEA],
+                    &[
+                        &PgDocument(request_context.request().document()),
+                        &PgDocument(additional_info),
+                    ],
+                )
+                .await?;
+            Ok(Response::Pg(PgResponse::new(rows)))
+        };
+        self.run_query(
+            request_context,
+            connection_context,
+            PullConnection::PoolOrTransaction,
+            QueryOptions::builder()
+                .supports_backend_timeout(false)
+                .build(),
+            run,
+        )
+        .await
+        .map(Some)
+    }
+
     async fn execute_kill_op(
         &self,
         request_context: &RequestContext<'_>,

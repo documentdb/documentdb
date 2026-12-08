@@ -372,6 +372,17 @@ pub trait PgDataClient: Send + Sync {
         connection_context: &ConnectionContext,
     ) -> Result<Response>;
 
+    /// Returns `None` when the deployed schema does not expose server status.
+    ///
+    /// # Errors
+    /// Returns an error if backend execution fails.
+    async fn execute_server_status(
+        &self,
+        request_context: &RequestContext<'_>,
+        connection_context: &ConnectionContext,
+        additional_info: &RawDocument,
+    ) -> Result<Option<Response>>;
+
     async fn execute_db_stats(
         &self,
         request_context: &RequestContext<'_>,

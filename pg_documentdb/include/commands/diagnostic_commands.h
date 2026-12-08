@@ -12,5 +12,6 @@
 #define DIAGNOSTIC_COMMANDS_H
 
 extern Datum current_op(pgbson *commandSpec);
+extern Datum command_server_status(PG_FUNCTION_ARGS);
 
 #endif

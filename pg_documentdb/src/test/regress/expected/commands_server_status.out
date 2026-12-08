@@ -1,0 +1,100 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_api, documentdb_api_catalog, documentdb_core;
+SET documentdb.next_collection_id TO 9050300;
+SET documentdb.next_collection_index_id TO 9050300;
+\set additional_info '{"host":"status-host","version":"8.0.0","pid":{"$numberLong":"42"},"uptime":{"$numberDouble":"12.345"},"uptimeMillis":{"$numberLong":"12345"},"uptimeEstimate":{"$numberLong":"12"},"ok":0,"unknown":"ignored"}'
+-- Preserve the identity values, numeric types, and all default sections.
+SELECT bson_dollar_project(server_status('{"serverStatus":1}', :'additional_info'), '{"localTime":0}') AS server_status;
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    server_status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "host" : "status-host", "pid" : { "$numberLong" : "42" }, "uptime" : { "$numberDouble" : "12.345000000000000639" }, "uptimeEstimate" : { "$numberLong" : "12" }, "uptimeMillis" : { "$numberLong" : "12345" }, "version" : "8.0.0", "process" : "mongod", "asserts" : { "regular" : { "$numberLong" : "0" }, "warning" : { "$numberLong" : "0" }, "msg" : { "$numberLong" : "0" }, "user" : { "$numberLong" : "0" }, "rollovers" : { "$numberLong" : "0" } }, "catalogStats" : { "collections" : { "$numberLong" : "0" }, "capped" : { "$numberLong" : "0" }, "views" : { "$numberLong" : "0" }, "timeseries" : { "$numberLong" : "0" }, "internalCollections" : { "$numberLong" : "0" }, "internalViews" : { "$numberLong" : "0" } }, "connections" : { "current" : { "$numberLong" : "1" }, "available" : { "$numberLong" : "1000000" }, "totalCreated" : { "$numberLong" : "1" }, "active" : { "$numberLong" : "1" } }, "extra_info" : { "page_faults" : { "$numberLong" : "0" } }, "globalLock" : { "totalTime" : { "$numberLong" : "0" }, "currentQueue" : { "total" : { "$numberLong" : "0" }, "readers" : { "$numberLong" : "0" }, "writers" : { "$numberLong" : "0" } }, "activeClients" : { "total" : { "$numberLong" : "0" }, "readers" : { "$numberLong" : "0" }, "writers" : { "$numberLong" : "0" } } }, "locks" : {  }, "logicalSessionRecordCache" : { "activeSessionsCount" : { "$numberLong" : "0" }, "sessionsCollectionJobCount" : { "$numberLong" : "0" } }, "mem" : { "bits" : { "$numberLong" : "64" }, "resident" : { "$numberLong" : "1" }, "virtual" : { "$numberLong" : "1" }, "supported" : true }, "metrics" : {  }, "network" : { "bytesIn" : { "$numberLong" : "0" }, "bytesOut" : { "$numberLong" : "0" }, "numRequests" : { "$numberLong" : "0" } }, "opcounters" : { "insert" : { "$numberLong" : "0" }, "query" : { "$numberLong" : "0" }, "update" : { "$numberLong" : "0" }, "delete" : { "$numberLong" : "0" }, "getmore" : { "$numberLong" : "0" }, "command" : { "$numberLong" : "0" } }, "opcountersRepl" : { "insert" : { "$numberLong" : "0" }, "query" : { "$numberLong" : "0" }, "update" : { "$numberLong" : "0" }, "delete" : { "$numberLong" : "0" }, "getmore" : { "$numberLong" : "0" }, "command" : { "$numberLong" : "0" } }, "storageEngine" : { "name" : "documentdb", "persistent" : true, "supportsCommittedReads" : true }, "transactions" : { "retriedCommandsCount" : { "$numberLong" : "0" }, "retriedStatementsCount" : { "$numberLong" : "0" }, "transactionsCollectionWriteCount" : { "$numberLong" : "0" } }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- Generate process and localTime even when additionalInfo supplies different types.
+WITH before_request AS MATERIALIZED (
+    SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS start_millis
+), response AS MATERIALIZED (
+    SELECT start_millis, server_status('{}',
+        bson_dollar_add_fields(:'additional_info'::bson, '{"process":false,"localTime":false}')) AS document
+    FROM before_request
+)
+SELECT bson_dollar_project(document, '{"process":1,"localTimeType":{"$type":"$localTime"}}') AS generated_fields,
+    (bson_to_json_string(document)::text::jsonb -> 'localTime' -> '$date' ->> '$numberLong')::bigint
+        BETWEEN start_millis AND floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS current_local_time
+FROM response;
+                  generated_fields                  | current_local_time 
+----------------------------------------------------+--------------------
+ { "process" : "mongod", "localTimeType" : "date" } | t
+(1 row)
+
+-- Version diagnostics are opt-in, including when a toggle is repeated.
+SELECT spec, bson_dollar_project(server_status(spec::bson, :'additional_info'),
+    '{"_id":0,"documentdbType":{"$type":"$documentdb"},"binaryVersionType":{"$type":"$documentdb.binaryVersion"}}')
+FROM (VALUES
+    ('{"documentdb":false}'),
+    ('{"documentdb":true}'),
+    ('{"documentdb":true,"documentdb":false}'),
+    ('{"documentdb":false,"documentdb":true}')
+) AS cases(spec);
+                  spec                  |                        bson_dollar_project                        
+----------------------------------------+-------------------------------------------------------------------
+ {"documentdb":false}                   | { "documentdbType" : "missing", "binaryVersionType" : "missing" }
+ {"documentdb":true}                    | { "documentdbType" : "object", "binaryVersionType" : "string" }
+ {"documentdb":true,"documentdb":false} | { "documentdbType" : "missing", "binaryVersionType" : "missing" }
+ {"documentdb":false,"documentdb":true} | { "documentdbType" : "object", "binaryVersionType" : "string" }
+(4 rows)
+
+-- Section toggles use BSON truthiness; the command value and unknown fields are ignored.
+SELECT spec, bson_dollar_project(server_status(spec::bson, :'additional_info'),
+    '{"_id":0,"assertsType":{"$type":"$asserts"},"mirroredReadsType":{"$type":"$mirroredReads"},"ok":1}')
+FROM (VALUES
+    ('{"serverStatus":false,"asserts":false,"mirroredReads":false}'),
+    ('{"asserts":0,"mirroredReads":0}'),
+    ('{"asserts":{"$numberLong":"0"},"mirroredReads":{"$numberDouble":"0.0"}}'),
+    ('{"asserts":{"$numberDecimal":"-0E+3"},"mirroredReads":null}'),
+    ('{"asserts":{"$undefined":true},"mirroredReads":{"$undefined":true}}'),
+    ('{"asserts":-1,"mirroredReads":0.5}'),
+    ('{"asserts":"","mirroredReads":""}'),
+    ('{"asserts":[],"mirroredReads":{}}'),
+    ('{"asserts":{"$numberDecimal":"1E-6176"},"mirroredReads":{"$numberDecimal":"1"}}'),
+    ('{"asserts":false,"asserts":true,"mirroredReads":true,"mirroredReads":false}'),
+    ('{"asserts":true,"asserts":false,"mirroredReads":false,"mirroredReads":true}'),
+    ('{"mirroredReads":1,"mirroredReads":0}'),
+    ('{"unknown":false}')
+) AS cases(spec);
+                                      spec                                       |                                        bson_dollar_project                                         
+---------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------------
+ {"serverStatus":false,"asserts":false,"mirroredReads":false}                    | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":0,"mirroredReads":0}                                                 | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":{"$numberLong":"0"},"mirroredReads":{"$numberDouble":"0.0"}}         | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":{"$numberDecimal":"-0E+3"},"mirroredReads":null}                     | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":{"$undefined":true},"mirroredReads":{"$undefined":true}}             | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":-1,"mirroredReads":0.5}                                              | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "object" }
+ {"asserts":"","mirroredReads":""}                                               | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "object" }
+ {"asserts":[],"mirroredReads":{}}                                               | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "object" }
+ {"asserts":{"$numberDecimal":"1E-6176"},"mirroredReads":{"$numberDecimal":"1"}} | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "object" }
+ {"asserts":false,"asserts":true,"mirroredReads":true,"mirroredReads":false}     | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "missing" }
+ {"asserts":true,"asserts":false,"mirroredReads":false,"mirroredReads":true}     | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "missing", "mirroredReadsType" : "object" }
+ {"mirroredReads":1,"mirroredReads":0}                                           | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "missing" }
+ {"unknown":false}                                                               | { "ok" : { "$numberDouble" : "1.0" }, "assertsType" : "object", "mirroredReadsType" : "missing" }
+(13 rows)
+
+SELECT bson_dollar_project(server_status(
+    '{"asserts":0,"connections":0,"extra_info":0,"globalLock":0,"locks":0,"logicalSessionRecordCache":0,"mem":0,"metrics":0,"network":0,"opcounters":0,"opcountersRepl":0,"storageEngine":0,"transactions":0,"catalogStats":0}',
+    :'additional_info'), '{"host":0,"version":0,"process":0,"pid":0,"uptime":0,"uptimeMillis":0,"uptimeEstimate":0,"localTime":0}');
+          bson_dollar_project           
+----------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT server_status(NULL, :'additional_info');
+ERROR:  serverStatus requires a specification and additionalInfo
+SELECT server_status('{}', NULL);
+ERROR:  serverStatus requires a specification and additionalInfo
+SELECT server_status('{}', '{}');
+ERROR:  additionalInfo requires field 'host'
+SELECT server_status('{}', '{"host":1}');
+ERROR:  The BSON field 'host' has an incorrect type 'int'; it should be of type 'string'.
+SELECT server_status('{}', '{"host":"first","host":"second"}');
+ERROR:  additionalInfo field 'host' must occur only once

@@ -6,21 +6,19 @@ SET documentdb.next_collection_id TO 9820000;
 SET documentdb.next_collection_index_id TO 9820000;
 \set VERBOSITY sqlstate
 
--- All five switches are registered, default on, and can be overridden.
+-- Validation switches are registered, default on, and can be overridden.
 SELECT name, setting, boot_val
 FROM pg_settings
 WHERE name IN (
     'documentdb.enable_bson_type_argument_validation',
     'documentdb.enable_read_concern_validation',
     'documentdb.enable_session_argument_validation',
-    'documentdb.enable_getmore_argument_validation',
-    'documentdb.enable_server_status_command')
+    'documentdb.enable_getmore_argument_validation')
 ORDER BY name;
 
 SET documentdb.enable_read_concern_validation TO off;
 SET documentdb.enable_session_argument_validation TO off;
 SET documentdb.enable_getmore_argument_validation TO off;
-SET documentdb.enable_server_status_command TO off;
 SET documentdb.enable_bson_type_argument_validation TO off;
 
 SELECT name, setting
@@ -29,8 +27,7 @@ WHERE name IN (
     'documentdb.enable_bson_type_argument_validation',
     'documentdb.enable_read_concern_validation',
     'documentdb.enable_session_argument_validation',
-    'documentdb.enable_getmore_argument_validation',
-    'documentdb.enable_server_status_command')
+    'documentdb.enable_getmore_argument_validation')
 ORDER BY name;
 
 -- Disabled BSON validation restores the legacy error codes and keyword support.
@@ -45,7 +42,6 @@ RESET documentdb.enable_bson_type_argument_validation;
 RESET documentdb.enable_read_concern_validation;
 RESET documentdb.enable_session_argument_validation;
 RESET documentdb.enable_getmore_argument_validation;
-RESET documentdb.enable_server_status_command;
 
 SELECT name, setting
 FROM pg_settings
@@ -53,8 +49,7 @@ WHERE name IN (
     'documentdb.enable_bson_type_argument_validation',
     'documentdb.enable_read_concern_validation',
     'documentdb.enable_session_argument_validation',
-    'documentdb.enable_getmore_argument_validation',
-    'documentdb.enable_server_status_command')
+    'documentdb.enable_getmore_argument_validation')
 ORDER BY name;
 
 -- Restoring the defaults reenables the strict backend behavior.

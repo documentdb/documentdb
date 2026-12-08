@@ -69,3 +69,4 @@ test: bson_text_meta_state_cleanup_tests
 test: commands_create_indexes_background_cron_delay
 # Administrative action validation does not require collection fixtures.
 test: commands_custom_action
+test: commands_server_status

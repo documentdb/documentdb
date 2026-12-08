@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/api_hooks_def.h
  *
@@ -21,6 +21,7 @@
 #include <utils/memutils.h>
 
 #include "metadata/collection.h"
+#include "io/bson_core.h"
 #include "update/update_hooks.h"
 #include "utils/string_view.h"
 
@@ -281,6 +282,10 @@ extern TryGetExtendedVersionRefreshQuery_HookType
 
 extern TryGetExtendedVersionRefreshQuery_HookType
 	try_get_extended_initialized_version_refresh_query_hook;
+
+/* Appends fields to the open documentdb serverStatus document. */
+typedef void (*AppendDocumentDBServerStatus_HookType)(pgbson_writer *writer);
+extern AppendDocumentDBServerStatus_HookType append_documentdb_server_status_hook;
 
 typedef void (*GetShardIdsAndNamesForCollection_HookType)(Oid relationOid, const
 														  char *tableName,

@@ -223,21 +223,13 @@ pub async fn process_request(
                 .await
         }
         RequestType::ServerStatus => {
-            if dynamic_config.enable_server_status_command() {
-                Ok(server_status::process(
-                    request_context,
-                    connection_context,
-                    &dynamic_config,
-                ))
-            } else {
-                Err(DocumentDBError::documentdb_error(
-                    ErrorCode::CommandNotSupported,
-                    format!(
-                        "Command '{}' not supported.",
-                        request_context.request_type().to_command_str()
-                    ),
-                ))
-            }
+            server_status::process(
+                request_context,
+                connection_context,
+                &dynamic_config,
+                pg_data_client,
+            )
+            .await
         }
         RequestType::DropIndexes => {
             indexing::process_drop_indexes(request_context, connection_context, pg_data_client)
@@ -652,26 +644,6 @@ mod tests {
                 } else {
                     result.expect("legacy session parsing");
                 }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn server_status_flag_controls_dispatch() {
-        let config = Arc::new(TestDynamicConfiguration::default());
-        let mut connection = connection(Arc::clone(&config)).await;
-        let command = rawdoc! { "serverStatus": 1, "$db": "admin" };
-        for enabled in [true, false, true] {
-            config.set_bool("enable_server_status_command", enabled);
-            let result = execute(&mut connection, &command).await;
-            if enabled {
-                let document = result.expect("serverStatus").as_json().expect("response");
-                assert!(document.contains_key("uptime"));
-            } else {
-                assert_eq!(
-                    result.expect_err("disabled").error_code(),
-                    ErrorCode::CommandNotSupported
-                );
             }
         }
     }

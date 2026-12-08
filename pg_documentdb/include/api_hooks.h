@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/api_hooks.h
  *
@@ -17,6 +18,7 @@
 #include <nodes/execnodes.h>
 
 #include "api_hooks_common.h"
+#include "io/bson_core.h"
 #include "metadata/collection.h"
 #include "utils/string_view.h"
 
@@ -269,6 +271,8 @@ void TryCustomParseAndValidateVectorQuerySpec(const char *key,
 
 char * TryGetExtendedVersionRefreshQuery(void);
 char * TryGetExtendedInitializedVersionRefreshQuery(void);
+
+void AppendDocumentDBServerStatus(pgbson_writer *writer);
 
 
 void AllowNestedDistributionInCurrentTransaction(void);
