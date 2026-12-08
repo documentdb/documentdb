@@ -530,6 +530,9 @@ SQL
     # Some other failure — restore the captured output for diagnostics
     # and propagate the failure so the wizard's overall trap fires.
     printf '%s\n' "${create_output}" >&2
+    # The steps before this one are kept and a rerun continues from them; without
+    # --admin-user a rerun of a named install would keep its (missing) admins.
+    echo "[documentdb-setup] ERROR: Creating admin user '${username}' failed. Re-run the same documentdb-setup command (add --admin-user $(printf '%q' "${username}") if it had none) once the error above is fixed; choose another password if it was refused." >&2
     return "${create_rc}"
 }
 

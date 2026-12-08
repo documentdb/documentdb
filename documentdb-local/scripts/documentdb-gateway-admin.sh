@@ -21,10 +21,30 @@ umask 077
 
 readonly PROG="documentdb-gateway-admin"
 
-# Temp file tracking for cleanup on exit
-_TEMP_FILES=()
-_cleanup_temp_files() { rm -f "${_TEMP_FILES[@]}" 2>/dev/null || true; }
+# Temp files stage the password and the requests built from it, so all of them
+# go in one private directory per run: on /run when it is writable tmpfs, else
+# where mktemp would put them.
+_TEMP_DIR=""
+_cleanup_temp_files() { [[ -z "${_TEMP_DIR}" ]] || rm -rf -- "${_TEMP_DIR}"; }
 trap _cleanup_temp_files EXIT
+
+# new_temp_file <var>: set <var> to a new empty file in that directory.
+new_temp_file() {
+    local _ddb_tmp_path parent="${TMPDIR:-/tmp}"
+    if [[ -z "${_TEMP_DIR}" ]]; then
+        if [[ -w /run && "$(stat -f -c %T /run 2>/dev/null)" == tmpfs ]]; then
+            parent=/run
+        fi
+        _TEMP_DIR="$(mktemp -d "${parent}/${PROG}.XXXXXXXXXX")" || return 1
+        # psql runs as PG_OWNER and opens the request files by path; its group
+        # may enter, but not list or replace entries, as root writes in here.
+        if (( EUID == 0 )) && id -u -- "${PG_OWNER}" >/dev/null 2>&1; then
+            chgrp "$(id -g -- "${PG_OWNER}")" "${_TEMP_DIR}" && chmod 0710 "${_TEMP_DIR}" || return 1
+        fi
+    fi
+    _ddb_tmp_path="$(mktemp "${_TEMP_DIR}/XXXXXXXXXX")" || return 1
+    printf -v "$1" '%s' "${_ddb_tmp_path}"
+}
 
 # ── Defaults ────────────────────────────────────────────────────────
 USERNAME=""
@@ -495,8 +515,7 @@ resolve_password_to_file() {
         local +x raw="" stripped
         documentdb_read_password raw "Password file ${PASSWORD_FILE}" < "${PASSWORD_FILE}" \
             || die "Cannot use --password-file ${PASSWORD_FILE} (see above)."
-        stripped="$(mktemp)" || die "Cannot create temp file."
-        _TEMP_FILES+=("${stripped}")
+        new_temp_file stripped || die "Cannot create temp file."
         chmod 600 "${stripped}"
         printf '%s' "${raw}" > "${stripped}"
         if [[ -n "${PG_OWNER}" ]] && id -u "${PG_OWNER}" >/dev/null 2>&1; then
@@ -513,8 +532,7 @@ resolve_password_to_file() {
         local +x tmp line=""
         documentdb_read_password line "The password on stdin" \
             || die "Cannot use the password from --password-stdin (see above)."
-        tmp="$(mktemp)" || die "Cannot create temp file for stdin password."
-        _TEMP_FILES+=("${tmp}")
+        new_temp_file tmp || die "Cannot create temp file for stdin password."
         chmod 600 "${tmp}"
         printf '%s' "${line}" > "${tmp}"
         # If the caller's PG_OWNER differs from the current user, make
@@ -549,8 +567,7 @@ cmd_create_user() {
     local psql_bin user_bson_file
     psql_bin="$(find_psql)"
 
-    user_bson_file="$(mktemp)"
-    _TEMP_FILES+=("${user_bson_file}")
+    new_temp_file user_bson_file || die "Cannot create temp file."
     chmod 600 "${user_bson_file}"
 
     # Previously the role list was
@@ -625,8 +642,7 @@ cmd_drop_user() {
     local psql_bin drop_bson_file
     psql_bin="$(find_psql)"
 
-    drop_bson_file="$(mktemp)"
-    _TEMP_FILES+=("${drop_bson_file}")
+    new_temp_file drop_bson_file || die "Cannot create temp file."
     chmod 600 "${drop_bson_file}"
 
     jq -cn --arg user "${USERNAME}" '{dropUser: $user, "$db": "admin"}' > "${drop_bson_file}"
@@ -723,8 +739,7 @@ cmd_reset_password() {
     #  2. Avoid invoking ALTER USER as the gateway role (since we go
     #  through the extension API anyway via update_user).
     local exists_check exists_err_file
-    exists_err_file="$(mktemp)"
-    _TEMP_FILES+=("${exists_err_file}")
+    new_temp_file exists_err_file || die "Cannot create temp file."
     # Capture stderr to a separate file rather than merging it (2>&1) into the
     # probed value: a benign stderr line (e.g. a sudo/runuser "could not change
     # directory to /root" warning) would otherwise pollute exists_check so the
@@ -741,8 +756,7 @@ SQL
         die "User '${USERNAME}' does not exist in database '${TARGET_DB}'. List existing users with: documentdb-gateway-admin list-users"
     fi
 
-    update_bson_file="$(mktemp)"
-    _TEMP_FILES+=("${update_bson_file}")
+    new_temp_file update_bson_file || die "Cannot create temp file."
     chmod 600 "${update_bson_file}"
 
     jq -cn \
@@ -847,8 +861,7 @@ cmd_check() {
     # index at all.
     if [[ -n "${required_ext}" ]]; then
         local am_ext_check am_err_file
-        am_err_file="$(mktemp)" || die "Cannot create a temporary file for the extension probe."
-        _TEMP_FILES+=("${am_err_file}")
+        new_temp_file am_err_file || die "Cannot create a temporary file for the extension probe."
         # Fail closed: with 2>/dev/null || true a permission error or dropped
         # connection is indistinguishable from a missing extension, and we would
         # report the extension MISSING in a healthy database. Same
