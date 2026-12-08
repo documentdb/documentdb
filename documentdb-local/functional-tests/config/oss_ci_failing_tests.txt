@@ -22,6 +22,7 @@
 # 2026-11-13: removed 2 collation strength-range cases fixed in the shared parser. Evidence: strict XPASS in build 246382911 main pass and all three recovery passes; no OSS lane execution claimed. Strict node-id count after removal: 12695.
 # 2026-11-17: restored the 2 collation strength-range cases removed on 2026-11-13: OSS CI still rejects the collation option with code 115. Moved hidden-index unhide_resets_counter to the flaky list (strict XPASS once, failed on rerun).
 # 2026-12-01: removed all_punct_whitespace_equals_empty after the BSON comparison fix. The pinned case passes with collation enabled. Strict node-id count after removal: 12697.
+# 2026-12-08: suite pin 4177489 adds smoke tests for unsupported $score, $scoreFusion, $similarity*, $$USER_ROLES and $median/$percentile/$minMaxScaler window operators, and a time series killCursors case. Restored all_punct_whitespace_equals_empty: OSS CI still rejects the collation option with code 115. Removed 6 killCursors maxTimeMS cases and the usersInfo smoke test (strict XPASS on every shard). Strict node-id count: 12690.
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-agnostic_empty_pipeline]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-agnostic_list_local_sessions]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_agnostic.py::test_aggregate_agnostic[documentdb-documents_with_string_collection]
@@ -775,6 +776,7 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/optio
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_shifted_strength3_punct]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_shifted_strength3_space]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-alternate_shifted_strength4_distinguished]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-all_punct_whitespace_equals_empty]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-maxvariable_no_effect_with_non_ignorable]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-maxvariable_null_uses_default_punct]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/collation/options/test_options_alternate.py::test_collation_alternate[documentdb-nbsp_classified_as_punctuation]
@@ -3881,6 +3883,7 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/command
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_lifecycle.py::test_killCursors_list_collections_cursor[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_lifecycle.py::test_killCursors_list_indexes_cursor[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_lifecycle.py::test_killCursors_tailable_cursor[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_lifecycle.py::test_killCursors_timeseries_cursor[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_decimal128_max]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_decimal128_negative_zero]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_decimal128_zero]
@@ -3891,17 +3894,11 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/command
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_decimal128_overflow]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_decimal128_positive_infinity]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_nan]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_negative]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_negative_infinity]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_negative_nan]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_overflow]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_double_positive_infinity]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_fractional_decimal128]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_fractional_double]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_int32_negative]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_int32_overflow]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_int64_negative]
-docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_maxtimems.py::test_killCursors_maxtimems[documentdb-maxtimems_value_int64_overflow]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_options.py::test_killCursors_options[documentdb-null_max_time_ms]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_options.py::test_killCursors_options[documentdb-unrecognized_field]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/cursors/commands/killCursors/test_killCursors_options.py::test_killCursors_options[documentdb-writeconcern_rejected]
@@ -11181,7 +11178,6 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/system/security/auth
 docdb_functional_tests/documentdb_tests/compatibility/tests/system/security/authorization/user/commands/grantRolesToUser/test_smoke_grantRolesToUser.py::test_smoke_grantRolesToUser[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/system/security/authorization/user/commands/revokeRolesFromUser/test_smoke_revokeRolesFromUser.py::test_smoke_revokeRolesFromUser[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/system/security/authorization/user/commands/updateUser/test_smoke_updateUser.py::test_smoke_updateUser[documentdb]
-docdb_functional_tests/documentdb_tests/compatibility/tests/system/security/authorization/user/commands/usersInfo/test_smoke_usersInfo.py::test_smoke_usersInfo[documentdb]
 # Convoy-family coverage restored (GitHub runs 30667428483 + 30675941033, two-run rule):
 # these families are skipped only where runner capacity makes background index
 # builds convoy; on these runners they execute clean (0 tests >60s, no worker
@@ -12540,6 +12536,10 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expres
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/variable/system_variables/root/test_root_expression_context.py::test_root_in_redact_condition[documentdb-descend_else_prune]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/variable/system_variables/test_system_variables_cluster_time_expression_engine.py::test_cluster_time_availability[documentdb-direct_reference]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/variable/system_variables/test_system_variables_cluster_time_expression_engine.py::test_cluster_time_availability[documentdb-type_operator]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/variable/system_variables/user_roles/test_smoke_user_roles.py::test_smoke_user_roles[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/vector_similarity/similarityCosine/test_smoke_similarityCosine.py::test_smoke_similarityCosine[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/vector_similarity/similarityDotProduct/test_smoke_similarityDotProduct.py::test_smoke_similarityDotProduct[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/expressions/vector_similarity/similarityEuclidean/test_smoke_similarityEuclidean.py::test_smoke_similarityEuclidean[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/facet/test_facet_collation.py::test_facet_collation[documentdb-applies_to_subpipeline_match]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/facet/test_facet_collation.py::test_facet_collation[documentdb-applies_to_subpipeline_sortByCount]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/facet/test_facet_errors.py::test_facet_errors[documentdb-changeStreamSplitLargeEvent]
@@ -12679,10 +12679,15 @@ docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/bucketAuto/test_bucketAuto_output_errors.py::test_bucketAuto_output_errors[documentdb-output_id_non_accumulator_int]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/setWindowFields/test_setWindowFields_documents_frame_errors.py::test_bounded_documents_window_with_null_sortby[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/setWindowFields/test_setWindowFields_range_frame_errors.py::test_range_null_sortby[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/score/test_smoke_score.py::test_smoke_score[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/stages/scoreFusion/test_smoke_scoreFusion.py::test_smoke_scoreFusion[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/denseRank/test_window_denseRank_argument_validation.py::test_denseRank_second_operator_in_output_field_errors[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/denseRank/test_window_denseRank_argument_validation.py::test_denseRank_unknown_key_in_output_field_errors[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/rank/test_window_rank_argument_validation.py::test_rank_second_operator_in_output_field_errors[documentdb]
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/rank/test_window_rank_argument_validation.py::test_rank_unknown_key_in_output_field_errors[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/median/test_smoke_window_median.py::test_smoke_window_median[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/minMaxScaler/test_smoke_window_minMaxScaler.py::test_smoke_window_minMaxScaler[documentdb]
+docdb_functional_tests/documentdb_tests/compatibility/tests/core/operator/window/percentile/test_smoke_window_percentile.py::test_smoke_window_percentile[documentdb]
 
 # --- added by functional_gate.py reconcile ---
 docdb_functional_tests/documentdb_tests/compatibility/tests/core/aggregation/commands/aggregate/test_aggregate_collation.py::test_aggregate_collation[documentdb-collation_empty_doc]
