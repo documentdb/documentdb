@@ -10,6 +10,7 @@
 
 <!-- changelog v1.4-0 slot 5 -->
 * Add a `server_status` command that accepts gateway identity in a separate BSON document, reports `process: "mongod"` and the current time from the backend, and preserves diagnostic sections and section toggles, using the last value for repeated opt-in toggles; expose binary-version diagnostics in an opt-in `documentdb` section with an augmentation hook; make the gateway command always available. *[Feature]*
+* Harden gateway authentication input handling: reject SASL SCRAM payloads with duplicate attributes, an empty username or nonce, or a non-ASCII GS2 header, and reject messages between the 250,000-byte pre-authentication limit and the maximum message size with `BadValue` from the wire header without reading the body, including after authentication expires on an idle connection. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 6 -->
 

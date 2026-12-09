@@ -94,7 +94,7 @@ fn request_message_size(authenticated: bool, header: &Header) -> Result<usize> {
 
     if !authenticated && header.message_length() > crate::protocol::MAX_PRE_AUTH_MESSAGE_SIZE_BYTES
     {
-        return Err(DocumentDBError::message_size_exceeded());
+        return Err(DocumentDBError::pre_auth_message_size_exceeded());
     }
 
     Ok(message_size)
@@ -1277,7 +1277,7 @@ mod tests {
 
         let error = request_message_size(false, &header)
             .expect_err("oversized pre-auth message should be rejected");
-        assert_eq!(error.error_code(), crate::error::ErrorCode::InvalidLength);
+        assert_eq!(error.error_code(), crate::error::ErrorCode::BadValue);
     }
 
     #[test]

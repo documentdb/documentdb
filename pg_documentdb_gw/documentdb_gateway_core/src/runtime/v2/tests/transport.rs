@@ -10,13 +10,18 @@
 
 //! Tests serial transport request processing and error framing.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use nacelle::core::{NacelleError, NacelleResourceLimitReason};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    auth::{
+        AuthenticationHandler, AuthenticationManager, AuthenticationResult, AuthenticationSuccess,
+    },
+    context::{ConnectionContext, RequestContext},
     error::ErrorCode,
     protocol::{
         header::Header, opcode::OpCode, MAX_MESSAGE_SIZE_BYTES, MAX_PRE_AUTH_MESSAGE_SIZE_BYTES,
@@ -30,8 +35,219 @@ use crate::{
         },
         wire,
     },
-    testing::{assert_error_response, malformed_sasl_start_document},
+    security::principal::Principal,
+    testing::{
+        assert_error_response, malformed_sasl_start_document,
+        test_connection_context_with_authentication_manager,
+    },
+    time::EpochClock,
 };
+
+#[derive(Debug)]
+struct TestLogin {
+    expires_at: Option<u64>,
+}
+
+#[async_trait]
+impl AuthenticationHandler for TestLogin {
+    async fn handle_authenticate(
+        &self,
+        _connection: &mut ConnectionContext,
+        _request: &RequestContext<'_>,
+    ) -> crate::error::Result<AuthenticationResult> {
+        Ok(AuthenticationResult::Success(AuthenticationSuccess::new(
+            Principal::new("runtime-test", 42),
+            Vec::new(),
+            "TEST",
+            String::new(),
+            self.expires_at,
+            None,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn serial_transport_pre_auth_limit_tracks_login_and_logout() {
+    let mut manager = AuthenticationManager::default();
+    manager
+        .register_scheme("TEST", Box::new(TestLogin { expires_at: None }))
+        .unwrap();
+    let service = test_connection_context_with_authentication_manager(
+        false,
+        Arc::new(TestDynamicConfiguration::default()),
+        None,
+        manager,
+    )
+    .await
+    .service_context
+    .as_ref()
+    .clone();
+    let (mut client, server) =
+        start_serial_test_connection(service.clone(), CancellationToken::new());
+    let login = build_op_msg_request_with_document(
+        &bson::doc! { "saslStart": 1, "mechanism": "TEST", "$db": "admin" },
+        1,
+        0,
+    );
+    client.write_all(&login).await.unwrap();
+    let response = read_wire_response(&mut client).await;
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_eq!(document.get_f64("ok"), Ok(1.0), "{document:?}");
+
+    // Authenticating this connection must not lift another connection's limit.
+    let (mut other, other_server) = start_serial_test_connection(service, CancellationToken::new());
+    let large_logout = build_op_msg_request_with_document(
+        &bson::doc! { "logout": 1, "$db": "admin", "comment": "x".repeat(300_000) },
+        2,
+        0,
+    );
+    other
+        .write_all(&large_logout[..Header::LENGTH + 4])
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), read_wire_response(&mut other))
+        .await
+        .unwrap();
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_error_response(&document, ErrorCode::BadValue);
+    drop(other);
+    assert!(other_server.await.unwrap().is_err());
+
+    client.write_all(&large_logout).await.unwrap();
+    let response = read_wire_response(&mut client).await;
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_eq!(document.get_f64("ok"), Ok(1.0), "{document:?}");
+
+    client
+        .write_all(&large_logout[..Header::LENGTH + 4])
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), read_wire_response(&mut client))
+        .await
+        .unwrap();
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_error_response(&document, ErrorCode::BadValue);
+    drop(client);
+    assert!(server.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn serial_transport_rejects_oversized_header_after_idle_auth_expiry() {
+    // The global coarse clock's updater belongs to its initializing runtime.
+    // Isolate this wall-clock test from other tests that have dropped that runtime.
+    const CHILD: &str = "DOCUMENTDB_IDLE_EXPIRY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "runtime::v2::tests::transport::serial_transport_rejects_oversized_header_after_idle_auth_expiry",
+            "--nocapture",
+        ]).env(CHILD, "1").kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+            .await
+            .expect("isolated expiry test must finish")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_idle_expiry_rejection().await;
+}
+
+async fn assert_idle_expiry_rejection() {
+    // The coarse clock has one-second resolution, so a one-second window can already
+    // be over after setup and login. Three seconds leaves at least two of margin.
+    let expires_at = EpochClock::almost_now_timestamp() + 3;
+    let mut manager = AuthenticationManager::default();
+    manager
+        .register_scheme(
+            "TEST",
+            Box::new(TestLogin {
+                expires_at: Some(expires_at),
+            }),
+        )
+        .unwrap();
+    let service = test_connection_context_with_authentication_manager(
+        false,
+        Arc::new(TestDynamicConfiguration::default()),
+        None,
+        manager,
+    )
+    .await
+    .service_context
+    .as_ref()
+    .clone();
+    let (mut client, server) = start_serial_test_connection(service, CancellationToken::new());
+    client
+        .write_all(&build_op_msg_request_with_document(
+            &bson::doc! { "saslStart": 1, "mechanism": "TEST", "$db": "admin" },
+            1,
+            0,
+        ))
+        .await
+        .unwrap();
+    let response = read_wire_response(&mut client).await;
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_eq!(document.get_f64("ok"), Ok(1.0), "{document:?}");
+    assert_eq!(document.get_bool("done"), Ok(true));
+    assert!(EpochClock::almost_now_timestamp() < expires_at);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while EpochClock::almost_now_timestamp() < expires_at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("authentication must expire while the connection is idle");
+
+    let mut header = [0_u8; Header::LENGTH + 4];
+    header[..4]
+        .copy_from_slice(&(crate::protocol::MAX_PRE_AUTH_MESSAGE_SIZE_BYTES + 1).to_le_bytes());
+    header[4..8].copy_from_slice(&2_i32.to_le_bytes());
+    header[12..16].copy_from_slice(&(OpCode::Msg as i32).to_le_bytes());
+    // The OP_MSG flag word decides whether a reply is allowed, so nothing is sent before it.
+    client.write_all(&header[..Header::LENGTH]).await.unwrap();
+    let mut early = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), client.read(&mut early))
+            .await
+            .is_err(),
+        "no reply may precede the OP_MSG flag word"
+    );
+    client.write_all(&header[Header::LENGTH..]).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), read_wire_response(&mut client))
+        .await
+        .expect("expired authentication must reject an oversized header without its body");
+    assert_eq!(decode_header(&response).unwrap().response_to(), 2);
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_error_response(&document, ErrorCode::BadValue);
+    drop(client);
+    assert!(server.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn serial_transport_accepts_exact_pre_auth_frame_limit() {
+    let service = test_service_context(TestDynamicConfiguration::default()).await;
+    let (mut client, server) = start_serial_test_connection(service, CancellationToken::new());
+    let mut document = bson::doc! { "logout": 1, "$db": "admin", "comment": "" };
+    let overhead = build_op_msg_request_with_document(&document, 1, 0).len();
+    document.insert(
+        "comment",
+        "x".repeat(crate::protocol::MAX_PRE_AUTH_MESSAGE_USIZE_BYTES - overhead),
+    );
+    let request = build_op_msg_request_with_document(&document, 1, 0);
+    client.write_all(&request).await.unwrap();
+    let response = read_wire_response(&mut client).await;
+    let document = bson::Document::from_reader(&response[wire::op_msg_prefix_length()..]).unwrap();
+    assert_eq!(document.get_f64("ok"), Ok(1.0), "{document:?}");
+    drop(client);
+    server.await.unwrap().unwrap();
+}
 
 #[tokio::test]
 async fn serial_transport_processes_and_frames_request() {

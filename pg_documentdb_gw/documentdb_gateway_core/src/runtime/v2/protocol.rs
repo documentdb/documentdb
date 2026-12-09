@@ -13,6 +13,7 @@
 use std::{
     fmt::{Display, Formatter},
     net::IpAddr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -243,6 +244,22 @@ fn decode_error_request(
     }
 }
 
+/// Records whether the last body-size check on this connection applied the
+/// pre-authentication limit.
+///
+/// `max_request_body_bytes` sees the connection state but `error_response` does
+/// not, so this carries the decision between them. Nacelle serves each
+/// connection serially, so the flag always describes the request being failed.
+/// Cloning yields a cleared flag so a protocol template never shares it.
+#[derive(Debug, Default)]
+struct PreAuthBodyLimit(AtomicBool);
+
+impl Clone for PreAuthBodyLimit {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct GatewayWireProtocol {
     service_context: ServiceContext,
@@ -252,6 +269,7 @@ pub(super) struct GatewayWireProtocol {
     connection_id: Option<Uuid>,
     server_certificate_thumbprint: Option<String>,
     tls_server_name: Option<String>,
+    pre_auth_body_limit: PreAuthBodyLimit,
 }
 
 impl GatewayWireProtocol {
@@ -271,6 +289,7 @@ impl GatewayWireProtocol {
             connection_id: None,
             server_certificate_thumbprint: None,
             tls_server_name: None,
+            pre_auth_body_limit: PreAuthBodyLimit::default(),
         }
     }
 
@@ -330,10 +349,17 @@ impl Protocol for GatewayWireProtocol {
         state: &Self::ConnectionState,
         default_limit: usize,
     ) -> usize {
-        if state.is_authenticated() {
-            default_limit
-        } else {
+        let pre_auth = !state.is_authenticated();
+        // Write only on transitions so steady-state requests do not dirty the line.
+        if self.pre_auth_body_limit.0.load(Ordering::Relaxed) != pre_auth {
+            self.pre_auth_body_limit
+                .0
+                .store(pre_auth, Ordering::Relaxed);
+        }
+        if pre_auth {
             gateway_pre_auth_max_body_bytes().min(default_limit)
+        } else {
+            default_limit
         }
     }
 
@@ -400,7 +426,7 @@ impl Protocol for GatewayWireProtocol {
         {
             return None;
         }
-        let error = documentdb_error_from_runtime_error(error);
+        let error = response_error(self.pre_auth_body_limit.0.load(Ordering::Relaxed), error);
         let response = error_to_raw_document_buf(&error, "");
         let mut bytes = BytesMut::new();
         let mut dst = FrameBuffer::new(&mut bytes, gateway_max_frame_len());
@@ -414,6 +440,20 @@ impl Protocol for GatewayWireProtocol {
         }
         Some(TcpCompletion::new(bytes.freeze(), ()))
     }
+}
+
+/// Maps a runtime failure to the error returned to the client, reporting a
+/// body over the pre-authentication limit as `BadValue`.
+pub(super) fn response_error(pre_auth_body_limit: bool, error: &NacelleError) -> DocumentDBError {
+    if pre_auth_body_limit
+        && matches!(
+            error,
+            NacelleError::ResourceLimit(NacelleResourceLimitReason::RequestBodyBytes)
+        )
+    {
+        return DocumentDBError::pre_auth_message_size_exceeded();
+    }
+    documentdb_error_from_runtime_error(error)
 }
 
 pub(super) fn documentdb_error_from_runtime_error(error: &NacelleError) -> DocumentDBError {
@@ -483,7 +523,7 @@ fn connection_peer_ip(connection: &ConnectionInfo) -> String {
 
 #[must_use]
 const fn gateway_pre_auth_max_body_bytes() -> usize {
-    MAX_PRE_AUTH_MESSAGE_USIZE_BYTES
+    MAX_PRE_AUTH_MESSAGE_USIZE_BYTES - Header::LENGTH
 }
 
 #[must_use]

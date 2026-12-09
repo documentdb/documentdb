@@ -91,6 +91,101 @@ async fn invoke(
         .map_err(|error| DocumentDBError::internal_error(error.to_string()))
 }
 
+async fn connection_with_database(database: &Arc<Database>) -> ConnectionContext {
+    let mut manager = AuthenticationManager::default();
+    manager
+        .register_scheme(
+            SCRAM_SHA256_SCHEME,
+            Box::new(ScramAuthenticationHandler::with_executor(
+                Arc::<Database>::clone(database),
+            )),
+        )
+        .unwrap();
+    test_connection_context_with_authentication_manager(
+        false,
+        Arc::new(TestDynamicConfiguration::default()),
+        None,
+        manager,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn malformed_first_messages_are_rejected_before_database_lookup() {
+    for payload in [
+        "n,,n=,r=client",
+        "n,,n=user,r=",
+        "n,,n=user,n=user,r=client",
+        "n,,n=user,r=first,r=last",
+        "n,\u{e9},n=user,r=client",
+    ] {
+        let database = Arc::new(Database {
+            responses: Mutex::new(VecDeque::new()),
+            arguments: Mutex::new(Vec::new()),
+        });
+        let mut connection = connection_with_database(&database).await;
+        let error = invoke(&mut connection, RequestType::SaslStart, payload.to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            ErrorCode::AuthenticationFailed,
+            "{payload}"
+        );
+        assert!(!connection.user().is_authenticated());
+        assert!(connection.user().metadata(SCRAM_SHA256_SCHEME).is_none());
+        assert!(database.arguments.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn duplicate_final_attributes_clear_conversation_without_verifying_proof() {
+    for key in ["r", "p", "c", "n"] {
+        let bson_type = Type::new("bson".to_owned(), 9999, Kind::Simple, "public".to_owned());
+        let salt = test_postgres_row(
+            bson_type,
+            bson::to_vec(&doc! { "ok": 1, "salt": "salt", "iterations": 4096 }).unwrap(),
+        )
+        .await;
+        let database = Arc::new(Database {
+            responses: Mutex::new(VecDeque::from([Ok(vec![salt])])),
+            arguments: Mutex::new(Vec::new()),
+        });
+        let mut connection = connection_with_database(&database).await;
+        let first = invoke(
+            &mut connection,
+            RequestType::SaslStart,
+            "n,,n=user,r=client".to_owned(),
+        )
+        .await
+        .unwrap();
+        let challenge = std::str::from_utf8(first.get_binary_generic("payload").unwrap()).unwrap();
+        let nonce = challenge
+            .split(',')
+            .next()
+            .unwrap()
+            .strip_prefix("r=")
+            .unwrap();
+        let extra = match key {
+            "r" => format!("r={nonce}"),
+            "p" => "p=proof".to_owned(),
+            "c" => "c=biws".to_owned(),
+            _ => "n=user,n=user".to_owned(),
+        };
+        let error = invoke(
+            &mut connection,
+            RequestType::SaslContinue,
+            format!("c=biws,r={nonce},p=proof,{extra}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.error_code(), ErrorCode::AuthenticationFailed, "{key}");
+        assert!(!connection.user().is_authenticated());
+        assert!(connection.user().metadata(SCRAM_SHA256_SCHEME).is_none());
+        assert_eq!(database.arguments.lock().unwrap().len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn injected_executor_preserves_scram_conversation_and_principal() {
     let bson_type = Type::new("bson".to_owned(), 9999, Kind::Simple, "public".to_owned());

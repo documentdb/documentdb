@@ -243,3 +243,21 @@ fn request_body_limit_maps_to_invalid_length() {
         crate::protocol::MESSAGE_SIZE_EXCEEDED_ERROR
     );
 }
+
+#[test]
+fn request_body_limit_maps_to_bad_value_only_under_pre_auth_limit() {
+    let limit = NacelleError::ResourceLimit(NacelleResourceLimitReason::RequestBodyBytes);
+
+    let pre_auth = protocol::response_error(true, &limit);
+    assert_eq!(pre_auth.error_code(), crate::error::ErrorCode::BadValue);
+    assert_eq!(
+        pre_auth.error_message_user(),
+        crate::protocol::MESSAGE_SIZE_EXCEEDED_ERROR
+    );
+
+    let authenticated = protocol::response_error(false, &limit);
+    assert_eq!(
+        authenticated.error_code(),
+        crate::error::ErrorCode::InvalidLength
+    );
+}

@@ -272,11 +272,8 @@ fn parse_sasl_payload<'a>(
     })?;
 
     if with_header {
-        if payload.len() < 3 {
-            return Err(DocumentDBError::sasl_payload_invalid());
-        }
-        match &payload[0..=2] {
-            "n,," | "p,," | "y,," => (),
+        match payload.get(..3) {
+            Some("n,," | "p,," | "y,,") => (),
             _ => return Err(DocumentDBError::sasl_payload_invalid()),
         }
         payload = &payload[3..];
@@ -294,16 +291,19 @@ fn parse_sasl_payload<'a>(
             .find('=')
             .ok_or_else(DocumentDBError::sasl_payload_invalid)?;
         let (key, value) = (&field[..separator], &field[separator + 1..]);
-        match key {
-            "n" => scram_payload.username = Some(value),
-            "r" => scram_payload.nonce = Some(value),
-            "p" => scram_payload.proof = Some(value),
-            "c" => scram_payload.channel_binding = Some(value),
+        let slot = match key {
+            "n" => &mut scram_payload.username,
+            "r" => &mut scram_payload.nonce,
+            "p" => &mut scram_payload.proof,
+            "c" => &mut scram_payload.channel_binding,
             _ => {
                 return Err(DocumentDBError::authentication_failed(
                     "Sasl payload was invalid.".to_owned(),
                 ))
             }
+        };
+        if (matches!(key, "n" | "r") && value.is_empty()) || slot.replace(value).is_some() {
+            return Err(DocumentDBError::sasl_payload_invalid());
         }
     }
 

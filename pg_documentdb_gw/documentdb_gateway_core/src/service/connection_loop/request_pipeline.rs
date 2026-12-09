@@ -201,7 +201,7 @@ where
     if !connection_context.user().is_authenticated()
         && message_length > usize::try_from(MAX_PRE_AUTH_MESSAGE_SIZE_BYTES).unwrap_or(250_000)
     {
-        let error = DocumentDBError::message_size_exceeded();
+        let error = DocumentDBError::pre_auth_message_size_exceeded();
         error_reply::reply_with_request_error(
             connection_context,
             &header,

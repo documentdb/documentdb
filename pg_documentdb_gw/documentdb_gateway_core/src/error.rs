@@ -311,6 +311,17 @@ impl DocumentDBError {
         )
     }
 
+    /// Reports a message over the pre-authentication size limit.
+    ///
+    /// Uses `BadValue`, the code for other invalid header lengths, rather than
+    /// the `InvalidLength` of [`Self::message_size_exceeded`]: the length is
+    /// rejected for the connection's authentication state, not for exceeding
+    /// the maximum message size.
+    #[must_use]
+    pub fn pre_auth_message_size_exceeded() -> Self {
+        Self::bad_value(crate::protocol::MESSAGE_SIZE_EXCEEDED_ERROR.to_owned())
+    }
+
     #[must_use]
     pub fn internal_error(error_message_internal: String) -> Self {
         Self::new_documentdb_error(
