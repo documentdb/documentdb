@@ -6,6 +6,7 @@
 targetFile=$1
 pg_version=$2
 citus_major_version=${3:-0}
+pg16_citus_major_version=${4:-$citus_major_version}
 
 source="${BASH_SOURCE[0]}"
 
@@ -48,6 +49,12 @@ if (( $citus_major_version >= 14 )); then
     sed -i -e "s/!CITUS_14_OR_HIGHER!/_citus14/g" $targetFile
 else
     sed -i -e "s/!CITUS_14_OR_HIGHER!//g" $targetFile
+fi
+
+if (( $pg_version == 16 && $pg16_citus_major_version >= 14 )); then
+    sed -i -e "s/!PG16_CITUS_14_OR_HIGHER!/_citus14/g" $targetFile
+else
+    sed -i -e "s/!PG16_CITUS_14_OR_HIGHER!//g" $targetFile
 fi
 
 # !PG16_OR_LOWER!: run the test only on pg<=16; drop the whole schedule line on pg>=17.

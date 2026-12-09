@@ -16,6 +16,10 @@ PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
 pg_major_version := $(shell $(PG_CONFIG) --version | awk -F' ' '{ print $$2 }' | awk -F'.' '{ print $$1 }')
+citus_major_version ?= $(shell grep '^default_version' $(shell $(PG_CONFIG) --sharedir)/extension/citus.control | cut -d"'" -f2 | cut -d'.' -f1)
+# Preserve the generic Citus routes that distributed schedules used before
+# PG16 gained a Citus-specific experimental baseline.
+schedule_citus_major_version := 0
 
 EXTENSIONLOAD :=  --load-extension=tsm_system_rows --load-extension=pg_cron --load-extension=vector --load-extension=postgis --load-extension citus  --load-extension=documentdb_core --load-extension=documentdb --load-extension=documentdb_distributed --load-extension documentdb_extended_rum
 
@@ -72,8 +76,8 @@ generate_version_schedule:
 	@mkdir -p log
 	@cp basic_schedule_core log/basic_schedule_$(pg_major_version)
 	@cp basic_multinode_schedule_core log/basic_multinode_schedule_$(pg_major_version)
-	@./mutate_schedule.sh log/basic_schedule_$(pg_major_version) $(pg_major_version)
-	@./mutate_schedule.sh log/basic_multinode_schedule_$(pg_major_version) $(pg_major_version)
+	@./mutate_schedule.sh log/basic_schedule_$(pg_major_version) $(pg_major_version) $(schedule_citus_major_version) $(citus_major_version)
+	@./mutate_schedule.sh log/basic_multinode_schedule_$(pg_major_version) $(pg_major_version) $(schedule_citus_major_version) $(citus_major_version)
 
 # Ensure nested results directories exist for multinode schedules
 prepare_multinode_dirs:

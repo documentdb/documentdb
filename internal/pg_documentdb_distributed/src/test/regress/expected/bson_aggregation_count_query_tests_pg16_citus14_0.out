@@ -1,0 +1,344 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+\i sql/bson_aggregation_count_query_tests.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
+SET citus.next_shard_id TO 58000000;
+SET documentdb.next_collection_id TO 58000;
+SET documentdb.next_collection_index_id TO 58000;
+SELECT COUNT(documentdb_api.insert_one('countdb', 'countcoll', bson_build_document('_id'::text, i, 'value'::text, i))) FROM generate_series(1, 200) i;
+psql:sql/bson_aggregation_count_query_tests.sql:9: NOTICE:  creating collection
+ count 
+---------------------------------------------------------------------
+   200
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('countdb', '{ "createIndexes": "countcoll", "indexes": [ { "key": { "a": 1 }, "name": "a_1" }] }', TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+---------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+ANALYZE documentdb_data.documents_58001;
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll" }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "200" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll" }');
+                                                                       QUERY PLAN                                                                        
+---------------------------------------------------------------------
+ Function Scan on documentdb_api_internal.coll_stats_aggregation collection
+   Output: bson_dollar_merge_documents(bson_dollar_project(document, '{ "n" : "$count" }'::bson), '{ "ok" : { "$numberDouble" : "1.0" } }'::bson, false)
+   Function Call: coll_stats_aggregation('countdb'::text, 'countcoll'::text, '{ "count" : {  } }'::bson)
+(3 rows)
+
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {} }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "200" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {} }');
+                                                                       QUERY PLAN                                                                        
+---------------------------------------------------------------------
+ Function Scan on documentdb_api_internal.coll_stats_aggregation collection
+   Output: bson_dollar_merge_documents(bson_dollar_project(document, '{ "n" : "$count" }'::bson), '{ "ok" : { "$numberDouble" : "1.0" } }'::bson, false)
+   Function Call: coll_stats_aggregation('countdb'::text, 'countcoll'::text, '{ "count" : {  } }'::bson)
+(3 rows)
+
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {}, "limit": 1000 }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "200" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {}, "limit": 1000 }');
+                                 QUERY PLAN                                  
+---------------------------------------------------------------------
+ Aggregate
+   Output: bsoncommandcount(1)
+   ->  Limit
+         Output: NULL::bson
+         ->  Seq Scan on documentdb_data.documents_58001_58000002 collection
+               Output: NULL::bson
+(6 rows)
+
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {}, "limit": 100 }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "100" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {}, "limit": 100 }');
+                                 QUERY PLAN                                  
+---------------------------------------------------------------------
+ Aggregate
+   Output: bsoncommandcount(1)
+   ->  Limit
+         Output: NULL::bson
+         ->  Seq Scan on documentdb_data.documents_58001_58000002 collection
+               Output: NULL::bson
+(6 rows)
+
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysTrue": 1 } }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "200" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysTrue": 1 } }');
+                                      QUERY PLAN                                       
+---------------------------------------------------------------------
+ Aggregate
+   Output: bsoncommandcount(1)
+   ->  Seq Scan on documentdb_data.documents_58001_58000002 collection
+         Output: collection.shard_key_value, collection.object_id, collection.document
+(4 rows)
+
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysFalse": 1 } }');
+                               document                               
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "0" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": { "$alwaysFalse": 1 } }');
+           QUERY PLAN           
+---------------------------------------------------------------------
+ Aggregate
+   Output: bsoncommandcount(1)
+   ->  Result
+         One-Time Filter: false
+(4 rows)
+
+-- Cache-resize diagnostics are normalized; suppress their query-position details.
+\set VERBOSITY terse
+BEGIN;
+set local client_min_messages to DEBUG1;
+set local documentdb.forceRunDiagnosticCommandInline to on;
+-- here we only query count metadata
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {} }');
+psql:sql/bson_aggregation_count_query_tests.sql:40: DEBUG:  executing "SELECT array_agg(shardid) FROM pg_dist_shard WHERE logicalrelid = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:40: DEBUG:  executing "SELECT SUM(reltuples)::int8 FROM pg_catalog.pg_class WHERE oid =ANY ($1) AND reltuples > 0" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:40: DEBUG:  executing "SELECT SUM(pg_catalog.pg_stat_get_live_tuples(oid))::int8 FROM unnest($1) oid" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:40: DEBUG:  [collStats] Taking count from live stats
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "200" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- here we get storage & index sizes
+SELECT documentdb_api.coll_stats('countdb', 'countcoll');
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT array_agg(shardid) FROM pg_dist_shard WHERE logicalrelid = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT SUM(reltuples)::int8 FROM pg_catalog.pg_class WHERE oid =ANY ($1) AND reltuples > 0" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT SUM(pg_catalog.pg_stat_get_live_tuples(oid))::int8 FROM unnest($1) oid" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT SUM(pg_catalog.pg_total_relation_size(r))::int8, SUM(pg_catalog.pg_table_size(r))::int8 FROM unnest($1) r" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT AVG(s.avg_width)::int4 AS avg_width FROM pg_catalog.pg_stats s  WHERE s.schemaname = $2 AND s.tablename =ANY ($1) and s.attname = 'document'" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT avg(raw_size)::float8, avg(stored_size)::float8, count(*)::bigint FROM ( SELECT length(document::bytea) AS raw_size, pg_column_size(document) AS stored_size FROM documentdb_data.documents_58001_58000002 TABLESAMPLE public.SYSTEM_ROWS(1000)) sample" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  [collStats] Taking count from live stats
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT array_agg((index_spec).index_name ORDER BY index_id) FROM documentdb_api_catalog.collection_indexes WHERE collection_id = 58001 AND documentdb_api_internal.index_build_is_in_progress(index_id)" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:43: DEBUG:  executing "SELECT array_agg((index_spec).index_name ORDER BY index_id) FROM documentdb_api_catalog.collection_indexes WHERE collection_id = 58001 AND (index_is_valid OR documentdb_api_internal.index_build_is_in_progress(index_id))" via SPI
+                                                                                                                                                                                                                                                                                 coll_stats                                                                                                                                                                                                                                                                                  
+---------------------------------------------------------------------
+ { "ns" : "countdb.countcoll", "size" : { "$numberInt" : "5000" }, "count" : { "$numberInt" : "200" }, "avgObjSize" : { "$numberDouble" : "25.0" }, "avgObjSizeStored" : { "$numberDouble" : "26.0" }, "storageSize" : { "$numberInt" : "49152" }, "nindexes" : { "$numberInt" : "2" }, "indexBuilds" : [  ], "totalIndexSize" : { "$numberInt" : "32768" }, "totalSize" : { "$numberInt" : "81920" }, "indexSizes" : { "_id_" : { "$numberLong" : "16384" }, "a_1" : { "$numberLong" : "16384" } }, "scaleFactor" : { "$numberInt" : "1" }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+-- test it out for collstats aggregation too
+SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [ { "$collStats": { "count": {} }} ] }');
+psql:sql/bson_aggregation_count_query_tests.sql:46: DEBUG:  executing "SELECT array_agg(shardid) FROM pg_dist_shard WHERE logicalrelid = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:46: DEBUG:  executing "SELECT SUM(reltuples)::int8 FROM pg_catalog.pg_class WHERE oid =ANY ($1) AND reltuples > 0" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:46: DEBUG:  executing "SELECT SUM(pg_catalog.pg_stat_get_live_tuples(oid))::int8 FROM unnest($1) oid" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:46: DEBUG:  [collStats] Taking count from live stats
+                              document                              
+---------------------------------------------------------------------
+ { "ns" : "countdb.countcoll", "count" : { "$numberInt" : "200" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [ { "$collStats": { "storageStats": {} }} ] }');
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT array_agg(shardid) FROM pg_dist_shard WHERE logicalrelid = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT SUM(reltuples)::int8 FROM pg_catalog.pg_class WHERE oid =ANY ($1) AND reltuples > 0" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT SUM(pg_catalog.pg_stat_get_live_tuples(oid))::int8 FROM unnest($1) oid" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT SUM(pg_catalog.pg_total_relation_size(r))::int8, SUM(pg_catalog.pg_table_size(r))::int8 FROM unnest($1) r" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT AVG(s.avg_width)::int4 AS avg_width FROM pg_catalog.pg_stats s  WHERE s.schemaname = $2 AND s.tablename =ANY ($1) and s.attname = 'document'" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT avg(raw_size)::float8, avg(stored_size)::float8, count(*)::bigint FROM ( SELECT length(document::bytea) AS raw_size, pg_column_size(document) AS stored_size FROM documentdb_data.documents_58001_58000002 TABLESAMPLE public.SYSTEM_ROWS(1000)) sample" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT (index_spec).index_name FROM documentdb_api_catalog.collection_indexes WHERE index_id = $1" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  [collStats] Taking count from live stats
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT array_agg((index_spec).index_name ORDER BY index_id) FROM documentdb_api_catalog.collection_indexes WHERE collection_id = 58001 AND documentdb_api_internal.index_build_is_in_progress(index_id)" via SPI
+psql:sql/bson_aggregation_count_query_tests.sql:48: DEBUG:  executing "SELECT array_agg((index_spec).index_name ORDER BY index_id) FROM documentdb_api_catalog.collection_indexes WHERE collection_id = 58001 AND (index_is_valid OR documentdb_api_internal.index_build_is_in_progress(index_id))" via SPI
+                                                                                                                                                                                                                                                                             document                                                                                                                                                                                                                                                                              
+---------------------------------------------------------------------
+ { "ns" : "countdb.countcoll", "storageStats" : { "size" : { "$numberInt" : "5000" }, "count" : { "$numberInt" : "200" }, "avgObjSize" : { "$numberDouble" : "25.0" }, "avgObjSizeStored" : { "$numberDouble" : "26.0" }, "storageSize" : { "$numberInt" : "49152" }, "nindexes" : { "$numberInt" : "2" }, "indexBuilds" : [  ], "totalIndexSize" : { "$numberInt" : "32768" }, "totalSize" : { "$numberInt" : "81920" }, "indexSizes" : { "_id_" : { "$numberLong" : "16384" }, "a_1" : { "$numberLong" : "16384" } }, "scaleFactor" : { "$numberInt" : "1" } } }
+(1 row)
+
+ROLLBACK;
+\set VERBOSITY default
+SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {"value": {"$gt": 20}, "value": {"$lt": 150} } }');
+                                document                                
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "129" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+EXPLAIN (ANALYZE ON, COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {"value": {"$gt": 20}, "value": {"$lt": 150} } }');
+                                                                              QUERY PLAN                                                                              
+---------------------------------------------------------------------
+ Aggregate (actual rows=1 loops=1)
+   Output: bsoncommandcount(1)
+   ->  Seq Scan on documentdb_data.documents_58001_58000002 collection (actual rows=129 loops=1)
+         Output: collection.shard_key_value, collection.object_id, collection.document
+         Filter: ((collection.document @> '{ "value" : { "$numberInt" : "20" } }'::bson) AND (collection.document @< '{ "value" : { "$numberInt" : "150" } }'::bson))
+         Rows Removed by Filter: 71
+(6 rows)
+
+-- test with sharded collection, should be pushed to the workers
+SELECT documentdb_api.shard_collection('countdb', 'countcoll', '{ "_id": "hashed" }', false);
+ shard_collection 
+---------------------------------------------------------------------
+ 
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {"value": {"$gt": 20}, "value": {"$lt": 150} } }');
+                                                                                                                                                                                                                                             QUERY PLAN                                                                                                                                                                                                                                              
+---------------------------------------------------------------------
+ Aggregate
+   Output: coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncommandcount(integer)'::regprocedure, 1) AS document FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bsonquery) AND (document OPERATOR(documentdb_api_catalog.#<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
+               Node: host=localhost port=58070 dbname=regression
+               ->  Aggregate
+                     Output: worker_partial_agg('xxxx'::oid, 1)
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: ((collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bson) AND (collection.document OPERATOR(documentdb_api_catalog.@<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bson))
+(14 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [{"$match": {"value": {"$gt": 20}, "value": {"$lt": 150} }}, {"$count": "c"}] }');
+                                                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                                                          
+---------------------------------------------------------------------
+ Aggregate
+   Output: bson_repath_and_build('c'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson))
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bsonquery) AND (document OPERATOR(documentdb_api_catalog.#<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document))
+               Node: host=localhost port=58070 dbname=regression
+               ->  Aggregate
+                     Output: worker_partial_agg('xxxx'::oid, 1)
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: ((collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bson) AND (collection.document OPERATOR(documentdb_api_catalog.@<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bson))
+(14 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [{"$match": {"value": {"$gt": 20}, "value": {"$lt": 150} }}, {"$group": {"_id": null, "count": {"$sum": 1}}}] }');
+                                                                                                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                                                                                                  
+---------------------------------------------------------------------
+ HashAggregate
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'count'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
+   Group Key: remote_scan.c2
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT '{ "" : null }'::documentdb_core.bson AS document, worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document, '{ "" : null }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bsonquery) AND (document OPERATOR(documentdb_api_catalog.#<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : null }'::documentdb_core.bson
+               Node: host=localhost port=58070 dbname=regression
+               ->  GroupAggregate
+                     Output: '{ "" : null }'::documentdb_core.bson, worker_partial_agg('xxxx'::oid, 1), '{ "" : null }'::documentdb_core.bson
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: ((collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bson) AND (collection.document OPERATOR(documentdb_api_catalog.@<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bson))
+(15 rows)
+
+-- Test $sum with empty object, null, and non-numeric values (should all result in 0)
+-- $sum: {}
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
+    SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumEmpty" }, "cnt" : { "$sum" : {} } } }] }');
+                                                                                                                                                                                                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                          
+---------------------------------------------------------------------
+ HashAggregate
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
+   Group Key: remote_scan.c2
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT '{ "" : "sumEmpty" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : {  } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumEmpty" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumEmpty" }'::documentdb_core.bson
+               Node: host=localhost port=58070 dbname=regression
+               ->  GroupAggregate
+                     Output: '{ "" : "sumEmpty" }'::documentdb_core.bson, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : {  } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumEmpty" }'::documentdb_core.bson
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bson)
+(15 rows)
+
+SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumEmpty" }, "cnt" : { "$sum" : {} } } }] }');
+                        document                        
+---------------------------------------------------------------------
+ { "_id" : "sumEmpty", "cnt" : { "$numberInt" : "0" } }
+(1 row)
+
+-- $sum: null
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
+    SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumNull" }, "cnt" : { "$sum" : null } } }] }');
+                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                         
+---------------------------------------------------------------------
+ HashAggregate
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
+   Group Key: remote_scan.c2
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT '{ "" : "sumNull" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumNull" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumNull" }'::documentdb_core.bson
+               Node: host=localhost port=58070 dbname=regression
+               ->  GroupAggregate
+                     Output: '{ "" : "sumNull" }'::documentdb_core.bson, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : null }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumNull" }'::documentdb_core.bson
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bson)
+(15 rows)
+
+SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumNull" }, "cnt" : { "$sum" : null } } }] }');
+                       document                        
+---------------------------------------------------------------------
+ { "_id" : "sumNull", "cnt" : { "$numberInt" : "0" } }
+(1 row)
+
+-- $sum: <constant non-numeric>
+EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
+    SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumUtf8" }, "cnt" : { "$sum" : "constant-non-numeric" } } }] }');
+                                                                                                                                                                                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                  
+---------------------------------------------------------------------
+ HashAggregate
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
+   Group Key: remote_scan.c2
+   ->  Custom Scan (Citus Adaptive)
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
+         Task Count: 8
+         Tasks Shown: One of 8
+         ->  Task
+               Query: SELECT '{ "" : "sumUtf8" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : "constant-non-numeric" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumUtf8" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumUtf8" }'::documentdb_core.bson
+               Node: host=localhost port=58070 dbname=regression
+               ->  GroupAggregate
+                     Output: '{ "" : "sumUtf8" }'::documentdb_core.bson, worker_partial_agg('xxxx'::oid, '("{ }","{ """" : ""constant-non-numeric"" }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumUtf8" }'::documentdb_core.bson
+                     ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
+                           Output: shard_key_value, object_id, document
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bson)
+(15 rows)
+
+SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumUtf8" }, "cnt" : { "$sum" : "constant-non-numeric" } } }] }');
+                       document                        
+---------------------------------------------------------------------
+ { "_id" : "sumUtf8", "cnt" : { "$numberInt" : "0" } }
+(1 row)
+

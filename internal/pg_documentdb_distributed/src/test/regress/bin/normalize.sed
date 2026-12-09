@@ -9,6 +9,9 @@
 # Ignore PostgreSQL catalog-cache diagnostics, including messages from included SQL.
 /^(psql:[^:]+:[0-9]+: )?(s[0-9]+: )?DEBUG:  rehashing catalog cache id .*$/d
 
+# PostgreSQL versions use different diagnostics for excessive tsquery operator depth.
+s/^ERROR:  tsquery is too complex$/ERROR:  tsquery stack too small/
+
 # Differing names can have differing table column widths
 s/^-[+-]{2,}$/---------------------------------------------------------------------/g
 s/^\s+/ /g

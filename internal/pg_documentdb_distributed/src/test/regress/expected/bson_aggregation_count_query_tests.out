@@ -197,7 +197,7 @@ SELECT documentdb_api.shard_collection('countdb', 'countcoll', '{ "_id": "hashed
 (1 row)
 
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_count('countdb', '{ "count": "countcoll", "query": {"value": {"$gt": 20}, "value": {"$lt": 150} } }');
-                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                 
+                                                                                                                                                                                                                                             QUERY PLAN                                                                                                                                                                                                                                              
 ---------------------------------------------------------------------
  Aggregate
    Output: coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)
@@ -216,7 +216,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bs
 (14 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [{"$match": {"value": {"$gt": 20}, "value": {"$lt": 150} }}, {"$count": "c"}] }');
-                                                                                                                                                                                                             QUERY PLAN                                                                                                                                                                                                              
+                                                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                                                          
 ---------------------------------------------------------------------
  Aggregate
    Output: bson_repath_and_build('c'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson))
@@ -235,20 +235,20 @@ EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bs
 (14 rows)
 
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate": "countcoll", "pipeline": [{"$match": {"value": {"$gt": 20}, "value": {"$lt": 150} }}, {"$group": {"_id": null, "count": {"$sum": 1}}}] }');
-                                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                                            
+                                                                                                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                                                                                                  
 ---------------------------------------------------------------------
  HashAggregate
-   Output: bson_repath_and_build('_id'::text, '{ "" : null }'::bson, 'count'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)), remote_scan.c2
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'count'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
    Group Key: remote_scan.c2
    ->  Custom Scan (Citus Adaptive)
-         Output: remote_scan.document, remote_scan.c2
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document, '{ "" : null }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bsonquery) AND (document OPERATOR(documentdb_api_catalog.#<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : null }'::documentdb_core.bson
+               Query: SELECT '{ "" : null }'::documentdb_core.bson AS document, worker_partial_agg('documentdb_api_internal.bsoncount(integer)'::regprocedure, 1) AS document, '{ "" : null }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "20" } }'::documentdb_core.bsonquery) AND (document OPERATOR(documentdb_api_catalog.#<) '{ "value" : { "$numberInt" : "150" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : null }'::documentdb_core.bson
                Node: host=localhost port=58070 dbname=regression
                ->  GroupAggregate
-                     Output: worker_partial_agg('xxxx'::oid, 1), ('{ "" : null }'::documentdb_core.bson)
+                     Output: ('{ "" : null }'::documentdb_core.bson), worker_partial_agg('xxxx'::oid, 1), '{ "" : null }'::documentdb_core.bson
                      Group Key: '{ "" : null }'::documentdb_core.bson
                      ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
                            Output: '{ "" : null }'::documentdb_core.bson
@@ -259,20 +259,20 @@ EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF) SELECT document FROM bs
 -- $sum: {}
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
     SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumEmpty" }, "cnt" : { "$sum" : {} } } }] }');
-                                                                                                                                                                                                                                                                                                                                QUERY PLAN                                                                                                                                                                                                                                                                                                                                
+                                                                                                                                                                                                                                                                                                                                                                                          QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                          
 ---------------------------------------------------------------------
  HashAggregate
-   Output: bson_repath_and_build('_id'::text, '{ "" : "sumEmpty" }'::bson, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)), remote_scan.c2
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
    Group Key: remote_scan.c2
    ->  Custom Scan (Citus Adaptive)
-         Output: remote_scan.document, remote_scan.c2
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : {  } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumEmpty" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumEmpty" }'::documentdb_core.bson
+               Query: SELECT '{ "" : "sumEmpty" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : {  } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumEmpty" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumEmpty" }'::documentdb_core.bson
                Node: host=localhost port=58070 dbname=regression
                ->  GroupAggregate
-                     Output: worker_partial_agg('xxxx'::oid, '("{ }","{ """" : {  } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), ('{ "" : "sumEmpty" }'::documentdb_core.bson)
+                     Output: ('{ "" : "sumEmpty" }'::documentdb_core.bson), worker_partial_agg('xxxx'::oid, '("{ }","{ """" : {  } }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumEmpty" }'::documentdb_core.bson
                      Group Key: '{ "" : "sumEmpty" }'::documentdb_core.bson
                      ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
                            Output: '{ "" : "sumEmpty" }'::documentdb_core.bson
@@ -288,20 +288,20 @@ SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "coun
 -- $sum: null
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
     SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumNull" }, "cnt" : { "$sum" : null } } }] }');
-                                                                                                                                                                                                                                                                                                                               QUERY PLAN                                                                                                                                                                                                                                                                                                                               
+                                                                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                         
 ---------------------------------------------------------------------
  HashAggregate
-   Output: bson_repath_and_build('_id'::text, '{ "" : "sumNull" }'::bson, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)), remote_scan.c2
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
    Group Key: remote_scan.c2
    ->  Custom Scan (Citus Adaptive)
-         Output: remote_scan.document, remote_scan.c2
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumNull" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumNull" }'::documentdb_core.bson
+               Query: SELECT '{ "" : "sumNull" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : null }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumNull" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumNull" }'::documentdb_core.bson
                Node: host=localhost port=58070 dbname=regression
                ->  GroupAggregate
-                     Output: worker_partial_agg('xxxx'::oid, '("{ }","{ """" : null }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), ('{ "" : "sumNull" }'::documentdb_core.bson)
+                     Output: ('{ "" : "sumNull" }'::documentdb_core.bson), worker_partial_agg('xxxx'::oid, '("{ }","{ """" : null }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumNull" }'::documentdb_core.bson
                      Group Key: '{ "" : "sumNull" }'::documentdb_core.bson
                      ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
                            Output: '{ "" : "sumNull" }'::documentdb_core.bson
@@ -317,20 +317,20 @@ SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "coun
 -- $sum: <constant non-numeric>
 EXPLAIN (COSTS OFF, VERBOSE ON, TIMING OFF, SUMMARY OFF)
     SELECT document FROM bson_aggregation_pipeline('countdb', '{ "aggregate" : "countcoll", "pipeline" : [{ "$match" : { "value" : { "$gt" : 50 } } }, { "$group" : { "_id" : { "$literal" : "sumUtf8" }, "cnt" : { "$sum" : "constant-non-numeric" } } }] }');
-                                                                                                                                                                                                                                                                                                                                        QUERY PLAN                                                                                                                                                                                                                                                                                                                                        
+                                                                                                                                                                                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                  
 ---------------------------------------------------------------------
  HashAggregate
-   Output: bson_repath_and_build('_id'::text, '{ "" : "sumUtf8" }'::bson, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document, NULL::bson)), remote_scan.c2
+   Output: bson_repath_and_build('_id'::text, remote_scan.document, 'cnt'::text, coord_combine_agg('xxxx'::oid, remote_scan.document_1, NULL::bson)), remote_scan.c2
    Group Key: remote_scan.c2
    ->  Custom Scan (Citus Adaptive)
-         Output: remote_scan.document, remote_scan.c2
+         Output: remote_scan.document, remote_scan.document_1, remote_scan.c2
          Task Count: 8
          Tasks Shown: One of 8
          ->  Task
-               Query: SELECT pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : "constant-non-numeric" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumUtf8" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumUtf8" }'::documentdb_core.bson
+               Query: SELECT '{ "" : "sumUtf8" }'::documentdb_core.bson AS document, pg_catalog.worker_partial_agg('documentdb_api_internal.bsonsumwithexpr(documentdb_core.bson,documentdb_core.bson,documentdb_core.bson,text)'::regprocedure, ROW('{ }'::documentdb_core.bson, '{ "" : "constant-non-numeric" }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson, NULL::text)) AS document, '{ "" : "sumUtf8" }'::documentdb_core.bson AS c2 FROM documentdb_data.documents_58001_58000004 collection WHERE ((document OPERATOR(documentdb_api_catalog.#>) '{ "value" : { "$numberInt" : "50" } }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(document)) GROUP BY '{ "" : "sumUtf8" }'::documentdb_core.bson
                Node: host=localhost port=58070 dbname=regression
                ->  GroupAggregate
-                     Output: worker_partial_agg('xxxx'::oid, '("{ }","{ """" : ""constant-non-numeric"" }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), ('{ "" : "sumUtf8" }'::documentdb_core.bson)
+                     Output: ('{ "" : "sumUtf8" }'::documentdb_core.bson), worker_partial_agg('xxxx'::oid, '("{ }","{ """" : ""constant-non-numeric"" }","{ ""now"" : NOW_SYS_VARIABLE }",)'::record), '{ "" : "sumUtf8" }'::documentdb_core.bson
                      Group Key: '{ "" : "sumUtf8" }'::documentdb_core.bson
                      ->  Seq Scan on documentdb_data.documents_58001_58000004 collection
                            Output: '{ "" : "sumUtf8" }'::documentdb_core.bson

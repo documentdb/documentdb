@@ -17,6 +17,9 @@ use crate::{
     },
 };
 
+const TEXT_QUERY_MAX_DEPTH_EXCEEDED_MESSAGE: &str =
+    "$text query is exceeding the maximum allowed depth(32), please simplify the query";
+
 /// Converts an i32 to a Postgres `SqlState`
 ///
 /// # Errors
@@ -332,7 +335,14 @@ fn map_pg_db_error_fallback<'a>(
             }
         }
         SqlState::PROGRAM_LIMIT_EXCEEDED => {
-            if msg.contains("index row requires") {
+            // Newer PostgreSQL versions report the text-query operator-stack limit as a program-limit error.
+            if msg == "tsquery is too complex" {
+                PostgresErrorMappedResult::new(
+                    ErrorCode::BadValue,
+                    TEXT_QUERY_MAX_DEPTH_EXCEEDED_MESSAGE,
+                    Some(TEXT_QUERY_MAX_DEPTH_EXCEEDED_MESSAGE),
+                )
+            } else if msg.contains("index row requires") {
                 let error_message = "Index key is too large.";
                 tracing::error!(activity_id = activity_id, "{error_message}");
                 PostgresErrorMappedResult {
@@ -405,7 +415,7 @@ fn map_pg_db_error_fallback<'a>(
             if msg.contains("tsquery stack too small") {
                 // When the search terms have more than 32 nested levels, tsquery raises the PG internal error with message "tsquery stack too small".
                 // This can happen in find commands or $match aggregation stages with $text filter.
-                let error_message = "$text query is exceeding the maximum allowed depth(32), please simplify the query";
+                let error_message = TEXT_QUERY_MAX_DEPTH_EXCEEDED_MESSAGE;
                 tracing::error!(activity_id = activity_id, "{error_message}");
                 PostgresErrorMappedResult {
                     error_code: ErrorCode::BadValue,
@@ -1445,6 +1455,42 @@ mod tests {
         assert!(result
             .error_message()
             .contains("$text query is exceeding the maximum allowed depth"));
+    }
+
+    #[test]
+    fn test_map_with_program_limit_tsquery_complexity_returns_bad_value() {
+        let is_in_transaction = false;
+        let is_replica_cluster = false;
+        let result = map_pg_db_error(
+            is_in_transaction,
+            is_replica_cluster,
+            &SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "tsquery is too complex",
+            "test-activity",
+        );
+
+        assert_eq!(result.error_code(), ErrorCode::BadValue);
+        assert_eq!(
+            result.error_message(),
+            "$text query is exceeding the maximum allowed depth(32), please simplify the query"
+        );
+    }
+
+    #[test]
+    fn test_map_with_unrelated_program_limit_keeps_internal_error() {
+        let is_in_transaction = false;
+        let is_replica_cluster = false;
+        let message = "unclassified program limit";
+        let result = map_pg_db_error(
+            is_in_transaction,
+            is_replica_cluster,
+            &SqlState::PROGRAM_LIMIT_EXCEEDED,
+            message,
+            "test-activity",
+        );
+
+        assert_eq!(result.error_code(), ErrorCode::InternalError);
+        assert_eq!(result.error_message(), message);
     }
 
     #[test]

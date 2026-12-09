@@ -1,18 +1,18 @@
 /^test: bson_aggregation_pipeline_tests_maxmin_group/d
-s/^test: bson_aggregation_cursor_tests_pk_cursors /test: /
+s/^test: bson_aggregation_cursor_tests_pk_cursors\\(_pg17\\)\\? /test: /
 /^test: create_indexes_cosmos_vector /d
-/^test: bson_query_operator_geospatial_tests_explain_index$/d
-/^test: bson_query_operator_geospatial_tests_explain_runtime$/d
+/^test: bson_query_operator_geospatial_tests_explain_index\\(_pg17\\)\\?$/d
+/^test: bson_query_operator_geospatial_tests_explain_runtime\\(_pg17\\)\\?$/d
 s/ bson_aggregation_pipeline_stage_densify//
 s/ bson_aggregation_pipeline_stage_fill//
 /^test: bson_aggregation_pipeline_tests_bucket_auto/d
 s/ bson_aggregation_date_operators_tests//
 s/ bson_aggregation_stage_inversematch_tests//
-s/ query_sharding_tests//
+s/ query_sharding_tests\\(_pg17\\)\\?//
 s/commands_delete //
 s/ bson_aggregation_stage_lookup_tests_pg17\\b//
 s/ bson_unique_index_composite//
-s/ commands_shard_collection//
+s/ commands_shard_collection\\(_pg17\\)\\?//
 s/ commands_update\\b//
 s/ commands_create_indexes_pfe_a//
 /^test: bson_aggregation_count_query_tests/d

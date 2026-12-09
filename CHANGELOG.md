@@ -1,4 +1,7 @@
 ### documentdb v1.4-0 (Unreleased) ###
+* Use Citus 14.4.1 with PostgreSQL 17 and 18 for planner compatibility and correct orphan-cleanup snapshots. *[Bugfix]*
+* Preserve the `BadValue` response for over-depth `$text` queries when PostgreSQL reports its operator-stack limit as a program-limit error. *[Bugfix]*
+
 <!-- changelog v1.4-0 slot 1 -->
 * Exempt gateway connections from IPv4 loopback (`127.0.0.0/8`) and IPv6 loopback (`::1`) peers from connection capacity, connection-rate limits, and runtime connection tracking; retain connection limits for non-loopback TCP peers and Unix-domain sockets. *[Bugfix]*
 
