@@ -26,7 +26,7 @@ bool BsonTextUseJsonRepresentation = DEFAULT_BSON_TEXT_USE_JSON_REPRESENTATION;
 
 /* GUC deciding whether collation is support */
 /* FeatureFlag */
-/* Added in v0.108, Pending stabilization, enable in v1.6 */
+/* Added in v0.108, Pending stabilization, enable in v1.5 */
 #define DEFAULT_ENABLE_COLLATION false
 bool EnableCollation = DEFAULT_ENABLE_COLLATION;
 

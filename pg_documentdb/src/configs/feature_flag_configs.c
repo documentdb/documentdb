@@ -25,7 +25,7 @@
 bool EnableSchemaValidation =
 	DEFAULT_ENABLE_SCHEMA_VALIDATION;
 
-/* Added on v1.2, pending stabilization, enable on v1.3 */
+/* Added on v1.2, pending stabilization, enable on v1.5 */
 #define DEFAULT_ENABLE_COLLATION_WITH_SCHEMA_VALIDATION false
 bool EnableCollationWithSchemaValidation =
 	DEFAULT_ENABLE_COLLATION_WITH_SCHEMA_VALIDATION;
@@ -210,7 +210,7 @@ bool EnableUniqueNullMissingEquivalence =
 bool EnableUniqueNullMissingSemantics =
 	DEFAULT_ENABLE_UNIQUE_NULL_MISSING_SEMANTICS;
 
-/* Added in v1.2, Pending stabilization, enable in v1.4 */
+/* Added in v1.2, Pending stabilization, enable in v1.5 */
 #define DEFAULT_ENABLE_COLLATED_UNIQUE_INDEXES false
 bool EnableCollatedUniqueIndexes =
 	DEFAULT_ENABLE_COLLATED_UNIQUE_INDEXES;
@@ -553,7 +553,7 @@ bool EnableLookupJoinSelectivityFromStats =
  * SECTION: Collation feature flags
  */
 
-/* Added in v0.108, Pending stabilization, enable in v1.6 */
+/* Added in v0.108, Pending stabilization, enable in v1.5 */
 #define DEFAULT_SKIP_FAIL_ON_COLLATION false
 bool SkipFailOnCollation = DEFAULT_SKIP_FAIL_ON_COLLATION;
 
