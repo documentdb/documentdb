@@ -318,7 +318,7 @@ fn get_subtype_and_collection_name<'a>(
     clippy::type_complexity,
     reason = "complex return type required by explain transform"
 )]
-fn transform_explain(
+pub(crate) fn transform_explain(
     explain_content: serde_json::Value,
     db: &str,
     collection: &str,
