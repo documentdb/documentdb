@@ -6168,6 +6168,8 @@ ParseDollarDateFromString(const bson_value_t *argument, AggregationExpressionDat
 
 /*
  * This function takes in the dateFromparts and constructs the date string based on the parts.
+ * The millisecond is zero-padded to 3 digits because to_timestamp reads the "MS" field as a
+ * fraction of a second: an unpadded 5 ms would be written as ".5" and parsed back as 500 ms.
  */
 static inline void
 ConstructDateStringFromParts(DollarDateFromPartsBsonValue *dateFromParts,
@@ -6176,7 +6178,7 @@ ConstructDateStringFromParts(DollarDateFromPartsBsonValue *dateFromParts,
 	if (dateFromParts->isIsoFormat)
 	{
 		/* Construct the date string based on the parts */
-		sprintf(postgresDateString, "%d-%d-%d %d:%d:%d.%d",
+		sprintf(postgresDateString, "%d-%d-%d %d:%d:%d.%03d",
 				dateFromParts->isoWeekYear.value.v_int32,
 				(dateFromParts->isoWeek.value_type != BSON_TYPE_EOD) ?
 				dateFromParts->isoWeek.value.v_int32 : 1,
@@ -6193,7 +6195,7 @@ ConstructDateStringFromParts(DollarDateFromPartsBsonValue *dateFromParts,
 	}
 	else
 	{
-		sprintf(postgresDateString, "%d-%d-%d %d:%d:%d.%d",
+		sprintf(postgresDateString, "%d-%d-%d %d:%d:%d.%03d",
 				dateFromParts->year.value.v_int32,
 				dateFromParts->month.value.v_int32,
 				dateFromParts->day.value.v_int32,
@@ -7187,6 +7189,16 @@ ValidateAndParseDigits(char *rawString, const DateFormatMap *map,
 
 		case DatePart_Millisecond:
 		{
+			/*
+			 * %L digits are a fraction of a second: ".5" and ".50" are 500 ms, while ".005"
+			 * is 5 ms. Scale by the digit count here because atoi alone drops the leading
+			 * zeros that distinguish "005" from "5".
+			 */
+			for (int digits = len; digits < 3; digits++)
+			{
+				dateElementBsonValue.value.v_int32 *= 10;
+			}
+
 			dateFromParts->millisecond = dateElementBsonValue;
 			break;
 		}
