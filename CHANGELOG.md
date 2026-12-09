@@ -33,6 +33,7 @@
 <!-- changelog v1.4-0 slot 12 -->
 
 <!-- changelog v1.4-0 slot 13 -->
+* Enforce streaming worker-page byte limits for projected BSON documents, including `$project`, `$addFields`, and find projections. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 14 -->
 * Honor stored index collation when comparing index terms, independently of planner feature settings. Rebuild collated indexes built or updated while `documentdb.enableCollationWithNonUniqueOrderedIndexes` was off. *[Bugfix]*

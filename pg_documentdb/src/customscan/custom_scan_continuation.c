@@ -158,8 +158,10 @@ typedef struct ExtensionScanState
 	/* The total size of the page to fetch (this is not a guarantee but a hint) */
 	uint64_t batchSizeHintBytes;
 
-	/* The attribute number of the continuation function */
+	/* The attribute number of the document column */
 	AttrNumber contentTrackAttributeNumber;
+
+	bool contentTrackIsBson;
 
 	/* The continuation state passed in by the user */
 	ItemPointerData userContinuationState;
@@ -1901,6 +1903,30 @@ ExtensionScanBeginCustomScan(CustomScanState *node, EState *estate,
 	extensionScanState->innerScanState = (ScanState *) ExecInitNode(
 		extensionScanState->innerPlan, estate, eflags);
 
+	if (extensionScanState->contentTrackAttributeNumber > InvalidAttrNumber)
+	{
+		TupleDesc resultDescriptor = ExecGetResultType(&node->ss.ps);
+
+		/*
+		 * ExecInitResultTypeTL uses the target list already validated in
+		 * ExtensionScanCreateCustomScanState. Resolve both possible BSON types
+		 * once because projections can change the stored document's type.
+		 */
+		int index = AttrNumberGetAttrOffset(
+			extensionScanState->contentTrackAttributeNumber);
+		Oid currentTypeId = TupleDescAttr(resultDescriptor, index)->atttypid;
+		extensionScanState->contentTrackIsBson = currentTypeId == BsonTypeId() ||
+												 currentTypeId ==
+												 DocumentDBCoreBsonTypeId();
+		if (!extensionScanState->contentTrackIsBson)
+		{
+			ereport(LOG, (errmsg(
+							  "Cannot track cursor output size for attribute %d with type OID %u",
+							  extensionScanState->contentTrackAttributeNumber,
+							  currentTypeId)));
+		}
+	}
+
 	if (extensionScanState->queryState.indexScanType ==
 		ContinuationIndexScanType_SecondaryIndex)
 	{
@@ -2027,32 +2053,19 @@ ExtensionScanExecCustomScan(CustomScanState *pstate)
 										  (ExecScanAccessMtd) ExtensionScanNext,
 										  (ExecScanRecheckMtd) ExtensionScanNextRecheck);
 
-	if (!TupIsNull(returnSlot) && node->contentTrackAttributeNumber > InvalidAttrNumber)
+	if (!TupIsNull(returnSlot) && node->contentTrackIsBson)
 	{
-		if (returnSlot->tts_nvalid < node->contentTrackAttributeNumber)
+		bool isNull;
+		Datum document = slot_getattr(returnSlot, node->contentTrackAttributeNumber,
+									  &isNull);
+		if (!isNull)
 		{
-			/* Ensure we've got some valid attributes */
-			returnSlot->tts_ops->getsomeattrs(returnSlot,
-											  returnSlot->tts_tupleDescriptor->natts);
-		}
-
-		if (node->contentTrackAttributeNumber <= returnSlot->tts_tupleDescriptor->natts)
-		{
-			/* attribute numbers are 1 based */
-			int index = node->contentTrackAttributeNumber - 1;
-			Oid currentTypeId = TupleDescAttr(returnSlot->tts_tupleDescriptor,
-											  index)->atttypid;
-			if (currentTypeId == BsonTypeId() && !returnSlot->tts_isnull[index])
-			{
-				/*
-				 * Track all bsons being returned - We skip the continuation but track all others.
-				 * This also means the filtering returns one extra row to the caller, but that's also okay since the caller
-				 * handles the filtering down to the actual page size.
-				 */
-				Size bsonSize = toast_raw_datum_size(returnSlot->tts_values[index]) -
-								VARHDRSZ;
-				CurrentQueryState->currentEnumeratedSize += bsonSize;
-			}
+			/*
+			 * Count the projected BSON bytes, not the continuation. The row that
+			 * crosses the hint is returned; the coordinator enforces its page size.
+			 */
+			Size bsonSize = toast_raw_datum_size(document) - VARHDRSZ;
+			CurrentQueryState->currentEnumeratedSize += bsonSize;
 		}
 	}
 
