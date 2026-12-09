@@ -18,6 +18,7 @@
 <!-- changelog v1.4-0 slot 6 -->
 
 <!-- changelog v1.4-0 slot 7 -->
+* Use forward-only persisted cursors by default, avoiding backward scans by saving the fetched but unreturned document for the next `getMore`. Controlled by `documentdb.enable_forward_only_persisted_cursors`. Reject retries after a persisted portal page fails in either scroll mode, rather than resume past discarded results. *[Refactor]*
 
 <!-- changelog v1.4-0 slot 8 -->
 * Support dynamic cursors for sharded finds and aggregation pipelines with shard-key equality, controlled by the default-off `documentdb.enable_dynamic_cursors_on_shard_key_equals` setting and requiring dynamic cursors to be enabled. Aggregation requires equality in consecutive leading `$match` stages and excludes joins, unions, and other multi-collection stages. Indexed sorts stream when their order can be pushed into the index; other sorts use remote file cursors. GetMore revalidates eligibility and the original routing hash before resuming. Count successful first-page dispatches, including exhausted cursors, with `cursor_dynamic_shard_key_equality`. Queries without eligible shard-key equality retain their existing cursor behavior. *[Feature]*

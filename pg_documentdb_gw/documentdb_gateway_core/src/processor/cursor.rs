@@ -610,6 +610,17 @@ pub async fn process_get_more(
         )
     })?;
 
+    // get_cursor removes the entry from CursorStore before executing the fetch.
+    // A backend error (including document-size validation) returns through `?`
+    // without reaching return_cursor, so a later getMore gets CursorNotFound.
+    // This does not depend on PostgreSQL dropping the portal on statement error:
+    // a held portal may survive, but the client no longer has a stored
+    // continuation with which to reach it.
+    //
+    // Do not reinsert the cursor on this error path without defining failed-page
+    // recovery. The fetch may already have advanced past documents in a response
+    // that was never returned; retaining only the failing document cannot replay
+    // that page.
     let results = pg_data_client
         .execute_cursor_get_more(
             request_context,

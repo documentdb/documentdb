@@ -60,6 +60,7 @@ extern int32_t MaxWorkerCursorSize;
 extern bool EnablePrimaryKeyCursorScan;
 extern bool EnableIndexScanOnStreamingCursors;
 extern bool UseFileBasedPersistedCursors;
+extern bool EnableForwardOnlyPersistedCursors;
 extern bool UseFileBasedPersistedDynamicCursors;
 extern bool EnableDebugQueryText;
 extern bool EnableDynamicCursorParallelPlans;
@@ -75,6 +76,21 @@ extern bool EnableDynamicCursorEarlyIndexLockRelease;
 #define PER_DOC_OVERHEAD 9
 
 static char LastOpenPortalName[NAMEDATALEN] = { 0 };
+
+/*
+ * The fetched cursor document for LastOpenPortalName that has not yet been
+ * returned, saved for the next getMore call. Allocated in that portal's
+ * portalContext; cleared on consumption or portal cleanup.
+ */
+static pgbson *CursorBoundaryDocumentForOpenPortal = NULL;
+
+/*
+ * Set while fetching a page from LastOpenPortalName. ERROR skips the normal
+ * reset, so DrainPersistedCursor rejects later getMore calls even if a held
+ * portal survives transaction abort. Keep the portal tracked until it is
+ * closed or replaced, so CleanupPortalState can release its storage.
+ */
+static bool OpenPortalPageInProgress = false;
 
 /*
  * Reason why the current page execution yielded.
@@ -288,11 +304,14 @@ static void UpdateCursorInContinuationMapCore(bson_iter_t *iter, HTAB *cursorMap
 
 static Portal PlanStreamingQuery(Query *query, Datum parameter, bool trackContinuation);
 static void CleanupPortalState(Portal portal);
+static void SavePendingCursorDocument(Portal portal,
+									  pgbson *documentValue,
+									  pgbson **pendingDocument);
 static TerminationReason FetchCursorAndWriteUntilPageOrSize(Portal portal,
 															int32_t batchSize,
 															pgbson_array_writer *writer,
 															uint32_t *accumulatedSize,
-															HTAB *cursorMap,
+															pgbson **pendingDocument,
 															int32_t *numRowsFetched,
 															uint64_t *
 															currentAccumulatedSize,
@@ -303,18 +322,15 @@ static pgbson * FetchTailableCursorAndWrite(Portal portal,
 											uint64_t *currentAccumulatedSize,
 											MemoryContext writerContext);
 
-static bool ProcessCursorResultRowDataAttribute(TerminationReason *reason,
-												bool *isDataNull,
-												uint32_t *accumulatedSize,
-												int32_t batchSize,
-												int32_t *numRowsFetched,
-												uint64_t *currentAccumulatedSize,
-												MemoryContext writerContext,
-												pgbson_array_writer *writer,
-												bool isTailableCursor);
+static bool ProcessCursorResultDocument(pgbson *documentValue,
+										TerminationReason *reason,
+										uint32_t *accumulatedSize,
+										int32_t batchSize,
+										int32_t *numRowsFetched,
+										uint64_t *currentAccumulatedSize,
+										MemoryContext writerContext,
+										pgbson_array_writer *writer);
 
-static pgbson * ProcessCursorResultRowContinuationAttribute(HTAB *cursorMap,
-															MemoryContext writerContext);
 static void AppendLastContinuationTokenToCursor(pgbson_writer *writer,
 												pgbson *continuationDoc);
 
@@ -562,6 +578,10 @@ int
 GetDynamicCursorCursorOptions(bool allowFastPlan)
 {
 	int cursorOptions = CURSOR_OPT_BINARY;
+	if (EnableForwardOnlyPersistedCursors)
+	{
+		cursorOptions |= CURSOR_OPT_NO_SCROLL;
+	}
 
 	/* Turn on fast plan to consider statistics tupleFraction
 	 * for startup path.
@@ -1023,6 +1043,10 @@ PlanForcedPersistentQuery(Query *query, bool isHoldCursor, bool useFileBasedCurs
 {
 	/* Set up cursor flags */
 	int cursorOptions = CURSOR_OPT_BINARY;
+	if (EnableForwardOnlyPersistedCursors)
+	{
+		cursorOptions |= CURSOR_OPT_NO_SCROLL;
+	}
 
 	/*
 	 * A hold cursor option is set here, however it will be ignored when file-based
@@ -1172,24 +1196,28 @@ CreateAndDrainPersistedQuery(const char *cursorName, QueryCursorPlanResult *resu
 		{
 			elog(LOG, "Portal %s could not be located", LastOpenPortalName);
 			LastOpenPortalName[0] = '\0';
+			CursorBoundaryDocumentForOpenPortal = NULL;
+			OpenPortalPageInProgress = false;
 		}
 	}
 
 	/* Save the context before doing SPI */
 	MemoryContext currentContext = CurrentMemoryContext;
 
-	/* Add Scroll if it's explicitly supported (nodeAgg sometimes doesn't support it).
-	 * this is similar to spi's SPI_cursor_open_internal
-	 */
 	int cursorOptions = result->cursorOptions;
-	if (ExecSupportsBackwardScan(result->queryPlan->planTree))
+	if ((cursorOptions & CURSOR_OPT_NO_SCROLL) == 0)
 	{
-		cursorOptions |= CURSOR_OPT_SCROLL;
-	}
-	else
-	{
-		/* We can't scroll backwards, make it holdable so it can scroll back. */
-		isHoldCursor = true;
+		/* Add Scroll if it's explicitly supported (nodeAgg sometimes doesn't support it).
+		 * this is similar to spi's SPI_cursor_open_internal
+		 */
+		if (ExecSupportsBackwardScan(result->queryPlan->planTree))
+		{
+			cursorOptions |= CURSOR_OPT_SCROLL;
+		}
+		else
+		{
+			isHoldCursor = true;
+		}
 	}
 
 	/* Create the cursor */
@@ -1222,6 +1250,7 @@ CreateAndDrainPersistedQuery(const char *cursorName, QueryCursorPlanResult *resu
 	{
 		/* Copy the cursor name to the last opened cursor */
 		strcpy(LastOpenPortalName, queryPortal->name);
+		OpenPortalPageInProgress = false;
 
 		/* Add a copy hook */
 		if (queryPortal->cleanup != &PortalCleanup)
@@ -1237,16 +1266,21 @@ CreateAndDrainPersistedQuery(const char *cursorName, QueryCursorPlanResult *resu
 		ereport(ERROR, (errmsg("could not connect to SPI manager")));
 	}
 
-	HTAB *cursorMap = NULL;
+	pgbson *pendingDocument = NULL;
 	int32_t numRowsFetched = 0;
 	uint64_t currentAccumulatedSize = 0;
 	TerminationReason reason = FetchCursorAndWriteUntilPageOrSize(queryPortal, batchSize,
 																  arrayWriter,
 																  &accumulatedSize,
-																  cursorMap,
+																  &pendingDocument,
 																  &numRowsFetched,
 																  &currentAccumulatedSize,
 																  currentContext);
+
+	if (!closeCursor)
+	{
+		CursorBoundaryDocumentForOpenPortal = pendingDocument;
+	}
 
 	if (!closeCursor && isHoldCursor &&
 		reason != TerminationReason_CursorCompletion)
@@ -1965,6 +1999,8 @@ static void
 CleanupPortalState(Portal portal)
 {
 	LastOpenPortalName[0] = '\0';
+	CursorBoundaryDocumentForOpenPortal = NULL;
+	OpenPortalPageInProgress = false;
 	portal->cleanup = PortalCleanup;
 	PortalCleanup(portal);
 }
@@ -1975,8 +2011,12 @@ CleanupPortalState(Portal portal)
  * Essentially we have this called in Commit at the outer end of the request
  * However, since the distribution layer doesn't have a ReScan implementation, if we have partially
  * scanned, when it rewinds, it simply keeps its position. This means we end up
- * missing rows that are part of the  query. By holding the portal up-front, we
+ * missing rows that are part of the query. By holding the portal up-front, we
  * make sure that all the rows are in our HoldStore and then we enumerate it.
+ *
+ * NO_SCROLL portals do not rewind: they store only unread rows, while the fetched
+ * document saved for the next getMore stays in portalContext. Without NO_SCROLL,
+ * scrollable storage lets the next getMore refetch the current row.
  */
 static void
 HoldPortal(Portal portal)
@@ -1984,9 +2024,13 @@ HoldPortal(Portal portal)
 	/*
 	 * Note that PersistHoldablePortal() must release all resources used by
 	 * the portal that are local to the creating transaction.
-	 * Since we need backwards scan on the tuplestore here, ensure we set SCROLL on the portal
+	 * Unless NO_SCROLL is set, we need backwards scan on the tuplestore here,
+	 * so ensure we set SCROLL on the portal.
 	 */
-	portal->cursorOptions = portal->cursorOptions | CURSOR_OPT_SCROLL;
+	if ((portal->cursorOptions & CURSOR_OPT_NO_SCROLL) == 0)
+	{
+		portal->cursorOptions |= CURSOR_OPT_SCROLL;
+	}
 	PortalCreateHoldStore(portal);
 
 	PersistHoldablePortal(portal);
@@ -2041,19 +2085,22 @@ DrainPersistedCursor(const char *cursorName, int batchSize,
 	/* Open the cursor once across multiple iterations */
 	Portal portal = SPI_cursor_find(cursorName);
 
-	if (portal == NULL)
+	/* Reject unrelated portals and continuations whose previous page failed. */
+	if (portal == NULL || OpenPortalPageInProgress || strcmp(portal->name,
+															 LastOpenPortalName) != 0)
 	{
 		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_CURSORNOTFOUND),
 						errmsg("Failed to locate the cursor in the specified store.")));
 	}
 
-	HTAB *cursorMap = NULL;
 	int32_t numRowsFetched = 0;
 	uint64_t currentAccumulatedSize = 0;
+	OpenPortalPageInProgress = true;
 	TerminationReason reason = FetchCursorAndWriteUntilPageOrSize(portal, batchSize,
 																  arrayWriter,
 																  &accumulatedSize,
-																  cursorMap,
+																  &
+																  CursorBoundaryDocumentForOpenPortal,
 																  &numRowsFetched,
 																  &currentAccumulatedSize,
 																  currentContext);
@@ -2062,6 +2109,7 @@ DrainPersistedCursor(const char *cursorName, int batchSize,
 		SPI_cursor_close(portal);
 	}
 	SPI_finish();
+	OpenPortalPageInProgress = false;
 	return reason == TerminationReason_CursorCompletion;
 }
 
@@ -2117,21 +2165,39 @@ DrainPersistedFileCursor(const char *cursorName, int batchSize,
 }
 
 
+static void
+SavePendingCursorDocument(Portal portal, pgbson *documentValue, pgbson **pendingDocument)
+{
+	if (*pendingDocument == NULL)
+	{
+		MemoryContext oldContext = MemoryContextSwitchTo(portal->portalContext);
+		*pendingDocument = PgbsonCloneFromPgbson(documentValue);
+		MemoryContextSwitchTo(oldContext);
+	}
+}
+
+
 /*
  * Fetches the next page from the given cursor up until MaxBsonSize
- * or batchSize and writes it to the cursor bson array. Also updates
- * the cursorMap if provided (it's a streaming cursor).
+ * or batchSize and writes it to the cursor bson array.
+ *
+ * NO_SCROLL portals save the fetched document if it cannot be returned, then
+ * consume it before fetching another row on the next call. Without NO_SCROLL,
+ * the next call refetches the current row.
  */
 static TerminationReason
 FetchCursorAndWriteUntilPageOrSize(Portal portal, int32_t batchSize,
 								   pgbson_array_writer *writer,
 								   uint32_t *accumulatedSize,
-								   HTAB *cursorMap,
+								   pgbson **pendingDocument,
 								   int32_t *numRowsFetched,
 								   uint64_t *currentAccumulatedSize,
 								   MemoryContext writerContext)
 {
 	TerminationReason reason;
+
+	/* Keep the portal's creation mode even if the GUC changes between pages. */
+	bool isForwardOnly = (portal->cursorOptions & CURSOR_OPT_NO_SCROLL) != 0;
 
 	/* BatchSize = 0 means we don't actually move the cursor forward */
 	if (batchSize == 0)
@@ -2139,62 +2205,71 @@ FetchCursorAndWriteUntilPageOrSize(Portal portal, int32_t batchSize,
 		return TerminationReason_BatchItemLimit;
 	}
 
-	/* If the cursor has never been enumerated, fetch once when we start
+	/*
+	 * If the cursor has never been enumerated, fetch once when we start.
 	 * Otherwise, we bailed on this cursor due to size/batch limits which
 	 * means it's already positioned to the current row.
+	 * NO_SCROLL portals consume saved document first, then always fetch
+	 * forward instead of refetching the current row.
 	 */
-	bool shouldFetch = portal->portalPos == 0;
+	bool shouldFetch = isForwardOnly || portal->portalPos == 0;
 
 	while (true)
 	{
-		/* move forward 1. */
-		if (shouldFetch)
+		pgbson *documentValue = *pendingDocument;
+		if (documentValue == NULL)
 		{
-			SPI_cursor_fetch(portal, true, 1);
-		}
-		else
-		{
-			/* Refetch current row */
-			SPI_cursor_fetch(portal, true, 0);
-		}
+			SPI_cursor_fetch(portal, true, shouldFetch ? 1 : 0);
+			if (SPI_processed == 0)
+			{
+				return TerminationReason_CursorCompletion;
+			}
 
-		bool hasMore = SPI_processed >= 1;
-		if (!hasMore)
-		{
-			return TerminationReason_CursorCompletion;
-		}
+			shouldFetch = true;
+			if (!SPI_tuptable || SPI_tuptable->tupdesc->natts < 1)
+			{
+				continue;
+			}
 
-		shouldFetch = true;
-		if (SPI_tuptable && SPI_tuptable->tupdesc->natts >= 1)
-		{
-			/* Process the "Data" attribute from the row fetched above. */
 			bool isDataNull = false;
-			bool isCursorTerminated = ProcessCursorResultRowDataAttribute(&reason,
-																		  &isDataNull,
-																		  accumulatedSize,
-																		  batchSize,
-																		  numRowsFetched,
-																		  currentAccumulatedSize,
-																		  writerContext,
-																		  writer,
-																		  false);
-
-			/* If the cursor is terminated due to batch iterm/size, return the reason */
-			if (isCursorTerminated)
+			Datum resultDatum = SPI_getbinval(SPI_tuptable->vals[0],
+											  SPI_tuptable->tupdesc, 1, &isDataNull);
+			if (isDataNull)
 			{
-				return reason;
+				continue;
 			}
 
-			/*
-			 * Process the "Continuation" attribute from the row fetched above. Note that
-			 * the continuation token is not processed if the data is null for non-tailable
-			 * cursors.
-			 */
-			if (!isDataNull && cursorMap != NULL && SPI_tuptable->tupdesc->natts >= 2)
+			documentValue = DatumGetPgBsonPacked(resultDatum);
+		}
+
+		/*
+		 * Save an unreturned document only for normal page limits below.
+		 * Validation errors propagate without resetting OpenPortalPageInProgress
+		 * in DrainPersistedCursor, making subsequent getMore calls fail with
+		 * CursorNotFound in both scroll modes. A held portal can survive a
+		 * statement error after advancing past multiple documents, but its
+		 * failed page cannot be replayed. Saving only the failing document would
+		 * not restore earlier documents written to the discarded response.
+		 */
+		bool isCursorTerminated = ProcessCursorResultDocument(documentValue, &reason,
+															  accumulatedSize, batchSize,
+															  numRowsFetched,
+															  currentAccumulatedSize,
+															  writerContext, writer);
+
+		if (isCursorTerminated)
+		{
+			if (isForwardOnly)
 			{
-				ProcessCursorResultRowContinuationAttribute(cursorMap,
-															writerContext);
+				SavePendingCursorDocument(portal, documentValue, pendingDocument);
 			}
+			return reason;
+		}
+
+		if (*pendingDocument != NULL)
+		{
+			pfree(*pendingDocument);
+			*pendingDocument = NULL;
 		}
 	}
 }
@@ -2282,42 +2357,18 @@ FetchTailableCursorAndWrite(Portal portal,
 
 
 /*
- * Process the "Data" attribute from the row fetched cursor result.
- * It checks for the size limit and batch item limit and returns
+ * Check a cursor document against the size limit and batch item limit and return
  * the reason for termination if any. Writes the data to the
  * pgbson_array_writer.
  */
 static bool
-ProcessCursorResultRowDataAttribute(TerminationReason *reason,
-									bool *isDataNull,
-									uint32_t *accumulatedSize,
-									int32_t batchSize, int32_t *numRowsFetched,
-									uint64_t *currentAccumulatedSize,
-									MemoryContext writerContext,
-									pgbson_array_writer *writer,
-									bool isTailableCursor)
+ProcessCursorResultDocument(pgbson *documentValue, TerminationReason *reason,
+							uint32_t *accumulatedSize,
+							int32_t batchSize, int32_t *numRowsFetched,
+							uint64_t *currentAccumulatedSize,
+							MemoryContext writerContext,
+							pgbson_array_writer *writer)
 {
-	pgbson *documentValue = NULL;
-	int tupleNumber = 0;
-	AttrNumber attrNumber = 1;
-	Datum resultDatum = SPI_getbinval(SPI_tuptable->vals[tupleNumber],
-									  SPI_tuptable->tupdesc, attrNumber,
-									  isDataNull);
-
-	/*
-	 * For change streams, the UDF controls batch termination. After processing
-	 * a batch of events, the UDF sends a final page with NULL data but a valid
-	 * continuation token. We must process this continuation token at least
-	 * once, even if the batch size is 0, so we cannot terminate here. The
-	 * calling loop will terminate when it finds no more rows to process, as
-	 * the UDF sends a finite number of rows to signal completion.
-	 */
-	if (*isDataNull)
-	{
-		return false;
-	}
-
-	documentValue = DatumGetPgBsonPacked(resultDatum);
 	uint32_t datumSize = VARSIZE_ANY_EXHDR(documentValue);
 
 	/* if the new total size is > Max Bson Size */
@@ -2359,41 +2410,6 @@ ProcessCursorResultRowDataAttribute(TerminationReason *reason,
 	MemoryContextSwitchTo(spiContext);
 
 	return false;
-}
-
-
-/*
- * Process the "Continuation" attribute from the cursor result row. It updates
- * the cursor map with the continuation token if available.
- */
-static pgbson *
-ProcessCursorResultRowContinuationAttribute(HTAB *cursorMap, MemoryContext writerContext)
-{
-	/* Fetch continuation if it exists */
-	pgbson *continuation = NULL;
-	int tupleNumber = 0;
-	bool isContinuationNull = false;
-	AttrNumber continuationAttribute = 2;
-	Datum continuationDatum = SPI_getbinval(SPI_tuptable->vals[tupleNumber],
-											SPI_tuptable->tupdesc,
-											continuationAttribute,
-											&isContinuationNull);
-	if (!isContinuationNull)
-	{
-		continuation = DatumGetPgBsonPacked(continuationDatum);
-	}
-
-	/* copy and insert the tuple */
-	MemoryContext spiContext = MemoryContextSwitchTo(writerContext);
-
-	/* Update the continuation map in the original context if available */
-	if (continuation != NULL)
-	{
-		UpdateCursorInContinuationMap(continuation, cursorMap);
-	}
-
-	MemoryContextSwitchTo(spiContext);
-	return continuation;
 }
 
 

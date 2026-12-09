@@ -406,7 +406,6 @@ SELECT sharded_window_report('T19 dynamic file opt-out find',
     '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
     '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
     4, 30, p_expected_file_cursor => false);
-psql:sql/dynamic_cursor_sharded_skip_limit_tests.sql:313: WARNING:  unexpected sorted merge rescan
                                       sharded_window_report                                      
 ---------------------------------------------------------------------
  T19 dynamic file opt-out find: total=30, persisted=t, file_cursor=f, coordinator_holds_portal=t
@@ -419,7 +418,6 @@ SELECT sharded_window_report('T20 dynamic file opt-out aggregate, legacy files o
        "cursor": { "batchSize": 4 } }',
     '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
     4, 30, p_is_agg => true, p_expected_file_cursor => false);
-psql:sql/dynamic_cursor_sharded_skip_limit_tests.sql:321: WARNING:  unexpected sorted merge rescan
                                                  sharded_window_report                                                 
 ---------------------------------------------------------------------
  T20 dynamic file opt-out aggregate, legacy files on: total=30, persisted=t, file_cursor=f, coordinator_holds_portal=t
@@ -442,7 +440,6 @@ SELECT sharded_window_report('T22 explicit transaction keeps its portal',
     '{ "find": "shard_coll", "sort": { "val": 1, "_id": 1 }, "batchSize": 4 }',
     '{ "getMore": { "$numberLong": "700" }, "collection": "shard_coll", "batchSize": 4 }',
     4, 30, p_expected_file_cursor => false);
-psql:sql/dynamic_cursor_sharded_skip_limit_tests.sql:335: WARNING:  unexpected sorted merge rescan
                                             sharded_window_report                                            
 ---------------------------------------------------------------------
  T22 explicit transaction keeps its portal: total=30, persisted=t, file_cursor=f, coordinator_holds_portal=f

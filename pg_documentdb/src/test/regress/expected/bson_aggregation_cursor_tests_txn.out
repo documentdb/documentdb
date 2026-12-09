@@ -41,6 +41,522 @@ SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1, "cursor.id"
  { "cursor" : { "id" : { "$numberLong" : "0" }, "nextBatch" : [ { "_id" : { "$numberInt" : "6" } }, { "_id" : { "$numberInt" : "7" } }, { "_id" : { "$numberInt" : "8" } }, { "_id" : { "$numberInt" : "9" } }, { "_id" : { "$numberInt" : "10" } } ] } } | 
 (1 row)
 
+-- Held portals must preserve a rejected lookahead row across transactions.
+RESET documentdb.enable_forward_only_persisted_cursors;
+SET documentdb.useFileBasedPersistedCursors TO off;
+CREATE TEMP TABLE forward_cursor_response AS
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":2}', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_scrollable
+---------------
+ f
+(1 row)
+
+CREATE FUNCTION pg_temp.forward_cursor_get_more(batch_size int, collection_name text DEFAULT 'aggregation_cursor_txn')
+RETURNS bson LANGUAGE plpgsql AS $$
+DECLARE page bson;
+BEGIN
+    UPDATE forward_cursor_response r
+    SET (cursorpage, continuation) = (
+        SELECT * FROM documentdb_api.cursor_get_more(
+            'db', format('{"getMore":{"$numberLong":"3401"},"collection":"%s","batchSize":%s}',
+                         collection_name, batch_size)::bson, r.continuation))
+    RETURNING cursorpage INTO STRICT page;
+    RETURN bson_dollar_project(page, '{"ids":"$cursor.nextBatch._id","cursor.id":1}');
+END;
+$$;
+-- A zero-sized getMore must not consume the pending third document.
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+SELECT pg_temp.forward_cursor_get_more(0);
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(5);
+                                                                                forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+SELECT count(*) AS portals_after_exhaustion FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_exhaustion
+--------------------------
+                        0
+(1 row)
+
+-- Dynamic planning must also hold a forward-only portal when file persistence is off.
+RESET documentdb.enable_forward_only_persisted_cursors;
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page(
+    'db', '{"aggregate":"aggregation_cursor_txn","pipeline":[{"$group":{"_id":"$_id","n":{"$sum":1}}},{"$sort":{"_id":1}}],"cursor":{"batchSize":2}}', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_scrollable
+---------------
+ f
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(0);
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(5);
+                                                                                forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+SELECT count(*) AS portals_after_exhaustion FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_exhaustion
+--------------------------
+                        0
+(1 row)
+
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+SET documentdb.enableDynamicCursors TO off;
+-- Live transaction portals must also work without backward scans, including Agg.
+BEGIN;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page(
+    'db', '{"aggregate":"aggregation_cursor_txn","pipeline":[{"$group":{"_id":null,"n":{"$sum":1}}}],"cursor":{"batchSize":0}}', 3401);
+SELECT is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_scrollable
+---------------
+ f
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(0);
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT bson_dollar_project(m.cursorpage, '{"counts":"$cursor.nextBatch.n","cursor.id":1}')
+FROM forward_cursor_response r CROSS JOIN LATERAL documentdb_api.cursor_get_more(
+    'db', '{"getMore":{"$numberLong":"3401"},"collection":"aggregation_cursor_txn","batchSize":1}',
+    r.continuation) AS m;
+                                    bson_dollar_project
+-------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "counts" : [ { "$numberInt" : "10" } ] }
+(1 row)
+
+ROLLBACK;
+SELECT count(*) AS portals_after_rollback FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_rollback
+------------------------
+                      0
+(1 row)
+
+-- Size-limited batches must retain the rejected BSON after SPI and hold conversion.
+SELECT count(documentdb_api.insert_one('db', 'forward_cursor_large',
+    format('{"_id":%s,"payload":"%s"}', i, repeat('x', 6 * 1024 * 1024))::bson))
+FROM generate_series(1, 6) AS i;
+NOTICE:  creating collection
+ count
+-------
+     6
+(1 row)
+
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"forward_cursor_large","sort":{"_id":1},"batchSize":100}', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(0, 'forward_cursor_large');
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(100, 'forward_cursor_large');
+                                             forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" } ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(100, 'forward_cursor_large');
+                                            forward_cursor_get_more
+---------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" } ] }
+(1 row)
+
+-- Replacement and rollback must discard a pending document from the old portal.
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":2}', 3401);
+BEGIN;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":-1},"batchSize":1}', 3401);
+NOTICE:  There are open held portals. Closing them
+SELECT pg_temp.forward_cursor_get_more(1);
+                                 forward_cursor_get_more
+------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "9" } ] }
+(1 row)
+
+ROLLBACK;
+SELECT count(*) AS portals_after_pending_rollback FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_pending_rollback
+--------------------------------
+                              0
+(1 row)
+
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":0}', 3401);
+SELECT pg_temp.forward_cursor_get_more(10);
+                                                                                                                                            forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+-- An unrelated SQL portal must not consume the tracked cursor's pending document.
+BEGIN;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":2}', 3401);
+DECLARE unrelated_cursor NO SCROLL CURSOR FOR SELECT '{"_id":999}'::bson;
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+SAVEPOINT mismatched_portal;
+SELECT * FROM documentdb_api.cursor_get_more(
+    'db', '{"getMore":{"$numberLong":"3401"},"collection":"aggregation_cursor_txn","batchSize":1}',
+    '{"qi":{"$numberLong":"3401"},"qp":true,"qk":{"$numberInt":"1"},"qn":"unrelated_cursor"}');
+ERROR:  Failed to locate the cursor in the specified store.
+ROLLBACK TO SAVEPOINT mismatched_portal;
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+CLOSE unrelated_cursor;
+ROLLBACK;
+-- Flag-off cursors must also reject continuations naming an unrelated portal.
+BEGIN;
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":2}', 3401);
+DECLARE unrelated_cursor SCROLL CURSOR FOR SELECT '{"_id":999}'::bson;
+RESET documentdb.enable_forward_only_persisted_cursors;
+SAVEPOINT mismatched_portal;
+SELECT * FROM documentdb_api.cursor_get_more(
+    'db', '{"getMore":{"$numberLong":"3401"},"collection":"aggregation_cursor_txn","batchSize":1}',
+    '{"qi":{"$numberLong":"3401"},"qp":true,"qk":{"$numberInt":"1"},"qn":"unrelated_cursor"}');
+ERROR:  Failed to locate the cursor in the specified store.
+ROLLBACK TO SAVEPOINT mismatched_portal;
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+ROLLBACK;
+-- Re-enabling the flag must not change an existing legacy cursor's fetch mode.
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":2}', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_scrollable
+---------------
+ t
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(0);
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+RESET documentdb.enable_forward_only_persisted_cursors;
+SELECT pg_temp.forward_cursor_get_more(5);
+                                                                                forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+-- Dynamic fallback also retains the legacy scrollable mode.
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page(
+    'db', '{"aggregate":"aggregation_cursor_txn","pipeline":[{"$group":{"_id":"$_id","n":{"$sum":1}}},{"$sort":{"_id":1}}],"cursor":{"batchSize":2}}', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_scrollable
+---------------
+ t
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(0);
+                      forward_cursor_get_more
+--------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [  ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(3);
+                                                         forward_cursor_get_more
+------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "3401" } }, "ids" : [ { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" } ] }
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more(5);
+                                                                                forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+RESET documentdb.enable_forward_only_persisted_cursors;
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+SET documentdb.enableDynamicCursors TO off;
+-- A failed page must never resume past documents discarded with its response.
+-- Document 3 is valid but document 4 exceeds the BSON limit after projection.
+\set failed_page_command '{"aggregate":"forward_cursor_large","pipeline":[{"$group":{"_id":"$_id","payload":{"$first":"$payload"}}},{"$sort":{"_id":1}},{"$project":{"payload":{"$cond":[{"$eq":["$_id",4]},{"$concat":["$payload","$payload","$payload"]},"small"]}}}],"cursor":{"batchSize":2}}'
+CREATE FUNCTION pg_temp.forward_cursor_get_more_state(batch_size int)
+RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_temp.forward_cursor_get_more(batch_size, 'forward_cursor_large');
+    RETURN '00000';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END;
+$$;
+-- Forced persistence, forward-only: the held portal survives the failed page.
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page('db', :'failed_page_command', 3401);
+SELECT bson_dollar_project(cursorpage, '{"ids":"$cursor.firstBatch._id"}') AS first_batch
+FROM forward_cursor_response;
+                          first_batch
+----------------------------------------------------------------
+ { "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT is_holdable, is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_holdable | is_scrollable
+-------------+---------------
+ t           | f
+(1 row)
+
+SELECT * FROM documentdb_api.cursor_get_more(
+    'db', '{"getMore":{"$numberLong":"3401"},"collection":"forward_cursor_large","batchSize":100}',
+    (SELECT continuation FROM forward_cursor_response));
+ERROR:  Size 18874396 is larger than MaxDocumentSize 16777216
+SELECT pg_temp.forward_cursor_get_more_state(0) AS empty_retry;
+ empty_retry
+-------------
+ M000E
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS retry;
+ retry
+-------
+ M000E
+(1 row)
+
+SELECT count(*) AS portals_before_close FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_before_close
+----------------------
+                    1
+(1 row)
+
+CLOSE cursor_3401;
+SELECT count(*) AS portals_after_close FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_close
+---------------------
+                   0
+(1 row)
+
+-- Dynamic fallback, forward-only: replacing the failed portal resets the guard.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.use_file_based_persisted_dynamic_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page('db', :'failed_page_command', 3401);
+SELECT is_holdable, is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_holdable | is_scrollable
+-------------+---------------
+ f           | f
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS failed_page;
+ failed_page
+-------------
+ M001B
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS retry;
+ retry
+-------
+ M000E
+(1 row)
+
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":0}', 3401);
+NOTICE:  There are open held portals. Closing them
+SELECT pg_temp.forward_cursor_get_more(10);
+                                                                                                                                            forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+-- Forced persistence, scrollable: fail closed even if refetch could repeat the error.
+SET documentdb.enableDynamicCursors TO off;
+SET documentdb.enable_forward_only_persisted_cursors TO off;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page('db', :'failed_page_command', 3401);
+SELECT is_holdable, is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_holdable | is_scrollable
+-------------+---------------
+ t           | t
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS failed_page;
+ failed_page
+-------------
+ M001B
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS retry;
+ retry
+-------
+ M000E
+(1 row)
+
+CLOSE cursor_3401;
+-- Dynamic fallback, scrollable: neither the planner nor a live flag toggle bypasses it.
+SET documentdb.enableDynamicCursors TO on;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page('db', :'failed_page_command', 3401);
+SELECT is_holdable, is_scrollable FROM pg_cursors WHERE name = 'cursor_3401';
+ is_holdable | is_scrollable
+-------------+---------------
+ f           | t
+(1 row)
+
+RESET documentdb.enable_forward_only_persisted_cursors;
+SELECT pg_temp.forward_cursor_get_more_state(100) AS failed_page;
+ failed_page
+-------------
+ M001B
+(1 row)
+
+SELECT pg_temp.forward_cursor_get_more_state(100) AS retry;
+ retry
+-------
+ M000E
+(1 row)
+
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.find_cursor_first_page(
+    'db', '{"find":"aggregation_cursor_txn","sort":{"_id":1},"batchSize":0}', 3401);
+NOTICE:  There are open held portals. Closing them
+SELECT pg_temp.forward_cursor_get_more(10);
+                                                                                                                                            forward_cursor_get_more
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "0" } }, "ids" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" }, { "$numberInt" : "4" }, { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" }, { "$numberInt" : "8" }, { "$numberInt" : "9" }, { "$numberInt" : "10" } ] }
+(1 row)
+
+-- A live transaction cannot resume a failed page after rolling back a savepoint.
+BEGIN;
+TRUNCATE forward_cursor_response;
+INSERT INTO forward_cursor_response
+SELECT * FROM documentdb_api.aggregate_cursor_first_page('db', :'failed_page_command', 3401);
+SAVEPOINT failed_page;
+SELECT * FROM documentdb_api.cursor_get_more(
+    'db', '{"getMore":{"$numberLong":"3401"},"collection":"forward_cursor_large","batchSize":100}',
+    (SELECT continuation FROM forward_cursor_response));
+ERROR:  Size 18874396 is larger than MaxDocumentSize 16777216
+ROLLBACK TO SAVEPOINT failed_page;
+SELECT pg_temp.forward_cursor_get_more_state(100) AS retry;
+ retry
+-------
+ M000E
+(1 row)
+
+ROLLBACK;
+SELECT count(*) AS portals_after_failed_rollback FROM pg_cursors WHERE name = 'cursor_3401';
+ portals_after_failed_rollback
+-------------------------------
+                             0
+(1 row)
+
+RESET documentdb.use_file_based_persisted_dynamic_cursors;
+SET documentdb.enableDynamicCursors TO off;
+RESET documentdb.useFileBasedPersistedCursors;
 -- repeat with an update
 DROP TABLE firstPageResponse;
 -- create a streaming cursor (that doesn't drain)

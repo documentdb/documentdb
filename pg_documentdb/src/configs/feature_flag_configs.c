@@ -446,6 +446,11 @@ bool EnableIndexScanOnStreamingCursors =
 #define DEFAULT_USE_FILE_BASED_PERSISTED_CURSORS false
 bool UseFileBasedPersistedCursors = DEFAULT_USE_FILE_BASED_PERSISTED_CURSORS;
 
+/* Added on v1.4, enabled on v1.4, remove after v1.7 */
+#define DEFAULT_ENABLE_FORWARD_ONLY_PERSISTED_CURSORS true
+bool EnableForwardOnlyPersistedCursors =
+	DEFAULT_ENABLE_FORWARD_ONLY_PERSISTED_CURSORS;
+
 /* Added on v1.3, Enabled in v1.3, remove after v1.5 */
 #define DEFAULT_USE_FILE_BASED_PERSISTED_DYNAMIC_CURSORS true
 bool UseFileBasedPersistedDynamicCursors =
@@ -1107,6 +1112,14 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 			"Whether or not to use file based persisted cursors."),
 		NULL, &UseFileBasedPersistedCursors,
 		DEFAULT_USE_FILE_BASED_PERSISTED_CURSORS,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_forward_only_persisted_cursors", newGucPrefix),
+		gettext_noop(
+			"Whether new persisted cursors use forward-only portals instead of scrollable portals."),
+		NULL, &EnableForwardOnlyPersistedCursors,
+		DEFAULT_ENABLE_FORWARD_ONLY_PERSISTED_CURSORS,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
