@@ -1,10 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/responses/raw.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 use bson::{RawDocument, RawDocumentBuf};
 

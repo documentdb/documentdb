@@ -1,14 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/service/tcp_listener.rs
- *
- * TCP listener creation utilities with cross-platform IPv4/IPv6 support.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! TCP listener creation utilities with cross-platform IPv4/IPv6 support.
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 

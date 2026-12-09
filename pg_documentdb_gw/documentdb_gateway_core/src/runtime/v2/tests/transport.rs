@@ -1,12 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/runtime/v2/tests/transport.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 //! Tests serial transport request processing and error framing.
 

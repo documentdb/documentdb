@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/service/tls_tests.rs
- *
- * Test module for tls.rs. Pulled into tls.rs via:
- *   #[cfg(test)] #[path = "tls_tests.rs"] mod tests;
- * so the test module is still a child of `tls` and reaches the state-dir
- * helpers via `super::state_dir::*` with zero visibility changes.
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Test module for `tls.rs`. Pulled into `tls.rs` via
+//! `#[cfg(test)] #[path = "tls_tests.rs"] mod tests;`
+//! so the test module is still a child of `tls` and reaches the state-dir
+//! helpers via `super::state_dir::*` with zero visibility changes.
 
 use std::pin::Pin;
 

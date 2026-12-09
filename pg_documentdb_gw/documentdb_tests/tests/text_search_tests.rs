@@ -1,10 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/tests/text_search_tests.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 use documentdb_tests::{commands::text_search, test_setup::initialize};
 use mongodb::error::Error;

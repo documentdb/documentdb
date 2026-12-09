@@ -1,10 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/src/test_setup/config.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 use documentdb_gateway_core::configuration::{
     CertInputType, CertificateOptions, DocumentDBSetupConfiguration,

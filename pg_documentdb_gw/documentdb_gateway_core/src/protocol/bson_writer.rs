@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/protocol/bson_writer.rs
- *
- * Low-level helpers for writing BSON elements directly into a byte buffer
- * using `BufMut`, bypassing the `bson` crate's validation. Use these when
- * the gateway needs to construct BSON from raw, already-validated bytes.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Low-level helpers for writing BSON elements directly into a byte buffer.
+//!
+//! They use `BufMut` and bypass the `bson` crate's validation. Use these when
+//! the gateway needs to construct BSON from raw, already-validated bytes.
 
 use bytes::{Buf, BufMut};
 

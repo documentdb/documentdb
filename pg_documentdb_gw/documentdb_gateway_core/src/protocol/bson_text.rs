@@ -1,16 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/protocol/bson_text.rs
-//
-// Bounded text rendering of raw BSON documents.
-//
-// Produces the same text as the `bson` crate's `Document` display, directly
-// from raw bytes and without building a document tree. Nested documents and
-// arrays are walked with an explicit stack of `bson_scanner::FieldIter`s
-// instead of recursion, and output stops once a byte budget is reached. The
-// text, allocations, and nesting depth are bounded by the budget, and string
-// values are validated only as far as they are rendered.
+
+//! Bounded text rendering of raw BSON documents.
+//!
+//! Produces the same text as the `bson` crate's `Document` display, directly
+//! from raw bytes and without building a document tree. Nested documents and
+//! arrays are walked with an explicit stack of `bson_scanner::FieldIter`s
+//! instead of recursion, and output stops once a byte budget is reached. The
+//! text, allocations, and nesting depth are bounded by the budget, and string
+//! values are validated only as far as they are rendered.
 
 use std::fmt::{self, Write as _};
 

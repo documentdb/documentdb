@@ -1,12 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/runtime/v2/listener.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 //! Owns gateway listener startup, transport metadata, TLS, and task supervision.
 

@@ -1,12 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/runtime/v2/handler.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 //! Bridges decoded runtime requests to gateway request processing.
 

@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/requests/wire_request.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{borrow::Cow, str::FromStr};
 
 use bson::{Document, RawBsonRef, RawDocument, RawDocumentBuf};

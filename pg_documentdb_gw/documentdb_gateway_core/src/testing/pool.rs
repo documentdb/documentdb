@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/testing/pool.rs
- *
- * Shared connection-pool construction helpers for unit tests within the
- * gateway core crate.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared connection-pool construction helpers for unit tests within the
+//! gateway core crate.
 
 use tokio::task::yield_now;
 

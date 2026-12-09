@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/requests/info.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::borrow::Cow;
 
 use tokio_postgres::IsolationLevel;

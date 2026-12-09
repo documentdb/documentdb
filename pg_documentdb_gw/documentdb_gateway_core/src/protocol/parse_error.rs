@@ -1,7 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/protocol/parse_error.rs
 
 use std::fmt;
 

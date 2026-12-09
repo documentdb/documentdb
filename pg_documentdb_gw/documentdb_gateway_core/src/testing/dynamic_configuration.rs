@@ -1,13 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/testing/dynamic_configuration.rs
- *
- * Shared dynamic-configuration helpers for unit tests.
- *
- *-------------------------------------------------------------------------
- */
+//! Shared dynamic-configuration helpers for unit tests.
 
 use std::{
     collections::HashMap,

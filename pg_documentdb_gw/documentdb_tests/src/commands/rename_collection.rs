@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/src/commands/rename_collection.rs
- *
- * Test logic for the renameCollection command.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Test logic for the renameCollection command.
 
 #![expect(
     clippy::missing_panics_doc,

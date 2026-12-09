@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/configuration/pg_configuration.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{
     collections::HashMap,
     fmt::Debug,

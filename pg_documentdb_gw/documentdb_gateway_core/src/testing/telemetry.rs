@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/testing/telemetry.rs
- *
- * Shared telemetry test doubles for unit tests.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared telemetry test doubles for unit tests.
 
 use std::{
     collections::HashMap,

@@ -1,14 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/telemetry/mod.rs
- *
- * Telemetry infrastructure for the DocumentDB gateway.
- * Provides provider-neutral tracing and metrics instrumentation.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Telemetry infrastructure for the gateway.
+//! Provides provider-neutral tracing and metrics instrumentation.
 
 mod log_request_fail;
 mod telemetry_provider;

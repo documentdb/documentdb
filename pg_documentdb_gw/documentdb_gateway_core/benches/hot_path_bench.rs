@@ -1,10 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * Criterion benchmarks for response writer hot-path serialization.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Criterion benchmarks for response writer hot-path serialization.
+
 #![allow(clippy::expect_used, reason = "benchmarking code")]
 #![allow(clippy::unwrap_used, reason = "benchmarking code")]
 

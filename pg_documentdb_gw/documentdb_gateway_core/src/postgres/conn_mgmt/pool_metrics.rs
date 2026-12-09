@@ -1,17 +1,12 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/postgres/conn_mgmt/pool_metrics.rs
- *
- * Connection pool reporting types: cumulative counters for connection
- * creation count and duration, plus deadpool acquisition timeouts. Exposes
- * a flat snapshot DTO and a status DTO consumed by reporting paths.
- *
- * Also records the backend pool instruments of the `metrics` facade, which
- * are partitioned by pool role so per-pool identifiers are never exported.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Connection pool reporting types: cumulative counters for connection
+//! creation count and duration, plus deadpool acquisition timeouts. Exposes
+//! a flat snapshot DTO and a status DTO consumed by reporting paths.
+//!
+//! Also records the backend pool instruments of the `metrics` facade, which
+//! are partitioned by pool role so per-pool identifiers are never exported.
 
 use std::{
     error::Error,

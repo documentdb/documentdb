@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/requests/read_preference.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::str::FromStr;
 
 use crate::{

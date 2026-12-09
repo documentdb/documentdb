@@ -1,14 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/service/listener_config.rs
- *
- * Listener configuration derived once from the setup configuration.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Listener configuration derived once from the setup configuration.
 
 use crate::configuration::SetupConfiguration;
 

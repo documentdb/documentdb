@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/protocol/op_query.rs
- *
- * Parser for the legacy OP_QUERY wire protocol message.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Parser for the legacy `OP_QUERY` wire protocol message.
 
 use bson::{RawDocument, RawDocumentBuf};
 use bytes::Buf;

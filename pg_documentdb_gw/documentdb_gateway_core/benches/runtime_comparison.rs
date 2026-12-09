@@ -1,19 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * Paired Criterion benchmarks for legacy and default runtime boundaries.
- *
- * Run: cargo bench --features runtime-benchmarks --bench runtime_comparison
- *
- *-------------------------------------------------------------------------
- */
-#![expect(
-    clippy::expect_used,
-    reason = "Benchmarks should fail fast when fixture setup or production calls fail"
-)]
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
+//! Paired Criterion benchmarks for legacy and default runtime boundaries.
+//!
+//! Run: `cargo bench --features runtime-benchmarks --bench runtime_comparison`
+//!
 //! Compares equivalent legacy and default request and response boundaries.
 //!
 //! Request timings exclude connection-owned reader construction. The
@@ -23,6 +14,11 @@
 //! driver costs are excluded. The direct-buffer strategy separately measures
 //! `FrameBuffer` serialization under a benchmark-only ownership model, not a
 //! currently selectable runtime path.
+
+#![expect(
+    clippy::expect_used,
+    reason = "Benchmarks should fail fast when fixture setup or production calls fail"
+)]
 
 use std::{
     hint::black_box,

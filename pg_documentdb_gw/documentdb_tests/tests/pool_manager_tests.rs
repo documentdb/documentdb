@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/tests/pool_manager_tests.rs
- *
- * Integration tests for `PoolManager` pool retention against a reachable local
- * PostgreSQL instance: which pools a disposal sweep keeps, and which it
- * disposes.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Integration tests for `PoolManager` pool retention against a reachable local
+//! Postgres instance: which pools a disposal sweep keeps, and which it
+//! disposes.
+
 use std::time::Duration;
 
 use documentdb_gateway_core::configuration::SetupConfiguration;

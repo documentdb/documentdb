@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/configuration/setup_tests.rs
- *
- * Test module for setup.rs. Pulled into setup.rs via:
- *   #[cfg(test)] #[path = "setup_tests.rs"] mod tests;
- * so the test module is still a child of `setup` and retains private-item
- * access via `use super::*;` with zero visibility changes.
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Test module for `setup.rs`. Pulled into `setup.rs` via
+//! `#[cfg(test)] #[path = "setup_tests.rs"] mod tests;`
+//! so the test module is still a child of `setup` and retains private-item
+//! access via `use super::*;` with zero visibility changes.
 
 use std::path::PathBuf;
 

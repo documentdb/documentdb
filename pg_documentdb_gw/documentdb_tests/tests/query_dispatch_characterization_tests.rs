@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_tests/tests/query_dispatch_characterization_tests.rs
- *
- *-------------------------------------------------------------------------
- */
-
 #![expect(
     clippy::unwrap_used,
     reason = "failed fixture setup or execution fails the test"

@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_tests/tests/configuration_refresh_tests.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{
     path::PathBuf,
     sync::{

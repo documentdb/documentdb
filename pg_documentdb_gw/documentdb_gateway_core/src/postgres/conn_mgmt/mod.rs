@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/conn_mgmt/mod.rs
- *
- *-------------------------------------------------------------------------
- */
-
 mod connection;
 mod connection_pool;
 mod pool_manager;

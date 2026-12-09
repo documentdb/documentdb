@@ -1,12 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * Criterion benchmark comparing OP_INSERT command construction:
- *   - "old" path:  per-document RawDocumentBuf::from_bytes + rawdoc! macro
- *   - "new" path:  BufMut direct byte assembly (no per-document validation)
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Criterion benchmark comparing `OP_INSERT` command construction:
+//! - "old" path:  per-document `RawDocumentBuf::from_bytes` + `rawdoc!` macro
+//! - "new" path:  `BufMut` direct byte assembly (no per-document validation)
+
 #![allow(clippy::expect_used, reason = "benchmarking code")]
 #![allow(clippy::unwrap_used, reason = "benchmarking code")]
 

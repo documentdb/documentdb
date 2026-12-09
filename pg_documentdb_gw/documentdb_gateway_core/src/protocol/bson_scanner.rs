@@ -1,27 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/protocol/bson_scanner.rs
-//
-// Zero-copy BSON document field scanner for the request hot path.
-//
-// Operates directly on `&[u8]` raw BSON bytes, extracting field names
-// and values without constructing intermediate wrapper objects. Uses
-// length-discriminated field matching (compare field name length first,
-// then full bytes) for fast dispatch.
-//
-// DESIGN: "sync core" — this module is entirely synchronous, no async,
-// no tokio dependency. Pure functions on byte slices, testable with
-// standard `#[test]`.
-//
-// For nested document fields, the scanner returns the sub-document as a
-// `&[u8]` slice. Callers can re-scan the slice or fall back to
-// `bson::RawDocument::from_bytes()` for complex nested access.
-//
-// DEPENDENCY BOUNDARY: request hot paths should use this scanner when they
-// only need a small set of fields. The `bson` crate remains the right
-// representation for owned command documents, response construction,
-// auth/config payloads, and fallback paths that need full document semantics.
+
+//! Zero-copy BSON document field scanner for the request hot path.
+//!
+//! Operates directly on `&[u8]` raw BSON bytes, extracting field names
+//! and values without constructing intermediate wrapper objects. Uses
+//! length-discriminated field matching (compare field name length first,
+//! then full bytes) for fast dispatch.
+//!
+//! DESIGN: "sync core" — this module is entirely synchronous, no async,
+//! no tokio dependency. Pure functions on byte slices, testable with
+//! standard `#[test]`.
+//!
+//! For nested document fields, the scanner returns the sub-document as a
+//! `&[u8]` slice. Callers can re-scan the slice or fall back to
+//! `bson::RawDocument::from_bytes()` for complex nested access.
+//!
+//! DEPENDENCY BOUNDARY: request hot paths should use this scanner when they
+//! only need a small set of fields. The `bson` crate remains the right
+//! representation for owned command documents, response construction,
+//! auth/config payloads, and fallback paths that need full document semantics.
 
 use std::ops::ControlFlow;
 

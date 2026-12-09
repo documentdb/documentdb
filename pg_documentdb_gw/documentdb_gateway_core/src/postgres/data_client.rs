@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/data_client.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{future::Future, sync::Arc};
 
 use async_trait::async_trait;

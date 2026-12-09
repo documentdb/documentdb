@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/tests/session_reaper_tests.rs
- *
- * Integration tests for the session manager's expired-transaction cleanup
- * pass against a reachable local PostgreSQL instance: a single cleanup tick
- * rolls expired gateway transactions back and invalidates their cursors.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Integration tests for the session manager's expired-transaction cleanup
+//! pass against a reachable local Postgres instance: a single cleanup tick
+//! rolls expired gateway transactions back and invalidates their cursors.
+
 #![allow(clippy::expect_used, reason = "test utility code")]
 #![allow(clippy::unwrap_used, reason = "test utility code")]
 

@@ -1,7 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/protocol/raw_document.rs
 
 use std::io::Cursor;
 

@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/postgres/conn_mgmt/retry_policies.rs
- *
- * Retry policies for database operations with different backoff strategies.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Retry policies for database operations with different backoff strategies.
 
 use rand::RngExt;
 use tokio::time::Duration;

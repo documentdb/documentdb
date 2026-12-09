@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/mod.rs
- *
- *-------------------------------------------------------------------------
- */
-
 pub mod conn_mgmt;
 mod data_client;
 pub(crate) mod document;

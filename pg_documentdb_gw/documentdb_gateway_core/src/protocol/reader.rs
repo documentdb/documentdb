@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/protocol/reader.rs
- *
- * Stream I/O (read_header, read_request) and request dispatch
- * (parse_request). Per-opcode parsers live in sibling modules.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Stream I/O (`read_header`, `read_request`) and request dispatch
+//! (`parse_request`). Per-opcode parsers live in sibling modules.
 
 use std::{
     io::{self, Cursor, ErrorKind},

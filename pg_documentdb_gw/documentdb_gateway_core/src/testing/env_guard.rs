@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/testing/env_guard.rs
- *
- * Shared testing helpers for managing environment variables in tests.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared testing helpers for managing environment variables in tests.
 
 use std::{
     collections::HashSet,

@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/processor/cursor.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use bson::{rawdoc, Decimal128, RawArrayBuf, RawBsonRef, RawDocumentBuf};

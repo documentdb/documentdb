@@ -1,7 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/service/connection_loop/response_policy.rs
 
 use crate::{context::ConnectionContext, protocol, requests::RequestMessage};
 

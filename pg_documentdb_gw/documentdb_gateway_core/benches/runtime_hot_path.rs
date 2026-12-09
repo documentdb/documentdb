@@ -1,14 +1,10 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * SPDX-License-Identifier: MIT
- *
- * Criterion benchmarks for the gateway runtime hot path.
- *
- * Run: cargo bench --features runtime-benchmarks --bench runtime_hot_path
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Criterion benchmarks for the gateway runtime hot path.
+//!
+//! Run: `cargo bench --features runtime-benchmarks --bench runtime_hot_path`
+
 #![allow(clippy::expect_used, reason = "benchmarking code")]
 
 use std::hint::black_box;

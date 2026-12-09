@@ -1,10 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/documentdb_data_client.rs
- *
- *-------------------------------------------------------------------------
- */
 
 use std::sync::Arc;
 

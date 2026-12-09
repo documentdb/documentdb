@@ -1,13 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/testing/connection_context.rs
- *
- * Shared connection-context construction helpers for unit tests.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared connection-context construction helpers for unit tests.
 
 #![expect(
     clippy::expect_used,

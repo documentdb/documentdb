@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/telemetry/context_propagation.rs
- *
- * Inbound W3C trace-context propagation for the client -> gateway hop.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
+//! Inbound W3C trace-context propagation for the client -> gateway hop.
+//!
 //! Extracts W3C trace context that a client passes in a request `comment`.
 //!
 //! The wire protocol has no HTTP-style headers, so a client that already owns a

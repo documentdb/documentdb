@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/service/mod.rs
- *
- *-------------------------------------------------------------------------
- */
-
 mod connection_loop;
 mod docdb_openssl;
 mod listener_config;

@@ -1,9 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation. All rights reserved.
- * SPDX-License-Identifier: MIT
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 //! Authentication fixtures for downstream test suites; not enabled by default.
 

@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 #![expect(
     clippy::expect_used,
     reason = "Main binary uses expect for initialization failures that should crash the process"

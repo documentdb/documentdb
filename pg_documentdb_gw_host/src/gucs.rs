@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 use pgrx::{ffi::CString, GucContext, GucFlags, GucRegistry, GucSetting};
 
 pub static PG_DOCUMENTDB_GATEWAY_DATABASE: GucSetting<Option<CString>> =

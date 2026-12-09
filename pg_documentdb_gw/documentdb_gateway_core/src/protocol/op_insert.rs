@@ -1,14 +1,9 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/protocol/op_insert.rs
- *
- * Parser for the legacy OP_INSERT wire protocol message. Builds the
- * equivalent insert command document using `BufMut`, copying raw document
- * bytes without per-document BSON validation.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Parser for the legacy `OP_INSERT` wire protocol message. Builds the
+//! equivalent insert command document using `BufMut`, copying raw document
+//! bytes without per-document BSON validation.
 
 use bson::RawDocumentBuf;
 use bytes::Buf;

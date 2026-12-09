@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/service/connection_loop/mod.rs
- *
- *-------------------------------------------------------------------------
- */
-
 //! Per-connection request loop with read-ahead and request lifecycle handling.
 
 mod error_reply;

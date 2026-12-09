@@ -1,13 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/conn_mgmt/query_dispatch.rs
- *
- * Retry and transaction query dispatch logic
- *
- *-------------------------------------------------------------------------
- */
+//! Retry and transaction query dispatch logic
 
 use std::{future::Future, io, sync::Arc};
 

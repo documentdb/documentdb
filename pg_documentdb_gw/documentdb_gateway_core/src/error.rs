@@ -1,10 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/error.rs
- *
- *-------------------------------------------------------------------------
- */
 
 use std::{backtrace::Backtrace, fmt::Display, io};
 

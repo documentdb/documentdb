@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/service/connection_loop/routing.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use async_trait::async_trait;
 
 use crate::{

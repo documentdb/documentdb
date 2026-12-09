@@ -1,13 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
- *
- * documentdb_gateway_core/src/testing/mod.rs
- *
- * Shared testing helpers.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared testing helpers.
 
 mod connection_context;
 #[cfg(test)]

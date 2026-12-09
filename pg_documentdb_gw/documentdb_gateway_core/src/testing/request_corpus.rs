@@ -1,9 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/src/testing/request_corpus.rs
-//
-// Shared request documents used to compare parser implementations.
+
+//! Shared request documents used to compare parser implementations.
 
 use bson::{rawdoc, spec::BinarySubtype, Binary, RawDocumentBuf};
 

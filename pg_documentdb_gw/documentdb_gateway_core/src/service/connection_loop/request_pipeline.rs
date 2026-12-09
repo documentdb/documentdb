@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/service/connection_loop/request_pipeline.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use bytes::Bytes;
 use tokio::{
     io::{AsyncRead, AsyncWrite},

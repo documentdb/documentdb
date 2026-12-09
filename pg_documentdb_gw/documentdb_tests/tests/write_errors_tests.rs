@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/tests/write_errors_tests.rs
- *
- * Regression tests for the `p_success` gate in `PgResponse::write_success`
- * and `transform_write_errors`.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Regression tests for the `p_success` gate in `PgResponse::write_success`
+//! and `transform_write_errors`.
 
 use documentdb_gateway_core::responses::PgResponse;
 use documentdb_tests::test_setup::postgres;

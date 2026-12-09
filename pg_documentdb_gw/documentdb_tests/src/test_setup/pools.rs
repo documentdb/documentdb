@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/src/test_setup/pools.rs
- *
- * Connection pool and pool manager construction shared by the integration
- * tests that exercise pooling behaviour directly.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Connection pool and pool manager construction shared by the integration
+//! tests that exercise pooling behaviour directly.
 
 #![expect(
     clippy::expect_used,

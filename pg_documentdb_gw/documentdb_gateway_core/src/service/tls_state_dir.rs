@@ -1,16 +1,11 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/service/tls_state_dir.rs
- *
- * State-directory resolution for auto-generated TLS material. Pulled
- * into tls.rs via:
- *   #[path = "tls_state_dir.rs"] mod state_dir;
- * so it is a private submodule of `tls`. All items are pub(super) so
- * they remain crate-private but are reachable from tls.rs and from the
- * sibling tls_tests.rs test module.
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! State-directory resolution for auto-generated TLS material. Pulled
+//! into `tls.rs` via `#[path = "tls_state_dir.rs"] mod state_dir;`
+//! so it is a private submodule of `tls`. All items are `pub(super)` so
+//! they remain crate-private but are reachable from `tls.rs` and from the
+//! sibling `tls_tests.rs` test module.
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;

@@ -1,13 +1,8 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * src/telemetry/config.rs
- *
- * Shared telemetry configuration types and helpers.
- * Follows SetupConfiguration pattern: accessor methods resolve JSON > env > default.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared telemetry configuration types and helpers.
+//! Follows the `SetupConfiguration` pattern: accessor methods resolve JSON > env > default.
 
 /// Provider-neutral telemetry capabilities resolved by the active adapter.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

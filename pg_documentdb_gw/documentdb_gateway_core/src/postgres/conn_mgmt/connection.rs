@@ -1,10 +1,5 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/postgres/conn_mgmt/connection.rs
- *
- *-------------------------------------------------------------------------
- */
 
 use std::{
     future::Future,

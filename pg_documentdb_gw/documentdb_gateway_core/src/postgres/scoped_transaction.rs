@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/postgres/scoped_transaction.rs
- *
- * Lightweight transaction guard for per-closure transaction management.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Lightweight transaction guard for per-closure transaction management.
 
 use std::sync::Arc;
 

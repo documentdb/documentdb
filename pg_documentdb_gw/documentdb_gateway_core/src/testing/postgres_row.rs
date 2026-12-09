@@ -1,9 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation. All rights reserved.
- * SPDX-License-Identifier: MIT
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 //! Constructs decoded `PostgreSQL` rows without a database server.
 

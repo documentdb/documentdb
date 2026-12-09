@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/testing/op_msg.rs
- *
- * Shared OP_MSG framing, response decoding, and BSON helpers for unit tests.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared `OP_MSG` framing, response decoding, and BSON helpers for unit tests.
 
 use bson::{Document, RawDocumentBuf};
 

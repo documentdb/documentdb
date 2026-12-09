@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-//
-// documentdb_gateway_core/benches/allocation_audit_bench.rs
+
 #![allow(clippy::expect_used, reason = "benchmarking code")]
 #![allow(clippy::unwrap_used, reason = "benchmarking code")]
 

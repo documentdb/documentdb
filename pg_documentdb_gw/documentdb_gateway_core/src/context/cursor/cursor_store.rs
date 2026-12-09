@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/context/cursor/cursor_store.rs
- *
- *-------------------------------------------------------------------------
- */
-
 use std::{collections::HashSet, sync::Arc};
 
 use dashmap::DashMap;

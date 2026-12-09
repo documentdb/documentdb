@@ -1,12 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-/*-------------------------------------------------------------------------
- * documentdb_gateway_core/src/configuration/mod.rs
- *
- *-------------------------------------------------------------------------
- */
-
 mod certs;
 mod dynamic;
 mod pg_configuration;

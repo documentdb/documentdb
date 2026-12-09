@@ -1,13 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-/*-------------------------------------------------------------------------
- * documentdb_tests/tests/connection_pool_tests.rs
- *
- * Integration tests for `ConnectionPool` and `PoolManager` metric recording
- * paths that require a reachable local PostgreSQL instance.
- *
- *-------------------------------------------------------------------------
- */
+
+//! Integration tests for `ConnectionPool` and `PoolManager` metric recording
+//! paths that require a reachable local Postgres instance.
+
 #![allow(clippy::expect_used, reason = "test utility code")]
 #![allow(clippy::unwrap_used, reason = "test utility code")]
 

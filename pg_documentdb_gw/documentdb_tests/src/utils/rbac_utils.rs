@@ -1,10 +1,5 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_tests/src/utils/rbac_utils.rs
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 
 /// Used in role and user CRUD tests to verify these names are rejected.
 pub const RESERVED_ROLE_NAMES: &[&str] = &[

@@ -1,12 +1,7 @@
-/*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- *
- * documentdb_gateway_core/src/testing/request_documents.rs
- *
- * Shared BSON request fixtures for unit tests.
- *
- *-------------------------------------------------------------------------
- */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared BSON request fixtures for unit tests.
 
 use bson::{doc, spec::BinarySubtype, Binary, Document};
 
