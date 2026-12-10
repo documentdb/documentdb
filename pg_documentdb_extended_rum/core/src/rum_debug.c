@@ -461,6 +461,17 @@ documentdb_rum_page_get_entries_core(PG_FUNCTION_ARGS, Oid indexOid, Page (*getP
 		context->page = getPageFunc(fcinfo);
 		indexRelation = index_open(indexOid, AccessShareLock);
 		initRumState(&context->rumState, indexRelation);
+
+		/*
+		 * The state points into the relcache entry of the index, which may be
+		 * rebuilt or freed once the relation is closed, while the entries are
+		 * decoded in the later calls. Keep a private copy of the descriptor
+		 * the decoder reads, and clear the relation pointer, which it does not
+		 * use.
+		 */
+		context->rumState.origTupdesc =
+			CreateTupleDescCopy(context->rumState.origTupdesc);
+		context->rumState.index = NULL;
 		RelationClose(indexRelation);
 		MemoryContextSwitchTo(mctx);
 
