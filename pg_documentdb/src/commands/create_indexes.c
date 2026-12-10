@@ -242,6 +242,7 @@ extern bool SkipFailOnCollation;
 extern bool EnableNonBlockingUniqueIndexBuild;
 
 extern char *AlternateIndexHandler;
+extern char *ApiGucPrefixV2;
 
 #define WILDCARD_INDEX_SUFFIX "$**"
 #define DOT_WILDCARD_INDEX_SUFFIX "." WILDCARD_INDEX_SUFFIX
@@ -6839,6 +6840,14 @@ AppendUniqueColumnExpr(StringInfo indexExprStr, IndexDefKey *indexDefKey,
 		{
 			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
 							errmsg("collated unique indexes are not supported")));
+		}
+
+		if (!ShouldEnableCompositeUniqueOptionalKey())
+		{
+			ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_COMMANDNOTSUPPORTED),
+							errmsg("cannot create unique index with collation"),
+							errhint("Enable %s.enable_composite_unique_optional_key.",
+									ApiGucPrefixV2)));
 		}
 
 		/* We only support uniqueness when there's an optsk option (i.e., a collection ID) */
