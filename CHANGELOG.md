@@ -8,7 +8,7 @@
 <!-- changelog v1.4-0 slot 2 -->
 
 <!-- changelog v1.4-0 slot 3 -->
-* Fix `$dateFromString` dropping leading zeros from milliseconds (for example parsing `.005` and `.05` as 500 ms instead of 5 ms and 50 ms), which also made `$dateToString` output fail to round-trip. *[Bugfix]*
+* Fix `$dateFromString` dropping leading zeros from milliseconds (for example parsing `.005` and `.05` as 500 ms instead of 5 ms and 50 ms), which also made `$dateToString` output fail to round-trip. *[Bugfix]*([#854](https://github.com/documentdb/documentdb/issues/854))
 
 <!-- changelog v1.4-0 slot 4 -->
 
