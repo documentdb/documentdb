@@ -2529,6 +2529,7 @@ BuildCompositeOptionsFromIndexSpec(pgbson *keySpec,
 	options->base.version = IndexOptionsVersion_V0;
 	options->wildcardPathIndex = -1;
 	options->enableCompositeReducedCorrelatedTerms = true;
+	options->isSparse = false;
 
 	/*
 	 * Track reduced-correlated / multi-key / truncation state through the global
@@ -2638,6 +2639,7 @@ gin_bson_get_composite_path_generated_terms(PG_FUNCTION_ARGS)
 		options->enableCompositeReducedCorrelatedTerms =
 			enableCompositeReducedCorrelatedTerms;
 		options->enableMetadataBasedTracking = enableGlobalTermMetadata;
+		options->isSparse = false;
 
 		FillCompositePathSpec(
 			pathSpec,
@@ -4050,6 +4052,10 @@ gin_bson_composite_path_options(PG_FUNCTION_ARGS)
 							 false, /* default value */
 							 offsetof(BsonGinCompositePathOptions,
 									  enableMetadataBasedTracking));
+	add_local_bool_reloption(relopts, "sp",
+							 "Whether or not to enable sparse composite term generation.",
+							 false, /* default value */
+							 offsetof(BsonGinCompositePathOptions, isSparse));
 	add_local_int_reloption(relopts, "v",
 							"The version of the options struct.",
 							IndexOptionsVersion_V0,          /* default value */

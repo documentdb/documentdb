@@ -217,6 +217,9 @@ typedef struct
 
 	/* Whether or not to track per path multi-key terms*/
 	bool enableMetadataBasedTracking;
+
+	/* Whether the index uses sparse composite term generation. */
+	bool isSparse;
 } BsonGinCompositePathOptions;
 
 bool ValidateIndexForQualifierElement(bytea *indexOptions,

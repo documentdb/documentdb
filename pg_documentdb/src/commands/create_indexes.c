@@ -236,6 +236,7 @@ extern bool EnablePerCollectionPlannerStatistics;
 extern bool EnableCompositeReducedCorrelatedTermsOnCommonSubPath;
 extern bool EnableNewNamespaceValidation;
 extern bool EnableCollatedUniqueIndexes;
+extern bool EnablePhysicalSparseIndexes;
 
 extern bool EnableCollationWithNonUniqueOrderedIndexes;
 extern bool SkipFailOnCollation;
@@ -7292,6 +7293,7 @@ GenerateIndexExprStr(const char *indexAmSuffix,
 		char *wildcardIndexString = "";
 		char *reducedCorrelatedTermString = "";
 		char *metadataPerPathTrackingString = "";
+		char *physicalSparseString = "";
 
 		if (useReducedCorrelatedTerms)
 		{
@@ -7305,6 +7307,11 @@ GenerateIndexExprStr(const char *indexAmSuffix,
 			metadataPerPathTrackingString = ",mkp=true";
 		}
 
+		if (sparse && EnablePhysicalSparseIndexes)
+		{
+			physicalSparseString = ",sp=true";
+		}
+
 		if (wildcardTermIndex >= 0)
 		{
 			pg_sprintf(wildcardIndexPath, ",wki=%d", wildcardTermIndex);
@@ -7316,7 +7323,7 @@ GenerateIndexExprStr(const char *indexAmSuffix,
 		}
 
 		appendStringInfo(indexExprStr,
-						 "%s document %s.bson_%s_composite_path_ops(pathspec=%s%s%s%s%s%s%s)",
+						 "%s document %s.bson_%s_composite_path_ops(pathspec=%s%s%s%s%s%s%s%s)",
 						 firstColumnWritten ? "," : "",
 						 indexAmOpClassInternalCatalogSchema,
 						 indexAmSuffix,
@@ -7326,6 +7333,7 @@ GenerateIndexExprStr(const char *indexAmSuffix,
 						 wildCardIndexPathLimit,
 						 reducedCorrelatedTermString,
 						 metadataPerPathTrackingString,
+						 physicalSparseString,
 						 collationArg);
 
 		if (indexExprStr->len >= MAX_INDEX_OPTIONS_LENGTH)

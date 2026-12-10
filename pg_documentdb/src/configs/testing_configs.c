@@ -56,6 +56,9 @@ extern int32 PEC_InternalQueryMaxAllowedDensifyDocs;
 #define DEFAULT_FORCE_WILDCARD_REDUCED_TERM false
 bool ForceWildcardReducedTerm = DEFAULT_FORCE_WILDCARD_REDUCED_TERM;
 
+#define DEFAULT_ENABLE_PHYSICAL_SPARSE_INDEXES false
+bool EnablePhysicalSparseIndexes = DEFAULT_ENABLE_PHYSICAL_SPARSE_INDEXES;
+
 extern int32 PEC_InternalDocumentSourceDensifyMaxMemoryBytes;
 
 #define DEFAULT_FORCE_DISABLE_SEQ_SCAN false
@@ -201,6 +204,14 @@ bool ReportParallelPlanInCursorContinuation =
 void
 InitializeTestConfigurations(const char *prefix, const char *newGucPrefix)
 {
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_physical_sparse_indexes", newGucPrefix),
+		gettext_noop(
+			"Whether newly created sparse composite indexes store the physical sparse option. For testing only."),
+		NULL, &EnablePhysicalSparseIndexes,
+		DEFAULT_ENABLE_PHYSICAL_SPARSE_INDEXES,
+		PGC_USERSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+
 	DefineCustomBoolVariable(
 		psprintf("%s.enableLocalRetryTable", newGucPrefix),
 		gettext_noop(

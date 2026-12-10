@@ -17,6 +17,7 @@
 * Harden gateway authentication input handling: reject SASL SCRAM payloads with duplicate attributes, an empty username or nonce, or a non-ASCII GS2 header, and reject messages between the 250,000-byte pre-authentication limit and the maximum message size with `BadValue` from the wire header without reading the body, including after authentication expires on an idle connection. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 6 -->
+* Add the default-off, hidden test setting `documentdb.enable_physical_sparse_indexes` to persist the physical sparse option on newly created sparse composite indexes. *[Feature]*
 
 <!-- changelog v1.4-0 slot 7 -->
 * Use forward-only persisted cursors by default, avoiding backward scans by saving the fetched but unreturned document for the next `getMore`. Controlled by `documentdb.enable_forward_only_persisted_cursors`. Reject retries after a persisted portal page fails in either scroll mode, rather than resume past discarded results. *[Refactor]*
