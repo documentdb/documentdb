@@ -1,6 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
  * src/customscan/dynamic_cursor_scan.c
  *
@@ -93,7 +93,7 @@ typedef enum QueryScanType
 } QueryScanType;
 
 /*
- * The input continuation data parsed out during query planning.
+ * The input continuation and scan choices captured during query planning.
  */
 typedef struct DynamicCursorInputContinuation
 {
@@ -105,6 +105,9 @@ typedef struct DynamicCursorInputContinuation
 
 	/* The type of scan that this query will perform */
 	QueryScanType scanType;
+
+	/* Whether this plan shares the child's materialized BSON */
+	bool useSharedDetoast;
 
 	/* The continuation item pointer as a uint64 value */
 	uint64_t itemPointerAsUint64;
@@ -158,11 +161,16 @@ typedef struct ExtensionCursorScanState
 	/* Extension scan custom fields */
 	QueryScanType scanType;
 
+	bool useSharedDetoast;
+
 	/* The table name that is being queried */
 	Oid tableOid;
 
 	/* The continuation state passed in by the user */
 	ItemPointerData userContinuationState;
+
+	/* Resume callbacks switch to the normal fetch callback after seeking. */
+	ExecScanAccessMtd execScanMethod;
 
 	/* The continuation state for the index scan */
 	bytea *indexContinuation;
@@ -170,10 +178,7 @@ typedef struct ExtensionCursorScanState
 	/* The continuation state for the index scan */
 	bytea *indexDedupState;
 
-	/* The core scan method to fetch tuples */
-	ExecScanAccessMtd execScanMethod;
-
-	/* The maximum batch size for fetching tuples */
+	/* Number of rows accepted by the cursor in this batch */
 	int currentBatchCount;
 } ExtensionCursorScanState;
 
@@ -194,8 +199,8 @@ static void ExtensionCursorScanEndCustomScan(CustomScanState *node);
 static void ExtensionCursorScanReScanCustomScan(CustomScanState *node);
 static void ExtensionCursorScanExplainCustomScan(CustomScanState *node, List *ancestors,
 												 ExplainState *es);
-static TupleTableSlot * ExtensionCursorScanNext(CustomScanState *node);
-static TupleTableSlot * ExtensionCursorScanNextWithBatchSize(CustomScanState *node);
+static TupleTableSlot * CopyOrBorrowCursorSlot(ScanState *node, TupleTableSlot *slot);
+static TupleTableSlot * ExtensionCursorScanNext(ScanState *node);
 static bool ExtensionCursorScanNextRecheck(ScanState *state, TupleTableSlot *slot);
 static void CopyNodeDynamicCursorContinuation(ExtensibleNode *target_node, const
 											  ExtensibleNode *source_node);
@@ -204,9 +209,8 @@ static void OutDynamicCursorInputContinuation(StringInfo str, const struct
 static void ReadDynamicCursorInputContinuation(struct ExtensibleNode *node);
 static bool EqualUnsupportedExtensionCursorScanNode(const struct ExtensibleNode *a,
 													const struct ExtensibleNode *b);
-static TupleTableSlot * ExtensionCursorScanNextWithContinuation(CustomScanState *node);
-static TupleTableSlot * ExtensionCursorScanNextWithIndexContinuation(
-	CustomScanState *node);
+static TupleTableSlot * ExtensionCursorScanNextWithContinuation(ScanState *node);
+static TupleTableSlot * ExtensionCursorScanNextWithIndexContinuation(ScanState *node);
 static void ParseContinuationDocument(pgbson *continuation,
 									  ParsedContinuationState *state);
 static Path * GeneratePathFromContinuation(ParsedContinuationState *tempState,
@@ -227,6 +231,7 @@ PG_FUNCTION_INFO_V1(command_cursor_tracker);
 PG_FUNCTION_INFO_V1(command_cursor_tracker_support);
 
 extern bool EnableRumCursorDynamicIndexScans;
+extern bool EnableDynamicCursorSharedDetoast;
 extern bool EnableRumDynamicIndexScansSkipToTid;
 extern bool EnableMergeSortForInPrefix;
 extern bool EnableDynamicCursorMultiKeyBitmap;
@@ -1432,6 +1437,10 @@ UpdatePathsWithDynamicStreamingCursorPlans(PlannerInfo *root, RelOptInfo *rel,
 	inputContinuation.queryTableId = rte->relid;
 	inputContinuation.scanType = QueryScanType_Unknown;
 
+	inputContinuation.useSharedDetoast = EnableDynamicCursorSharedDetoast &&
+										 IsClusterVersionAtleast(DocDB_V1, 4, 0) &&
+										 OidIsValid(BsonDetoastFunctionId());
+
 	ParsedContinuationState tempState = { 0 };
 	ParseContinuationDocument(continuation, &tempState);
 
@@ -1493,6 +1502,8 @@ UpdatePathsWithDynamicStreamingCursorPlans(PlannerInfo *root, RelOptInfo *rel,
  * e.g. if the inner plan emits (document, object_id, shard_key_value), this
  * returns three Vars - Var(1,1)=document, Var(1,2)=object_id,
  * Var(1,3)=shard_key_value - forwarding those columns unchanged to the parent.
+ *
+ * This is used for dynamic cursor scans when we are not using the shared detoast mechanism.
  */
 static List *
 BuildCursorScanPassThroughTargetList(List *sourceTlist)
@@ -1524,6 +1535,19 @@ BuildCursorScanPassThroughTargetList(List *sourceTlist)
  * Its main responsibility is deciding the node's scan.plan.targetlist
  * (the columns the custom scan outputs to its parent) and custom_scan_tlist
  * (the scan-tuple schema the node exposes).
+ *
+ * This wraps a scan at the same query level, not a join. Params use executor
+ * parameter state rather than child columns. create_plan() attaches this query
+ * level's initplans to its topmost node after this callback returns.
+ *
+ * If joins/LATERAL are enabled, preserve path.param_info for core's outer-Var
+ * replacement, keep custom_scan_tlist free of outer Vars and Params, and
+ * propagate changed Params in ExtensionCursorScanReScanCustomScan(). For
+ * children at another query level, recheck initplan ownership and parameter
+ * scope before lifting quals. If parallel paths are enabled, check the lifted
+ * expressions' parallel safety, coordinate worker continuation state, and keep
+ * worker output ordered for continuation seeking, or resumed pages can skip or
+ * repeat rows.
  */
 static Plan *
 ExtensionCursorScanPlanCustomPath(PlannerInfo *root,
@@ -1538,15 +1562,78 @@ ExtensionCursorScanPlanCustomPath(PlannerInfo *root,
 	/* Initialize and copy necessary data */
 	cscan->methods = &ExtensionCursorScanMethods;
 
-	/* The first item is the continuation - we propagate it forward */
+	/* The continuation already contains the resolved plan-time scan choices. */
 	cscan->custom_private = best_path->custom_private;
 	cscan->custom_plans = custom_plans;
 
 	Scan *nestedPlan = linitial(custom_plans);
 	DynamicCursorInputContinuation *continuation =
-		(DynamicCursorInputContinuation *) linitial(
-			cscan->custom_private);
-	if (tlist != NIL)
+		(DynamicCursorInputContinuation *) linitial(cscan->custom_private);
+	if (continuation->useSharedDetoast)
+	{
+		if (nestedPlan->plan.qual != NIL)
+		{
+			/*
+			 * ExecScan evaluates child quals before child projection, so adding
+			 * bson_detoast only to that projection cannot serve those quals.
+			 * Lift runtime filters to consume the child's flat BSON, but leave
+			 * index conditions and rechecks below. Lifted runtime filters may reference
+			 * columns such as shard_key_value that the child does not output.
+			 * Append missing filter Vars to the child's target list so the cursor
+			 * can evaluate them, without moving existing continuation columns.
+			 */
+			List *qualVars = pull_var_clause((Node *) nestedPlan->plan.qual, 0);
+			nestedPlan->plan.targetlist = add_to_flat_tlist(nestedPlan->plan.targetlist,
+															qualVars);
+			cscan->scan.plan.qual = nestedPlan->plan.qual;
+			nestedPlan->plan.qual = NIL;
+		}
+
+		if (tlist == NIL)
+		{
+			/*
+			 * GroupAggregate above the cursor owns any aggregate outputs in
+			 * processed_tlist. This path's target contains the per-row inputs.
+			 */
+			tlist = make_tlist_from_pathtarget(best_path->path.pathtarget);
+		}
+
+		/*
+		 * set_customscan_references() matches cursor expressions against the
+		 * original Vars in custom_scan_tlist, including inputs added for lifted
+		 * quals, then rewrites them to INDEX_VAR. Keep that mapping separate
+		 * from the child's bson_detoast expressions by copying its target list
+		 * below. The child projection owns the detoasted document until its
+		 * next row. Continuation columns must stay at their original positions.
+		 */
+		cscan->scan.plan.targetlist = tlist;
+		cscan->custom_scan_tlist = nestedPlan->plan.targetlist;
+
+		/* Index-only scans already return flat BSON reconstructed from index terms, so
+		 * will never be toasted. */
+		if (!IsA(nestedPlan, IndexOnlyScan))
+		{
+			nestedPlan->plan.targetlist = copyObject(nestedPlan->plan.targetlist);
+			ListCell *cell;
+			foreach(cell, nestedPlan->plan.targetlist)
+			{
+				TargetEntry *entry = lfirst_node(TargetEntry, cell);
+				if (IsA(entry->expr, Var))
+				{
+					Var *var = (Var *) entry->expr;
+					if (var->varattno == DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER &&
+						var->vartype == BsonTypeId())
+					{
+						entry->expr = (Expr *) makeFuncExpr(BsonDetoastFunctionId(),
+															var->vartype, list_make1(var),
+															InvalidOid, InvalidOid,
+															COERCE_EXPLICIT_CALL);
+					}
+				}
+			}
+		}
+	}
+	else if (tlist != NIL)
 	{
 		/*
 		 * The planner already resolved this level's output columns against
@@ -1563,6 +1650,9 @@ ExtensionCursorScanPlanCustomPath(PlannerInfo *root,
 	else if (root->group_pathkeys != NIL || root->agginfos != NIL)
 	{
 		/*
+		 * Preserve the legacy pre-group inputs; processed_tlist contains
+		 * aggregates that the inner scan cannot evaluate.
+		 *
 		 * A grouping / aggregation node (and possibly a Sort) sits above the
 		 * custom scan, so root->processed_tlist describes the *grouped* output
 		 * - it references group keys and aggregates that this scan cannot
@@ -1617,7 +1707,6 @@ ExtensionCursorScanPlanCustomPath(PlannerInfo *root,
 		 * name = document->'user'->'name' directly.
 		 */
 		nestedPlan->plan.targetlist = root->processed_tlist;
-
 		cscan->custom_scan_tlist = root->processed_tlist;
 		cscan->scan.plan.targetlist = BuildCursorScanPassThroughTargetList(
 			root->processed_tlist);
@@ -1660,66 +1749,40 @@ ExtensionCursorScanCreateCustomScanState(CustomScan *cscan)
 		(DynamicCursorInputContinuation *) linitial(
 			cscan->custom_private);
 
-	scanState->scanType = continuation->scanType;
+	scanState->useSharedDetoast = continuation->useSharedDetoast;
 	scanState->tableOid = continuation->queryTableId;
 	Uint64AsItemPointer(&scanState->userContinuationState,
 						continuation->itemPointerAsUint64);
 	scanState->indexContinuation = continuation->indexContinuation;
 	scanState->indexDedupState = continuation->indexDedupState;
+	scanState->execScanMethod = ExtensionCursorScanNext;
 
-	/* Set the exec scan method */
-	switch (scanState->scanType)
+	scanState->scanType = continuation->scanType;
+	if (ItemPointerIsValid(&scanState->userContinuationState))
 	{
-		case QueryScanType_SecondaryIndexBitmapScan:
-		case QueryScanType_SecondaryIndexBitmapAnd:
-		case QueryScanType_SecondaryIndexBitmapOr:
+		switch (scanState->scanType)
 		{
-			/* For bitmap heap scans, we need to skip with continuations if there is one */
-			if (ItemPointerIsValid(&scanState->userContinuationState))
+			case QueryScanType_SecondaryIndexScan:
+			case QueryScanType_SecondaryIndexOnlyScan:
 			{
-				scanState->execScanMethod =
-					(ExecScanAccessMtd) ExtensionCursorScanNextWithContinuation;
-			}
-			else
-			{
-				scanState->execScanMethod =
-					(ExecScanAccessMtd) ExtensionCursorScanNext;
+				scanState->execScanMethod = ExtensionCursorScanNextWithIndexContinuation;
+				break;
 			}
 
-			break;
+			case QueryScanType_SecondaryIndexBitmapScan:
+			case QueryScanType_SecondaryIndexBitmapAnd:
+			case QueryScanType_SecondaryIndexBitmapOr:
+			{
+				scanState->execScanMethod = ExtensionCursorScanNextWithContinuation;
+				break;
+			}
+
+			default:
+			{
+				/* Primary-key/TID-range resume bounds are already in the child plan. */
+				break;
+			}
 		}
-
-		case QueryScanType_SecondaryIndexScan:
-		case QueryScanType_SecondaryIndexOnlyScan:
-		{
-			if (ItemPointerIsValid(&scanState->userContinuationState))
-			{
-				scanState->execScanMethod =
-					(ExecScanAccessMtd) ExtensionCursorScanNextWithIndexContinuation;
-			}
-			else
-			{
-				scanState->execScanMethod =
-					(ExecScanAccessMtd) ExtensionCursorScanNext;
-			}
-
-			break;
-		}
-
-		default:
-		{
-			scanState->execScanMethod =
-				(ExecScanAccessMtd) ExtensionCursorScanNext;
-			break;
-		}
-	}
-
-	if (DynamicCursorMaxBatchSize > 0 &&
-		scanState->execScanMethod == (ExecScanAccessMtd) ExtensionCursorScanNext)
-	{
-		scanState->currentBatchCount = 0;
-		scanState->execScanMethod =
-			(ExecScanAccessMtd) ExtensionCursorScanNextWithBatchSize;
 	}
 
 	return (Node *) cscanstate;
@@ -1768,6 +1831,11 @@ ExtensionCursorScanExplainCustomScan(CustomScanState *node, List *ancestors,
 {
 	ExtensionCursorScanState *extensionCursorScanState =
 		(ExtensionCursorScanState *) node;
+
+	if (extensionCursorScanState->useSharedDetoast)
+	{
+		ExplainPropertyBool("sharedMaterialize", true, es);
+	}
 
 	switch (extensionCursorScanState->scanType)
 	{
@@ -1839,15 +1907,72 @@ ExtensionCursorScanExecCustomScan(CustomScanState *pstate)
 {
 	ExtensionCursorScanState *node = (ExtensionCursorScanState *) pstate;
 
+	if (DynamicCursorMaxBatchSize > 0 &&
+		node->currentBatchCount >= DynamicCursorMaxBatchSize)
+	{
+		return NULL;
+	}
+
 	/*
 	 * Call ExecScan with the next/recheck methods. This handles
 	 * Post-processing for projections, custom filters etc.
 	 */
+	ExecScanAccessMtd execScanMethod = node->execScanMethod;
 	TupleTableSlot *returnSlot = ExecScan(&node->custom_scanstate.ss,
-										  node->execScanMethod,
+										  execScanMethod,
 										  ExtensionCursorScanNextRecheck);
 
+	/*
+	 * A continuation callback switches execScanMethod after seeking. If its
+	 * candidate fails the cursor qual, it returns NULL on re-entry to end that
+	 * ExecScan call. Retry with the normal callback so further rejected rows
+	 * need no continuation checks and bitmap seeking cannot restart.
+	 */
+	if (TupIsNull(returnSlot) && execScanMethod != node->execScanMethod)
+	{
+		returnSlot = ExecScan(&node->custom_scanstate.ss,
+							  node->execScanMethod,
+							  ExtensionCursorScanNextRecheck);
+	}
+
+	/* Rejected candidates must not consume the batch cap. */
+	if (DynamicCursorMaxBatchSize > 0 && !TupIsNull(returnSlot))
+	{
+		node->currentBatchCount++;
+	}
+
 	return returnSlot;
+}
+
+
+static TupleTableSlot *
+CopyOrBorrowCursorSlot(ScanState *node, TupleTableSlot *slot)
+{
+	ExtensionCursorScanState *scanState =
+		(ExtensionCursorScanState *) node;
+
+	if (TupIsNull(slot))
+	{
+		return slot;
+	}
+
+	/*
+	 * ExecScan consumes this row before advancing the child, which keeps its
+	 * document alive with either projection placement. This also covers cached
+	 * plans built before a GUC change and plans using the missing-helper fallback.
+	 * Cursor expressions assume a fixed virtual slot, so keep other slot types
+	 * on the materializing copy path.
+	 */
+	if (scanState->useSharedDetoast && TTS_IS_VIRTUAL(slot) && TTS_FIXED(slot))
+	{
+		Assert(slot->tts_tupleDescriptor->natts ==
+			   node->ss_ScanTupleSlot->tts_tupleDescriptor->natts);
+		return slot;
+	}
+
+	/* Copy the slot onto our own query state for projection */
+	TupleTableSlot *ourSlot = node->ss_ScanTupleSlot;
+	return ExecCopySlot(ourSlot, slot);
 }
 
 
@@ -1855,7 +1980,7 @@ ExtensionCursorScanExecCustomScan(CustomScanState *pstate)
  * Executes the inner scan and gets the next available Tuple for the query.
  */
 static TupleTableSlot *
-ExtensionCursorScanNext(CustomScanState *node)
+ExtensionCursorScanNext(ScanState *node)
 {
 	ExtensionCursorScanState *extensionCursorScanState =
 		(ExtensionCursorScanState *) node;
@@ -1864,67 +1989,25 @@ ExtensionCursorScanNext(CustomScanState *node)
 	TupleTableSlot *slot = extensionCursorScanState->innerScanState->ps.ExecProcNode(
 		(PlanState *) extensionCursorScanState->innerScanState);
 
-	/* We're done scanning, so return NULL */
-	if (TupIsNull(slot))
-	{
-		return slot;
-	}
-
-	/* Copy the slot onto our own query state for projection */
-	TupleTableSlot *ourSlot = node->ss.ss_ScanTupleSlot;
-	return ExecCopySlot(ourSlot, slot);
+	return CopyOrBorrowCursorSlot(node, slot);
 }
 
 
 static TupleTableSlot *
-ExtensionCursorScanNextWithBatchSize(CustomScanState *node)
+ExtensionCursorScanNextWithIndexContinuation(ScanState *node)
 {
-	Assert(DynamicCursorMaxBatchSize > 0);
-	ExtensionCursorScanState *extensionCursorScanState =
-		(ExtensionCursorScanState *) node;
+	ExtensionCursorScanState *scanState = (ExtensionCursorScanState *) node;
 
-	if (extensionCursorScanState->currentBatchCount >= DynamicCursorMaxBatchSize)
+	/*
+	 * ExecScan retains this callback if the resumed candidate fails its qual.
+	 * End that call on re-entry; ExtensionCursorScanExecCustomScan retries with
+	 * the normal callback. Preserve userContinuationState for continuation writing.
+	 */
+	if (scanState->execScanMethod == ExtensionCursorScanNext)
 	{
 		return NULL;
 	}
-
-	TupleTableSlot *slot = ExtensionCursorScanNext(node);
-	if (TupIsNull(slot))
-	{
-		return slot;
-	}
-
-	extensionCursorScanState->currentBatchCount++;
-	return slot;
-}
-
-
-inline static void
-SetNextScanMethodOnContinuation(ExtensionCursorScanState *scanState)
-{
-	scanState->execScanMethod = (ExecScanAccessMtd) ExtensionCursorScanNext;
-	if (DynamicCursorMaxBatchSize > 0)
-	{
-		scanState->currentBatchCount = 0;
-		scanState->execScanMethod =
-			(ExecScanAccessMtd) ExtensionCursorScanNextWithBatchSize;
-	}
-}
-
-
-static TupleTableSlot *
-ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
-{
-	ExtensionCursorScanState *scanState =
-		(ExtensionCursorScanState *) node;
-
-	/* From the next round, just use the vanilla next function */
-	SetNextScanMethodOnContinuation(scanState);
-
-	if (!ItemPointerIsValid(&scanState->userContinuationState))
-	{
-		return scanState->execScanMethod((ScanState *) node);
-	}
+	scanState->execScanMethod = ExtensionCursorScanNext;
 
 	/* First check continuation state on the index */
 	ScanState *ps = scanState->innerScanState;
@@ -2050,56 +2133,45 @@ ExtensionCursorScanNextWithIndexContinuation(CustomScanState *node)
 		}
 	}
 
-	if (node->ss.ps.instrument)
+	if (node->ps.instrument)
 	{
-		node->ss.ps.instrument->ntuples2 = numSkipped;
+		node->ps.instrument->ntuples2 = numSkipped;
 	}
 
-	if (DynamicCursorMaxBatchSize > 0)
-	{
-		scanState->currentBatchCount++;
-	}
-
-	TupleTableSlot *ourSlot = node->ss.ss_ScanTupleSlot;
-	return ExecCopySlot(ourSlot, slot);
+	return CopyOrBorrowCursorSlot(node, slot);
 }
 
 
 static TupleTableSlot *
-ExtensionCursorScanNextWithContinuation(CustomScanState *node)
+ExtensionCursorScanNextWithContinuation(ScanState *node)
 {
-	ExtensionCursorScanState *scanState =
-		(ExtensionCursorScanState *) node;
-	TupleTableSlot *slot = NULL;
+	ExtensionCursorScanState *scanState = (ExtensionCursorScanState *) node;
 
-	/* From the next round, just use the vanilla next function */
-	SetNextScanMethodOnContinuation(scanState);
-	if (ItemPointerIsValid(&scanState->userContinuationState))
+	/* End the first ExecScan on re-entry, as in the index continuation callback. */
+	if (scanState->execScanMethod == ExtensionCursorScanNext)
 	{
-		bool returnOnEquality = true;
-		bool shouldContinue = false;
-		double numSkipped = 0;
-		slot = SkipWithUserContinuation(
-			scanState->innerScanState, &scanState->userContinuationState,
-			returnOnEquality, &shouldContinue, &numSkipped);
-		if (node->ss.ps.instrument)
-		{
-			node->ss.ps.instrument->ntuples2 = numSkipped;
-		}
-
-		if (slot != NULL)
-		{
-			if (DynamicCursorMaxBatchSize > 0)
-			{
-				scanState->currentBatchCount++;
-			}
-
-			TupleTableSlot *ourSlot = node->ss.ss_ScanTupleSlot;
-			return ExecCopySlot(ourSlot, slot);
-		}
+		return NULL;
 	}
 
-	return scanState->execScanMethod((ScanState *) node);
+	scanState->execScanMethod = ExtensionCursorScanNext;
+
+	bool returnOnEquality = true;
+	bool shouldContinue = false;
+	double numSkipped = 0;
+	TupleTableSlot *slot = SkipWithUserContinuation(
+		scanState->innerScanState, &scanState->userContinuationState,
+		returnOnEquality, &shouldContinue, &numSkipped);
+	if (node->ps.instrument)
+	{
+		node->ps.instrument->ntuples2 = numSkipped;
+	}
+
+	if (slot != NULL)
+	{
+		return CopyOrBorrowCursorSlot(node, slot);
+	}
+
+	return ExtensionCursorScanNext(node);
 }
 
 
@@ -2165,6 +2237,7 @@ OutDynamicCursorInputContinuation(StringInfo str, const struct ExtensibleNode *r
 	DynamicCursorInputContinuation *node = (DynamicCursorInputContinuation *) raw_node;
 	WRITE_OID_FIELD(queryTableId);
 	WRITE_INT32_FIELD(scanType);
+	WRITE_BOOL_FIELD(useSharedDetoast);
 	WRITE_UINT64_FIELD(itemPointerAsUint64);
 
 	char *targetStr;
@@ -2222,6 +2295,7 @@ ReadDynamicCursorInputContinuation(struct ExtensibleNode *node)
 
 	READ_OID_FIELD(queryTableId);
 	READ_INT32_FIELD(scanType);
+	READ_BOOL_FIELD(useSharedDetoast);
 	READ_UINT64_FIELD(itemPointerAsUint64);
 	READ_STRING_FIELD_VALUE(continuationHex);
 	READ_STRING_FIELD_VALUE(dedupStateHex);

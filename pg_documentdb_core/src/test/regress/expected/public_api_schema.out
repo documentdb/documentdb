@@ -9,6 +9,7 @@ set search_path to documentdb_core;
  documentdb_core | bson_build_document       | bson             | VARIADIC "any"                         | func
  documentdb_core | bson_compare              | integer          | bson, bson                             | func
  documentdb_core | bson_compare              | integer          | bson, bsonquery                        | func
+ documentdb_core | bson_detoast              | bson             | bson                                   | func
  documentdb_core | bson_eqsel                | double precision | internal, oid, internal, integer       | func
  documentdb_core | bson_equal                | boolean          | bson, bson                             | func
  documentdb_core | bson_equal                | boolean          | bson, bsonquery                        | func
@@ -76,7 +77,7 @@ set search_path to documentdb_core;
  documentdb_core | bsonsequence_send         | bytea            | bsonsequence                           | func
  documentdb_core | bsonsequence_to_bytea     | bytea            | bsonsequence                           | func
  documentdb_core | row_get_bson              | bson             | record                                 | func
-(70 rows)
+(71 rows)
 
 -- show all aggregates exported
 \da+ documentdb_core.*

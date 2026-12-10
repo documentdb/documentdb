@@ -33,6 +33,73 @@ PREPARE drain_find_query_continuation(bson, bson) AS
             WHERE cte.continuation IS NOT NULL
     )
     SELECT bson_dollar_project(cursorPage, '{"firstBatchLength": { "$size": { "$ifNull": ["$cursor.firstBatch", []]}}, "nextBatchLength": { "$size": { "$ifNull": ["$cursor.nextBatch", []]}}}'), continuation FROM cte);
+-- Flag-off planning retains residual filters in the child scan.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}');
+$cmd$);
+                                                                                            run_explain_and_trim                                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
+         Output: shard_key_value, object_id, document
+         Index Cond: (collection.shard_key_value = '9201'::bigint)
+         Filter: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
+(8 rows)
+
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+                                                                                                       cursorpage                                                                                                        |                                                                                                                                                                                                                                                                                                                            continuation                                                                                                                                                                                                                                                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "534" }, "ns" : "dyncursordb.dyncursor_coll", "firstBatch" : [ { "_id" : { "$numberInt" : "0" } }, { "_id" : { "$numberInt" : "3" } } ] }, "ok" : { "$numberDouble" : "1.0" } } | { "qi" : { "$numberLong" : "534" }, "qp" : false, "qk" : { "$numberInt" : "1" }, "qd" : { "find" : "dyncursor_coll", "filter" : { "sk" : { "$numberInt" : "1" } }, "projection" : { "_id" : { "$numberInt" : "1" } }, "hint" : "_id_", "batchSize" : { "$numberInt" : "2" } }, "dc" : { "type" : { "$numberInt" : "2" }, "tbl" : "documents_9201", "tid" : { "$numberLong" : "4" }, "idx" : "collection_pk_9201", "pk" : { "sk" : { "$numberLong" : "9201" }, "id" : { "" : { "$numberInt" : "6" } } }, "dir" : { "$numberInt" : "1" } }, "hasFetchedRows" : true, "numIters" : { "$numberInt" : "1" }, "sn" : NOW_SYS_VARIABLE }
+ { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "dyncursordb.dyncursor_coll", "nextBatch" : [ { "_id" : { "$numberInt" : "6" } }, { "_id" : { "$numberInt" : "9" } } ] }, "ok" : { "$numberDouble" : "1.0" } }    | 
+(2 rows)
+
+-- An enabled flag with an older schema must use the same fallback.
+BEGIN;
+ALTER FUNCTION documentdb_core.bson_detoast(bson)
+    RENAME TO bson_detoast_unavailable;
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}');
+$cmd$);
+                                                                                            run_explain_and_trim                                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
+         Output: shard_key_value, object_id, document
+         Index Cond: (collection.shard_key_value = '9201'::bigint)
+         Filter: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
+(8 rows)
+
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+                                                                                                       cursorpage                                                                                                        |                                                                                                                                                                                                                                                                                                                            continuation                                                                                                                                                                                                                                                                                                                            
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "534" }, "ns" : "dyncursordb.dyncursor_coll", "firstBatch" : [ { "_id" : { "$numberInt" : "0" } }, { "_id" : { "$numberInt" : "3" } } ] }, "ok" : { "$numberDouble" : "1.0" } } | { "qi" : { "$numberLong" : "534" }, "qp" : false, "qk" : { "$numberInt" : "1" }, "qd" : { "find" : "dyncursor_coll", "filter" : { "sk" : { "$numberInt" : "1" } }, "projection" : { "_id" : { "$numberInt" : "1" } }, "hint" : "_id_", "batchSize" : { "$numberInt" : "2" } }, "dc" : { "type" : { "$numberInt" : "2" }, "tbl" : "documents_9201", "tid" : { "$numberLong" : "4" }, "idx" : "collection_pk_9201", "pk" : { "sk" : { "$numberLong" : "9201" }, "id" : { "" : { "$numberInt" : "6" } } }, "dir" : { "$numberInt" : "1" } }, "hasFetchedRows" : true, "numIters" : { "$numberInt" : "1" }, "sn" : NOW_SYS_VARIABLE }
+ { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "dyncursordb.dyncursor_coll", "nextBatch" : [ { "_id" : { "$numberInt" : "6" } }, { "_id" : { "$numberInt" : "9" } } ] }, "ok" : { "$numberDouble" : "1.0" } }    | 
+(2 rows)
+
+ROLLBACK;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 -- ===========================================================================
 -- Test 1: EXPLAIN first page - PK cursor scan wraps query under DocumentDBApiCursorScan
 -- ===========================================================================
@@ -95,12 +162,13 @@ $cmd$);
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
    Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Primary Key Scan
    indexName: _id_
    ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
-         Output: shard_key_value, object_id, document
+         Output: shard_key_value, object_id, bson_detoast(document)
          Index Cond: ((collection.shard_key_value = '9201'::bigint) AND (collection.object_id >= '{ "" : { "$numberInt" : "3" } }'::bson))
-(7 rows)
+(8 rows)
 
 -- ===========================================================================
 -- Test 5: Full drain with batchSize=2 for first page, batchSize=1 for getMore
@@ -167,12 +235,13 @@ $cmd$);
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
    Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "_id" : { "$gt" : { "$numberInt" : "3" }, "$lt" : { "$numberInt" : "8" } } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Primary Key Scan
    indexName: _id_
    ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
-         Output: shard_key_value, object_id, document
+         Output: shard_key_value, object_id, bson_detoast(document)
          Index Cond: ((collection.shard_key_value = '9201'::bigint) AND (collection.object_id > '{ "" : { "$numberInt" : "3" } }'::bson) AND (collection.object_id <= '{ "" : { "$numberDouble" : "Infinity" } }'::bson) AND (collection.object_id < '{ "" : { "$numberInt" : "8" } }'::bson) AND (collection.object_id >= '{ "" : { "$numberDouble" : "-Infinity" } }'::bson) AND (collection.object_id >= '{ "" : { "$numberInt" : "6" } }'::bson))
-(7 rows)
+(8 rows)
 
 -- Drain remaining rows after the first page
 SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1, "cursor.id": 1 }'), continuation FROM
@@ -232,12 +301,13 @@ $cmd$);
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
    Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Primary Key Scan
    indexName: _id_
    ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
-         Output: shard_key_value, object_id, document
+         Output: shard_key_value, object_id, bson_detoast(document)
          Index Cond: (collection.shard_key_value = '9201'::bigint)
-(7 rows)
+(8 rows)
 
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 -- ===========================================================================
@@ -291,23 +361,358 @@ SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb', '{ "find": "dyncursor_coll", "filter": { "sk": 1 }, "projection": { "_id": 1 }, "batchSize": 2 }');
 $cmd$);
-                                                                                               run_explain_and_trim                                                                                               
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                            run_explain_and_trim                                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
-   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Secondary Index Scan
    indexName: sk_1
    indexKey: {"sk": 1}
    isMultiKey: false
    indexBounds: ["sk": [1, 1]]
    ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
-         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Output: bson_detoast(document)
          Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
-(10 rows)
+(11 rows)
+
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
+-- Computed projection stays above the secondary index scan on first-page and resume plans.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}');
+$cmd$);
+                                                                                                                        run_explain_and_trim                                                                                                                         
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$sk", { "$numberInt" : "10" } ] } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(11 rows)
+
+SELECT continuation AS secondary_projection_continuation FROM find_cursor_first_page(
+    'dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}',
+    534) \gset
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('dyncursordb',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}',
+    $cmd$ || quote_literal(:'secondary_projection_continuation') || $cmd$::bson);
+$cmd$);
+                                                                                                                                                     run_explain_and_trim                                                                                                                                                     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$sk", { "$numberInt" : "10" } ] } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   minKey: [1]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "minIndexOp" : { "$binary" : { "base64" : "LAAAAAUQAAEAAAA=", "subType" : "00" } } } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(12 rows)
+
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+                                                                                                                                        cursorpage                                                                                                                                         |                                                                                                                                                                                                                                                                                                                            continuation                                                                                                                                                                                                                                                                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "cursor" : { "id" : { "$numberLong" : "534" }, "ns" : "dyncursordb.dyncursor_coll", "firstBatch" : [ { "_id" : { "$numberInt" : "9" }, "tag" : { "$numberInt" : "11" } }, { "_id" : { "$numberInt" : "6" }, "tag" : { "$numberInt" : "11" } } ] }, "ok" : { "$numberDouble" : "1.0" } } | { "qi" : { "$numberLong" : "534" }, "qp" : false, "qk" : { "$numberInt" : "1" }, "qd" : { "find" : "dyncursor_coll", "filter" : { "sk" : { "$numberInt" : "1" } }, "projection" : { "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$sk", { "$numberInt" : "10" } ] } }, "batchSize" : { "$numberInt" : "2" } }, "dc" : { "type" : { "$numberInt" : "3" }, "tbl" : "documents_9201", "tid" : { "$numberLong" : "7" }, "idx" : "documents_rum_index_9202", "sik" : { "$binary" : { "base64" : "BRAAAQAAAA==", "subType" : "00" } } }, "hasFetchedRows" : true, "numIters" : { "$numberInt" : "1" }, "sn" : NOW_SYS_VARIABLE }
+ { "cursor" : { "id" : { "$numberLong" : "0" }, "ns" : "dyncursordb.dyncursor_coll", "nextBatch" : [ { "_id" : { "$numberInt" : "3" }, "tag" : { "$numberInt" : "11" } }, { "_id" : { "$numberInt" : "0" }, "tag" : { "$numberInt" : "11" } } ] }, "ok" : { "$numberDouble" : "1.0" } }    | 
+(2 rows)
 
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 SET enable_indexscan TO on;
 SET enable_seqscan TO on;
+-- Runtime filters must reject rows before projection without consuming the batch cap.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '15s';
+PREPARE drain_runtime_filters(bson) AS
+    WITH RECURSIVE pages AS (
+        SELECT cursorPage, continuation, 1 AS page
+        FROM find_cursor_first_page('dyncursordb', $1, 538)
+        UNION ALL
+        SELECT gm.cursorPage, gm.continuation, pages.page + 1
+        FROM pages,
+            cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"538"},"collection":"dyncursor_coll","batchSize":1}',
+                pages.continuation) gm
+        WHERE pages.continuation IS NOT NULL AND pages.page < 10
+    )
+    SELECT page, bson_dollar_project(cursorPage,
+        '{"cursor.firstBatch":1,"cursor.nextBatch":1}') AS batch,
+        continuation IS NOT NULL AS has_more
+    FROM pages ORDER BY page;
+-- Force an unhinted sequential path before dynamic-cursor conversion.
+BEGIN;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_indexonlyscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL enable_seqscan TO on;
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET LOCAL documentdb.enableCursorsOnAggregationQueryRewrite TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Seq Scan on documentdb_data.documents_9201 collection
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+(3 rows)
+
+-- The converted _id_ scan detoasts below the cursor's residual filter.
+SET LOCAL documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+(8 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } }  | f
+(2 rows)
+
+ROLLBACK;
+-- Primary-key continuation still reads the original inner tuple layout.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"_id_","batchSize":1}');
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+         Index Cond: (collection.shard_key_value = '9201'::bigint)
+(9 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"_id_","batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } }  | f
+(2 rows)
+
+-- Secondary-index resume keeps the index bound while filtering between matches.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(12 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } }  | f
+(2 rows)
+
+-- Deleting the lookahead row makes the first resumed candidate fail its filter.
+BEGIN;
+SELECT continuation AS runtime_filter_continuation
+FROM find_cursor_first_page('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$ne":["$_id",3]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}',
+    539) \gset
+SELECT documentdb_api.delete('dyncursordb',
+    '{"delete":"dyncursor_coll","deletes":[{"q":{"_id":6},"limit":1}]}');
+                                         delete                                         
+----------------------------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, ANALYZE ON, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+SELECT document FROM bson_aggregation_getmore('dyncursordb',
+    '{"getMore":{"$numberLong":"539"},"collection":"dyncursor_coll","batchSize":2}',
+    $cmd$ || quote_literal(:'runtime_filter_continuation') || $cmd$::bson);
+$cmd$);
+                                                                                                                                                     run_explain_and_trim                                                                                                                                                     
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan) (actual rows=1 loops=1)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$ne" : [ "$_id", { "$numberInt" : "3" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ "$_id", { "$numberInt" : "3" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Rows Removed by Filter: 1
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   Skipped Tuples: 2 docs
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   minKey: [1]
+   innerScanLoops: 2 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 4)]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection (actual rows=3 loops=1)
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "minIndexOp" : { "$binary" : { "base64" : "LAAAAAUQAAEAAAA=", "subType" : "00" } } } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(18 rows)
+
+SELECT bson_dollar_project(cursorPage, '{"cursor.nextBatch":1}') AS batch,
+    continuation IS NOT NULL AS has_more
+FROM cursor_get_more('dyncursordb',
+    '{"getMore":{"$numberLong":"539"},"collection":"dyncursor_coll","batchSize":2}',
+    :'runtime_filter_continuation'::bson);
+                                  batch                                  | has_more 
+-------------------------------------------------------------------------+----------
+ { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } } | f
+(1 row)
+
+ROLLBACK;
+-- Bitmap rechecks remain below the cursor; only the residual filter moves.
+SET documentdb.enableRumCursorDynamicIndexScans TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+                                                                                                                                             run_explain_and_trim                                                                                                                                              
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Bitmap Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   ->  Bitmap Heap Scan on documentdb_data.documents_9201 collection
+         Output: bson_detoast(document)
+         Recheck Cond: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
+         ->  Bitmap Index Scan on sk_1
+               Index Cond: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
+(14 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } }  | f
+(2 rows)
+
+RESET documentdb.enableRumCursorDynamicIndexScans;
+-- Disabling shared detoasting also restores child filtering and projection.
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+                                                                                                                                                run_explain_and_trim                                                                                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   cursorScanType: Secondary Index Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
+         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+         Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } }  | f
+(2 rows)
+
+-- Exercise missing-helper fallback after a normal metadata-cache invalidation.
+BEGIN;
+ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+SELECT documentdb_api_internal.invalidate_collection_cache();
+ invalidate_collection_cache 
+-----------------------------
+ 
+(1 row)
+
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+                                                                                                                                                run_explain_and_trim                                                                                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   cursorScanType: Secondary Index Scan
+   indexName: sk_1
+   indexKey: {"sk": 1}
+   isMultiKey: false
+   indexBounds: ["sk": [1, 1]]
+   ->  Index Scan using sk_1 on documentdb_data.documents_9201 collection
+         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Index Cond: ((collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson) AND (collection.document @<> '{ "sk" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+         Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "2" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+(11 rows)
+
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+ page |                                  batch                                   | has_more 
+------+--------------------------------------------------------------------------+----------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "6" } } ] } } | t
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "0" } } ] } }  | f
+(2 rows)
+
+ROLLBACK;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+DEALLOCATE drain_runtime_filters;
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 -- ===========================================================================
 -- Test 14: First page + getMore with bitmap heap scan on secondary index (sk=1)
 -- sk=1 docs: _id 0, 3, 6, 9 (4 docs total)
@@ -342,13 +747,14 @@ $cmd$);
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
    Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "sk" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
+   sharedMaterialize: true
    cursorScanType: Primary Key Scan
    indexName: _id_
    ->  Index Scan using _id_ on documentdb_data.documents_9201 collection
-         Output: shard_key_value, object_id, document
+         Output: shard_key_value, object_id, bson_detoast(document)
          Index Cond: ((collection.shard_key_value = '9201'::bigint) AND (collection.object_id >= '{ "" : { "$numberInt" : "6" } }'::bson))
-         Filter: (collection.document @= '{ "sk" : { "$numberInt" : "1" } }'::bson)
-(8 rows)
+(9 rows)
 
 -- ===========================================================================
 -- Test 16: Full drain with bitmap heap scan (sk=2, batchSize=1)
@@ -625,10 +1031,11 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('dyncursordb',
     '{ "getMore": { "$numberLong": "535" }, "collection": "dyncursor_bm_coll", "batchSize": 3 }', $cmd$ || quote_literal(:'r1_continuation') || $cmd$::documentdb_core.bson);
 $cmd$);
-                                                                                                                       run_explain_and_trim                                                                                                                        
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                                    run_explain_and_trim                                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
-   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "$or" : [ { "x" : { "$numberInt" : "0" } }, { "y" : { "$numberInt" : "0" } } ] }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "$or" : [ { "x" : { "$numberInt" : "0" } }, { "y" : { "$numberInt" : "0" } } ] }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Secondary Index Bitmap OR Scan
    indexName: x_1
    indexKey: {"x": 1}
@@ -639,14 +1046,14 @@ $cmd$);
    isMultiKey: false
    indexBounds: ["y": [0, 0]]
    ->  Bitmap Heap Scan on documentdb_data.documents_9202 collection
-         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "$or" : [ { "x" : { "$numberInt" : "0" } }, { "y" : { "$numberInt" : "0" } } ] }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Output: bson_detoast(document)
          Recheck Cond: ((collection.document @= '{ "x" : { "$numberInt" : "0" } }'::bson) OR (collection.document @= '{ "y" : { "$numberInt" : "0" } }'::bson))
          ->  BitmapOr
                ->  Bitmap Index Scan on x_1
                      Index Cond: (collection.document @= '{ "x" : { "$numberInt" : "0" } }'::bson)
                ->  Bitmap Index Scan on y_1
                      Index Cond: (collection.document @= '{ "y" : { "$numberInt" : "0" } }'::bson)
-(19 rows)
+(20 rows)
 
 -- getMore: fetch next batch
 SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1, "cursor.id": 1 }'), continuation IS NOT NULL as has_continuation FROM
@@ -676,10 +1083,11 @@ SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('dyncursordb',
     '{ "getMore": { "$numberLong": "535" }, "collection": "dyncursor_bm_coll", "batchSize": 3 }', $cmd$ || quote_literal(:'r1_continuation') || $cmd$::documentdb_core.bson);
 $cmd$);
-                                                                                                             run_explain_and_trim                                                                                                              
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                                          run_explain_and_trim                                                                                                           
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Custom Scan (DocumentDBApiCursorScan)
-   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "x" : { "$numberInt" : "5" }, "y" : { "$numberInt" : "3" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "x" : { "$numberInt" : "5" }, "y" : { "$numberInt" : "3" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
    cursorScanType: Secondary Index Bitmap AND Scan
    indexName: y_1
    indexKey: {"y": 1}
@@ -690,14 +1098,14 @@ $cmd$);
    isMultiKey: false
    indexBounds: ["x": [5, 5]]
    ->  Bitmap Heap Scan on documentdb_data.documents_9202 collection
-         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" } }'::bson, '{ "x" : { "$numberInt" : "5" }, "y" : { "$numberInt" : "3" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Output: bson_detoast(document)
          Recheck Cond: ((collection.document @= '{ "y" : { "$numberInt" : "3" } }'::bson) AND (collection.document @= '{ "x" : { "$numberInt" : "5" } }'::bson))
          ->  BitmapAnd
                ->  Bitmap Index Scan on y_1
                      Index Cond: (collection.document @= '{ "y" : { "$numberInt" : "3" } }'::bson)
                ->  Bitmap Index Scan on x_1
                      Index Cond: (collection.document @= '{ "x" : { "$numberInt" : "5" } }'::bson)
-(19 rows)
+(20 rows)
 
 -- getMore: fetch remaining
 SELECT bson_dollar_project(cursorpage, '{ "cursor.nextBatch._id": 1, "cursor.id": 1 }'), continuation IS NOT NULL as has_continuation FROM
@@ -1150,6 +1558,231 @@ EXECUTE drain_nested_bm_query('{ "find": "dyncursor_nested_bm", "filter": { "$or
  { "firstBatchLength" : { "$numberInt" : "0" }, "nextBatchLength" : { "$numberInt" : "1" } } | f        | 
 (121 rows)
 
+-- Rejected bitmap candidates must not consume the cap or repeat on resume.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enableRumCursorDynamicIndexScans TO off;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '30s';
+-- BitmapAnd keeps both index conditions and rechecks below the runtime filter.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"a":1,"b":2,"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+                                                                                                                                                                                         run_explain_and_trim                                                                                                                                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$_id", { "$numberInt" : "100" } ] } }'::bson, '{ "a" : { "$numberInt" : "1" }, "b" : { "$numberInt" : "2" }, "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Bitmap AND Scan
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": [1, 1]]
+   indexName: b_1
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": [2, 2]]
+   ->  Bitmap Heap Scan on documentdb_data.documents_9203 collection
+         Output: bson_detoast(document)
+         Recheck Cond: ((collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson) AND (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson))
+         ->  BitmapAnd
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+               ->  Bitmap Index Scan on b_1
+                     Index Cond: (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson)
+(21 rows)
+
+-- BitmapOr must not emit overlapping index matches twice.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+                                                                                                                                                                                                   run_explain_and_trim                                                                                                                                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$_id", { "$numberInt" : "100" } ] } }'::bson, '{ "$or" : [ { "a" : { "$numberInt" : "1" } }, { "b" : { "$numberInt" : "2" } } ], "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Bitmap OR Scan
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": [1, 1]]
+   indexName: b_1
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": [2, 2]]
+   ->  Bitmap Heap Scan on documentdb_data.documents_9203 collection
+         Output: bson_detoast(document)
+         Recheck Cond: ((collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson) OR (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+               ->  Bitmap Index Scan on b_1
+                     Index Cond: (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson)
+(21 rows)
+
+-- Nested bitmap continuation must advance even when intervening candidates fail.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1,"b":2},{"a":3,"b":4},{"c":5}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+                                                                                                                                                                                                                                                  run_explain_and_trim                                                                                                                                                                                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$_id", { "$numberInt" : "100" } ] } }'::bson, '{ "$or" : [ { "a" : { "$numberInt" : "1" }, "b" : { "$numberInt" : "2" } }, { "a" : { "$numberInt" : "3" }, "b" : { "$numberInt" : "4" } }, { "c" : { "$numberInt" : "5" } } ], "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "0" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Bitmap OR Scan
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": [1, 1]]
+   indexName: b_1
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": [2, 2]]
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": [3, 3]]
+   indexName: b_1
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": [4, 4]]
+   indexName: c_1
+   indexKey: {"c": 1}
+   isMultiKey: false
+   indexBounds: ["c": [5, 5]]
+   ->  Bitmap Heap Scan on documentdb_data.documents_9203 collection
+         Output: bson_detoast(document)
+         Recheck Cond: (((collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson) AND (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson)) OR ((collection.document @= '{ "a" : { "$numberInt" : "3" } }'::bson) AND (collection.document @= '{ "b" : { "$numberInt" : "4" } }'::bson)) OR (collection.document @= '{ "c" : { "$numberInt" : "5" } }'::bson))
+         ->  BitmapOr
+               ->  BitmapAnd
+                     ->  Bitmap Index Scan on a_1
+                           Index Cond: (collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+                     ->  Bitmap Index Scan on b_1
+                           Index Cond: (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson)
+               ->  BitmapAnd
+                     ->  Bitmap Index Scan on a_1
+                           Index Cond: (collection.document @= '{ "a" : { "$numberInt" : "3" } }'::bson)
+                     ->  Bitmap Index Scan on b_1
+                           Index Cond: (collection.document @= '{ "b" : { "$numberInt" : "4" } }'::bson)
+               ->  Bitmap Index Scan on c_1
+                     Index Cond: (collection.document @= '{ "c" : { "$numberInt" : "5" } }'::bson)
+(41 rows)
+
+-- Exhausting only rejected candidates must return an empty, closed cursor.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},-1]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+                                                                                                                                                                                                    run_explain_and_trim                                                                                                                                                                                                    
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "tag" : { "$add" : [ "$_id", { "$numberInt" : "100" } ] } }'::bson, '{ "$or" : [ { "a" : { "$numberInt" : "1" } }, { "b" : { "$numberInt" : "2" } } ], "$expr" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "-1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "-1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Bitmap OR Scan
+   indexName: a_1
+   indexKey: {"a": 1}
+   isMultiKey: false
+   indexBounds: ["a": [1, 1]]
+   indexName: b_1
+   indexKey: {"b": 1}
+   isMultiKey: false
+   indexBounds: ["b": [2, 2]]
+   ->  Bitmap Heap Scan on documentdb_data.documents_9203 collection
+         Output: bson_detoast(document)
+         Recheck Cond: ((collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson) OR (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on a_1
+                     Index Cond: (collection.document @= '{ "a" : { "$numberInt" : "1" } }'::bson)
+               ->  Bitmap Index Scan on b_1
+                     Index Cond: (collection.document @= '{ "b" : { "$numberInt" : "2" } }'::bson)
+(21 rows)
+
+DO $$
+DECLARE
+    test_case record;
+    page bson;
+    cursor_state bson;
+    persistent boolean;
+    expected jsonb;
+    actual jsonb;
+    batch jsonb;
+    pages integer;
+BEGIN
+    FOR test_case IN SELECT * FROM (VALUES
+        ('bitmap_and', '{"a":1,"b":2,"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_or', '{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_nested', '{"$or":[{"a":1,"b":2},{"a":3,"b":4},{"c":5}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_empty', '{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},-1]}}')
+    ) AS cases(label, filter_spec)
+    LOOP
+        SELECT COALESCE(jsonb_agg(bson_build_document('_id', i, 'tag', i + 100)::text::jsonb
+            ORDER BY i), '[]'::jsonb)
+        INTO expected
+        FROM generate_series(0, 1999) i
+        WHERE i % 3 = 0 AND CASE test_case.label
+            WHEN 'bitmap_and' THEN i % 10 = 1 AND i % 7 = 2
+            WHEN 'bitmap_or' THEN i % 10 = 1 OR i % 7 = 2
+            WHEN 'bitmap_nested' THEN (i % 10 = 1 AND i % 7 = 2)
+                OR (i % 10 = 3 AND i % 7 = 4) OR i % 13 = 5
+            ELSE false END;
+
+        SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+        INTO STRICT page, cursor_state, persistent
+        FROM find_cursor_first_page('dyncursordb',
+            FORMAT('{"find":"dyncursor_nested_bm","filter":%s,"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}',
+                test_case.filter_spec)::bson, 4245) fp;
+        IF persistent IS DISTINCT FROM false THEN
+            RAISE EXCEPTION '% unexpectedly required a persistent connection', test_case.label;
+        END IF;
+        actual := page::text::jsonb #> '{cursor,firstBatch}';
+        pages := 1;
+        WHILE cursor_state IS NOT NULL LOOP
+            IF cursor_state::text::jsonb #>> '{dc,type,$numberInt}'
+                IS DISTINCT FROM (CASE WHEN test_case.label = 'bitmap_and' THEN '5' ELSE '6' END)
+                OR jsonb_array_length(actual) <> pages * 2 THEN
+                RAISE EXCEPTION '% did not fill a bitmap cursor page', test_case.label;
+            END IF;
+            SELECT gm.cursorPage, gm.continuation INTO STRICT page, cursor_state
+            FROM cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"4245"},"collection":"dyncursor_nested_bm","batchSize":2}',
+                cursor_state) gm;
+            batch := page::text::jsonb #> '{cursor,nextBatch}';
+            IF jsonb_array_length(batch) > 2 THEN
+                RAISE EXCEPTION '% exceeded the requested batch size', test_case.label;
+            END IF;
+            actual := actual || batch;
+            pages := pages + 1;
+            IF pages > 100 THEN
+                RAISE EXCEPTION '% did not terminate', test_case.label;
+            END IF;
+        END LOOP;
+        IF page::text::jsonb #>> '{cursor,id,$numberLong}' IS DISTINCT FROM '0' THEN
+            RAISE EXCEPTION '% did not close the exhausted cursor', test_case.label;
+        END IF;
+        SELECT COALESCE(jsonb_agg(doc ORDER BY (doc #>> '{_id,$numberInt}')::integer), '[]'::jsonb)
+        INTO actual FROM jsonb_array_elements(actual) doc;
+        IF actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% lost, duplicated or changed projected documents', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves % projected documents across % pages',
+            test_case.label, jsonb_array_length(actual), pages;
+    END LOOP;
+END;
+$$;
+NOTICE:  bitmap_and preserves 10 projected documents across 5 pages
+NOTICE:  bitmap_or preserves 151 projected documents across 76 pages
+NOTICE:  bitmap_nested preserves 68 projected documents across 34 pages
+NOTICE:  bitmap_empty preserves 0 projected documents across 1 pages
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+RESET documentdb.enableRumCursorDynamicIndexScans;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 SET enable_indexscan TO on;
 SET enable_seqscan TO on;
 SET documentdb.enablePlannerStatisticsNewCollections TO off;
@@ -1688,6 +2321,42 @@ EXECUTE drain_ordered_streaming(
     3 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "3" } }, { "_id" : { "$numberInt" : "1" } } ] } }  | f        | f
 (3 rows)
 
+-- Runtime filtering and projection at the cursor retain collation on every page.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enableIndexOnlyScanForFindProject TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"ordered_streaming_coll","filter":{"s":"ALPHA","$expr":{"$eq":["$s","ALPHA"]}},"projection":{"_id":1,"isAlpha":{"$eq":["$s","ALPHA"]}},"hint":"ordered_s_ci","collation":{"locale":"en","strength":2},"batchSize":2}');
+$cmd$);
+                                                                                                                                          run_explain_and_trim                                                                                                                                          
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "isAlpha" : { "$eq" : [ "$s", "ALPHA" ] } }'::bson, '{ "s" : "ALPHA", "$expr" : { "$eq" : [ "$s", "ALPHA" ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, 'en-u-ks-level2'::text)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$eq" : [ "$s", "ALPHA" ] }, "collation" : "en-u-ks-level2" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: ordered_s_ci
+   indexKey: {"s": 1}
+   indexCollation: en-u-ks-level2
+   isMultiKey: false
+   indexBounds: ["s": ["ALPHA", "ALPHA"]]
+   ->  Index Scan using ordered_s_ci on documentdb_data.documents_9206 collection
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @= '{ "s" : "ALPHA", "collation" : "en-u-ks-level2" }'::bson) AND (collection.document @<> '{ "s" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(13 rows)
+
+EXECUTE drain_ordered_streaming(
+    '{"find":"ordered_streaming_coll","filter":{"s":"ALPHA","$expr":{"$eq":["$s","ALPHA"]}},"projection":{"_id":1,"isAlpha":{"$eq":["$s","ALPHA"]}},"hint":"ordered_s_ci","collation":{"locale":"en","strength":2},"batchSize":2}');
+ page |                                                                      batch                                                                       | has_more | secondary_continuation 
+------+--------------------------------------------------------------------------------------------------------------------------------------------------+----------+------------------------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "$numberInt" : "9" }, "isAlpha" : true }, { "_id" : { "$numberInt" : "7" }, "isAlpha" : true } ] } } | t        | f
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "6" }, "isAlpha" : true }, { "_id" : { "$numberInt" : "4" }, "isAlpha" : true } ] } }  | t        | f
+    3 | { "cursor" : { "nextBatch" : [ { "_id" : { "$numberInt" : "3" }, "isAlpha" : true }, { "_id" : { "$numberInt" : "1" }, "isAlpha" : true } ] } }  | f        | f
+(3 rows)
+
+RESET documentdb.enableCursorsOnAggregationQueryRewrite;
+SET documentdb.enableDynamicCursors TO off;
 -- A competing index may prune the original path, but must not kill its cursor.
 SET documentdb.enableIndexOnlyScanForFindProject TO off;
 SELECT COUNT(documentdb_api.insert_one('dyncursordb', 'ordered_replan_coll', document))
@@ -2022,6 +2691,367 @@ SELECT documentdb_api.drop_collection('dyncursordb', 'ordered_streaming_coll');
 (1 row)
 
 RESET documentdb.enable_index_scan_on_streaming_cursors;
+-- Borrowed inputs must survive lookahead, including retained aggregate values.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.defaultUseCompositeOpClass TO on;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '30s';
+CREATE TEMP TABLE borrowed_cursor_documents AS
+SELECT i, bson_build_document('_id', i, 'bucket', i / 2, 'payload',
+    CASE WHEN i % 2 = 0 THEN payload || i::text ELSE 'a' || i::text END) AS document
+FROM generate_series(0, 7) i CROSS JOIN
+    (SELECT string_agg(md5(j::text), '' ORDER BY j) AS payload
+     FROM generate_series(1, 160) j) payload;
+SELECT count(documentdb_api.insert_one('dyncursordb', 'borrowed_cursor', document))
+FROM borrowed_cursor_documents;
+NOTICE:  creating collection
+ count 
+-------
+     8
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently('dyncursordb',
+    '{"createIndexes":"borrowed_cursor","indexes":[{"key":{"bucket":1},"name":"bucket_1"}]}', true);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}');
+$cmd$);
+                                                                                                       run_explain_and_trim                                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: document
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9213 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+         Index Cond: (collection.shard_key_value = '9213'::bigint)
+(9 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":1},"hint":"_id_","batchSize":1}');
+$cmd$);
+                                                                                                                                                                 run_explain_and_trim                                                                                                                                                                  
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$numberInt" : "1" } }'::bson, '{ "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9213 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+         Index Cond: (collection.shard_key_value = '9213'::bigint)
+(9 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"_id_","batchSize":1}');
+$cmd$);
+                                                                                                                                                                        run_explain_and_trim                                                                                                                                                                        
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9213 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+         Index Cond: (collection.shard_key_value = '9213'::bigint)
+(9 rows)
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dyncursordb',
+    '{"aggregate":"borrowed_cursor","hint":"bucket_1","pipeline":[{"$group":{"_id":{"bucket":"$bucket"},"payload":{"$max":"$payload"}}}],"cursor":{"batchSize":1}}');
+$cmd$);
+                                                                                                                                                                                                                                                        run_explain_and_trim                                                                                                                                                                                                                                                        
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : { "bucket" : "$bucket" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), 'payload'::text, bsonmaxwithexprinternal(document, '{ "" : "$payload" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, NULL::text)), (bson_expression_get(document, '{ "" : { "bucket" : "$bucket" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Group Key: bson_expression_get(collection.document, '{ "" : { "bucket" : "$bucket" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  Custom Scan (DocumentDBApiCursorScan)
+         Output: bson_expression_get(document, '{ "" : { "bucket" : "$bucket" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
+         sharedMaterialize: true
+         cursorScanType: Secondary Index Scan
+         indexName: bucket_1
+         indexKey: {"bucket": 1}
+         isMultiKey: false
+         indexBounds: ["bucket": (MinKey, MaxKey)]
+         ->  Index Scan using bucket_1 on documentdb_data.documents_9213 collection
+               Output: bson_detoast(document)
+               Index Cond: (collection.document @<> '{ "bucket" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+               Order By: (collection.document |-<> '{ "bucket" : { "$numberInt" : "1" } }'::bson)
+(15 rows)
+
+-- A constant output still needs its unprojected inputs for filtering and resumption.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":0,"tag":{"$literal":"constant"}},"hint":"_id_","batchSize":1}');
+$cmd$);
+                                                                                                                                                run_explain_and_trim                                                                                                                                                 
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "0" }, "tag" : { "$literal" : "constant" } }'::bson, '{ "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   sharedMaterialize: true
+   cursorScanType: Primary Key Scan
+   indexName: _id_
+   ->  Index Scan using _id_ on documentdb_data.documents_9213 collection
+         Output: shard_key_value, object_id, bson_detoast(document)
+         Index Cond: (collection.shard_key_value = '9213'::bigint)
+(9 rows)
+
+DO $$
+DECLARE
+    test_case record;
+    page bson;
+    cursor_state bson;
+    persistent boolean;
+    expected jsonb;
+    actual jsonb;
+    pages integer;
+BEGIN
+    FOR test_case IN SELECT * FROM (VALUES
+        ('full_document', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('identity_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":1},"hint":"_id_","batchSize":1}'),
+        ('computed_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"_id_","batchSize":1}'),
+        ('constant_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":0,"tag":{"$literal":"constant"}},"hint":"_id_","batchSize":1}'),
+        ('enable_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('disable_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('helper_added_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('helper_removed_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('grouped_document', '{"aggregate":"borrowed_cursor","hint":"bucket_1","pipeline":[{"$group":{"_id":{"bucket":"$bucket"},"payload":{"$max":"$payload"}}}],"cursor":{"batchSize":1}}')
+    ) AS cases(label, command)
+    LOOP
+        SELECT jsonb_agg(CASE test_case.label
+            WHEN 'grouped_document' THEN jsonb_build_object(
+                '_id', jsonb_build_object('bucket', document::text::jsonb -> 'bucket'),
+                'payload', document::text::jsonb -> 'payload')
+            WHEN 'computed_projection' THEN jsonb_set(document::text::jsonb,
+                '{payload}', to_jsonb((document ->> 'payload') || '!'))
+            WHEN 'constant_projection' THEN '{"tag":"constant"}'::jsonb
+            ELSE document::text::jsonb END ORDER BY i)
+        INTO expected
+        FROM borrowed_cursor_documents
+        WHERE CASE WHEN test_case.label = 'grouped_document'
+            THEN i % 2 = 0 ELSE i % 3 <> 1 END;
+
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            (test_case.label <> 'enable_on_resume')::text, false);
+        IF test_case.label = 'helper_added_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        IF test_case.label = 'grouped_document' THEN
+            SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+            INTO STRICT page, cursor_state, persistent
+            FROM aggregate_cursor_first_page('dyncursordb', test_case.command::bson, 4244) fp;
+        ELSE
+            SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+            INTO STRICT page, cursor_state, persistent
+            FROM find_cursor_first_page('dyncursordb', test_case.command::bson, 4244) fp;
+        END IF;
+        IF persistent IS DISTINCT FROM false OR
+            (cursor_state::text::jsonb #>> '{dc,type,$numberInt}')::integer
+                IS DISTINCT FROM (CASE WHEN test_case.label = 'grouped_document' THEN 3 ELSE 2 END) THEN
+            RAISE EXCEPTION '% did not use the expected dynamic scan', test_case.label;
+        END IF;
+
+        actual := page::text::jsonb #> '{cursor,firstBatch}';
+        pages := 1;
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            (test_case.label <> 'disable_on_resume')::text, false);
+        IF test_case.label = 'helper_added_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast_unavailable(bson) RENAME TO bson_detoast;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        ELSIF test_case.label = 'helper_removed_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        WHILE cursor_state IS NOT NULL LOOP
+            SELECT gm.cursorPage, gm.continuation INTO STRICT page, cursor_state
+            FROM cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"4244"},"collection":"borrowed_cursor","batchSize":1}',
+                cursor_state) gm;
+            actual := actual || (page::text::jsonb #> '{cursor,nextBatch}');
+            pages := pages + 1;
+            IF pages > 10 THEN
+                RAISE EXCEPTION '% did not terminate', test_case.label;
+            END IF;
+        END LOOP;
+        IF test_case.label = 'helper_removed_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast_unavailable(bson) RENAME TO bson_detoast;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        IF actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% changed document contents across pages', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves document contents across % pages', test_case.label, pages;
+    END LOOP;
+END;
+$$;
+NOTICE:  full_document preserves document contents across 5 pages
+NOTICE:  identity_projection preserves document contents across 5 pages
+NOTICE:  computed_projection preserves document contents across 5 pages
+NOTICE:  constant_projection preserves document contents across 5 pages
+NOTICE:  enable_on_resume preserves document contents across 5 pages
+NOTICE:  disable_on_resume preserves document contents across 5 pages
+NOTICE:  helper_added_on_resume preserves document contents across 5 pages
+NOTICE:  helper_removed_on_resume preserves document contents across 5 pages
+NOTICE:  grouped_document preserves document contents across 4 pages
+-- Recheck eligibility at executor startup even when the cached plan keeps its
+-- original projection placement. The legacy projection emits a virtual slot.
+SET documentdb.dynamic_cursor_max_batch_size TO 10;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+PREPARE borrowed_legacy_plan AS SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"bucket":{"$gte":0},"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"bucket_1"}');
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_legacy_plan', true);
+                                                                                                                                                                                                   run_explain_and_trim                                                                                                                                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan) (actual rows=5 loops=1)
+   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   cursorScanType: Secondary Index Scan
+   indexName: bucket_1
+   indexKey: {"bucket": 1}
+   isMultiKey: false
+   indexBounds: ["bucket": [0, Infinity]]
+   innerScanLoops: 4 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 8)]
+   ->  Index Scan using bucket_1 on documentdb_data.documents_9213 collection (actual rows=5 loops=1)
+         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Index Cond: ((collection.document @>= '{ "bucket" : { "$numberInt" : "0" } }'::bson) AND (collection.document @<> '{ "bucket" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+         Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Rows Removed by Filter: 3
+(15 rows)
+
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_legacy_plan', true);
+                                                                                                                                                                                                   run_explain_and_trim                                                                                                                                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan) (actual rows=5 loops=1)
+   Output: (bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   cursorScanType: Secondary Index Scan
+   indexName: bucket_1
+   indexKey: {"bucket": 1}
+   isMultiKey: false
+   indexBounds: ["bucket": [0, Infinity]]
+   innerScanLoops: 4 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 8)]
+   ->  Index Scan using bucket_1 on documentdb_data.documents_9213 collection (actual rows=5 loops=1)
+         Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Index Cond: ((collection.document @>= '{ "bucket" : { "$numberInt" : "0" } }'::bson) AND (collection.document @<> '{ "bucket" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+         Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         Rows Removed by Filter: 3
+(15 rows)
+
+CREATE TEMP TABLE borrowed_legacy_results AS EXECUTE borrowed_legacy_plan;
+PREPARE borrowed_optimized_plan AS SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"bucket":{"$gte":0},"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"bucket_1"}');
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_optimized_plan', true);
+                                                                                                                                                                                                run_explain_and_trim                                                                                                                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan) (actual rows=5 loops=1)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Rows Removed by Filter: 3
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: bucket_1
+   indexKey: {"bucket": 1}
+   isMultiKey: false
+   indexBounds: ["bucket": [0, Infinity]]
+   innerScanLoops: 4 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 8)]
+   ->  Index Scan using bucket_1 on documentdb_data.documents_9213 collection (actual rows=8 loops=1)
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @>= '{ "bucket" : { "$numberInt" : "0" } }'::bson) AND (collection.document @<> '{ "bucket" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(16 rows)
+
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_optimized_plan', true);
+                                                                                                                                                                                                run_explain_and_trim                                                                                                                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (DocumentDBApiCursorScan) (actual rows=5 loops=1)
+   Output: bson_dollar_project_find(document, '{ "_id" : { "$numberInt" : "1" }, "bucket" : { "$numberInt" : "1" }, "payload" : { "$concat" : [ "$payload", "!" ] } }'::bson, '{ "bucket" : { "$gte" : { "$numberInt" : "0" } }, "$expr" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Filter: bson_dollar_expr(collection.document, '{ "" : { "$ne" : [ { "$mod" : [ "$_id", { "$numberInt" : "3" } ] }, { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Rows Removed by Filter: 3
+   sharedMaterialize: true
+   cursorScanType: Secondary Index Scan
+   indexName: bucket_1
+   indexKey: {"bucket": 1}
+   isMultiKey: false
+   indexBounds: ["bucket": [0, Infinity]]
+   innerScanLoops: 4 loops
+   scanType: ordered
+   scanKeyDetails: key 1: [(isInequality: true, estimatedEntryCount: 8)]
+   ->  Index Scan using bucket_1 on documentdb_data.documents_9213 collection (actual rows=8 loops=1)
+         Output: bson_detoast(document)
+         Index Cond: ((collection.document @>= '{ "bucket" : { "$numberInt" : "0" } }'::bson) AND (collection.document @<> '{ "bucket" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson))
+(16 rows)
+
+CREATE TEMP TABLE borrowed_optimized_results AS EXECUTE borrowed_optimized_plan;
+DO $$
+DECLARE
+    test_case record;
+    expected jsonb;
+BEGIN
+    SELECT jsonb_agg(jsonb_set(document::text::jsonb, '{payload}',
+        to_jsonb((document ->> 'payload') || '!')) ORDER BY i)
+    INTO expected FROM borrowed_cursor_documents WHERE i % 3 <> 1;
+    FOR test_case IN
+        SELECT 'legacy_plan_enabled' AS label,
+            jsonb_agg(document::text::jsonb ORDER BY
+                (document::text::jsonb #>> '{_id,$numberInt}')::integer) AS actual
+        FROM borrowed_legacy_results
+        UNION ALL
+        SELECT 'optimized_plan_disabled',
+            jsonb_agg(document::text::jsonb ORDER BY
+                (document::text::jsonb #>> '{_id,$numberInt}')::integer)
+        FROM borrowed_optimized_results
+    LOOP
+        IF test_case.actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% changed cached-plan document contents', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves all cached-plan document contents', test_case.label;
+    END LOOP;
+END;
+$$;
+NOTICE:  legacy_plan_enabled preserves all cached-plan document contents
+NOTICE:  optimized_plan_disabled preserves all cached-plan document contents
+DROP TABLE borrowed_legacy_results, borrowed_optimized_results;
+DEALLOCATE borrowed_legacy_plan;
+DEALLOCATE borrowed_optimized_plan;
+DROP TABLE borrowed_cursor_documents;
+SELECT documentdb_api.drop_collection('dyncursordb', 'borrowed_cursor');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+RESET documentdb.defaultUseCompositeOpClass;
+RESET documentdb.enableCursorsOnAggregationQueryRewrite;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
+RESET documentdb.enableDynamicCursors;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
 RESET documentdb.enableIndexOnlyScanForFindProject;
 RESET documentdb_core.enableCollation;
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;

@@ -39,6 +39,34 @@ PREPARE drain_find_query_continuation(bson, bson) AS
     )
     SELECT bson_dollar_project(cursorPage, '{"firstBatchLength": { "$size": { "$ifNull": ["$cursor.firstBatch", []]}}, "nextBatchLength": { "$size": { "$ifNull": ["$cursor.nextBatch", []]}}}'), continuation FROM cte);
 
+-- Flag-off planning retains residual filters in the child scan.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}');
+$cmd$);
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+
+-- An enabled flag with an older schema must use the same fallback.
+BEGIN;
+ALTER FUNCTION documentdb_core.bson_detoast(bson)
+    RENAME TO bson_detoast_unavailable;
+SELECT documentdb_api_internal.invalidate_collection_cache();
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}');
+$cmd$);
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1},"hint":"_id_","batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+ROLLBACK;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
+
 -- ===========================================================================
 -- Test 1: EXPLAIN first page - PK cursor scan wraps query under DocumentDBApiCursorScan
 -- ===========================================================================
@@ -195,8 +223,144 @@ $cmd$);
 
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 
+-- Computed projection stays above the secondary index scan on first-page and resume plans.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}');
+$cmd$);
+SELECT continuation AS secondary_projection_continuation FROM find_cursor_first_page(
+    'dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}',
+    534) \gset
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('dyncursordb',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}',
+    $cmd$ || quote_literal(:'secondary_projection_continuation') || $cmd$::bson);
+$cmd$);
+EXECUTE drain_find_query(
+    '{"find":"dyncursor_coll","filter":{"sk":1},"projection":{"_id":1,"tag":{"$add":["$sk",10]}},"batchSize":2}',
+    '{"getMore":{"$numberLong":"534"},"collection":"dyncursor_coll","batchSize":2}');
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
+
 SET enable_indexscan TO on;
 SET enable_seqscan TO on;
+
+-- Runtime filters must reject rows before projection without consuming the batch cap.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '15s';
+PREPARE drain_runtime_filters(bson) AS
+    WITH RECURSIVE pages AS (
+        SELECT cursorPage, continuation, 1 AS page
+        FROM find_cursor_first_page('dyncursordb', $1, 538)
+        UNION ALL
+        SELECT gm.cursorPage, gm.continuation, pages.page + 1
+        FROM pages,
+            cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"538"},"collection":"dyncursor_coll","batchSize":1}',
+                pages.continuation) gm
+        WHERE pages.continuation IS NOT NULL AND pages.page < 10
+    )
+    SELECT page, bson_dollar_project(cursorPage,
+        '{"cursor.firstBatch":1,"cursor.nextBatch":1}') AS batch,
+        continuation IS NOT NULL AS has_more
+    FROM pages ORDER BY page;
+
+-- Force an unhinted sequential path before dynamic-cursor conversion.
+BEGIN;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_indexonlyscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+SET LOCAL enable_seqscan TO on;
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET LOCAL documentdb.enableCursorsOnAggregationQueryRewrite TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+$cmd$);
+
+-- The converted _id_ scan detoasts below the cursor's residual filter.
+SET LOCAL documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"batchSize":1}');
+ROLLBACK;
+
+-- Primary-key continuation still reads the original inner tuple layout.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"_id_","batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"_id_","batchSize":1}');
+
+-- Secondary-index resume keeps the index bound while filtering between matches.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+
+-- Deleting the lookahead row makes the first resumed candidate fail its filter.
+BEGIN;
+SELECT continuation AS runtime_filter_continuation
+FROM find_cursor_first_page('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$ne":["$_id",3]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}',
+    539) \gset
+SELECT documentdb_api.delete('dyncursordb',
+    '{"delete":"dyncursor_coll","deletes":[{"q":{"_id":6},"limit":1}]}');
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, ANALYZE ON, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+SELECT document FROM bson_aggregation_getmore('dyncursordb',
+    '{"getMore":{"$numberLong":"539"},"collection":"dyncursor_coll","batchSize":2}',
+    $cmd$ || quote_literal(:'runtime_filter_continuation') || $cmd$::bson);
+$cmd$);
+SELECT bson_dollar_project(cursorPage, '{"cursor.nextBatch":1}') AS batch,
+    continuation IS NOT NULL AS has_more
+FROM cursor_get_more('dyncursordb',
+    '{"getMore":{"$numberLong":"539"},"collection":"dyncursor_coll","batchSize":2}',
+    :'runtime_filter_continuation'::bson);
+ROLLBACK;
+
+-- Bitmap rechecks remain below the cursor; only the residual filter moves.
+SET documentdb.enableRumCursorDynamicIndexScans TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+RESET documentdb.enableRumCursorDynamicIndexScans;
+-- Disabling shared detoasting also restores child filtering and projection.
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+-- Exercise missing-helper fallback after a normal metadata-cache invalidation.
+BEGIN;
+ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+SELECT documentdb_api_internal.invalidate_collection_cache();
+SET LOCAL documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+$cmd$);
+EXECUTE drain_runtime_filters(
+    '{"find":"dyncursor_coll","filter":{"sk":1,"$expr":{"$eq":[{"$mod":["$_id",2]},0]}},"projection":{"_id":1},"hint":"sk_1","batchSize":1}');
+ROLLBACK;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+DEALLOCATE drain_runtime_filters;
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 
 -- ===========================================================================
 -- Test 14: First page + getMore with bitmap heap scan on secondary index (sk=1)
@@ -543,6 +707,110 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dync
 $cmd$);
 
 EXECUTE drain_nested_bm_query('{ "find": "dyncursor_nested_bm", "filter": { "$or": [{ "$and": [{ "a": 1 }, { "b": 2 }] }, { "$or": [{ "a": 5 }, { "b": 6 }] }, { "c": 9 }] }, "projection": { "_id": 1 }, "batchSize": 5 }', '{ "getMore": { "$numberLong": "536" }, "collection": "dyncursor_nested_bm", "batchSize": 5 }');
+
+-- Rejected bitmap candidates must not consume the cap or repeat on resume.
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enableRumCursorDynamicIndexScans TO off;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '30s';
+
+-- BitmapAnd keeps both index conditions and rechecks below the runtime filter.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"a":1,"b":2,"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+-- BitmapOr must not emit overlapping index matches twice.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+-- Nested bitmap continuation must advance even when intervening candidates fail.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1,"b":2},{"a":3,"b":4},{"c":5}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+-- Exhausting only rejected candidates must return an empty, closed cursor.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"dyncursor_nested_bm","filter":{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},-1]}},"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}');
+$cmd$);
+
+DO $$
+DECLARE
+    test_case record;
+    page bson;
+    cursor_state bson;
+    persistent boolean;
+    expected jsonb;
+    actual jsonb;
+    batch jsonb;
+    pages integer;
+BEGIN
+    FOR test_case IN SELECT * FROM (VALUES
+        ('bitmap_and', '{"a":1,"b":2,"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_or', '{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_nested', '{"$or":[{"a":1,"b":2},{"a":3,"b":4},{"c":5}],"$expr":{"$eq":[{"$mod":["$_id",3]},0]}}'),
+        ('bitmap_empty', '{"$or":[{"a":1},{"b":2}],"$expr":{"$eq":[{"$mod":["$_id",3]},-1]}}')
+    ) AS cases(label, filter_spec)
+    LOOP
+        SELECT COALESCE(jsonb_agg(bson_build_document('_id', i, 'tag', i + 100)::text::jsonb
+            ORDER BY i), '[]'::jsonb)
+        INTO expected
+        FROM generate_series(0, 1999) i
+        WHERE i % 3 = 0 AND CASE test_case.label
+            WHEN 'bitmap_and' THEN i % 10 = 1 AND i % 7 = 2
+            WHEN 'bitmap_or' THEN i % 10 = 1 OR i % 7 = 2
+            WHEN 'bitmap_nested' THEN (i % 10 = 1 AND i % 7 = 2)
+                OR (i % 10 = 3 AND i % 7 = 4) OR i % 13 = 5
+            ELSE false END;
+
+        SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+        INTO STRICT page, cursor_state, persistent
+        FROM find_cursor_first_page('dyncursordb',
+            FORMAT('{"find":"dyncursor_nested_bm","filter":%s,"projection":{"_id":1,"tag":{"$add":["$_id",100]}},"batchSize":2}',
+                test_case.filter_spec)::bson, 4245) fp;
+        IF persistent IS DISTINCT FROM false THEN
+            RAISE EXCEPTION '% unexpectedly required a persistent connection', test_case.label;
+        END IF;
+        actual := page::text::jsonb #> '{cursor,firstBatch}';
+        pages := 1;
+        WHILE cursor_state IS NOT NULL LOOP
+            IF cursor_state::text::jsonb #>> '{dc,type,$numberInt}'
+                IS DISTINCT FROM (CASE WHEN test_case.label = 'bitmap_and' THEN '5' ELSE '6' END)
+                OR jsonb_array_length(actual) <> pages * 2 THEN
+                RAISE EXCEPTION '% did not fill a bitmap cursor page', test_case.label;
+            END IF;
+            SELECT gm.cursorPage, gm.continuation INTO STRICT page, cursor_state
+            FROM cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"4245"},"collection":"dyncursor_nested_bm","batchSize":2}',
+                cursor_state) gm;
+            batch := page::text::jsonb #> '{cursor,nextBatch}';
+            IF jsonb_array_length(batch) > 2 THEN
+                RAISE EXCEPTION '% exceeded the requested batch size', test_case.label;
+            END IF;
+            actual := actual || batch;
+            pages := pages + 1;
+            IF pages > 100 THEN
+                RAISE EXCEPTION '% did not terminate', test_case.label;
+            END IF;
+        END LOOP;
+        IF page::text::jsonb #>> '{cursor,id,$numberLong}' IS DISTINCT FROM '0' THEN
+            RAISE EXCEPTION '% did not close the exhausted cursor', test_case.label;
+        END IF;
+        SELECT COALESCE(jsonb_agg(doc ORDER BY (doc #>> '{_id,$numberInt}')::integer), '[]'::jsonb)
+        INTO actual FROM jsonb_array_elements(actual) doc;
+        IF actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% lost, duplicated or changed projected documents', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves % projected documents across % pages',
+            test_case.label, jsonb_array_length(actual), pages;
+    END LOOP;
+END;
+$$;
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+RESET documentdb.enableRumCursorDynamicIndexScans;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO off;
 
 SET enable_indexscan TO on;
 SET enable_seqscan TO on;
@@ -941,6 +1209,19 @@ EXECUTE drain_ordered_streaming(
 EXECUTE drain_ordered_streaming(
     '{"find":"ordered_streaming_coll","filter":{"s":"ALPHA"},"projection":{"_id":1},"hint":"ordered_s_ci","collation":{"locale":"en","strength":2},"batchSize":2}');
 
+-- Runtime filtering and projection at the cursor retain collation on every page.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.enableIndexOnlyScanForFindProject TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"ordered_streaming_coll","filter":{"s":"ALPHA","$expr":{"$eq":["$s","ALPHA"]}},"projection":{"_id":1,"isAlpha":{"$eq":["$s","ALPHA"]}},"hint":"ordered_s_ci","collation":{"locale":"en","strength":2},"batchSize":2}');
+$cmd$);
+EXECUTE drain_ordered_streaming(
+    '{"find":"ordered_streaming_coll","filter":{"s":"ALPHA","$expr":{"$eq":["$s","ALPHA"]}},"projection":{"_id":1,"isAlpha":{"$eq":["$s","ALPHA"]}},"hint":"ordered_s_ci","collation":{"locale":"en","strength":2},"batchSize":2}');
+RESET documentdb.enableCursorsOnAggregationQueryRewrite;
+SET documentdb.enableDynamicCursors TO off;
+
 -- A competing index may prune the original path, but must not kill its cursor.
 SET documentdb.enableIndexOnlyScanForFindProject TO off;
 SELECT COUNT(documentdb_api.insert_one('dyncursordb', 'ordered_replan_coll', document))
@@ -1165,6 +1446,198 @@ DROP TABLE ordered_deleted_boundary;
 DEALLOCATE drain_ordered_streaming;
 SELECT documentdb_api.drop_collection('dyncursordb', 'ordered_streaming_coll');
 RESET documentdb.enable_index_scan_on_streaming_cursors;
+
+-- Borrowed inputs must survive lookahead, including retained aggregate values.
+SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
+SET documentdb.defaultUseCompositeOpClass TO on;
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SET statement_timeout TO '30s';
+
+CREATE TEMP TABLE borrowed_cursor_documents AS
+SELECT i, bson_build_document('_id', i, 'bucket', i / 2, 'payload',
+    CASE WHEN i % 2 = 0 THEN payload || i::text ELSE 'a' || i::text END) AS document
+FROM generate_series(0, 7) i CROSS JOIN
+    (SELECT string_agg(md5(j::text), '' ORDER BY j) AS payload
+     FROM generate_series(1, 160) j) payload;
+SELECT count(documentdb_api.insert_one('dyncursordb', 'borrowed_cursor', document))
+FROM borrowed_cursor_documents;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('dyncursordb',
+    '{"createIndexes":"borrowed_cursor","indexes":[{"key":{"bucket":1},"name":"bucket_1"}]}', true);
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}');
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":1},"hint":"_id_","batchSize":1}');
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"_id_","batchSize":1}');
+$cmd$);
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dyncursordb',
+    '{"aggregate":"borrowed_cursor","hint":"bucket_1","pipeline":[{"$group":{"_id":{"bucket":"$bucket"},"payload":{"$max":"$payload"}}}],"cursor":{"batchSize":1}}');
+$cmd$);
+-- A constant output still needs its unprojected inputs for filtering and resumption.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":0,"tag":{"$literal":"constant"}},"hint":"_id_","batchSize":1}');
+$cmd$);
+
+DO $$
+DECLARE
+    test_case record;
+    page bson;
+    cursor_state bson;
+    persistent boolean;
+    expected jsonb;
+    actual jsonb;
+    pages integer;
+BEGIN
+    FOR test_case IN SELECT * FROM (VALUES
+        ('full_document', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('identity_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":1},"hint":"_id_","batchSize":1}'),
+        ('computed_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"_id_","batchSize":1}'),
+        ('constant_projection', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":0,"tag":{"$literal":"constant"}},"hint":"_id_","batchSize":1}'),
+        ('enable_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('disable_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('helper_added_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('helper_removed_on_resume', '{"find":"borrowed_cursor","filter":{"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"hint":"_id_","batchSize":1}'),
+        ('grouped_document', '{"aggregate":"borrowed_cursor","hint":"bucket_1","pipeline":[{"$group":{"_id":{"bucket":"$bucket"},"payload":{"$max":"$payload"}}}],"cursor":{"batchSize":1}}')
+    ) AS cases(label, command)
+    LOOP
+        SELECT jsonb_agg(CASE test_case.label
+            WHEN 'grouped_document' THEN jsonb_build_object(
+                '_id', jsonb_build_object('bucket', document::text::jsonb -> 'bucket'),
+                'payload', document::text::jsonb -> 'payload')
+            WHEN 'computed_projection' THEN jsonb_set(document::text::jsonb,
+                '{payload}', to_jsonb((document ->> 'payload') || '!'))
+            WHEN 'constant_projection' THEN '{"tag":"constant"}'::jsonb
+            ELSE document::text::jsonb END ORDER BY i)
+        INTO expected
+        FROM borrowed_cursor_documents
+        WHERE CASE WHEN test_case.label = 'grouped_document'
+            THEN i % 2 = 0 ELSE i % 3 <> 1 END;
+
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            (test_case.label <> 'enable_on_resume')::text, false);
+        IF test_case.label = 'helper_added_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        IF test_case.label = 'grouped_document' THEN
+            SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+            INTO STRICT page, cursor_state, persistent
+            FROM aggregate_cursor_first_page('dyncursordb', test_case.command::bson, 4244) fp;
+        ELSE
+            SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+            INTO STRICT page, cursor_state, persistent
+            FROM find_cursor_first_page('dyncursordb', test_case.command::bson, 4244) fp;
+        END IF;
+        IF persistent IS DISTINCT FROM false OR
+            (cursor_state::text::jsonb #>> '{dc,type,$numberInt}')::integer
+                IS DISTINCT FROM (CASE WHEN test_case.label = 'grouped_document' THEN 3 ELSE 2 END) THEN
+            RAISE EXCEPTION '% did not use the expected dynamic scan', test_case.label;
+        END IF;
+
+        actual := page::text::jsonb #> '{cursor,firstBatch}';
+        pages := 1;
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            (test_case.label <> 'disable_on_resume')::text, false);
+        IF test_case.label = 'helper_added_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast_unavailable(bson) RENAME TO bson_detoast;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        ELSIF test_case.label = 'helper_removed_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast(bson) RENAME TO bson_detoast_unavailable;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        WHILE cursor_state IS NOT NULL LOOP
+            SELECT gm.cursorPage, gm.continuation INTO STRICT page, cursor_state
+            FROM cursor_get_more('dyncursordb',
+                '{"getMore":{"$numberLong":"4244"},"collection":"borrowed_cursor","batchSize":1}',
+                cursor_state) gm;
+            actual := actual || (page::text::jsonb #> '{cursor,nextBatch}');
+            pages := pages + 1;
+            IF pages > 10 THEN
+                RAISE EXCEPTION '% did not terminate', test_case.label;
+            END IF;
+        END LOOP;
+        IF test_case.label = 'helper_removed_on_resume' THEN
+            ALTER FUNCTION documentdb_core.bson_detoast_unavailable(bson) RENAME TO bson_detoast;
+            PERFORM documentdb_api_internal.invalidate_collection_cache();
+        END IF;
+        IF actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% changed document contents across pages', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves document contents across % pages', test_case.label, pages;
+    END LOOP;
+END;
+$$;
+
+-- Recheck eligibility at executor startup even when the cached plan keeps its
+-- original projection placement. The legacy projection emits a virtual slot.
+SET documentdb.dynamic_cursor_max_batch_size TO 10;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+PREPARE borrowed_legacy_plan AS SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"bucket":{"$gte":0},"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"bucket_1"}');
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_legacy_plan', true);
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_legacy_plan', true);
+CREATE TEMP TABLE borrowed_legacy_results AS EXECUTE borrowed_legacy_plan;
+
+PREPARE borrowed_optimized_plan AS SELECT document FROM bson_aggregation_find('dyncursordb',
+    '{"find":"borrowed_cursor","filter":{"bucket":{"$gte":0},"$expr":{"$ne":[{"$mod":["$_id",3]},1]}},"projection":{"_id":1,"bucket":1,"payload":{"$concat":["$payload","!"]}},"hint":"bucket_1"}');
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_optimized_plan', true);
+SET documentdb.enable_dynamic_cursor_shared_detoast TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim(
+    'EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) EXECUTE borrowed_optimized_plan', true);
+CREATE TEMP TABLE borrowed_optimized_results AS EXECUTE borrowed_optimized_plan;
+
+DO $$
+DECLARE
+    test_case record;
+    expected jsonb;
+BEGIN
+    SELECT jsonb_agg(jsonb_set(document::text::jsonb, '{payload}',
+        to_jsonb((document ->> 'payload') || '!')) ORDER BY i)
+    INTO expected FROM borrowed_cursor_documents WHERE i % 3 <> 1;
+    FOR test_case IN
+        SELECT 'legacy_plan_enabled' AS label,
+            jsonb_agg(document::text::jsonb ORDER BY
+                (document::text::jsonb #>> '{_id,$numberInt}')::integer) AS actual
+        FROM borrowed_legacy_results
+        UNION ALL
+        SELECT 'optimized_plan_disabled',
+            jsonb_agg(document::text::jsonb ORDER BY
+                (document::text::jsonb #>> '{_id,$numberInt}')::integer)
+        FROM borrowed_optimized_results
+    LOOP
+        IF test_case.actual IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION '% changed cached-plan document contents', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves all cached-plan document contents', test_case.label;
+    END LOOP;
+END;
+$$;
+DROP TABLE borrowed_legacy_results, borrowed_optimized_results;
+DEALLOCATE borrowed_legacy_plan;
+DEALLOCATE borrowed_optimized_plan;
+DROP TABLE borrowed_cursor_documents;
+SELECT documentdb_api.drop_collection('dyncursordb', 'borrowed_cursor');
+RESET statement_timeout;
+RESET documentdb.dynamic_cursor_max_batch_size;
+RESET documentdb.defaultUseCompositeOpClass;
+RESET documentdb.enableCursorsOnAggregationQueryRewrite;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
+RESET documentdb.enableDynamicCursors;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
 RESET documentdb.enableIndexOnlyScanForFindProject;
 RESET documentdb_core.enableCollation;
 RESET documentdb.enableCollationWithNonUniqueOrderedIndexes;

@@ -521,7 +521,7 @@ SELECT cp,
        persistconnection,
        continuation::text::jsonb ? 'qf' AS file_cursor
 FROM sp_skip_response;
-                                                                                                                                          cp                                                                                                                                           | persistconnection | file_cursor
+                                                                                                                                          cp                                                                                                                                           | persistconnection | file_cursor 
 ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------+-------------
  { "cursor" : { "id" : { "$numberLong" : "538" }, "firstBatch" : [ { "_id" : { "$numberInt" : "6" }, "val" : { "$numberInt" : "60" } }, { "_id" : { "$numberInt" : "7" }, "val" : { "$numberInt" : "70" } }, { "_id" : { "$numberInt" : "8" }, "val" : { "$numberInt" : "80" } } ] } } | f                 | t
 (1 row)
@@ -532,7 +532,7 @@ FROM cursor_get_more(
     database => 'dyncur_sp_db',
     getMoreSpec => '{ "getMore": { "$numberLong": "538" }, "collection": "sp_coll", "batchSize": 100 }',
     continuationSpec => (SELECT continuation FROM sp_skip_response));
- fully_drained
+ fully_drained 
 ---------------
  t
 (1 row)

@@ -22,6 +22,8 @@ use crate::{
 mod model;
 mod query_diagnostics;
 
+const DYNAMIC_CURSOR_SCAN_PROVIDER: &str = "DocumentDBApiCursorScan";
+
 static MAX_EXPLAIN_BSON_COMMAND_LENGTH: usize = 100 * 1024;
 const EXPLAIN_COMMAND_ECHO_PREFIX: &str = "db.runCommand({explain: ";
 const EXPLAIN_COMMAND_ECHO_SUFFIX: &str = "})";
@@ -342,7 +344,7 @@ pub(crate) fn transform_explain(
         .as_ref()
         .and_then(|dp| dp.job.total_response_size.clone());
 
-    let plan = decompose_distributed_plan(plan.plan);
+    let plan = decompose_distributed_plan(plan.plan, query_catalog);
 
     let is_unsharded = is_unsharded(&plan);
 
@@ -358,18 +360,38 @@ pub(crate) fn transform_explain(
     Ok((base_result, planning_time, execution_time, data_size))
 }
 
-fn decompose_distributed_plan(mut explain_plan: ExplainPlan) -> ExplainPlan {
+fn decompose_distributed_plan(
+    mut explain_plan: ExplainPlan,
+    query_catalog: &QueryCatalog,
+) -> ExplainPlan {
     if let Some(mut subplans) = explain_plan
         .distributed_plan
         .as_mut()
         .and_then(|dplan| dplan.subplans.take())
     {
-        return decompose_plan_with_subplans(explain_plan, &mut subplans);
+        explain_plan = decompose_plan_with_subplans(explain_plan, &mut subplans, query_catalog);
+    }
+
+    if let Some(distributed) = explain_plan.distributed_plan.as_mut() {
+        for task in &mut distributed.job.tasks {
+            for worker_plans in &mut task.worker_plans {
+                for worker in worker_plans {
+                    let plan =
+                        decompose_distributed_plan(std::mem::take(&mut worker.plan), query_catalog);
+                    // Totals read worker roots before the stage writers unwrap them.
+                    worker.plan = skip_stage(plan, query_catalog);
+                }
+            }
+        }
     }
 
     if let Some(plans) = explain_plan.inner_plans {
-        explain_plan.inner_plans =
-            Some(plans.into_iter().map(decompose_distributed_plan).collect());
+        explain_plan.inner_plans = Some(
+            plans
+                .into_iter()
+                .map(|plan| decompose_distributed_plan(plan, query_catalog))
+                .collect(),
+        );
     }
     explain_plan
 }
@@ -425,6 +447,7 @@ where
 fn decompose_plan_with_subplans(
     mut explain_plan: ExplainPlan,
     subplans: &mut Vec<DistributedSubPlan>,
+    query_catalog: &QueryCatalog,
 ) -> ExplainPlan {
     if subplans.is_empty() {
         return explain_plan;
@@ -457,7 +480,11 @@ fn decompose_plan_with_subplans(
     if other_tasks == 0 && intermediate_read == 1 {
         if subplans[subplans.len() - 1].statements.len() == 1 {
             let mut last_sub_plan = subplans.remove(subplans.len() - 1);
-            return decompose_plan_with_subplans(last_sub_plan.statements.remove(0).plan, subplans);
+            return decompose_plan_with_subplans(
+                last_sub_plan.statements.remove(0).plan,
+                subplans,
+                query_catalog,
+            );
         }
         let mut new_plans = Vec::new();
         for plans in subplans {
@@ -466,7 +493,7 @@ fn decompose_plan_with_subplans(
             }
         }
         if new_plans.len() == 1 {
-            return decompose_distributed_plan(new_plans.remove(0));
+            return decompose_distributed_plan(new_plans.remove(0), query_catalog);
         }
 
         explain_plan.inner_plans = Some(new_plans);
@@ -492,7 +519,7 @@ fn decompose_plan_with_subplans(
             explain_plan.inner_plans = Some(
                 inner_plans
                     .into_iter()
-                    .map(|p| walk_plan_and_replace_intermediate_reads(p, subplans))
+                    .map(|p| walk_plan_and_replace_intermediate_reads(p, subplans, query_catalog))
                     .collect(),
             );
         }
@@ -516,6 +543,7 @@ fn decompose_plan_with_subplans(
 fn walk_plan_and_replace_intermediate_reads(
     mut plan: ExplainPlan,
     subplans: &mut Vec<DistributedSubPlan>,
+    query_catalog: &QueryCatalog,
 ) -> ExplainPlan {
     if subplans.is_empty() {
         return plan;
@@ -526,13 +554,17 @@ fn walk_plan_and_replace_intermediate_reads(
     {
         if subplans[subplans.len() - 1].statements.len() == 1 {
             let mut last_sub_plan = subplans.remove(subplans.len() - 1);
-            return decompose_plan_with_subplans(last_sub_plan.statements.remove(0).plan, subplans);
+            return decompose_plan_with_subplans(
+                last_sub_plan.statements.remove(0).plan,
+                subplans,
+                query_catalog,
+            );
         }
     } else if let Some(inner_plans) = plan.inner_plans {
         plan.inner_plans = Some(
             inner_plans
                 .into_iter()
-                .map(|p| decompose_plan_with_subplans(p, subplans))
+                .map(|p| decompose_plan_with_subplans(p, subplans, query_catalog))
                 .collect(),
         );
     }
@@ -1017,7 +1049,9 @@ fn aggregate_explain(
         &plan,
         &|plan, mut state: (AggregationType, i32)| {
             let (stage, _) = get_stage_from_plan(plan, None, query_catalog);
-            if !SIMPLE_AGGREGATION_STAGES.contains(&stage.as_str()) {
+            // Decomposition carries ExplainQueryScan's namespace onto its child.
+            if plan.namespace_name.is_some() || !SIMPLE_AGGREGATION_STAGES.contains(&stage.as_str())
+            {
                 state.0 = AggregationType::StageBasedAggregation;
             }
             state
@@ -1165,10 +1199,16 @@ fn classify_stages(
     processed_stages: &mut Vec<Stage>,
     query_catalog: &QueryCatalog,
 ) -> Option<ExplainPlan> {
+    if plan.custom_plan_provider.as_deref() == Some(DYNAMIC_CURSOR_SCAN_PROVIDER) {
+        plan = skip_stage(plan, query_catalog);
+    }
     let (stage_name, _) = get_stage_from_plan(&plan, prior_stage, query_catalog);
 
-    // base case - if we see a table it becomes terminal - everything below gets put in here.
-    if plan.relation_name.is_some() || stage_name == "ExplainWrapper" {
+    // A decomposed ExplainQueryScan retains its boundary through namespace_name.
+    if plan.relation_name.is_some()
+        || plan.namespace_name.is_some()
+        || stage_name == "ExplainWrapper"
+    {
         processed_stages.push(("$cursor".to_owned(), plan, stage_name, None));
         return None;
     }
@@ -1347,6 +1387,13 @@ fn query_planner(
 
             if let Some(cursor_scan_type) = plan.cursor_scan_type.as_deref() {
                 doc.append("cursorScanType", cursor_scan_type);
+            }
+
+            // FETCH and its generated IXSCAN share one ExplainPlan.
+            if plan.shared_materialize == Some(true)
+                && (stage_name != "IXSCAN" || plan.node_type == "Index Only Scan")
+            {
+                doc.append("sharedMaterialize", true);
             }
 
             if plan.has_distinct_dedup {
@@ -2135,14 +2182,33 @@ fn collect_index_costs(
     }
 }
 
-/// Repeatedly strips intermediate wrapper nodes from the plan tree until a
-/// non-skippable node is reached. Wrapper nodes (`Subquery Scan` with
-/// `bson_repath_and_build`, `ExplainQueryScan`, `DocumentDBApiCursorScan`,
-/// `DocumentDBApiRumIndexOnlyScan`, `DocumentDBApiScan`) are internal
-/// implementation details that should not be exposed in the wire-protocol
-/// explain output. Properties such as `cursor_scan_type`, `skipped_tuples`,
-/// `alias`, and `index_details` are propagated from skipped nodes to the
-/// surviving child.
+/// Restores lifted cursor expressions before removing a single-child scan wrapper.
+fn skip_document_scan_wrapper(plan: ExplainPlan, mut child: ExplainPlan) -> ExplainPlan {
+    if plan.custom_plan_provider.as_deref() == Some(DYNAMIC_CURSOR_SCAN_PROVIDER) {
+        child.output = plan.output.or(child.output);
+        if plan.filter.is_some() || plan.shared_materialize == Some(true) {
+            child.actual_rows = plan.actual_rows;
+            child.actual_startup_time = plan.actual_startup_time;
+            child.actual_total_time = plan.actual_total_time;
+        }
+        if let Some(filter) = plan.filter {
+            child.filter = Some(match child.filter {
+                Some(child_filter) => format!("({child_filter}) AND ({filter})"),
+                None => filter,
+            });
+            child.rows_removed_by_filter = Some(
+                child.rows_removed_by_filter.unwrap_or(0)
+                    + plan.rows_removed_by_filter.unwrap_or(0),
+            );
+        }
+    }
+    child.alias = child.alias.or(plan.alias);
+    child.cursor_scan_type = child.cursor_scan_type.or(plan.cursor_scan_type);
+    child.skipped_tuples = child.skipped_tuples.or(plan.skipped_tuples);
+    child
+}
+
+/// Strips internal wrappers, restoring cursor expressions to their child plan.
 #[expect(clippy::expect_used, reason = "values are checked before access")]
 fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPlan {
     loop {
@@ -2154,6 +2220,9 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
         let carried_multi_key_row_dedup = plan.has_multi_key_row_dedup;
         let carried_estimated_document_count = plan.estimated_document_count;
         let carried_all_visible_fraction = plan.all_visible_fraction;
+        let carried_shared_materialize = plan.shared_materialize;
+        let carried_index_costs = plan.index_costs.take();
+        let carried_namespace = plan.namespace_name.take();
 
         plan = if plan.node_type == "Subquery Scan"
             && plan.output.as_ref().is_some_and(|o| {
@@ -2184,24 +2253,15 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
             && matches!(
                 plan.custom_plan_provider.as_deref(),
                 Some(
-                    "DocumentDBApiCursorScan"
+                    DYNAMIC_CURSOR_SCAN_PROVIDER
                         | "DocumentDBApiRumIndexOnlyScan"
                         | "DocumentDBApiScan"
                 )
             )
             && plan.inner_plans.as_ref().is_some_and(|ip| ip.len() == 1)
         {
-            let mut new_plan = plan.inner_plans.expect("Checked").remove(0);
-            if new_plan.alias.is_none() {
-                new_plan.alias = plan.alias;
-            }
-            if new_plan.cursor_scan_type.is_none() {
-                new_plan.cursor_scan_type = plan.cursor_scan_type;
-            }
-            if new_plan.skipped_tuples.is_none() {
-                new_plan.skipped_tuples = plan.skipped_tuples;
-            }
-            new_plan
+            let child = plan.inner_plans.as_mut().expect("Checked").remove(0);
+            skip_document_scan_wrapper(plan, child)
         } else if plan.node_type == "Custom Scan"
             && plan.custom_plan_provider.as_deref() == Some("DocumentDBApiTidDedup")
             && plan.inner_plans.as_ref().is_some_and(|ip| ip.len() == 1)
@@ -2212,15 +2272,9 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
             // surviving stage so the collapsed de-duplication remains visible in
             // the query planner output.
             let mut new_plan = plan.inner_plans.expect("Checked").remove(0);
-            if new_plan.alias.is_none() {
-                new_plan.alias = plan.alias;
-            }
-            if new_plan.cursor_scan_type.is_none() {
-                new_plan.cursor_scan_type = plan.cursor_scan_type;
-            }
-            if new_plan.skipped_tuples.is_none() {
-                new_plan.skipped_tuples = plan.skipped_tuples;
-            }
+            new_plan.alias = new_plan.alias.or(plan.alias);
+            new_plan.cursor_scan_type = new_plan.cursor_scan_type.or(plan.cursor_scan_type);
+            new_plan.skipped_tuples = new_plan.skipped_tuples.or(plan.skipped_tuples);
             if new_plan.duplicate_rows_removed.is_none() {
                 new_plan.duplicate_rows_removed = plan.duplicate_rows_removed;
             }
@@ -2249,6 +2303,8 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
             new_plan.has_distinct_dedup = true;
             new_plan
         } else {
+            plan.index_costs = carried_index_costs;
+            plan.namespace_name = carried_namespace;
             break plan;
         };
 
@@ -2258,6 +2314,14 @@ fn skip_stage(mut plan: ExplainPlan, query_catalog: &QueryCatalog) -> ExplainPla
         plan.all_visible_fraction = plan.all_visible_fraction.or(carried_all_visible_fraction);
         plan.has_distinct_dedup |= carried_distinct_dedup;
         plan.has_multi_key_row_dedup |= carried_multi_key_row_dedup;
+        plan.shared_materialize = plan.shared_materialize.or(carried_shared_materialize);
+        plan.namespace_name = plan.namespace_name.or(carried_namespace);
+        if let Some(mut index_costs) = carried_index_costs {
+            if let Some(child_costs) = plan.index_costs.take() {
+                index_costs.extend(child_costs);
+            }
+            plan.index_costs = Some(index_costs);
+        }
     }
 }
 
@@ -2386,6 +2450,62 @@ mod tests {
 
     use super::*;
     use crate::postgres::create_query_catalog;
+
+    #[test]
+    fn shared_materialize_cursor_preserves_operations_and_stats() {
+        // Captured with EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT JSON) on PostgreSQL 15.20.
+        // Seed db.collWithIndex with {_id: i, keep: i % 2}, 0 <= i < 100, then compact
+        // with mode: "updateStats". Run bson_aggregation_find('db', request) with:
+        // {"find":"collWithIndex","filter":{"keep":1},"projection":{"keep":1,"_id":0},"hint":"_id_"}
+        // Enable documentdb.enableDynamicCursors, documentdb.enableCursorsOnAggregationQueryRewrite,
+        // documentdb.enable_dynamic_cursor_shared_detoast and documentdb.enableExtendedExplainPlans.
+        let mut captured: Vec<PostgresExplain> = serde_json::from_str(include_str!(
+            "fixtures/SharedMaterializeCursor_IndexScan_FilterProject_ExplainAnalyze.json"
+        ))
+        .expect("captured explain should deserialize");
+        let plan = captured.remove(0).plan;
+        let catalog = create_query_catalog();
+        let response = cursor_explain(
+            plan.clone(),
+            "db.collWithIndex",
+            false,
+            Verbosity::ExecutionStats,
+            &catalog,
+        )
+        .to_document()
+        .expect("explain response should contain valid BSON");
+        let winning_plan = response
+            .get_document("queryPlanner")
+            .expect("query planner should be present")
+            .get_document("winningPlan")
+            .expect("winning plan should be present");
+        assert_eq!(winning_plan.get_bool("sharedMaterialize"), Ok(true));
+        assert_eq!(
+            winning_plan.get("runtimeFilterSet"),
+            Some(&bson::bson!([{ "keep": { "$eq": 1 } }]))
+        );
+
+        let stats = response
+            .get_document("executionStats")
+            .expect("execution statistics should be present");
+        assert_eq!(stats.get_i64("nReturned"), Ok(50));
+        assert_eq!(stats.get_i64("totalDocsExamined"), Ok(100));
+        assert_eq!(stats.get_i64("totalKeysExamined"), Ok(50));
+        let scan = stats
+            .get_document("executionStages")
+            .expect("scan execution statistics should be present");
+        assert_eq!(scan.get_i64("nReturned"), Ok(50));
+        assert_eq!(scan.get_i32("totalDocsExamined"), Ok(100));
+        assert_eq!(scan.get_i32("totalDocsRemovedByRuntimeFilter"), Ok(50));
+
+        let normalized = skip_stage(plan, &catalog);
+        let output = normalized.output.expect("scan output should be present");
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            query_diagnostics::get_projection_type_output(&output[0], "project_find", &catalog),
+            rawdoc! { "keep": 1, "_id": 0 },
+        );
+    }
 
     /// The echo the previous implementation built from an owned document.
     fn previous_command_echo(target: &bson::Document) -> String {

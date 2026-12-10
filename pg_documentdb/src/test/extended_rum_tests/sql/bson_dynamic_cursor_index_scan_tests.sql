@@ -16,6 +16,7 @@ SET documentdb.next_collection_id TO 9600;
 SET documentdb.next_collection_index_id TO 9600;
 
 SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
 SET documentdb.enable_dynamic_cursor_early_index_lock_release TO on;
 SET documentdb.enableIndexOnlyScanForFindProject TO on;
 SET enable_seqscan TO off;
@@ -170,6 +171,30 @@ EXPLAIN (ANALYZE ON, COSTS OFF, BUFFERS OFF, SUMMARY OFF, TIMING OFF)
         '{"getMore":{"$numberLong":"537"},"collection":"ios_coll","batchSize":2}',
         $cmd$ || quote_literal(:'batch_continuation') || $cmd$::bson);
 $cmd$, true);
+RESET documentdb.dynamic_cursor_max_batch_size;
+
+-- Covered residual predicates need the reconstructed document even after moving up.
+SET documentdb.dynamic_cursor_max_batch_size TO 3;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('ios_idx_db',
+    '{"find":"ios_coll","filter":{"a":"v1","b":{"$in":[1,3]},"c":{"$in":[1,6]},"$or":[{"b":1,"c":1},{"b":3,"c":6}]},"projection":{"_id":0,"a":1,"b":1,"c":1},"hint":"idx_abc_aaa","batchSize":1}');
+$cmd$);
+WITH RECURSIVE pages AS (
+    SELECT cursorPage, continuation, 1 AS page
+    FROM find_cursor_first_page('ios_idx_db',
+        '{"find":"ios_coll","filter":{"a":"v1","b":{"$in":[1,3]},"c":{"$in":[1,6]},"$or":[{"b":1,"c":1},{"b":3,"c":6}]},"projection":{"_id":0,"a":1,"b":1,"c":1},"hint":"idx_abc_aaa","batchSize":1}',
+        537)
+    UNION ALL
+    SELECT gm.cursorPage, gm.continuation, pages.page + 1
+    FROM pages,
+        cursor_get_more('ios_idx_db',
+            '{"getMore":{"$numberLong":"537"},"collection":"ios_coll","batchSize":1}',
+            pages.continuation) gm
+    WHERE pages.continuation IS NOT NULL AND pages.page < 10
+)
+SELECT page, bson_dollar_project(cursorPage,
+    '{"cursor.firstBatch":1,"cursor.nextBatch":1}') AS batch
+FROM pages ORDER BY page;
 RESET documentdb.dynamic_cursor_max_batch_size;
 
 -- ---------------------------------------------------------------------------
@@ -686,6 +711,7 @@ FROM cursor_get_more(
     continuationSpec => :'result_continuation');
 
 RESET documentdb.max_non_ordered_term_scan_threshold;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
 
 -- ===========================================================================
 -- Single-path wildcard continuation restart
@@ -770,3 +796,94 @@ SELECT bson_dollar_project(
         { "$size": { "$ifNull": ["$cursor.nextBatch", []] } }
     ] } }')
 FROM wildcard_cursor;
+
+-- Index-only reconstructed strings must survive slot reuse within and across pages.
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
+CREATE TEMP TABLE borrowed_ios_documents AS
+SELECT i, bson_build_document('_id', i, 'a', 'v1'::text, 'b', repeat(chr(64 + i), i * 40),
+    'c', i % 3) AS document FROM generate_series(1, 8) i;
+SELECT count(documentdb_api.insert_one('ios_idx_db', 'borrowed_ios', document))
+FROM borrowed_ios_documents;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('ios_idx_db',
+    '{"createIndexes":"borrowed_ios","indexes":[{"key":{"a":1,"b":-1,"c":1},"name":"borrowed_abc"}]}', true);
+
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_find('ios_idx_db',
+    '{"find":"borrowed_ios","filter":{"a":"v1"},"projection":{"_id":0,"a":1,"b":1,"c":1},"hint":"borrowed_abc","batchSize":1}');
+$cmd$);
+SELECT continuation AS borrowed_ios_continuation FROM find_cursor_first_page('ios_idx_db',
+    '{"find":"borrowed_ios","filter":{"a":"v1"},"projection":{"_id":0,"a":1,"b":1,"c":1},"hint":"borrowed_abc","batchSize":1}',
+    4246) \gset
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_getmore('ios_idx_db',
+    '{"getMore":{"$numberLong":"4246"},"collection":"borrowed_ios","batchSize":3}',
+    $cmd$ || quote_literal(:'borrowed_ios_continuation') || $cmd$::bson);
+$cmd$);
+
+DO $$
+DECLARE
+    test_case record;
+    page bson;
+    cursor_state bson;
+    persistent boolean;
+    actual jsonb;
+    batch jsonb;
+    expected jsonb;
+    pages integer;
+BEGIN
+    SELECT jsonb_agg(document::text::jsonb - '_id' ORDER BY i DESC)
+    INTO expected FROM borrowed_ios_documents;
+    FOR test_case IN SELECT * FROM (VALUES
+        ('borrowed_index_only', true, true),
+        ('copied_index_only', false, false),
+        ('enable_on_resume', false, true),
+        ('disable_on_resume', true, false)
+    ) AS cases(label, first_enabled, resume_enabled)
+    LOOP
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            test_case.first_enabled::text, false);
+        SELECT fp.cursorPage, fp.continuation, fp.persistConnection
+        INTO STRICT page, cursor_state, persistent
+        FROM find_cursor_first_page('ios_idx_db',
+            '{"find":"borrowed_ios","filter":{"a":"v1"},"projection":{"_id":0,"a":1,"b":1,"c":1},"hint":"borrowed_abc","batchSize":1}',
+            4246) fp;
+        IF persistent IS DISTINCT FROM false OR
+            cursor_state::text::jsonb #>> '{dc,type,$numberInt}' IS DISTINCT FROM '7' THEN
+            RAISE EXCEPTION '% did not use an index-only dynamic cursor', test_case.label;
+        END IF;
+        actual := page::text::jsonb #> '{cursor,firstBatch}';
+        IF jsonb_array_length(actual) IS DISTINCT FROM 1 THEN
+            RAISE EXCEPTION '% did not respect the first batch size', test_case.label;
+        END IF;
+        pages := 1;
+        PERFORM set_config('documentdb.enable_dynamic_cursor_shared_detoast',
+            test_case.resume_enabled::text, false);
+        WHILE cursor_state IS NOT NULL LOOP
+            IF cursor_state::text::jsonb #>> '{dc,type,$numberInt}' IS DISTINCT FROM '7' THEN
+                RAISE EXCEPTION '% changed index-only scan type on resume', test_case.label;
+            END IF;
+            SELECT gm.cursorPage, gm.continuation INTO STRICT page, cursor_state
+            FROM cursor_get_more('ios_idx_db',
+                '{"getMore":{"$numberLong":"4246"},"collection":"borrowed_ios","batchSize":3}',
+                cursor_state) gm;
+            batch := page::text::jsonb #> '{cursor,nextBatch}';
+            IF jsonb_array_length(batch) IS DISTINCT FROM
+                LEAST(3, jsonb_array_length(expected) - jsonb_array_length(actual)) THEN
+                RAISE EXCEPTION '% did not respect the resumed batch size', test_case.label;
+            END IF;
+            actual := actual || batch;
+            pages := pages + 1;
+            IF pages > 5 THEN
+                RAISE EXCEPTION '% did not terminate', test_case.label;
+            END IF;
+        END LOOP;
+        IF actual IS DISTINCT FROM expected OR pages <> 4 THEN
+            RAISE EXCEPTION '% changed reconstructed values or page boundaries', test_case.label;
+        END IF;
+        RAISE NOTICE '% preserves all reconstructed strings across % pages', test_case.label, pages;
+    END LOOP;
+END;
+$$;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;
+DROP TABLE borrowed_ios_documents;
+SELECT documentdb_api.drop_collection('ios_idx_db', 'borrowed_ios');

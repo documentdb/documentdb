@@ -160,6 +160,9 @@ pub struct ExplainPlan {
     #[serde(rename = "Distributed Query")]
     pub distributed_plan: Option<DistributedQueryPlan>,
 
+    #[serde(rename = "sharedMaterialize")]
+    pub shared_materialize: Option<bool>,
+
     pub filter: Option<String>,
 
     #[serde(rename = "Group Key")]

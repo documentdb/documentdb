@@ -17,6 +17,7 @@ SET documentdb.next_collection_index_id TO 9700;
 SET documentdb.defaultUseCompositeOpClass TO on;
 
 SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 
 -- b = i % 10  -> 10 distinct values, 100 rows per group (multi-row groups)
@@ -33,6 +34,12 @@ ANALYZE;
 
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
+
+-- Covered group keys are evaluated below GroupAggregate without requiring a heap fetch.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp","hint":"b_c_1","pipeline":[{"$group":{"_id":{"b":"$b"},"n":{"$sum":1}}}],"cursor":{"batchSize":3}}');
+$cmd$);
 
 -- ===========================================================================
 -- Helper: drain an aggregate cursor and return the total row count, the cursor
@@ -217,6 +224,12 @@ $$ LANGUAGE plpgsql;
 -- first continuation reports scan type 3 (secondary index scan), except when
 -- the batch fully drains in the first page (batch >= group count) and there is
 -- no continuation at all.
+-- Group-key projection stays at the cursor while the aggregate reads the document.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[{"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}}],"cursor":{"batchSize":3}}');
+$cmd$);
+
 DO $$
 DECLARE
     v_bs int; v_total bigint; v_type int;
@@ -243,6 +256,35 @@ FROM aggregate_cursor_first_page(
     commandSpec => '{ "aggregate": "grp_heap", "hint": "bh_c_1", "pipeline": [ { "$group": { "_id": { "b": "$b" }, "mx": { "$max": "$d" }, "sm": { "$sum": "$d" } } }, { "$sort": { "_id.b": 1 } } ], "cursor": { "batchSize": 100 } }'::documentdb_core.bson,
     cursorId => 7704);
 
+-- Runtime filtering stays below grouping, and grouped projection stays above it.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[
+        {"$match":{"d":{"$gt":1000}}},
+        {"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}},
+        {"$project":{"_id":1,"s":{"$add":["$s",1]}}}
+    ],"cursor":{"batchSize":3}}');
+$cmd$);
+WITH RECURSIVE pages AS (
+    SELECT cursorPage, continuation, 1 AS page
+    FROM aggregate_cursor_first_page('dcgrp_db',
+        '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[
+            {"$match":{"d":{"$gt":1000}}},
+            {"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}},
+            {"$project":{"_id":1,"s":{"$add":["$s",1]}}}
+        ],"cursor":{"batchSize":3}}', 7706)
+    UNION ALL
+    SELECT gm.cursorPage, gm.continuation, pages.page + 1
+    FROM pages,
+        cursor_get_more('dcgrp_db',
+            '{"getMore":{"$numberLong":"7706"},"collection":"grp_heap","batchSize":3}',
+            pages.continuation) gm
+    WHERE pages.continuation IS NOT NULL AND pages.page < 10
+)
+SELECT page, bson_dollar_project(cursorPage,
+    '{"cursor.firstBatch":1,"cursor.nextBatch":1}') AS batch
+FROM pages ORDER BY page;
+
 DROP FUNCTION dcgrp_drain_heap(text, int);
 SELECT documentdb_api.drop_collection('dcgrp_db', 'grp_heap');
 
@@ -258,3 +300,4 @@ SELECT first_type AS gated_off_type FROM dcgrp_drain(
 
 DROP FUNCTION dcgrp_drain(text, int);
 RESET documentdb.enableDynamicCursors;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;

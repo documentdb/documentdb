@@ -12,6 +12,7 @@ SET documentdb.next_collection_index_id TO 9700;
 -- GroupAggregate over an ordered index scan with no Sort.
 SET documentdb.defaultUseCompositeOpClass TO on;
 SET documentdb.enableDynamicCursors TO on;
+SET documentdb.enable_dynamic_cursor_shared_detoast TO on;
 SET documentdb.enableCursorsOnAggregationQueryRewrite TO on;
 -- b = i % 10  -> 10 distinct values, 100 rows per group (multi-row groups)
 -- c = i       -> unique per row (single-row groups when grouping on {b,c})
@@ -35,6 +36,30 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently('dcgrp_db',
 ANALYZE;
 SET enable_seqscan TO off;
 SET enable_bitmapscan TO off;
+-- Covered group keys are evaluated below GroupAggregate without requiring a heap fetch.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp","hint":"b_c_1","pipeline":[{"$group":{"_id":{"b":"$b"},"n":{"$sum":1}}}],"cursor":{"batchSize":3}}');
+$cmd$);
+                                                                                                                                                                                                                                              run_explain_and_trim                                                                                                                                                                                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), 'n'::text, bsonsumwithexpr('{ }'::bson, '{ "" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, NULL::text)), (bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Group Key: bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  Custom Scan (DocumentDBApiCursorScan)
+         Output: bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
+         sharedMaterialize: true
+         cursorScanType: Secondary Index Only Scan
+         indexName: b_c_1
+         indexKey: {"b": 1,"c": 1}
+         isMultiKey: false
+         indexBounds: ["b": (MinKey, MaxKey), "c": (MinKey, MaxKey)]
+         ->  Index Only Scan using b_c_1 on documentdb_data.documents_9701 collection
+               Output: document
+               Index Cond: (collection.document @<> '{ "b" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+               Order By: (collection.document |-<> '{ "b" : { "$numberInt" : "1" } }'::bson)
+(15 rows)
+
 -- ===========================================================================
 -- Helper: drain an aggregate cursor and return the total row count, the cursor
 -- scan type from the first continuation (7 = streaming secondary index-only
@@ -234,6 +259,30 @@ $$ LANGUAGE plpgsql;
 -- first continuation reports scan type 3 (secondary index scan), except when
 -- the batch fully drains in the first page (batch >= group count) and there is
 -- no continuation at all.
+-- Group-key projection stays at the cursor while the aggregate reads the document.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[{"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}}],"cursor":{"batchSize":3}}');
+$cmd$);
+                                                                                                                                                                                                                                    run_explain_and_trim                                                                                                                                                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate
+   Output: bson_repath_and_build('_id'::text, (bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), 's'::text, bsonsumwithexpr(document, '{ "" : "$d" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, NULL::text)), (bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+   Group Key: bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  Custom Scan (DocumentDBApiCursorScan)
+         Output: bson_expression_get(document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), document
+         sharedMaterialize: true
+         cursorScanType: Secondary Index Scan
+         indexName: bh_c_1
+         indexKey: {"b": 1,"c": 1}
+         isMultiKey: false
+         indexBounds: ["b": (MinKey, MaxKey), "c": (MinKey, MaxKey)]
+         ->  Index Scan using bh_c_1 on documentdb_data.documents_9702 collection
+               Output: bson_detoast(document)
+               Index Cond: (collection.document @<> '{ "b" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+               Order By: (collection.document |-<> '{ "b" : { "$numberInt" : "1" } }'::bson)
+(15 rows)
+
 DO $$
 DECLARE
     v_bs int; v_total bigint; v_type int;
@@ -264,6 +313,64 @@ FROM aggregate_cursor_first_page(
  { "cursor" : { "firstBatch" : [ { "_id" : { "b" : { "$numberInt" : "0" } }, "mx" : { "$numberInt" : "2000" }, "sm" : { "$numberInt" : "101000" } }, { "_id" : { "b" : { "$numberInt" : "1" } }, "mx" : { "$numberInt" : "1982" }, "sm" : { "$numberInt" : "99200" } }, { "_id" : { "b" : { "$numberInt" : "2" } }, "mx" : { "$numberInt" : "1984" }, "sm" : { "$numberInt" : "99400" } }, { "_id" : { "b" : { "$numberInt" : "3" } }, "mx" : { "$numberInt" : "1986" }, "sm" : { "$numberInt" : "99600" } }, { "_id" : { "b" : { "$numberInt" : "4" } }, "mx" : { "$numberInt" : "1988" }, "sm" : { "$numberInt" : "99800" } }, { "_id" : { "b" : { "$numberInt" : "5" } }, "mx" : { "$numberInt" : "1990" }, "sm" : { "$numberInt" : "100000" } }, { "_id" : { "b" : { "$numberInt" : "6" } }, "mx" : { "$numberInt" : "1992" }, "sm" : { "$numberInt" : "100200" } }, { "_id" : { "b" : { "$numberInt" : "7" } }, "mx" : { "$numberInt" : "1994" }, "sm" : { "$numberInt" : "100400" } }, { "_id" : { "b" : { "$numberInt" : "8" } }, "mx" : { "$numberInt" : "1996" }, "sm" : { "$numberInt" : "100600" } }, { "_id" : { "b" : { "$numberInt" : "9" } }, "mx" : { "$numberInt" : "1998" }, "sm" : { "$numberInt" : "100800" } } ] } }
 (1 row)
 
+-- Runtime filtering stays below grouping, and grouped projection stays above it.
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('dcgrp_db',
+    '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[
+        {"$match":{"d":{"$gt":1000}}},
+        {"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}},
+        {"$project":{"_id":1,"s":{"$add":["$s",1]}}}
+    ],"cursor":{"batchSize":3}}');
+$cmd$);
+                                                                                                                                                                                                                                                       run_explain_and_trim                                                                                                                                                                                                                                                        
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Subquery Scan on agg_stage_2
+   Output: bson_dollar_project(agg_stage_2.document, '{ "_id" : { "$numberInt" : "1" }, "s" : { "$add" : [ "$s", { "$numberInt" : "1" } ] } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  GroupAggregate
+         Output: bson_repath_and_build('_id'::text, (bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), 's'::text, bsonsumwithexpr(collection.document, '{ "" : "$d" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson, NULL::text)), (bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+         Group Key: bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+         ->  Custom Scan (DocumentDBApiCursorScan)
+               Output: bson_expression_get(collection.document, '{ "" : { "b" : "$b" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), collection.document
+               Filter: (collection.document @> '{ "d" : { "$numberInt" : "1000" } }'::bson)
+               sharedMaterialize: true
+               cursorScanType: Secondary Index Scan
+               indexName: bh_c_1
+               indexKey: {"b": 1,"c": 1}
+               isMultiKey: false
+               indexBounds: ["b": (MinKey, MaxKey), "c": (MinKey, MaxKey)]
+               ->  Index Scan using bh_c_1 on documentdb_data.documents_9702 collection
+                     Output: bson_detoast(collection.document)
+                     Index Cond: (collection.document @<> '{ "b" : { "orderByScan" : { "$numberInt" : "1" } } }'::bson)
+                     Order By: (collection.document |-<> '{ "b" : { "$numberInt" : "1" } }'::bson)
+(18 rows)
+
+WITH RECURSIVE pages AS (
+    SELECT cursorPage, continuation, 1 AS page
+    FROM aggregate_cursor_first_page('dcgrp_db',
+        '{"aggregate":"grp_heap","hint":"bh_c_1","pipeline":[
+            {"$match":{"d":{"$gt":1000}}},
+            {"$group":{"_id":{"b":"$b"},"s":{"$sum":"$d"}}},
+            {"$project":{"_id":1,"s":{"$add":["$s",1]}}}
+        ],"cursor":{"batchSize":3}}', 7706)
+    UNION ALL
+    SELECT gm.cursorPage, gm.continuation, pages.page + 1
+    FROM pages,
+        cursor_get_more('dcgrp_db',
+            '{"getMore":{"$numberLong":"7706"},"collection":"grp_heap","batchSize":3}',
+            pages.continuation) gm
+    WHERE pages.continuation IS NOT NULL AND pages.page < 10
+)
+SELECT page, bson_dollar_project(cursorPage,
+    '{"cursor.firstBatch":1,"cursor.nextBatch":1}') AS batch
+FROM pages ORDER BY page;
+ page |                                                                                                                                        batch                                                                                                                                         
+------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    1 | { "cursor" : { "firstBatch" : [ { "_id" : { "b" : { "$numberInt" : "0" } }, "s" : { "$numberInt" : "75501" } }, { "_id" : { "b" : { "$numberInt" : "1" } }, "s" : { "$numberInt" : "74601" } }, { "_id" : { "b" : { "$numberInt" : "2" } }, "s" : { "$numberInt" : "74701" } } ] } }
+    2 | { "cursor" : { "nextBatch" : [ { "_id" : { "b" : { "$numberInt" : "3" } }, "s" : { "$numberInt" : "74801" } }, { "_id" : { "b" : { "$numberInt" : "4" } }, "s" : { "$numberInt" : "74901" } }, { "_id" : { "b" : { "$numberInt" : "5" } }, "s" : { "$numberInt" : "75001" } } ] } }
+    3 | { "cursor" : { "nextBatch" : [ { "_id" : { "b" : { "$numberInt" : "6" } }, "s" : { "$numberInt" : "75101" } }, { "_id" : { "b" : { "$numberInt" : "7" } }, "s" : { "$numberInt" : "75201" } }, { "_id" : { "b" : { "$numberInt" : "8" } }, "s" : { "$numberInt" : "75301" } } ] } }
+    4 | { "cursor" : { "nextBatch" : [ { "_id" : { "b" : { "$numberInt" : "9" } }, "s" : { "$numberInt" : "75401" } } ] } }
+(4 rows)
+
 DROP FUNCTION dcgrp_drain_heap(text, int);
 SELECT documentdb_api.drop_collection('dcgrp_db', 'grp_heap');
  drop_collection 
@@ -286,3 +393,4 @@ SELECT first_type AS gated_off_type FROM dcgrp_drain(
 
 DROP FUNCTION dcgrp_drain(text, int);
 RESET documentdb.enableDynamicCursors;
+RESET documentdb.enable_dynamic_cursor_shared_detoast;

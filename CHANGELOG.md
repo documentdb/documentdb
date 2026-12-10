@@ -35,6 +35,7 @@
 <!-- changelog v1.4-0 slot 12 -->
 
 <!-- changelog v1.4-0 slot 13 -->
+* Reuse each candidate document's detoasted BSON across dynamic-cursor residual filters and projection, controlled by the default-off `documentdb.enable_dynamic_cursor_shared_detoast` setting, and report logical scan filters and `sharedMaterialize` in query-planner output while preserving existing examined-key totals and retaining child scan statistics on synthetic IXSCAN stages. *[Perf]*
 * Enforce streaming worker-page byte limits for projected BSON documents, including `$project`, `$addFields`, and find projections. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 14 -->

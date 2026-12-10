@@ -427,6 +427,7 @@ Oid BsonCommandCountAggregateFunctionOid(void);
 Oid BsonCountAggregateFunctionOid(void);
 Oid BsonIntegralAggregateFunctionOid(void);
 Oid BsonDerivativeAggregateFunctionOid(void);
+Oid BsonDetoastFunctionId(void);
 Oid BsonRepathAndBuildFunctionOid(void);
 Oid BsonBuildDocumentFunctionOid(void);
 Oid BsonExpressionGetFunctionOid(void);

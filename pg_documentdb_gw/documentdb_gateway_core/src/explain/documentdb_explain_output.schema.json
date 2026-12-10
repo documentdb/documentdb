@@ -134,10 +134,10 @@
         },
         "stage": {
           "type": "string",
-          "description": "The name of the execution stage. Possible values include: 'COLLSCAN' (collection scan), 'IXSCAN' (index scan), 'FETCH' (document fetch after index scan), 'SORT' (in-memory sort), 'LIMIT' (result limit), 'COUNT' (count operation), 'OR' (bitmap OR of index scans), 'AND' (bitmap AND of index scans), 'PROJECTION_DEFAULT' (default projection), 'TEXT_MATCH' (full-text search), 'GEO_NEAR_2D' (2D geo-near), 'GEO_NEAR_2DSPHERE' (2D-sphere geo-near), 'SHARD_MERGE' (merge results from multiple shards), 'SINGLE_SHARD' (query routed to a single shard), 'PARALLEL_MERGE' (merge results from parallel workers — maps from PostgreSQL Gather node), 'PARALLEL_SORT_MERGE' (merge sorted results from parallel workers preserving sort order — maps from PostgreSQL Gather Merge node), 'LOOKUP' (lookup/join), 'EOF' (empty result set / no data), 'SAMPLESCAN' (random sample scan), 'SAMPLESORT' ($sample via sort on random()), 'UNIQUE' (deduplication), 'GROUP' ($group aggregation), 'GROUPSORT' (sort for group), 'COUNT_SCAN' (count via aggregation), 'DISTINCT_SCAN' (distinct scan).",
+          "description": "The name of the logical execution stage, as listed in enum below. Cursor-owned residual filters fold into a directly wrapped COLLSCAN or FETCH when supported; projection stages remain above that scan. Other cursor shapes retain an explicit MATCH or filtered projection stage.",
           "enum": [
             "COLLSCAN", "IXSCAN", "FETCH", "SORT", "LIMIT", "COUNT",
-            "OR", "AND", "PROJECTION_DEFAULT", "TEXT_MATCH",
+            "OR", "AND", "PROJECTION_DEFAULT", "PROJECT", "MATCH", "ADDFIELDS", "TEXT_MATCH",
             "GEO_NEAR_2D", "GEO_NEAR_2DSPHERE",
             "SHARD_MERGE", "SINGLE_SHARD", "PARALLEL_MERGE", "PARALLEL_SORT_MERGE",
             "LOOKUP", "EOF",
@@ -152,6 +152,11 @@
         "cursorScanType": {
           "type": "string",
           "description": "The type of cursor scan used by the streaming or dynamic cursor custom scan. Values include 'streaming' (streaming continuation scan), 'streamingPrimaryKey' (streaming scan using primary key continuation), 'streamingSecondaryIndex' (streaming scan using ordered secondary index continuation), 'Primary Key Scan', 'Secondary Index Scan', 'Secondary Index Only Scan', 'Secondary Index Bitmap Scan', 'Secondary Index Bitmap AND Scan', 'Secondary Index Bitmap OR Scan', 'TID Range Scan'. Present when the plan uses a cursor-based scan."
+        },
+        "sharedMaterialize": {
+          "type": "boolean",
+          "const": true,
+          "description": "Each candidate document is materialized once and its representation is reused by runtime filtering and projection. Present only in the query plan when the backend selects this strategy, not merely when the setting is enabled. Reported on the document-producing scan, including a real index-only scan, or on the cursor when its child is not a supported document scan."
         },
         "direction": {
           "type": "string",
@@ -227,7 +232,7 @@
         },
         "runtimeFilterSet": {
           "type": "array",
-          "description": "Array of runtime filter conditions applied after the index scan. Each element is a document mapping a field path to a nested document containing the operator and operand, e.g. { 'a.b': { '$gt': 500 } }. When the field path can't be explicitly inferred or when collation is enabled, the element is a flat document mapping the operator to its operand BSON value. Supported operators include '$eq', '$gt', '$gte', '$lt', '$lte', '$in', '$ne', '$nin', '$regExp', '$exists', '$size', '$type'. Derived from PostgreSQL 'Filter' expressions. Truncated if needed.",
+          "description": "Array of runtime filter conditions evaluated by this logical stage, derived from PostgreSQL 'Filter' expressions. Cursor-owned filters are folded into a directly wrapped COLLSCAN or FETCH when supported; projection remains above that scan. Bitmap AND/OR index branches retain their own conditions and counters. Other cursor shapes retain an explicit MATCH or filtered projection stage. Index conditions and rechecks are not runtime filters. Each element is a document mapping a field path to a nested document containing the operator and operand, e.g. { 'a.b': { '$gt': 500 } }. When the field path can't be explicitly inferred or when collation is enabled, the element is a flat document mapping the operator to its operand BSON value. Supported operators include '$eq', '$gt', '$gte', '$lt', '$lte', '$in', '$ne', '$nin', '$regExp', '$exists', '$size', '$type'. Truncated if needed.",
           "items": {
             "type": "object",
             "description": "A single runtime filter condition. Typically { fieldPath: { operator: operand } }, or { operator: operand } when the field path can't be explicitly inferred or when collation is enabled."
@@ -413,11 +418,11 @@
         },
         "totalDocsExamined": {
           "type": "integer",
-          "description": "Total number of documents examined across all child stages. Calculated as the sum of (actual rows + rows removed by filter) for each child stage."
+          "description": "Total number of documents examined, derived from scan counters (actual rows + rows removed by filter), summing distributed worker counters when present. For a cursor with one child, uses the child's examined-document total rather than the cursor's post-filter returned count."
         },
         "totalKeysExamined": {
           "type": "integer",
-          "description": "Total number of index keys examined across all child stages. Calculated as the sum of (actual rows + rows removed by index recheck) for each child stage."
+          "description": "Total number of index keys examined, derived from logical scan counters (post-filter actual rows + rows removed by index recheck), summing distributed worker counters when present. Cursor-owned residual filters use the same accounting as scan-owned filters, so moving a filter across the cursor boundary does not change this total."
         },
         "executionStages": {
           "$ref": "#/$defs/ExecutionStatsStage",
@@ -436,15 +441,15 @@
         },
         "nReturned": {
           "type": "integer",
-          "description": "Number of documents returned by this stage (PostgreSQL's 'Actual Rows')."
+          "description": "Number of documents returned by this logical stage. A COLLSCAN or FETCH that absorbs cursor filtering reports the cursor's post-filter count, while underlying IXSCAN and bitmap branches retain their physical returned counts. A retained cursor stage reports its own post-filter count."
         },
         "executionTimeMillis": {
           "type": "number",
-          "description": "Execution time for this stage in milliseconds. Derived from PostgreSQL's 'Actual Total Time'. Truncated to three decimal places."
+          "description": "Execution time for this stage in milliseconds. Derived from PostgreSQL's 'Actual Total Time'. A COLLSCAN or FETCH that absorbs cursor filtering includes the cursor's time; a synthetic IXSCAN retains the child scan's time before normalization. Truncated to three decimal places."
         },
         "executionStartAtTimeMillis": {
           "type": "number",
-          "description": "Startup time for this stage in milliseconds. Derived from PostgreSQL's 'Actual Startup Time'."
+          "description": "Startup time for this stage in milliseconds. Derived from PostgreSQL's 'Actual Startup Time'. A COLLSCAN or FETCH that absorbs cursor filtering uses the cursor's startup time; a synthetic IXSCAN retains the child scan's startup time before normalization."
         },
         "totalDocsExamined": {
           "type": "integer",
@@ -460,7 +465,7 @@
         },
         "totalKeysExamined": {
           "type": "integer",
-          "description": "Index keys examined by this stage (actual rows + rows removed by index recheck)."
+          "description": "Index keys examined by this stage (actual rows + rows removed by index recheck). COLLSCAN and FETCH use their post-filter actual rows. A synthetic IXSCAN retains the child scan's counters before cursor-filter normalization. Bitmap-branch counters remain independent."
         },
         "indexName": {
           "type": "string",

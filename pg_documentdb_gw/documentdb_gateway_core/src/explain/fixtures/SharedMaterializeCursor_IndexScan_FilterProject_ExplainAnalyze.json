@@ -1,0 +1,139 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Custom Scan",
+      "Custom Plan Provider": "DocumentDBApiExplainQueryScan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.00,
+      "Total Cost": 0.04,
+      "Plan Rows": 17,
+      "Plan Width": 32,
+      "Actual Startup Time": 0.385,
+      "Actual Total Time": 0.642,
+      "Actual Rows": 50,
+      "Actual Loops": 1,
+      "Output": ["documentdb_api_internal.bson_dollar_project_find(document, 'BSONHEX18000000106b6565700001000000105f6964000000000000'::documentdb_core.bson, 'BSONHEX0f000000106b656570000100000000'::documentdb_core.bson, 'BSONHEX12000000096e6f7700a000d85ea201000000'::documentdb_core.bson)"],
+      "namespaceName": "db.collWithIndex",
+      "allVisibleFraction": 0.00,
+      "estimatedDocumentCount": 100.00,
+      "IndexDetails": [
+        {
+          "indexName": "_id_"
+        }
+      ],
+      "IndexCosts": [
+        {
+          "indexName": "_id_",
+          "indexKey": "{\"_id\": 1}",
+          "startupCost": 0.143,
+          "totalCost": 8.893,
+          "selectivity": 1.000000000,
+          "correlation": 0.750,
+          "estimatedPercentIndexPagesLoaded": 100.00,
+          "estimatedTotalIndexEntries": 100,
+          "boundarySelectivity": 1.000000000,
+          "numBoundaries": 0,
+          "estimatedDataPagesLoadedPercent": 0.00
+        }
+      ],
+      "Shared Hit Blocks": 2,
+      "Shared Read Blocks": 0,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 0,
+      "Temp Written Blocks": 0,
+      "Plans": [
+        {
+          "Node Type": "Custom Scan",
+          "Parent Relationship": "child",
+          "Custom Plan Provider": "DocumentDBApiCursorScan",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.00,
+          "Total Cost": 0.00,
+          "Plan Rows": 17,
+          "Plan Width": 25,
+          "Actual Startup Time": 0.131,
+          "Actual Total Time": 0.328,
+          "Actual Rows": 50,
+          "Actual Loops": 1,
+          "Output": ["document"],
+          "Filter": "(collection.document OPERATOR(documentdb_api_catalog.@=) 'BSONHEX0f000000106b656570000100000000'::documentdb_core.bson)",
+          "Rows Removed by Filter": 50,
+          "sharedMaterialize": true,
+          "cursorScanType": "Primary Key Scan",
+          "IndexDetails": [
+            {
+              "indexName": "_id_"
+            }
+          ],
+          "Shared Hit Blocks": 2,
+          "Shared Read Blocks": 0,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Parent Relationship": "child",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Scan Direction": "Forward",
+              "Index Name": "_id_",
+              "Relation Name": "documents_3",
+              "Schema": "documentdb_data",
+              "Alias": "collection",
+              "Startup Cost": 0.00,
+              "Total Cost": 0.00,
+              "Plan Rows": 17,
+              "Plan Width": 45,
+              "Actual Startup Time": 0.046,
+              "Actual Total Time": 0.175,
+              "Actual Rows": 100,
+              "Actual Loops": 1,
+              "Output": ["shard_key_value", "object_id", "documentdb_core.bson_detoast(document)"],
+              "Index Cond": "(collection.shard_key_value = '3'::bigint)",
+              "Rows Removed by Index Recheck": 0,
+              "Shared Hit Blocks": 2,
+              "Shared Read Blocks": 0,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0
+            }
+          ]
+        }
+      ]
+    },
+    "Planning": {
+      "Shared Hit Blocks": 347,
+      "Shared Read Blocks": 0,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 0,
+      "Temp Written Blocks": 0
+    },
+    "Planning Time": 30.049,
+    "Triggers": [
+    ],
+    "Execution Time": 0.902
+  }
+]

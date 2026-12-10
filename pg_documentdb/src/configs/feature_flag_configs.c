@@ -366,6 +366,10 @@ bool EnableFirstLastNWithExpr = DEFAULT_ENABLE_FIRST_LAST_N_WITH_EXPR;
 #define DEFAULT_ENABLE_DYNAMIC_CURSORS true
 bool EnableDynamicCursors = DEFAULT_ENABLE_DYNAMIC_CURSORS;
 
+/* Added in v1.4, pending stabilization, enable in v1.6 */
+#define DEFAULT_ENABLE_DYNAMIC_CURSOR_SHARED_DETOAST false
+bool EnableDynamicCursorSharedDetoast = DEFAULT_ENABLE_DYNAMIC_CURSOR_SHARED_DETOAST;
+
 /* Added on v1.4, pending stabilization, enable on v1.7 */
 #define DEFAULT_ENABLE_DYNAMIC_CURSORS_ON_SHARD_KEY_EQUALS false
 bool EnableDynamicCursorsOnShardKeyEquals =
@@ -993,6 +997,14 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 			"Whether to enable dynamic cursors for queries with shard-key equality filters."),
 		NULL, &EnableDynamicCursorsOnShardKeyEquals,
 		DEFAULT_ENABLE_DYNAMIC_CURSORS_ON_SHARD_KEY_EQUALS,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_dynamic_cursor_shared_detoast", newGucPrefix),
+		gettext_noop(
+			"Whether dynamic cursors evaluate residual filters and projection above a shared detoasted document."),
+		NULL, &EnableDynamicCursorSharedDetoast,
+		DEFAULT_ENABLE_DYNAMIC_CURSOR_SHARED_DETOAST,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(

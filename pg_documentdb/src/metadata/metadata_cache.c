@@ -563,6 +563,9 @@ typedef struct DocumentDBApiOidCacheData
 	/* OID of the command_bson_get_value function */
 	Oid BsonGetValueFunctionId;
 
+	/* OID of the optional bson_detoast function */
+	Oid BsonDetoastFunctionId;
+
 	/* OID of the $exists function for bson */
 	Oid BsonExistsMatchFunctionId;
 
@@ -4516,6 +4519,21 @@ BsonDollarMergeJoinFunctionOid(void)
 	}
 
 	return Cache.ApiInternalBsonDollarMergeJoinFunctionId;
+}
+
+
+/*
+ * Query planning consumes this core UDF, so its OID shares the query metadata
+ * cache's lifetime. Return InvalidOid until schema installation provides it;
+ * ExtensionCursorScanPlanCustomPath then keeps legacy filter/projection placement.
+ */
+Oid
+BsonDetoastFunctionId(void)
+{
+	Oid argTypes[1] = { BsonTypeId() };
+	bool missingOk = true;
+	return GetSchemaFunctionIdWithNargs(&Cache.BsonDetoastFunctionId, CoreSchemaName,
+										"bson_detoast", 1, argTypes, missingOk);
 }
 
 

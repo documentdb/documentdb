@@ -75,6 +75,19 @@ PG_FUNCTION_INFO_V1(bson_to_bson_hex);
 PG_FUNCTION_INFO_V1(bson_hex_to_bson);
 PG_FUNCTION_INFO_V1(bson_json_to_bson);
 PG_FUNCTION_INFO_V1(bson_to_json_string);
+PG_FUNCTION_INFO_V1(BsonDetoast);
+
+
+/*
+ * The result aliases an already-detoasted input; otherwise its allocation
+ * belongs to CurrentMemoryContext. Do not force a copy, so BSON expressions
+ * can share the flattened datum.
+ */
+Datum
+BsonDetoast(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_POINTER(PG_DETOAST_DATUM(PG_GETARG_DATUM(0)));
+}
 
 
 /*
