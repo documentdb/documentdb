@@ -581,7 +581,7 @@ bool FailOnCollatedIndexTermTruncation =
  * SECTION: Cluster administration & DDL feature flags
  */
 
-/* Added in v0.108, enabled in v0.108, unknown retirement schedule */
+/* Added in v0.108, enabled in v0.108, remove after v1.11 */
 #define DEFAULT_ENABLE_SCHEMA_ENFORCEMENT_FOR_CSFLE true
 bool EnableSchemaEnforcementForCSFLE = DEFAULT_ENABLE_SCHEMA_ENFORCEMENT_FOR_CSFLE;
 

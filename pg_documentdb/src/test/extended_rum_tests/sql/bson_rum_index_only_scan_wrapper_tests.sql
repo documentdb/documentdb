@@ -409,8 +409,11 @@ SELECT document FROM bson_aggregation_count('rumidxonly_db',
     '{ "count": "sparse_records", "query": { "a": 10 }, "hint": "idx_sparse" }');
 SELECT document FROM bson_aggregation_count('rumidxonly_db',
     '{ "count": "sparse_records", "query": { "a": null }, "hint": { "a": 1 } }');
+-- The empty-query count uses collStats; asynchronous live-tuple statistics can lag inserts.
+SET documentdb.use_pg_stats_live_tuples_for_count TO off;
 SELECT document FROM bson_aggregation_count('rumidxonly_db',
     '{ "count": "sparse_records", "query": {} }');
+RESET documentdb.use_pg_stats_live_tuples_for_count;
 
 SET documentdb.enable_native_planner_index_only_scan TO off;
 SELECT document FROM bson_aggregation_count('rumidxonly_db',
