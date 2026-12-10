@@ -970,6 +970,10 @@ impl SetupConfiguration for DocumentDBSetupConfiguration {
     fn enable_pg_file_settings_refresh(&self) -> Option<bool> {
         self.enable_pg_file_settings_refresh
     }
+
+    fn allow_transaction_snapshot(&self) -> Option<bool> {
+        self.allow_transaction_snapshot
+    }
 }
 
 impl DocumentDBSetupConfiguration {
