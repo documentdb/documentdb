@@ -18,9 +18,43 @@
 
 /* Test GUC to test data page splits */
 extern int RumDataPageIntermediateSplitSize;
+extern bool RumEnableOptimizedItemIndexesUpdate;
 
 static BlockNumber dataGetLeftMostPage(RumBtree btree, Page page);
 static BlockNumber dataGetRightMostPage(RumBtree btree, Page page);
+static inline void storeItemIndexKey(RumDataLeafItemIndex *index, const RumItem *item,
+									 bool useAlternativeOrder);
+static void updateItemIndexesLegacy(Page page, OffsetNumber attnum, RumState *rumstate);
+static void rebuildItemIndexesFromPageIndex(Page page, OffsetNumber attnum,
+											RumState *rumstate,
+											const RumDataLeafItemIndex *pageIndex,
+											char *dataEnd);
+
+/*
+ * RumDataLeafIndexCount counts physical slots; the final slot stays invalid
+ * for future metadata. The page beginning is implicit, so the other 31 slots
+ * divide a fixed 4000-posting target into 125-posting intervals.
+ * The target is not a page-capacity limit: unused slots stay invalid on smaller
+ * leaves, and the last bookmark covers any remaining tail.
+ * Unlike legacy maxoff-based spacing, existing ordinals do not move on append,
+ * so inserts can preserve the unchanged prefix instead of decoding every
+ * posting. Smaller leaves trade denser seek points for less insert-time work.
+ */
+#define RUM_DATA_LEAF_INDEX_SPACING (4000 / RumDataLeafIndexCount)
+
+/*
+ * Zero-based index of the final bookmark slot. Keep it invalid for future
+ * metadata only when RumEnableOptimizedItemIndexesUpdate is enabled; legacy
+ * placement can use all slots.
+ */
+#define RUM_DATA_LEAF_RESERVED_BOOKMARK (RumDataLeafIndexCount - 1)
+
+/*
+ * Map a zero-based bookmark slot to its one-based posting ordinal. Posting 1
+ * is implicit: slot 0 starts at posting 126, slot 1 at posting 251, and so on.
+ */
+#define RUM_DATA_LEAF_BOOKMARK_ORDINAL(slot) \
+	(FirstOffsetNumber + ((slot) + 1) * RUM_DATA_LEAF_INDEX_SPACING)
 
 /* Does datatype allow packing into the 1-byte-header varlena format? */
 #define TYPE_IS_PACKABLE(typlen, typstorage) \
@@ -567,7 +601,7 @@ dataLocateItem(RumBtree btree, RumBtreeStack *stack)
 
 
 void
-convertIndexToKey(RumDataLeafItemIndex *src, RumItem *dst)
+convertIndexToKey(const RumDataLeafItemIndex *src, RumItem *dst)
 {
 	dst->iptr = src->iptr;
 	if (dst->iptr.ip_posid & ALT_ADD_INFO_NULL_FLAG)
@@ -584,9 +618,30 @@ convertIndexToKey(RumDataLeafItemIndex *src, RumItem *dst)
 
 
 /*
+ * A page index stores its target's predecessor key. Alternative ordering also
+ * needs addInfo and encodes its null state in the stored TID's high offset bit;
+ * convertIndexToKey removes that marker before comparing the key.
+ */
+static inline void
+storeItemIndexKey(RumDataLeafItemIndex *index, const RumItem *item,
+				  bool useAlternativeOrder)
+{
+	index->iptr = item->iptr;
+	if (useAlternativeOrder)
+	{
+		index->addInfo = item->addInfo;
+		if (item->addInfoIsNull)
+		{
+			index->iptr.ip_posid |= ALT_ADD_INFO_NULL_FLAG;
+		}
+	}
+}
+
+
+/*
  * Find item pointer in leaf data page. Returns true if given item pointer is
- * found and false if it's not. Sets offset and iptrOut to last item pointer
- * which is less than given one. Sets ptrOut ahead that item pointer.
+ * found and false if it's not. Sets offset and ptrOut to the matching or next
+ * posting and iptrOut to its predecessor TID.
  */
 static bool
 findInLeafPage(RumBtree btree, Page page, OffsetNumber *offset,
@@ -620,11 +675,11 @@ findInLeafPage(RumBtree btree, Page page, OffsetNumber *offset,
 
 		if (btree->rumstate->useAlternativeOrder)
 		{
-			RumItem k;
+			RumItem key;
 
-			convertIndexToKey(index, &k);
+			convertIndexToKey(index, &key);
 			cmp = compareRumItem(btree->rumstate,
-								 btree->entryAttnum, &k,
+								 btree->entryAttnum, &key,
 								 &btree->items[btree->curitem]);
 		}
 		else
@@ -962,6 +1017,7 @@ dataPlaceToPage(RumBtree btree, Page page, OffsetNumber off, bool
 		int freespace,
 			insertCount = 0;
 		bool stopAppend = false;
+		const char *writeStart = NULL;
 
 		RumItemSetMin(&copyItem);
 
@@ -970,6 +1026,7 @@ dataPlaceToPage(RumBtree btree, Page page, OffsetNumber off, bool
 		 * position in page using page indexes.
 		 */
 		findInLeafPage(btree, page, &off, &iptr, &ptr);
+		writeStart = ptr;
 
 		if (off <= maxoff)
 		{
@@ -1119,7 +1176,8 @@ dataPlaceToPage(RumBtree btree, Page page, OffsetNumber off, bool
 		RumDataPageMaxOff(page) += insertCount;
 
 		/* Update indexes in the end of page */
-		updateItemIndexes(page, btree->entryAttnum, btree->rumstate);
+		updateItemIndexes(page, btree->entryAttnum, btree->rumstate,
+						  writeStart, ptr);
 	}
 	else
 	{
@@ -1175,6 +1233,8 @@ dataSplitPageLeaf(RumBtree btree, Buffer lbuf, Buffer rbuf,
 			curItem;
 	RumItem item;
 	int maxItemIndex = btree->curitem;
+	const char *unknownWriteStart = NULL;
+	char *unknownDataEnd = NULL;
 
 	/*
 	 * Must have lpageCopy MAXALIGNed to use PG macros to access data in
@@ -1353,8 +1413,10 @@ dataSplitPageLeaf(RumBtree btree, Buffer lbuf, Buffer rbuf,
 	*RumDataPageGetRightBound(newlPage) = maxLeftItem;
 
 	/* Fill indexes at the end of pages */
-	updateItemIndexes(newlPage, btree->entryAttnum, btree->rumstate);
-	updateItemIndexes(rPage, btree->entryAttnum, btree->rumstate);
+	updateItemIndexes(newlPage, btree->entryAttnum, btree->rumstate,
+					  unknownWriteStart, unknownDataEnd);
+	updateItemIndexes(rPage, btree->entryAttnum, btree->rumstate,
+					  unknownWriteStart, ptr);
 
 	return newlPage;
 }
@@ -1501,12 +1563,72 @@ dataSplitPage(RumBtree btree, Buffer lbuf, Buffer rbuf,
 
 
 /*
- * Updates indexes in the end of leaf page which are used for faster search.
- * Also updates freespace opaque field of page. Returns last item pointer of
- * page.
+ * Dispatch page-index maintenance for every leaf writer. writeStart is the
+ * byte pointer returned by findInLeafPage before the merge advances it; a NULL
+ * pointer requests a full rebuild. Bookmarks at or before writeStart retain
+ * their predecessor keys and byte offsets. dataEnd is the final write pointer,
+ * not the unchanged-prefix boundary, and may be NULL when not already known.
  */
 void
-updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate)
+updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate,
+				  const char *writeStart, char *dataEnd)
+{
+	const RumDataLeafItemIndex *pageIndex = NULL;
+
+	if (!RumEnableOptimizedItemIndexesUpdate)
+	{
+		updateItemIndexesLegacy(page, attnum, rumstate);
+		return;
+	}
+
+	if (writeStart != NULL)
+	{
+		/*
+		 * Page indexes end at the first invalid ordinal. Validate only the
+		 * stored prefix; insertion can require more slots than existed before
+		 * the merge. Legacy spacing must be rebuilt before reusing a prefix.
+		 */
+		for (int j = 0; j < RumDataLeafIndexCount; j++)
+		{
+			const RumDataLeafItemIndex *index = RumPageGetIndexes(page) + j;
+			OffsetNumber offset = index->offsetNumer;
+
+			/* If the offset is invalid, we have reached the end of the valid page indexes */
+			if (offset == InvalidOffsetNumber)
+			{
+				break;
+			}
+
+			/*
+			 * Rewrite legacy spacing and the previous ordinal-1 layout before
+			 * reusing a bookmark. The final slot must also stay invalid.
+			 */
+			if (j == RUM_DATA_LEAF_RESERVED_BOOKMARK ||
+				offset != RUM_DATA_LEAF_BOOKMARK_ORDINAL(j))
+			{
+				pageIndex = NULL;
+				break;
+			}
+
+			if (RumDataPageGetData(page) + index->pageOffset <= writeStart)
+			{
+				pageIndex = index;
+			}
+		}
+	}
+
+	rebuildItemIndexesFromPageIndex(page, attnum, rumstate, pageIndex, dataEnd);
+}
+
+
+/*
+ * Preserve GUC-off placement, spacing up to 32 page indexes roughly
+ * maxoff / (RumDataLeafIndexCount + 1) postings apart. This gives denser seek
+ * points on small leaves than fixed spacing, but changing maxoff can move every
+ * target ordinal, so this path decodes the whole leaf on each update.
+ */
+static void
+updateItemIndexesLegacy(Page page, OffsetNumber attnum, RumState *rumstate)
 {
 	char *ptr;
 	RumItem item;
@@ -1528,17 +1650,9 @@ updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate)
 		{
 			RumDataLeafItemIndex *e = RumPageGetIndexes(page) + j;
 
-			e->iptr = item.iptr;
+			storeItemIndexKey(e, &item, rumstate->useAlternativeOrder);
 			e->offsetNumer = i;
 			e->pageOffset = ptr - RumDataPageGetData(page);
-			if (rumstate->useAlternativeOrder)
-			{
-				e->addInfo = item.addInfo;
-				if (item.addInfoIsNull)
-				{
-					e->iptr.ip_posid |= ALT_ADD_INFO_NULL_FLAG;
-				}
-			}
 			j++;
 		}
 
@@ -1556,6 +1670,103 @@ updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate)
 	RumDataPageReadFreeSpaceValue(page) = RumDataPageFreeSpacePre(page, ptr);
 
 	/* Adjust pd_lower and pd_upper */
+	((PageHeader) page)->pd_lower = ptr - page;
+	((PageHeader) page)->pd_upper = ((char *) RumPageGetIndexes(page)) - page;
+
+	Assert(ptr <= (char *) RumPageGetIndexes(page));
+	Assert(((PageHeader) page)->pd_upper >= ((PageHeader) page)->pd_lower);
+	Assert(((PageHeader) page)->pd_upper - ((PageHeader) page)->pd_lower ==
+		   RumDataPageReadFreeSpaceValue(page));
+}
+
+
+/*
+ * Rebuild fixed-spacing page indexes after pageIndex, or from the page beginning
+ * when it is NULL. Insertion leaves the selected page index's predecessor key
+ * and byte offset valid, even when inserting exactly at its ordinal. Resume
+ * there for both TID ordering and attached-value ordering.
+ * The last bookmark covers the remaining tail.
+ * Callers without dataEnd decode that tail to locate the data end; writers
+ * that already know the end supply it to skip that work.
+ */
+static void
+rebuildItemIndexesFromPageIndex(Page page, OffsetNumber attnum, RumState *rumstate,
+								const RumDataLeafItemIndex *pageIndex, char *dataEnd)
+{
+	char *ptr = RumDataPageGetData(page);
+	RumItem item;
+	int maxoff = RumDataPageMaxOff(page);
+	int firstPageIndex = pageIndex == NULL ? 0 :
+						 pageIndex - RumPageGetIndexes(page) + 1;
+	int i = FirstOffsetNumber;
+	int j;
+	InitBlockNumberIncrZero(blocknoIncr);
+	RumItemSetMin(&item);
+
+	Assert(firstPageIndex >= 0 && firstPageIndex < RumDataLeafIndexCount);
+
+	if (pageIndex != NULL)
+	{
+		Assert(pageIndex->offsetNumer != InvalidOffsetNumber);
+		if (rumstate->useAlternativeOrder)
+		{
+			convertIndexToKey(pageIndex, &item);
+		}
+		else
+		{
+			item.iptr = pageIndex->iptr;
+		}
+
+		ptr += pageIndex->pageOffset;
+		i = pageIndex->offsetNumer;
+	}
+
+	/* Compressed TID block deltas resume from the predecessor's block number. */
+	blocknoIncr = RumItemPointerGetBlockNumber(&item.iptr);
+
+	for (j = firstPageIndex; j < RumDataLeafIndexCount; j++)
+	{
+		RumDataLeafItemIndex *e = RumPageGetIndexes(page) + j;
+		int nextPageIndexItem = RUM_DATA_LEAF_BOOKMARK_ORDINAL(j);
+
+		/* Skip nonexistent targets before decoding; dataEnd can avoid a tail scan. */
+		if (j == RUM_DATA_LEAF_RESERVED_BOOKMARK || nextPageIndexItem > maxoff)
+		{
+			e->offsetNumer = InvalidOffsetNumber;
+			continue;
+		}
+
+		Assert(i <= nextPageIndexItem);
+
+		/*
+		 * Stop before the target so item.iptr holds its predecessor TID
+		 * and ptr locates the target's encoded bytes.
+		 */
+		for (; i < nextPageIndexItem; i++)
+		{
+			ptr = rumDataPageLeafReadWithBlockNumberIncr(ptr, attnum, &item, false,
+														 rumstate, &blocknoIncr);
+		}
+
+		storeItemIndexKey(e, &item, rumstate->useAlternativeOrder);
+		e->offsetNumer = i;
+		e->pageOffset = ptr - RumDataPageGetData(page);
+	}
+
+	if (dataEnd != NULL)
+	{
+		ptr = dataEnd;
+	}
+	else
+	{
+		for (; i <= maxoff; i++)
+		{
+			ptr = rumDataPageLeafReadWithBlockNumberIncr(ptr, attnum, &item, false,
+														 rumstate, &blocknoIncr);
+		}
+	}
+
+	RumDataPageReadFreeSpaceValue(page) = RumDataPageFreeSpacePre(page, ptr);
 	((PageHeader) page)->pd_lower = ptr - page;
 	((PageHeader) page)->pd_upper = ((char *) RumPageGetIndexes(page)) - page;
 
@@ -1663,7 +1874,10 @@ rumCreatePostingTree(RumState *rumstate, OffsetNumber attnum, Relation index,
 									 &prev_iptr, rumstate);
 	}
 	Assert(RumDataPageFreeSpacePre(page, ptr) >= 0);
-	updateItemIndexes(page, attnum, rumstate);
+
+	const char *noWriteStart = NULL;
+	updateItemIndexes(page, attnum, rumstate,
+					  noWriteStart, ptr);
 
 	if (rumstate->isBuild)
 	{

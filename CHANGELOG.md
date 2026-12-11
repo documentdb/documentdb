@@ -13,6 +13,7 @@
 <!-- changelog v1.4-0 slot 4 -->
 
 <!-- changelog v1.4-0 slot 5 -->
+* Reduce posting-tree insert CPU with fixed 125-posting checkpoint spacing, an implicit page-start seek point, and write-start bookmark selection for TID and alternative ordering across page creation, splits, vacuum, and inserts, including lazy conversion of existing pages, controlled by `documentdb_rum.enable_optimized_item_indexes_update` with the original rebuild when disabled, preserving the on-disk format; add raw-page and index/block checkpoint inspectors for diagnostics. *[Perf]*
 * Add a `server_status` command that accepts gateway identity in a separate BSON document, reports `process: "mongod"` and the current time from the backend, and preserves diagnostic sections and section toggles, using the last value for repeated opt-in toggles; expose binary-version diagnostics in an opt-in `documentdb` section with an augmentation hook; make the gateway command always available. *[Feature]*
 * Harden gateway authentication input handling: reject SASL SCRAM payloads with duplicate attributes, an empty username or nonce, or a non-ASCII GS2 header, and reject messages between the 250,000-byte pre-authentication limit and the maximum message size with `BadValue` from the wire header without reading the body, including after authentication expires on an idle connection. *[Bugfix]*
 
@@ -20,6 +21,7 @@
 * Add the default-off, hidden test setting `documentdb.enable_physical_sparse_indexes` to persist the physical sparse option on newly created sparse composite indexes. *[Feature]*
 
 <!-- changelog v1.4-0 slot 7 -->
+* Add an extended-RUM `int4_ops` operator class for integer equality and range predicates, including attached integer ordering. *[Feature]*
 * Use forward-only persisted cursors by default, avoiding backward scans by saving the fetched but unreturned document for the next `getMore`. Controlled by `documentdb.enable_forward_only_persisted_cursors`. Reject retries after a persisted portal page fails in either scroll mode, rather than resume past discarded results. *[Refactor]*
 
 <!-- changelog v1.4-0 slot 8 -->

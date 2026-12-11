@@ -43,6 +43,8 @@ extern PGDLLIMPORT Datum documentdb_rum_get_meta_page_info_index(PG_FUNCTION_ARG
 extern PGDLLIMPORT Datum documentdb_rum_page_get_stats_index(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_page_get_entries_index(PG_FUNCTION_ARGS);
 extern PGDLLIMPORT Datum documentdb_rum_page_get_data_items_index(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_page_get_item_indexes(PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum documentdb_rum_page_get_item_indexes_index(PG_FUNCTION_ARGS);
 
 /* Built-in rmgr function catalog */
 extern PGDLLIMPORT Datum builtin_rmgr_try_explain_documentdb_rum_index(PG_FUNCTION_ARGS);
@@ -83,6 +85,11 @@ extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_entries_index(
 extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_data_items_index(
 	PG_FUNCTION_ARGS);
 
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_item_indexes(
+	PG_FUNCTION_ARGS);
+extern PGDLLIMPORT Datum builtin_rmgr_documentdb_rum_page_get_item_indexes_index(
+	PG_FUNCTION_ARGS);
+
 CoreFunctionCatalog
 GetCoreFunctionCatalog(void)
 {
@@ -120,6 +127,10 @@ GetCoreFunctionCatalog(void)
 				   documentdb_rum_page_get_entries_index,
 			   .documentdb_rum_page_get_data_items_index =
 				   documentdb_rum_page_get_data_items_index,
+			   .documentdb_rum_page_get_item_indexes =
+				   documentdb_rum_page_get_item_indexes,
+			   .documentdb_rum_page_get_item_indexes_index =
+				   documentdb_rum_page_get_item_indexes_index,
 	};
 }
 
@@ -170,5 +181,9 @@ GetBuiltInRmgrFunctionCatalog(void)
 				   builtin_rmgr_documentdb_rum_page_get_entries_index,
 			   .documentdb_rum_page_get_data_items_index =
 				   builtin_rmgr_documentdb_rum_page_get_data_items_index,
+			   .documentdb_rum_page_get_item_indexes =
+				   builtin_rmgr_documentdb_rum_page_get_item_indexes,
+			   .documentdb_rum_page_get_item_indexes_index =
+				   builtin_rmgr_documentdb_rum_page_get_item_indexes_index,
 	};
 }

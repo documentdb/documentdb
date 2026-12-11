@@ -40,6 +40,8 @@ typedef struct CoreFunctionCatalog
 	PGFunction documentdb_rum_page_get_stats_index;
 	PGFunction documentdb_rum_page_get_entries_index;
 	PGFunction documentdb_rum_page_get_data_items_index;
+	PGFunction documentdb_rum_page_get_item_indexes;
+	PGFunction documentdb_rum_page_get_item_indexes_index;
 } CoreFunctionCatalog;
 
 

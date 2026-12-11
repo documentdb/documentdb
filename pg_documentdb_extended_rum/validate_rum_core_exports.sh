@@ -32,6 +32,8 @@ expectedPgExports=(
     documentdb_rum_page_get_data_items_index
     documentdb_rum_page_get_entries
     documentdb_rum_page_get_entries_index
+    documentdb_rum_page_get_item_indexes
+    documentdb_rum_page_get_item_indexes_index
     documentdb_rum_page_get_stats
     documentdb_rum_page_get_stats_index
     documentdb_rum_prune_empty_entries_on_index

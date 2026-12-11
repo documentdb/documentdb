@@ -339,6 +339,7 @@ rumCleanPostingTreeLeafTids(RumVacuumState *gvs,
 	{
 		GenericXLogState *state;
 		Page newPage;
+		const char *unknownWriteStart = NULL;
 
 		state = GenericXLogStart(gvs->index);
 
@@ -357,7 +358,9 @@ rumCleanPostingTreeLeafTids(RumVacuumState *gvs,
 
 		pfree(cleaned);
 		RumDataPageMaxOff(newPage) = newMaxOff;
-		updateItemIndexes(newPage, attnum, &gvs->rumstate);
+		updateItemIndexes(newPage, attnum, &gvs->rumstate,
+						  unknownWriteStart,
+						  RumDataPageGetData(newPage) + newSize);
 
 		/* if root is a leaf page, we don't desire further processing */
 		if (!isRoot && RumDataPageMaxOff(newPage) < FirstOffsetNumber)

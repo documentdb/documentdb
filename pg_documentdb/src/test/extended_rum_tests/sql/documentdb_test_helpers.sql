@@ -69,3 +69,15 @@ CREATE OR REPLACE FUNCTION documentdb_api_internal.documentdb_rum_page_get_data_
 RETURNS SETOF jsonb
 LANGUAGE c STRICT
 AS '$libdir/pg_documentdb_extended_rum', 'documentdb_extended_rum_page_get_data_items_index';
+
+CREATE OR REPLACE FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes(raw_page bytea)
+RETURNS SETOF jsonb
+LANGUAGE C STRICT
+AS '$libdir/pg_documentdb_extended_rum', 'documentdb_extended_rum_page_get_item_indexes';
+REVOKE ALL ON FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes(bytea) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(index_relid regclass, block_number integer)
+RETURNS SETOF jsonb
+LANGUAGE C STRICT
+AS '$libdir/pg_documentdb_extended_rum', 'documentdb_extended_rum_page_get_item_indexes_index';
+REVOKE ALL ON FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(regclass, integer) FROM PUBLIC;

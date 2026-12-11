@@ -723,11 +723,12 @@ IndexTuple RumFormTuple(RumState *rumstate,
 						RumItem *items, uint32 nipd, bool errorTooBig);
 
 /* rumdatapage.c */
-extern void updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate);
+extern void updateItemIndexes(Page page, OffsetNumber attnum, RumState *rumstate,
+							  const char *writeStart, char *dataEnd);
 extern int rumCompareItemPointers(const ItemPointerData *a, const ItemPointerData *b);
 extern int compareRumItem(RumState *state, const AttrNumber attno,
 						  const RumItem *a, const RumItem *b);
-extern void convertIndexToKey(RumDataLeafItemIndex *src, RumItem *dst);
+extern void convertIndexToKey(const RumDataLeafItemIndex *src, RumItem *dst);
 extern char * rumPlaceToDataPageLeaf(char *ptr, OffsetNumber attnum,
 									 RumItem *item, ItemPointer prev,
 									 RumState *rumstate);

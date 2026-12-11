@@ -1,0 +1,1244 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_core, public;
+SET documentdb.next_collection_id TO 10500;
+SET documentdb.next_collection_index_id TO 10500;
+CREATE SCHEMA rum_leaf_index_test;
+CREATE TABLE rum_leaf_index_test.postings(id int, document bson, filler boolean)
+    WITH (autovacuum_enabled = false);
+CREATE INDEX postings_idx ON rum_leaf_index_test.postings USING documentdb_extended_rum
+    (document documentdb_extended_rum_catalog.bson_extended_rum_single_path_ops(path = 'a'));
+CREATE FUNCTION rum_leaf_index_test.uint16(raw bytea, pos int, little_endian boolean)
+RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT CASE WHEN little_endian
+        THEN get_byte(raw, pos) + 256 * get_byte(raw, pos + 1)
+        ELSE 256 * get_byte(raw, pos) + get_byte(raw, pos + 1) END;
+$$;
+CREATE FUNCTION rum_leaf_index_test.leaf_stats(
+    index_name regclass DEFAULT 'rum_leaf_index_test.postings_idx'::regclass)
+RETURNS TABLE(blkno int, npostings int, checkpoints int)
+LANGUAGE sql AS $$
+    WITH pages AS MATERIALIZED (
+        SELECT page_number AS blkno, get_raw_page(index_name::text, page_number) AS raw
+        FROM generate_series(1, (pg_relation_size(index_name) /
+             current_setting('block_size')::int - 1)::int) page_number
+    ), leaves AS MATERIALIZED (
+        SELECT blkno, raw, documentdb_api_internal.documentdb_rum_page_get_stats(raw) AS stats
+        FROM pages
+    )
+    SELECT blkno, (stats->>'nEntries')::int,
+           (SELECT count(*)::int
+            FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(raw) item
+            WHERE (item->>'valid')::boolean)
+    FROM leaves
+    WHERE stats->>'flagsStr' = 'LEAF|DATA' AND (stats->>'nEntries')::int > 0;
+$$;
+-- Decode from the beginning, without using any bookmark to seek or restoring
+-- decoder state from one. Validate stored predecessor TIDs and byte offsets
+-- independently of checkpoint placement, since untouched leaves can retain
+-- either layout. Check ordinal spacing separately at the insertion boundaries.
+CREATE FUNCTION rum_leaf_index_test.bookmarks(
+    index_name regclass DEFAULT 'rum_leaf_index_test.postings_idx'::regclass)
+RETURNS TABLE(blkno int, checkpoint int, predecessor tid, ordinal int,
+              byte_offset int, npostings int)
+LANGUAGE plpgsql AS $$
+DECLARE
+    raw bytea;
+    header record;
+    stats jsonb;
+    little_endian boolean;
+    bookmarks jsonb[];
+    stored jsonb;
+    ptr int;
+    previous_block bigint;
+    previous_slot int;
+    delta bigint;
+    slot int;
+    octet int;
+    shift int;
+    j int;
+    page_number int;
+    -- The built-in resource-manager layout places leftlink before free space.
+    free_offset int := CASE WHEN
+        current_setting('documentdb_extended_rum.rum_use_builtin_rmgr_modules')::boolean
+        THEN 12 ELSE 10 END;
+    found_page boolean := false;
+BEGIN
+    FOR page_number IN 1..(pg_relation_size(index_name) /
+                     current_setting('block_size')::int - 1)::int LOOP
+        blkno := page_number;
+        raw := get_raw_page(index_name::text, blkno);
+        stats := documentdb_api_internal.documentdb_rum_page_get_stats(raw);
+        IF stats->>'flagsStr' <> 'LEAF|DATA' THEN
+            CONTINUE;
+        END IF;
+        found_page := true;
+        SELECT * INTO STRICT header FROM page_header(raw);
+        little_endian := get_byte(raw, 12) + 256 * get_byte(raw, 13) = header.lower;
+        SELECT array_agg(value ORDER BY (value->>'checkpoint')::int)
+        INTO bookmarks
+        FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(raw) value;
+        IF cardinality(bookmarks) IS DISTINCT FROM 32 THEN
+            RAISE EXCEPTION 'expected 32 checkpoint slots on page %', blkno;
+        END IF;
+        npostings := (stats->>'nEntries')::int;
+        -- The 64-bit layout has a 24-byte page header and a 16-byte RumItem
+        -- right bound before the compressed postings.
+        ptr := 40;
+        previous_block := 0;
+        previous_slot := 0;
+        j := 0;
+        FOR i IN 1..npostings LOOP
+            IF j < 32 AND i = (bookmarks[j + 1]->>'offsetNumber')::int THEN
+                stored := bookmarks[j + 1];
+                predecessor := format('(%s,%s)', previous_block, previous_slot)::tid;
+                ordinal := i;
+                byte_offset := ptr - 40;
+                checkpoint := j + 1;
+                IF (stored->>'valid')::boolean IS DISTINCT FROM true
+                   OR (stored->>'checkpoint')::int IS DISTINCT FROM checkpoint
+                   OR (stored->>'predecessorTid')::tid IS DISTINCT FROM predecessor
+                   OR (stored->>'offsetNumber')::int IS DISTINCT FROM i
+                   OR (stored->>'pageOffset')::int IS DISTINCT FROM byte_offset THEN
+                    RAISE EXCEPTION 'checkpoint mismatch on page %, checkpoint %', blkno, checkpoint;
+                END IF;
+                RETURN NEXT;
+                j := j + 1;
+            END IF;
+            delta := 0;
+            shift := 0;
+            LOOP
+                octet := get_byte(raw, ptr);
+                ptr := ptr + 1;
+                delta := delta | ((octet & 127)::bigint << shift);
+                EXIT WHEN octet < 128;
+                shift := shift + 7;
+            END LOOP;
+            slot := 0;
+            shift := 0;
+            LOOP
+                octet := get_byte(raw, ptr);
+                ptr := ptr + 1;
+                IF octet < 128 THEN
+                    slot := slot | ((octet & 63) << shift);
+                    IF (octet & 64) = 0 THEN
+                        RAISE EXCEPTION 'fixture unexpectedly contains additional information';
+                    END IF;
+                    EXIT;
+                END IF;
+                slot := slot | ((octet & 127) << shift);
+                shift := shift + 7;
+            END LOOP;
+            IF format('(%s,%s)', previous_block + delta, slot)::tid <=
+               format('(%s,%s)', previous_block, previous_slot)::tid THEN
+                RAISE EXCEPTION 'postings out of order on page %', blkno;
+            END IF;
+            previous_block := previous_block + delta;
+            previous_slot := slot;
+        END LOOP;
+        IF npostings > 125 AND j = 0 THEN
+            RAISE EXCEPTION 'large leaf has no checkpoints on page %', blkno;
+        END IF;
+        WHILE j < 32 LOOP
+            stored := bookmarks[j + 1];
+            IF (stored->>'valid')::boolean IS DISTINCT FROM false
+               OR (stored->>'offsetNumber')::int IS DISTINCT FROM 0
+               OR stored->'predecessorTid' IS DISTINCT FROM 'null'::jsonb
+               OR stored->'pageOffset' IS DISTINCT FROM 'null'::jsonb THEN
+                RAISE EXCEPTION 'unused checkpoint is valid on page %, slot %', blkno, j + 1;
+            END IF;
+            j := j + 1;
+        END LOOP;
+        IF ptr <> header.lower OR
+           rum_leaf_index_test.uint16(raw, header.special + free_offset, little_endian) <>
+               header.upper - header.lower THEN
+            RAISE EXCEPTION 'incorrect posting end or free space on page %: decoded %, lower %, upper %, free %, postings %',
+                blkno, ptr, header.lower, header.upper,
+                rum_leaf_index_test.uint16(raw, header.special + free_offset, little_endian), npostings;
+        END IF;
+    END LOOP;
+    IF NOT found_page THEN
+        RAISE EXCEPTION 'fixture has no posting-tree leaf';
+    END IF;
+END;
+$$;
+CREATE OPERATOR CLASS rum_leaf_index_test.int4_array_ops
+FOR TYPE integer[] USING documentdb_extended_rum AS
+    OPERATOR 1 pg_catalog.&& (anyarray, anyarray),
+    FUNCTION 1 pg_catalog.btint4cmp(integer, integer),
+    FUNCTION 2 pg_catalog.ginarrayextract(anyarray, internal, internal),
+    FUNCTION 3 pg_catalog.ginqueryarrayextract(anyarray, internal, int2,
+        internal, internal, internal, internal),
+    FUNCTION 4 pg_catalog.ginarrayconsistent(internal, int2, anyarray,
+        int4, internal, internal, internal, internal),
+    STORAGE integer;
+\i sql/rum_leaf_index_update_tests_layouts.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+-- Each term gets its own posting tree before vacuum shrinks its leaf to
+-- 1..32 postings. This preserves legacy layouts with every valid slot count;
+-- building those small terms directly would leave inline posting lists.
+-- Singleton integer arrays use the server's existing GIN support functions.
+SET documentdb_rum.enable_optimized_item_indexes_update TO off;
+CREATE TABLE rum_leaf_index_test.layout_postings(id int, term int[])
+    WITH (autovacuum_enabled = false, fillfactor = 25);
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT i, ARRAY[t] FROM generate_series(1, 32) t CROSS JOIN generate_series(1, 2000) i;
+CREATE INDEX layout_postings_idx ON rum_leaf_index_test.layout_postings
+USING documentdb_extended_rum (term rum_leaf_index_test.int4_array_ops);
+DELETE FROM rum_leaf_index_test.layout_postings WHERE id > term[1];
+VACUUM rum_leaf_index_test.layout_postings;
+CREATE TEMP TABLE layouts_legacy AS
+SELECT blkno, npostings, count(*) AS checkpoints,
+       bool_and(ordinal = greatest(checkpoint, checkpoint * npostings / 33 + 1)) AS spacing_valid
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx')
+GROUP BY blkno, npostings;
+SELECT array_agg(npostings ORDER BY npostings) = ARRAY(SELECT generate_series(1, 32))
+    AS every_legacy_bookmark_count
+FROM layouts_legacy;
+ every_legacy_bookmark_count 
+-----------------------------
+ t
+(1 row)
+
+SET documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 2001, ARRAY[t] FROM generate_series(1, 32) t;
+CREATE TEMP TABLE layouts_fixed AS
+SELECT l.blkno, l.npostings, l.checkpoints,
+       bool_and(b.checkpoint IS NULL OR b.ordinal = 1 + b.checkpoint * 125) AS spacing_valid
+FROM rum_leaf_index_test.leaf_stats('rum_leaf_index_test.layout_postings_idx') l
+LEFT JOIN rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx') b
+    USING (blkno, npostings)
+GROUP BY l.blkno, l.npostings, l.checkpoints;
+SET documentdb_rum.enable_optimized_item_indexes_update TO off;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 2002, ARRAY[t] FROM generate_series(1, 32) t;
+CREATE TEMP TABLE layouts_rollback AS
+SELECT blkno, npostings, count(*) AS checkpoints,
+       bool_and(ordinal = greatest(checkpoint, checkpoint * npostings / 33 + 1)) AS spacing_valid
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx')
+GROUP BY blkno, npostings;
+SET documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 2003, ARRAY[t] FROM generate_series(1, 32) t;
+CREATE TEMP TABLE layouts_restored AS
+SELECT l.blkno, l.npostings, l.checkpoints,
+       bool_and(b.checkpoint IS NULL OR b.ordinal = 1 + b.checkpoint * 125) AS spacing_valid
+FROM rum_leaf_index_test.leaf_stats('rum_leaf_index_test.layout_postings_idx') l
+LEFT JOIN rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx') b
+    USING (blkno, npostings)
+GROUP BY l.blkno, l.npostings, l.checkpoints;
+SELECT l.npostings AS legacy_bookmarks,
+       l.checkpoints = l.npostings AND l.spacing_valid AS legacy_layout,
+       f.checkpoints = 0 AND f.npostings = l.npostings + 1 AND f.spacing_valid
+           AS first_insert_healed,
+       r.checkpoints = least(l.npostings + 2, 32) AND
+           r.npostings = l.npostings + 2 AND r.spacing_valid AS first_insert_rolled_back,
+       a.checkpoints = 0 AND a.npostings = l.npostings + 3 AND a.spacing_valid
+           AS first_insert_healed_again
+FROM layouts_legacy l
+LEFT JOIN layouts_fixed f USING (blkno)
+LEFT JOIN layouts_rollback r USING (blkno)
+LEFT JOIN layouts_restored a USING (blkno)
+ORDER BY l.npostings;
+ legacy_bookmarks | legacy_layout | first_insert_healed | first_insert_rolled_back | first_insert_healed_again 
+------------------+---------------+---------------------+--------------------------+---------------------------
+                1 | t             | t                   | t                        | t
+                2 | t             | t                   | t                        | t
+                3 | t             | t                   | t                        | t
+                4 | t             | t                   | t                        | t
+                5 | t             | t                   | t                        | t
+                6 | t             | t                   | t                        | t
+                7 | t             | t                   | t                        | t
+                8 | t             | t                   | t                        | t
+                9 | t             | t                   | t                        | t
+               10 | t             | t                   | t                        | t
+               11 | t             | t                   | t                        | t
+               12 | t             | t                   | t                        | t
+               13 | t             | t                   | t                        | t
+               14 | t             | t                   | t                        | t
+               15 | t             | t                   | t                        | t
+               16 | t             | t                   | t                        | t
+               17 | t             | t                   | t                        | t
+               18 | t             | t                   | t                        | t
+               19 | t             | t                   | t                        | t
+               20 | t             | t                   | t                        | t
+               21 | t             | t                   | t                        | t
+               22 | t             | t                   | t                        | t
+               23 | t             | t                   | t                        | t
+               24 | t             | t                   | t                        | t
+               25 | t             | t                   | t                        | t
+               26 | t             | t                   | t                        | t
+               27 | t             | t                   | t                        | t
+               28 | t             | t                   | t                        | t
+               29 | t             | t                   | t                        | t
+               30 | t             | t                   | t                        | t
+               31 | t             | t                   | t                        | t
+               32 | t             | t                   | t                        | t
+(32 rows)
+
+DROP TABLE layouts_legacy, layouts_fixed, layouts_rollback, layouts_restored;
+-- Term t starts at 125*t - 1 postings. Conversion on the next insert ends
+-- exactly at a fixed interval; the following insert creates one more slot.
+-- Build larger posting trees before vacuum so even the 124-posting term
+-- stays out of inline storage. Small heap slots keep the largest leaf unsplit.
+TRUNCATE rum_leaf_index_test.layout_postings;
+SET documentdb_rum.enable_optimized_item_indexes_update TO off;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT i, ARRAY[t] FROM generate_series(1, 29) t CROSS JOIN generate_series(1, 3624) i;
+REINDEX INDEX rum_leaf_index_test.layout_postings_idx;
+DELETE FROM rum_leaf_index_test.layout_postings WHERE id >= 125 * term[1];
+VACUUM rum_leaf_index_test.layout_postings;
+SELECT count(DISTINCT blkno) = 29 AND min(npostings) = 124 AND max(npostings) = 3624
+           AS unsplit_boundary_layouts,
+       bool_and(ordinal = checkpoint * npostings / 33 + 1) AS legacy_boundary_spacing
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx');
+ unsplit_boundary_layouts | legacy_boundary_spacing 
+--------------------------+-------------------------
+ t                        | t
+(1 row)
+
+SELECT max(ctid)::text AS layout_last_tid FROM rum_leaf_index_test.layout_postings \gset
+SET documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 4000, ARRAY[t] FROM generate_series(1, 29) t;
+SELECT bool_or(ctid < :'layout_last_tid'::tid) AS conversion_reuses_heap_gaps
+FROM rum_leaf_index_test.layout_postings WHERE id = 4000;
+ conversion_reuses_heap_gaps 
+-----------------------------
+ t
+(1 row)
+
+CREATE TEMP TABLE layouts_fixed AS
+SELECT l.blkno, l.npostings, l.checkpoints,
+       bool_and(b.checkpoint IS NULL OR b.ordinal = 1 + b.checkpoint * 125) AS spacing_valid
+FROM rum_leaf_index_test.leaf_stats('rum_leaf_index_test.layout_postings_idx') l
+LEFT JOIN rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx') b
+    USING (blkno, npostings)
+GROUP BY l.blkno, l.npostings, l.checkpoints;
+SELECT array_agg(checkpoints ORDER BY checkpoints) = ARRAY(SELECT generate_series(0, 28))
+           AS every_fixed_bookmark_count,
+       bool_and(npostings = (checkpoints + 1) * 125 AND spacing_valid)
+           AS healed_at_interval_end
+FROM layouts_fixed;
+ every_fixed_bookmark_count | healed_at_interval_end 
+----------------------------+------------------------
+ t                          | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 4001, ARRAY[t] FROM generate_series(1, 29) t;
+CREATE TEMP TABLE layouts_boundary AS
+SELECT blkno, npostings, count(*) AS checkpoints,
+       bool_and(ordinal = 1 + checkpoint * 125) AS spacing_valid
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx')
+GROUP BY blkno, npostings;
+SET documentdb_rum.enable_optimized_item_indexes_update TO off;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 4002, ARRAY[t] FROM generate_series(1, 29) t;
+CREATE TEMP TABLE layouts_rollback AS
+SELECT blkno, npostings, count(*) AS checkpoints,
+       bool_and(ordinal = checkpoint * npostings / 33 + 1) AS spacing_valid
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx')
+GROUP BY blkno, npostings;
+SET documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.layout_postings
+SELECT 4003, ARRAY[t] FROM generate_series(1, 29) t;
+CREATE TEMP TABLE layouts_restored AS
+SELECT blkno, npostings, count(*) AS checkpoints,
+       bool_and(ordinal = 1 + checkpoint * 125) AS spacing_valid
+FROM rum_leaf_index_test.bookmarks('rum_leaf_index_test.layout_postings_idx')
+GROUP BY blkno, npostings;
+SELECT b.checkpoints AS fixed_bookmarks,
+       a.checkpoints = b.checkpoints + 1 AND a.npostings = b.npostings + 1
+           AND a.spacing_valid AS boundary_slot_created,
+       r.checkpoints = 32 AND r.npostings = b.npostings + 2 AND r.spacing_valid
+           AS first_insert_rolled_back,
+       f.checkpoints = b.checkpoints + 1 AND f.npostings = b.npostings + 3
+           AND f.spacing_valid AS first_insert_healed_again
+FROM layouts_fixed b
+LEFT JOIN layouts_boundary a USING (blkno)
+LEFT JOIN layouts_rollback r USING (blkno)
+LEFT JOIN layouts_restored f USING (blkno)
+ORDER BY b.checkpoints;
+ fixed_bookmarks | boundary_slot_created | first_insert_rolled_back | first_insert_healed_again 
+-----------------+-----------------------+--------------------------+---------------------------
+               0 | t                     | t                        | t
+               1 | t                     | t                        | t
+               2 | t                     | t                        | t
+               3 | t                     | t                        | t
+               4 | t                     | t                        | t
+               5 | t                     | t                        | t
+               6 | t                     | t                        | t
+               7 | t                     | t                        | t
+               8 | t                     | t                        | t
+               9 | t                     | t                        | t
+              10 | t                     | t                        | t
+              11 | t                     | t                        | t
+              12 | t                     | t                        | t
+              13 | t                     | t                        | t
+              14 | t                     | t                        | t
+              15 | t                     | t                        | t
+              16 | t                     | t                        | t
+              17 | t                     | t                        | t
+              18 | t                     | t                        | t
+              19 | t                     | t                        | t
+              20 | t                     | t                        | t
+              21 | t                     | t                        | t
+              22 | t                     | t                        | t
+              23 | t                     | t                        | t
+              24 | t                     | t                        | t
+              25 | t                     | t                        | t
+              26 | t                     | t                        | t
+              27 | t                     | t                        | t
+              28 | t                     | t                        | t
+(29 rows)
+
+DROP TABLE layouts_fixed, layouts_boundary, layouts_rollback, layouts_restored;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.layout_postings
+    WHERE term && ARRAY[29] AND id >= 4000
+$$);
+              run_explain_and_trim               
+-------------------------------------------------
+ Bitmap Heap Scan on layout_postings
+   Recheck Cond: (term && '{29}'::integer[])
+   Filter: (id >= 4000)
+   ->  Bitmap Index Scan on layout_postings_idx
+         Index Cond: (term && '{29}'::integer[])
+(5 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id ORDER BY id) = ARRAY[4000,4001,4002,4003]
+    AS converted_boundary_seek_finds_rows
+FROM rum_leaf_index_test.layout_postings
+WHERE term && ARRAY[29] AND id >= 4000;
+ converted_boundary_seek_finds_rows 
+------------------------------------
+ t
+(1 row)
+
+COMMIT;
+DROP TABLE rum_leaf_index_test.layout_postings;
+RESET documentdb_rum.enable_optimized_item_indexes_update;
+-- Exercise both implementations on identical fixtures, including reads of
+-- pages subsequently modified with the other setting.
+SET documentdb_rum.enable_optimized_item_indexes_update TO off;
+\i sql/rum_leaf_index_update_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+TRUNCATE rum_leaf_index_test.postings;
+-- Promote the repeated terms to posting trees before shrinking the leaves;
+-- starting with 30 rows alone would exercise inline posting lists instead.
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(1, 2000) i;
+REINDEX INDEX rum_leaf_index_test.postings_idx;
+SELECT min(npostings) = 2000 AND max(npostings) = 2000 AS rebuilt_unsplit_tree,
+       bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+           AS rebuilt_checkpoint_spacing
+FROM rum_leaf_index_test.bookmarks();
+ rebuilt_unsplit_tree | rebuilt_checkpoint_spacing 
+----------------------+----------------------------
+ t                    | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(2001, 8000) i;
+SELECT max(npostings) < 8000 AS posting_tree_split,
+       bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+           AS split_checkpoint_spacing
+FROM rum_leaf_index_test.bookmarks();
+ posting_tree_split | split_checkpoint_spacing 
+--------------------+--------------------------
+ t                  | t
+(1 row)
+
+DELETE FROM rum_leaf_index_test.postings WHERE id > 30;
+VACUUM rum_leaf_index_test.postings;
+SELECT min(npostings) = 30 AND max(npostings) = 30 AS small_posting_tree,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 30 END AS vacuum_checkpoint_count,
+       (SELECT bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+        FROM rum_leaf_index_test.bookmarks()) IS NOT FALSE AS vacuum_checkpoint_spacing
+FROM rum_leaf_index_test.leaf_stats();
+ small_posting_tree | vacuum_checkpoint_count | vacuum_checkpoint_spacing 
+--------------------+-------------------------+---------------------------
+ t                  | t                       | t
+(1 row)
+
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id ORDER BY id) = ARRAY(SELECT generate_series(1, 30))
+    AS small_tree_index_results
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+ small_tree_index_results 
+--------------------------
+ t
+(1 row)
+
+COMMIT;
+INSERT INTO rum_leaf_index_test.postings VALUES (31, '{"a":[1,2]}', false);
+SELECT min(npostings) = 31 AND max(npostings) = 31 AS postings_31,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 31 END AS checkpoints_31
+FROM rum_leaf_index_test.leaf_stats();
+ postings_31 | checkpoints_31 
+-------------+----------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (32, '{"a":[1,2]}', false);
+SELECT min(npostings) = 32 AND max(npostings) = 32 AS postings_32,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 32 END AS checkpoints_32
+FROM rum_leaf_index_test.leaf_stats();
+ postings_32 | checkpoints_32 
+-------------+----------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (33, '{"a":[1,2]}', false);
+SELECT min(npostings) = 33 AND max(npostings) = 33 AS postings_33,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 32 END AS spaced_checkpoints
+FROM rum_leaf_index_test.leaf_stats();
+ postings_33 | spaced_checkpoints 
+-------------+--------------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(34, 35) i;
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+SELECT min(npostings) = 35 AND max(npostings) = 35 AS postings_35
+FROM rum_leaf_index_test.leaf_stats();
+ postings_35 
+-------------
+ t
+(1 row)
+
+CREATE TEMP TABLE posting_bytes_before AS
+SELECT blkno, substring(raw FROM 41 FOR (page_header(raw)).lower - 40) AS posting_bytes
+FROM rum_leaf_index_test.leaf_stats() b
+CROSS JOIN LATERAL (SELECT get_raw_page('rum_leaf_index_test.postings_idx', blkno) AS raw) p;
+SELECT max(ctid)::text AS previous_last_tid FROM rum_leaf_index_test.postings \gset
+INSERT INTO rum_leaf_index_test.postings VALUES (36, '{"a":[1,2]}', false);
+SELECT ctid > :'previous_last_tid'::tid AS appended_after_previous_last
+FROM rum_leaf_index_test.postings WHERE id = 36;
+ appended_after_previous_last 
+------------------------------
+ t
+(1 row)
+
+SELECT min(npostings) = 36 AND max(npostings) = 36 AS postings_36
+FROM rum_leaf_index_test.leaf_stats();
+ postings_36 
+-------------
+ t
+(1 row)
+
+SELECT bool_and(substring(get_raw_page('rum_leaf_index_test.postings_idx', blkno)
+    FROM 41 FOR octet_length(posting_bytes)) = posting_bytes) AS old_posting_bytes_unchanged
+FROM posting_bytes_before;
+ old_posting_bytes_unchanged 
+-----------------------------
+ t
+(1 row)
+
+-- Legacy spacing redistributes separated groups; fixed spacing changes no slots.
+WITH changed AS (
+    SELECT a.blkno, array_agg(a.checkpoint ORDER BY a.checkpoint) AS checkpoints
+    FROM rum_leaf_index_test.bookmarks() a JOIN checkpoints_before b
+      USING (blkno, checkpoint)
+    WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+          (b.predecessor, b.ordinal, b.byte_offset)
+    GROUP BY a.blkno)
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN count(*) = 0
+    ELSE count(*) > 0 AND bool_and(
+        checkpoints = ARRAY[11,12,13,14,15,16,22,23,24,25,26,27,28,29,30,31,32])
+    END AS expected_checkpoint_changes
+FROM changed;
+ expected_checkpoint_changes 
+-----------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before, posting_bytes_before;
+-- A fixed slot is created at posting 126, not when existing spacing shifts.
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(37, 125) i;
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+INSERT INTO rum_leaf_index_test.postings VALUES (126, '{"a":[1,2]}', false);
+SELECT NOT current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    OR bool_and(ordinal = 1 + checkpoint * 125)
+    AS fixed_boundary_ordinals
+FROM rum_leaf_index_test.bookmarks();
+ fixed_boundary_ordinals 
+-------------------------
+ t
+(1 row)
+
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN count(*) = 0 ELSE count(*) > 0 END AS expected_boundary_changes
+FROM rum_leaf_index_test.bookmarks() a JOIN checkpoints_before b
+    USING (blkno, checkpoint)
+WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+      (b.predecessor, b.ordinal, b.byte_offset);
+ expected_boundary_changes 
+---------------------------
+ t
+(1 row)
+
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN max(checkpoint) = 1 AND max(ordinal) = 126
+    ELSE max(checkpoint) = 32 END AS boundary_slot_created
+FROM rum_leaf_index_test.bookmarks();
+ boundary_slot_created 
+-----------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id ORDER BY id) = ARRAY(SELECT generate_series(1, 126))
+    AS first_bookmark_index_results
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+ first_bookmark_index_results 
+------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- Keep heap row slots small so 3400 compressed postings fit in one leaf.
+-- Exercise large fixed layouts and lazy conversion to and from legacy spacing.
+TRUNCATE rum_leaf_index_test.postings;
+ALTER TABLE rum_leaf_index_test.postings SET (fillfactor = 25);
+BEGIN;
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(1, 3400) i;
+SELECT min(npostings) = 3400 AND max(npostings) = 3400 AS unsplit_leaves,
+       max(checkpoint) = 27 AND bool_and(ordinal = 1 + checkpoint * 125)
+           AS fixed_125_posting_intervals,
+       min(npostings - ordinal) FILTER (WHERE checkpoint = 27) > 0
+           AS tail_after_last_checkpoint
+FROM rum_leaf_index_test.bookmarks();
+ unsplit_leaves | fixed_125_posting_intervals | tail_after_last_checkpoint 
+----------------+-----------------------------+----------------------------
+ t              | t                           | t
+(1 row)
+
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+INSERT INTO rum_leaf_index_test.postings VALUES (3401, '{"a":[1,2]}', false);
+SELECT count(*) = 0 AS tail_append_preserves_checkpoints
+FROM rum_leaf_index_test.bookmarks() a FULL JOIN checkpoints_before b
+    USING (blkno, checkpoint)
+WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+      (b.predecessor, b.ordinal, b.byte_offset);
+ tail_append_preserves_checkpoints 
+-----------------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before;
+-- Disabling the feature rewrites fixed checkpoints with the original placement.
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO off;
+INSERT INTO rum_leaf_index_test.postings VALUES (3402, '{"a":[1,2]}', false);
+SELECT max(checkpoint) = 32 AND
+       bool_and(ordinal = checkpoint * npostings / 33 + 1) AS converted_to_legacy
+FROM rum_leaf_index_test.bookmarks();
+ converted_to_legacy 
+---------------------
+ t
+(1 row)
+
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings VALUES (3403, '{"a":[1,2]}', false);
+SELECT max(checkpoint) = 27 AND bool_and(ordinal = 1 + checkpoint * 125)
+    AS legacy_converted_back_to_fixed
+FROM rum_leaf_index_test.bookmarks();
+ legacy_converted_back_to_fixed 
+--------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- A sparse second term must seek into the dense stream beyond its last bookmark.
+BEGIN;
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings VALUES (3404, '{"a":[1,4]}', false);
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":4}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id) = ARRAY[3404] AS sparse_tail_seek_finds_row
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":4}'::bson;
+ sparse_tail_seek_finds_row 
+----------------------------
+ t
+(1 row)
+
+COMMIT;
+ALTER TABLE rum_leaf_index_test.postings RESET (fillfactor);
+-- Leave heap gaps across several blocks, then verify actual non-tail TIDs.
+TRUNCATE rum_leaf_index_test.postings;
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, CASE WHEN i % 8 = 0 THEN '{"a":[1,2]}'::bson
+               WHEN i % 4 = 0 THEN '{"a":[1,4]}'::bson
+               ELSE '{"a":[3]}'::bson END,
+       i % 4 <> 0 FROM generate_series(1, 8000) i;
+SELECT max(ctid)::text AS seed_last_tid FROM rum_leaf_index_test.postings WHERE NOT filler \gset
+DELETE FROM rum_leaf_index_test.postings WHERE filler;
+VACUUM rum_leaf_index_test.postings;
+SELECT count(*) > 0 AS vacuumed_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ vacuumed_checkpoints_valid 
+----------------------------
+ t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(8001, 9000) i;
+SELECT count(*) = 1000 AND bool_and(ctid < :'seed_last_tid'::tid) AS inserted_into_earlier_gaps,
+       count(DISTINCT (ctid::text::point)[0]) > 1 AS spans_heap_blocks
+FROM rum_leaf_index_test.postings WHERE id > 8000;
+ inserted_into_earlier_gaps | spans_heap_blocks 
+----------------------------+-------------------
+ t                          | t
+(1 row)
+
+SELECT count(*) > 0 AS gap_insert_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ gap_insert_checkpoints_valid 
+------------------------------
+ t
+(1 row)
+
+-- Switch implementations without rewriting the index, then insert once more.
+BEGIN;
+SELECT set_config('documentdb_rum.enable_optimized_item_indexes_update',
+    CASE current_setting('documentdb_rum.enable_optimized_item_indexes_update')
+        WHEN 'on' THEN 'off' ELSE 'on' END, true) AS switched_mode;
+ switched_mode 
+---------------
+ on
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (9001, '{"a":[1,2]}', false);
+SELECT count(*) > 0 AS switched_mode_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ switched_mode_checkpoints_valid 
+---------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- The second term is sparser, so intersecting the streams must skip postings.
+-- Compare complete result sets, not just counts.
+BEGIN;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+CREATE TEMP TABLE checkpoint_seq_results AS
+SELECT id FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+CREATE TEMP TABLE checkpoint_index_results AS
+SELECT id FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+COMMIT;
+SELECT count(*) = 2001 AS expected_rows FROM checkpoint_index_results;
+ expected_rows 
+---------------
+ t
+(1 row)
+
+SELECT NOT EXISTS (
+    (SELECT * FROM checkpoint_seq_results EXCEPT ALL SELECT * FROM checkpoint_index_results)
+    UNION ALL
+    (SELECT * FROM checkpoint_index_results EXCEPT ALL SELECT * FROM checkpoint_seq_results)
+) AS index_matches_sequential_scan;
+ index_matches_sequential_scan 
+-------------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoint_seq_results, checkpoint_index_results;
+SET documentdb_rum.enable_optimized_item_indexes_update TO on;
+\i sql/rum_leaf_index_update_tests_core.sql
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+TRUNCATE rum_leaf_index_test.postings;
+-- Promote the repeated terms to posting trees before shrinking the leaves;
+-- starting with 30 rows alone would exercise inline posting lists instead.
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(1, 2000) i;
+REINDEX INDEX rum_leaf_index_test.postings_idx;
+SELECT min(npostings) = 2000 AND max(npostings) = 2000 AS rebuilt_unsplit_tree,
+       bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+           AS rebuilt_checkpoint_spacing
+FROM rum_leaf_index_test.bookmarks();
+ rebuilt_unsplit_tree | rebuilt_checkpoint_spacing 
+----------------------+----------------------------
+ t                    | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(2001, 8000) i;
+SELECT max(npostings) < 8000 AS posting_tree_split,
+       bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+           AS split_checkpoint_spacing
+FROM rum_leaf_index_test.bookmarks();
+ posting_tree_split | split_checkpoint_spacing 
+--------------------+--------------------------
+ t                  | t
+(1 row)
+
+DELETE FROM rum_leaf_index_test.postings WHERE id > 30;
+VACUUM rum_leaf_index_test.postings;
+SELECT min(npostings) = 30 AND max(npostings) = 30 AS small_posting_tree,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 30 END AS vacuum_checkpoint_count,
+       (SELECT bool_and(ordinal = CASE
+           WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 1 + checkpoint * 125
+           ELSE greatest(checkpoint, checkpoint * npostings / 33 + 1) END)
+        FROM rum_leaf_index_test.bookmarks()) IS NOT FALSE AS vacuum_checkpoint_spacing
+FROM rum_leaf_index_test.leaf_stats();
+ small_posting_tree | vacuum_checkpoint_count | vacuum_checkpoint_spacing 
+--------------------+-------------------------+---------------------------
+ t                  | t                       | t
+(1 row)
+
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id ORDER BY id) = ARRAY(SELECT generate_series(1, 30))
+    AS small_tree_index_results
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+ small_tree_index_results 
+--------------------------
+ t
+(1 row)
+
+COMMIT;
+INSERT INTO rum_leaf_index_test.postings VALUES (31, '{"a":[1,2]}', false);
+SELECT min(npostings) = 31 AND max(npostings) = 31 AS postings_31,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 31 END AS checkpoints_31
+FROM rum_leaf_index_test.leaf_stats();
+ postings_31 | checkpoints_31 
+-------------+----------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (32, '{"a":[1,2]}', false);
+SELECT min(npostings) = 32 AND max(npostings) = 32 AS postings_32,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 32 END AS checkpoints_32
+FROM rum_leaf_index_test.leaf_stats();
+ postings_32 | checkpoints_32 
+-------------+----------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (33, '{"a":[1,2]}', false);
+SELECT min(npostings) = 33 AND max(npostings) = 33 AS postings_33,
+       min(checkpoints) = max(checkpoints) AND max(checkpoints) =
+           CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+               THEN 0 ELSE 32 END AS spaced_checkpoints
+FROM rum_leaf_index_test.leaf_stats();
+ postings_33 | spaced_checkpoints 
+-------------+--------------------
+ t           | t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(34, 35) i;
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+SELECT min(npostings) = 35 AND max(npostings) = 35 AS postings_35
+FROM rum_leaf_index_test.leaf_stats();
+ postings_35 
+-------------
+ t
+(1 row)
+
+CREATE TEMP TABLE posting_bytes_before AS
+SELECT blkno, substring(raw FROM 41 FOR (page_header(raw)).lower - 40) AS posting_bytes
+FROM rum_leaf_index_test.leaf_stats() b
+CROSS JOIN LATERAL (SELECT get_raw_page('rum_leaf_index_test.postings_idx', blkno) AS raw) p;
+SELECT max(ctid)::text AS previous_last_tid FROM rum_leaf_index_test.postings \gset
+INSERT INTO rum_leaf_index_test.postings VALUES (36, '{"a":[1,2]}', false);
+SELECT ctid > :'previous_last_tid'::tid AS appended_after_previous_last
+FROM rum_leaf_index_test.postings WHERE id = 36;
+ appended_after_previous_last 
+------------------------------
+ t
+(1 row)
+
+SELECT min(npostings) = 36 AND max(npostings) = 36 AS postings_36
+FROM rum_leaf_index_test.leaf_stats();
+ postings_36 
+-------------
+ t
+(1 row)
+
+SELECT bool_and(substring(get_raw_page('rum_leaf_index_test.postings_idx', blkno)
+    FROM 41 FOR octet_length(posting_bytes)) = posting_bytes) AS old_posting_bytes_unchanged
+FROM posting_bytes_before;
+ old_posting_bytes_unchanged 
+-----------------------------
+ t
+(1 row)
+
+-- Legacy spacing redistributes separated groups; fixed spacing changes no slots.
+WITH changed AS (
+    SELECT a.blkno, array_agg(a.checkpoint ORDER BY a.checkpoint) AS checkpoints
+    FROM rum_leaf_index_test.bookmarks() a JOIN checkpoints_before b
+      USING (blkno, checkpoint)
+    WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+          (b.predecessor, b.ordinal, b.byte_offset)
+    GROUP BY a.blkno)
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN count(*) = 0
+    ELSE count(*) > 0 AND bool_and(
+        checkpoints = ARRAY[11,12,13,14,15,16,22,23,24,25,26,27,28,29,30,31,32])
+    END AS expected_checkpoint_changes
+FROM changed;
+ expected_checkpoint_changes 
+-----------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before, posting_bytes_before;
+-- A fixed slot is created at posting 126, not when existing spacing shifts.
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(37, 125) i;
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+INSERT INTO rum_leaf_index_test.postings VALUES (126, '{"a":[1,2]}', false);
+SELECT NOT current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    OR bool_and(ordinal = 1 + checkpoint * 125)
+    AS fixed_boundary_ordinals
+FROM rum_leaf_index_test.bookmarks();
+ fixed_boundary_ordinals 
+-------------------------
+ t
+(1 row)
+
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN count(*) = 0 ELSE count(*) > 0 END AS expected_boundary_changes
+FROM rum_leaf_index_test.bookmarks() a JOIN checkpoints_before b
+    USING (blkno, checkpoint)
+WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+      (b.predecessor, b.ordinal, b.byte_offset);
+ expected_boundary_changes 
+---------------------------
+ t
+(1 row)
+
+SELECT CASE WHEN current_setting('documentdb_rum.enable_optimized_item_indexes_update')::boolean
+    THEN max(checkpoint) = 1 AND max(ordinal) = 126
+    ELSE max(checkpoint) = 32 END AS boundary_slot_created
+FROM rum_leaf_index_test.bookmarks();
+ boundary_slot_created 
+-----------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id ORDER BY id) = ARRAY(SELECT generate_series(1, 126))
+    AS first_bookmark_index_results
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+ first_bookmark_index_results 
+------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- Keep heap row slots small so 3400 compressed postings fit in one leaf.
+-- Exercise large fixed layouts and lazy conversion to and from legacy spacing.
+TRUNCATE rum_leaf_index_test.postings;
+ALTER TABLE rum_leaf_index_test.postings SET (fillfactor = 25);
+BEGIN;
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(1, 3400) i;
+SELECT min(npostings) = 3400 AND max(npostings) = 3400 AS unsplit_leaves,
+       max(checkpoint) = 27 AND bool_and(ordinal = 1 + checkpoint * 125)
+           AS fixed_125_posting_intervals,
+       min(npostings - ordinal) FILTER (WHERE checkpoint = 27) > 0
+           AS tail_after_last_checkpoint
+FROM rum_leaf_index_test.bookmarks();
+ unsplit_leaves | fixed_125_posting_intervals | tail_after_last_checkpoint 
+----------------+-----------------------------+----------------------------
+ t              | t                           | t
+(1 row)
+
+CREATE TEMP TABLE checkpoints_before AS SELECT * FROM rum_leaf_index_test.bookmarks();
+INSERT INTO rum_leaf_index_test.postings VALUES (3401, '{"a":[1,2]}', false);
+SELECT count(*) = 0 AS tail_append_preserves_checkpoints
+FROM rum_leaf_index_test.bookmarks() a FULL JOIN checkpoints_before b
+    USING (blkno, checkpoint)
+WHERE (a.predecessor, a.ordinal, a.byte_offset) IS DISTINCT FROM
+      (b.predecessor, b.ordinal, b.byte_offset);
+ tail_append_preserves_checkpoints 
+-----------------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoints_before;
+-- Disabling the feature rewrites fixed checkpoints with the original placement.
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO off;
+INSERT INTO rum_leaf_index_test.postings VALUES (3402, '{"a":[1,2]}', false);
+SELECT max(checkpoint) = 32 AND
+       bool_and(ordinal = checkpoint * npostings / 33 + 1) AS converted_to_legacy
+FROM rum_leaf_index_test.bookmarks();
+ converted_to_legacy 
+---------------------
+ t
+(1 row)
+
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings VALUES (3403, '{"a":[1,2]}', false);
+SELECT max(checkpoint) = 27 AND bool_and(ordinal = 1 + checkpoint * 125)
+    AS legacy_converted_back_to_fixed
+FROM rum_leaf_index_test.bookmarks();
+ legacy_converted_back_to_fixed 
+--------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- A sparse second term must seek into the dense stream beyond its last bookmark.
+BEGIN;
+SET LOCAL documentdb_rum.enable_optimized_item_indexes_update TO on;
+INSERT INTO rum_leaf_index_test.postings VALUES (3404, '{"a":[1,4]}', false);
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":4}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "4" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT array_agg(id) = ARRAY[3404] AS sparse_tail_seek_finds_row
+FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":4}'::bson;
+ sparse_tail_seek_finds_row 
+----------------------------
+ t
+(1 row)
+
+COMMIT;
+ALTER TABLE rum_leaf_index_test.postings RESET (fillfactor);
+-- Leave heap gaps across several blocks, then verify actual non-tail TIDs.
+TRUNCATE rum_leaf_index_test.postings;
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, CASE WHEN i % 8 = 0 THEN '{"a":[1,2]}'::bson
+               WHEN i % 4 = 0 THEN '{"a":[1,4]}'::bson
+               ELSE '{"a":[3]}'::bson END,
+       i % 4 <> 0 FROM generate_series(1, 8000) i;
+SELECT max(ctid)::text AS seed_last_tid FROM rum_leaf_index_test.postings WHERE NOT filler \gset
+DELETE FROM rum_leaf_index_test.postings WHERE filler;
+VACUUM rum_leaf_index_test.postings;
+SELECT count(*) > 0 AS vacuumed_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ vacuumed_checkpoints_valid 
+----------------------------
+ t
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings
+SELECT i, '{"a":[1,2]}'::bson, false FROM generate_series(8001, 9000) i;
+SELECT count(*) = 1000 AND bool_and(ctid < :'seed_last_tid'::tid) AS inserted_into_earlier_gaps,
+       count(DISTINCT (ctid::text::point)[0]) > 1 AS spans_heap_blocks
+FROM rum_leaf_index_test.postings WHERE id > 8000;
+ inserted_into_earlier_gaps | spans_heap_blocks 
+----------------------------+-------------------
+ t                          | t
+(1 row)
+
+SELECT count(*) > 0 AS gap_insert_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ gap_insert_checkpoints_valid 
+------------------------------
+ t
+(1 row)
+
+-- Switch implementations without rewriting the index, then insert once more.
+BEGIN;
+SELECT set_config('documentdb_rum.enable_optimized_item_indexes_update',
+    CASE current_setting('documentdb_rum.enable_optimized_item_indexes_update')
+        WHEN 'on' THEN 'off' ELSE 'on' END, true) AS switched_mode;
+ switched_mode 
+---------------
+ off
+(1 row)
+
+INSERT INTO rum_leaf_index_test.postings VALUES (9001, '{"a":[1,2]}', false);
+SELECT count(*) > 0 AS switched_mode_checkpoints_valid FROM rum_leaf_index_test.bookmarks();
+ switched_mode_checkpoints_valid 
+---------------------------------
+ t
+(1 row)
+
+COMMIT;
+-- The second term is sparser, so intersecting the streams must skip postings.
+-- Compare complete result sets, not just counts.
+BEGIN;
+SET LOCAL enable_indexscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+CREATE TEMP TABLE checkpoint_seq_results AS
+SELECT id FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($$
+    EXPLAIN (COSTS OFF) SELECT id FROM rum_leaf_index_test.postings
+    WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+        AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson
+$$);
+                                                                                        run_explain_and_trim                                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using postings_idx on postings
+   Index Cond: ((document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "1" } }'::bson) AND (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "2" } }'::bson))
+(2 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+CREATE TEMP TABLE checkpoint_index_results AS
+SELECT id FROM rum_leaf_index_test.postings
+WHERE document OPERATOR(documentdb_api_catalog.@=) '{"a":1}'::bson
+    AND document OPERATOR(documentdb_api_catalog.@=) '{"a":2}'::bson;
+COMMIT;
+SELECT count(*) = 2001 AS expected_rows FROM checkpoint_index_results;
+ expected_rows 
+---------------
+ t
+(1 row)
+
+SELECT NOT EXISTS (
+    (SELECT * FROM checkpoint_seq_results EXCEPT ALL SELECT * FROM checkpoint_index_results)
+    UNION ALL
+    (SELECT * FROM checkpoint_index_results EXCEPT ALL SELECT * FROM checkpoint_seq_results)
+) AS index_matches_sequential_scan;
+ index_matches_sequential_scan 
+-------------------------------
+ t
+(1 row)
+
+DROP TABLE checkpoint_seq_results, checkpoint_index_results;
+RESET documentdb_rum.enable_optimized_item_indexes_update;
+DROP FUNCTION rum_leaf_index_test.bookmarks(regclass);
+DROP FUNCTION rum_leaf_index_test.leaf_stats(regclass);
+DROP TABLE rum_leaf_index_test.postings;
+DROP FUNCTION rum_leaf_index_test.uint16(bytea, int, boolean);
+DROP OPERATOR CLASS rum_leaf_index_test.int4_array_ops USING documentdb_extended_rum;
+DROP OPERATOR FAMILY rum_leaf_index_test.int4_array_ops USING documentdb_extended_rum;
+DROP SCHEMA rum_leaf_index_test;

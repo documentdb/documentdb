@@ -87,6 +87,11 @@ PGDLLEXPORT int RumDataPageIntermediateSplitSize =
 #define RUM_DEFAULT_SKIP_RESET_ON_DEAD_ENTRY_PAGE false
 PGDLLEXPORT bool RumSkipResetOnDeadEntryPage = RUM_DEFAULT_SKIP_RESET_ON_DEAD_ENTRY_PAGE;
 
+/* FeatureFlag: Added in v1.4, enabled in v1.4, remove after v1.8 */
+#define RUM_DEFAULT_ENABLE_OPTIMIZED_ITEM_INDEXES_UPDATE true
+PGDLLEXPORT bool RumEnableOptimizedItemIndexesUpdate =
+	RUM_DEFAULT_ENABLE_OPTIMIZED_ITEM_INDEXES_UPDATE;
+
 /* rumget.c */
 /* SystemConfig */
 #define RUM_DEFAULT_FUZZY_SEARCH_LIMIT 0
@@ -545,6 +550,15 @@ InitializeCommonDocumentDBGUCs(const char *rumGucPrefix, const
 		NULL,
 		&RumEnableInsertTimeDeletion,
 		RUM_DEFAULT_ENABLE_INSERT_TIME_DELETION,
+		PGC_USERSET, 0,
+		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_optimized_item_indexes_update", documentDBRumGucPrefix),
+		"Use fixed posting-tree checkpoint spacing and reuse insertion cursors.",
+		NULL,
+		&RumEnableOptimizedItemIndexesUpdate,
+		RUM_DEFAULT_ENABLE_OPTIMIZED_ITEM_INDEXES_UPDATE,
 		PGC_USERSET, 0,
 		NULL, NULL, NULL);
 

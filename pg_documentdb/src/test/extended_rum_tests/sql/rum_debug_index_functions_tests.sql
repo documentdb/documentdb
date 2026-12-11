@@ -65,6 +65,51 @@ SELECT array_agg(d ORDER BY (d->>'offset')::int) =
             get_raw_page(:'index_name', :data_blkno)) r) AS data_items_match
 FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(:'index_name'::regclass, :data_blkno) d;
 
+-- Checkpoints expose stored predecessor state, not the posting at the offset.
+SELECT array_agg(d ORDER BY (d->>'checkpoint')::int) =
+       (SELECT array_agg(r ORDER BY (r->>'checkpoint')::int)
+        FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(
+            get_raw_page(:'index_name', :data_blkno)) r) AS checkpoints_match,
+       COUNT(*) = 32 AS all_slots,
+       MIN((d->>'checkpoint')::int) = 1 AND
+       MAX((d->>'checkpoint')::int) = 32 AS numbered_slots,
+       bool_or((d->>'valid')::boolean) AS has_valid_slots,
+       bool_and(CASE WHEN (d->>'valid')::boolean THEN
+           jsonb_typeof(d->'predecessorTid') = 'string' AND
+           jsonb_typeof(d->'offsetNumber') = 'number' AND
+           jsonb_typeof(d->'pageOffset') = 'number'
+       ELSE d->'predecessorTid' = 'null'::jsonb AND
+            d->'pageOffset' = 'null'::jsonb AND
+            (d->>'offsetNumber')::int = 0 END) AS field_types
+FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(
+    :'index_name'::regclass, :data_blkno) d;
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, 0);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, 1);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, -1);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(''::bytea);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(
+    decode(repeat('00', current_setting('block_size')::int), 'hex'));
+
+-- Schema access alone must not grant EXECUTE on either inspector.
+SELECT get_raw_page(:'index_name', :data_blkno)::text AS checkpoint_page \gset
+CREATE ROLE rum_leaf_index_reader;
+GRANT USAGE ON SCHEMA documentdb_api_internal, documentdb_data TO rum_leaf_index_reader;
+SET ROLE rum_leaf_index_reader;
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(:'checkpoint_page'::bytea);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, :data_blkno);
+RESET ROLE;
+-- Explicit EXECUTE grants allow both input forms without superuser.
+GRANT EXECUTE ON FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes(bytea),
+    documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(regclass, integer)
+    TO rum_leaf_index_reader;
+SET ROLE rum_leaf_index_reader;
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(:'checkpoint_page'::bytea);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, :data_blkno);
+RESET ROLE;
+DROP OWNED BY rum_leaf_index_reader;
+DROP ROLE rum_leaf_index_reader;
+
 -- mismatched page types warn and return no items
 SELECT COUNT(e) FROM documentdb_api_internal.documentdb_rum_page_get_entries_index(:'index_name'::regclass, :data_blkno) e;
 SELECT COUNT(d) FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(:'index_name'::regclass, 1) d;
@@ -119,3 +164,6 @@ SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_entries_ind
 SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_entries_index(NULL, 1);
 SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(:'index_name'::regclass, NULL);
 SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(NULL, :data_blkno);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(NULL);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, NULL);
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(NULL, :data_blkno);

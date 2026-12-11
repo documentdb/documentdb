@@ -100,6 +100,81 @@ FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(:'index_na
  t
 (1 row)
 
+-- Checkpoints expose stored predecessor state, not the posting at the offset.
+SELECT array_agg(d ORDER BY (d->>'checkpoint')::int) =
+       (SELECT array_agg(r ORDER BY (r->>'checkpoint')::int)
+        FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(
+            get_raw_page(:'index_name', :data_blkno)) r) AS checkpoints_match,
+       COUNT(*) = 32 AS all_slots,
+       MIN((d->>'checkpoint')::int) = 1 AND
+       MAX((d->>'checkpoint')::int) = 32 AS numbered_slots,
+       bool_or((d->>'valid')::boolean) AS has_valid_slots,
+       bool_and(CASE WHEN (d->>'valid')::boolean THEN
+           jsonb_typeof(d->'predecessorTid') = 'string' AND
+           jsonb_typeof(d->'offsetNumber') = 'number' AND
+           jsonb_typeof(d->'pageOffset') = 'number'
+       ELSE d->'predecessorTid' = 'null'::jsonb AND
+            d->'pageOffset' = 'null'::jsonb AND
+            (d->>'offsetNumber')::int = 0 END) AS field_types
+FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(
+    :'index_name'::regclass, :data_blkno) d;
+ checkpoints_match | all_slots | numbered_slots | has_valid_slots | field_types 
+-------------------+-----------+----------------+-----------------+-------------
+ t                 | t         | t              | t               | t
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, 0);
+WARNING:  checkpoint inspection requires a live posting-tree leaf page
+ count 
+-------
+     0
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, 1);
+WARNING:  checkpoint inspection requires a live posting-tree leaf page
+ count 
+-------
+     0
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, -1);
+ERROR:  checkpoint block number must not be negative
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(''::bytea);
+ERROR:  invalid page size
+DETAIL:  Expected 8192 bytes, got 0.
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(
+    decode(repeat('00', current_setting('block_size')::int), 'hex'));
+ERROR:  invalid RUM page header
+-- Schema access alone must not grant EXECUTE on either inspector.
+SELECT get_raw_page(:'index_name', :data_blkno)::text AS checkpoint_page \gset
+CREATE ROLE rum_leaf_index_reader;
+GRANT USAGE ON SCHEMA documentdb_api_internal, documentdb_data TO rum_leaf_index_reader;
+SET ROLE rum_leaf_index_reader;
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(:'checkpoint_page'::bytea);
+ERROR:  permission denied for function documentdb_rum_page_get_item_indexes
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, :data_blkno);
+ERROR:  permission denied for function documentdb_rum_page_get_item_indexes_index
+RESET ROLE;
+-- Explicit EXECUTE grants allow both input forms without superuser.
+GRANT EXECUTE ON FUNCTION documentdb_api_internal.documentdb_rum_page_get_item_indexes(bytea),
+    documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(regclass, integer)
+    TO rum_leaf_index_reader;
+SET ROLE rum_leaf_index_reader;
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(:'checkpoint_page'::bytea);
+ count 
+-------
+    32
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, :data_blkno);
+ count 
+-------
+    32
+(1 row)
+
+RESET ROLE;
+DROP OWNED BY rum_leaf_index_reader;
+DROP ROLE rum_leaf_index_reader;
 -- mismatched page types warn and return no items
 SELECT COUNT(e) FROM documentdb_api_internal.documentdb_rum_page_get_entries_index(:'index_name'::regclass, :data_blkno) e;
 WARNING:  Cannot yet enumerate data or deleted pages
@@ -217,6 +292,24 @@ SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_data_items_
 (1 row)
 
 SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_data_items_index(NULL, :data_blkno);
+ count 
+-------
+     0
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes(NULL);
+ count 
+-------
+     0
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(:'index_name'::regclass, NULL);
+ count 
+-------
+     0
+(1 row)
+
+SELECT COUNT(*) FROM documentdb_api_internal.documentdb_rum_page_get_item_indexes_index(NULL, :data_blkno);
  count 
 -------
      0

@@ -67,11 +67,16 @@ static Datum documentdb_rum_page_get_entries_core(PG_FUNCTION_ARGS, Oid indexOid
 static Datum documentdb_rum_page_get_data_items_core(PG_FUNCTION_ARGS,
 													 Page (*getPageFunc)(
 														 FunctionCallInfo));
+static Datum documentdb_rum_page_get_item_indexes_core(PG_FUNCTION_ARGS,
+													   Page (*getPageFunc)(
+														   FunctionCallInfo));
 
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_get_meta_page_info);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_stats);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_entries);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_data_items);
+RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_item_indexes);
+RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_item_indexes_index);
 
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_get_meta_page_info_index);
 RMGR_PG_FUNCTION_INFO_V1(documentdb_rum_page_get_stats_index);
@@ -536,6 +541,101 @@ documentdb_rum_page_get_data_items_core(PG_FUNCTION_ARGS, Page (*getPageFunc)(
 
 	SRF_RETURN_DONE(fctx);
 	PG_RETURN_NULL();
+}
+
+
+RMGR_PG_FUNCTION_DEF(documentdb_rum_page_get_item_indexes)
+{
+	return documentdb_rum_page_get_item_indexes_core(fcinfo, get_page_from_args);
+}
+
+
+RMGR_PG_FUNCTION_DEF(documentdb_rum_page_get_item_indexes_index)
+{
+	/* ReadBufferExtended interprets InvalidBlockNumber as a request to extend. */
+	if (PG_GETARG_INT32(1) < 0)
+	{
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("checkpoint block number must not be negative")));
+	}
+
+	return documentdb_rum_page_get_item_indexes_core(fcinfo, get_page_from_index_args);
+}
+
+
+static Datum
+documentdb_rum_page_get_item_indexes_core(PG_FUNCTION_ARGS,
+										  Page (*getPageFunc)(FunctionCallInfo))
+{
+	FuncCallContext *fctx;
+	if (SRF_IS_FIRSTCALL())
+	{
+		fctx = SRF_FIRSTCALL_INIT();
+		MemoryContext oldContext = MemoryContextSwitchTo(fctx->multi_call_memory_ctx);
+		Page page = getPageFunc(fcinfo);
+		MemoryContextSwitchTo(oldContext);
+		PageHeader header = (PageHeader) page;
+
+		if (PageIsNew(page) ||
+			header->pd_special != BLCKSZ - MAXALIGN(sizeof(RumPageOpaqueData)) ||
+			header->pd_lower < SizeOfPageHeaderData ||
+			header->pd_lower > header->pd_upper ||
+			header->pd_upper > header->pd_special)
+		{
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("invalid RUM page header")));
+		}
+
+		if (!RumPageIsData(page) || !RumPageIsLeaf(page) || RumPageIsDeleted(page))
+		{
+			ereport(WARNING,
+					(errmsg(
+						 "checkpoint inspection requires a live posting-tree leaf page")));
+			SRF_RETURN_DONE(fctx);
+		}
+
+		fctx->user_fctx = page;
+		fctx->max_calls = RumDataLeafIndexCount;
+	}
+
+	fctx = SRF_PERCALL_SETUP();
+	if (fctx->call_cntr < fctx->max_calls)
+	{
+		Page page = (Page) fctx->user_fctx;
+		RumDataLeafItemIndex *entry = RumPageGetIndexes(page) + fctx->call_cntr;
+		bool valid = entry->offsetNumer != InvalidOffsetNumber;
+		char *keys[] = {
+			"checkpoint", "valid", "predecessorTid", "offsetNumber",
+			"pageOffset"
+		};
+		JsonbValue values[5] = { 0 };
+		char predecessor[64];
+
+		values[0].type = jbvNumeric;
+		values[0].val.numeric = int64_to_numeric(fctx->call_cntr + 1);
+		values[1].type = jbvBool;
+		values[1].val.boolean = valid;
+		values[2].type = jbvNull;
+		values[3].type = jbvNumeric;
+		values[3].val.numeric = int64_to_numeric(entry->offsetNumer);
+		values[4].type = jbvNull;
+		if (valid)
+		{
+			/* Report the stored iptr, including alternative-order flag bits. */
+			snprintf(predecessor, sizeof(predecessor), "(%u,%u)",
+					 RumItemPointerGetBlockNumber(&entry->iptr),
+					 RumItemPointerGetOffsetNumber(&entry->iptr));
+			values[2].type = jbvString;
+			values[2].val.string.val = predecessor;
+			values[2].val.string.len = strlen(predecessor);
+			values[4].type = jbvNumeric;
+			values[4].val.numeric = int64_to_numeric(entry->pageOffset);
+		}
+
+		SRF_RETURN_NEXT(fctx, PointerGetDatum(GetResultJsonB(5, keys, values)));
+	}
+
+	SRF_RETURN_DONE(fctx);
 }
 
 
