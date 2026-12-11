@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/io/bsonvalue_hash.h
+ * include/io/bson_hash.h
  *
  * Declaration of hashing of the BSON type.
  *

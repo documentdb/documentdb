@@ -1,10 +1,10 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/aggregation/bson_tdigest.c
  *
  * Helper functions to implement t-digest.
- *
  *
  * This code contains modifications from the t-digest implementation by Tomas Vondra
  * (Copyright (C) Tomas Vondra, 2019)

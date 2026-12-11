@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * src/bson/bson_expr_eval.c
+ * src/query/bson_expr_eval.c
  *
  * Module defining reusable evaluation of query expressions.
  *

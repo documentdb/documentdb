@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/bson/bson_update_operators.h
+ * include/update/bson_update_operators.h
  *
  * Private and update operator declarations of functions for handling bson updates.
  *

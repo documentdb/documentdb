@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/metadata/index.h
+ * include/metadata/metadata_guc.h
  *
  * Accessors around ApiCatalogSchema.collection_indexes.
  *

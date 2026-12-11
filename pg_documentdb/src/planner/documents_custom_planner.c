@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/planner/documentdb_custom_planner.c
+ * src/planner/documents_custom_planner.c
  *
  * Implementation of the cursor based operations.
  *

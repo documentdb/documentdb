@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * src/bson/bson_aggregates.c
+ * src/aggregation/bson_aggregates.c
  *
  * Aggregation implementations of BSON.
  *

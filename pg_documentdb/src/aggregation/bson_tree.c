@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/bson/bson_tree.c
+ * src/aggregation/bson_tree.c
  *
  * Functions to create, modify and query bson path trees.
  *

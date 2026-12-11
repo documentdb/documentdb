@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/bson/bson_unwind.c
+ * src/aggregation/bson_unwind.c
  *
  * Implementation of the $unwind operator.
  *

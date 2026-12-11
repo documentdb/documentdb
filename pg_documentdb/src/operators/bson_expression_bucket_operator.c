@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/bson/bson_expression_bucket_operator.c
+ * src/operators/bson_expression_bucket_operator.c
  *
  * Internal bucket Operator expression implementations of BSON.
  *

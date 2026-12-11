@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * src/io/bsonsequence_io.c
+ * src/io/pgbsonsequence.c
  *
  * Implementation of the BSON Sequence type input and output functions
  * and manipulating BSON Sequences.

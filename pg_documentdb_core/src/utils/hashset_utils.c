@@ -1,7 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
  * src/utils/hashset_utils.c
  *

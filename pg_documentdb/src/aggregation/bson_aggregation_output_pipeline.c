@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/planner/bson_aggregation_output_pipeline.c
+ * src/aggregation/bson_aggregation_output_pipeline.c
  *
  * Implementation of the backend query generation for output pipelines that have (such as $out, $merge).
  *

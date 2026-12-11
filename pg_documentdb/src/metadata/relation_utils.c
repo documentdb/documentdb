@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/utils/relation_utils.c
+ * src/metadata/relation_utils.c
  *
  * Utilities that operate on relation-like objects.
  *

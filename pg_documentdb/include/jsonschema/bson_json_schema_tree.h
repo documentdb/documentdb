@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/bson/bson_json_schema_tree.h
+ * include/jsonschema/bson_json_schema_tree.h
  *
  * Common declarations of structs and functions for handling bson json schema tree.
  *

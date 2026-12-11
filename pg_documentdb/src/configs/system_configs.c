@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/configs/limit_configs.c
+ * src/configs/system_configs.c
  *
  * Initialization of GUCs that control the limits or behavior of the system.
  * These GUCs are considered long-term requirements of the system.

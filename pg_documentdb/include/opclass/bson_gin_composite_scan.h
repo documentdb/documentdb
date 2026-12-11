@@ -2,7 +2,7 @@
  * Copyright (c) Microsoft Corporation.
  * Licensed under the MIT License
  *
- * include/opclass/bson_gin_index_mgmt.h
+ * include/opclass/bson_gin_composite_scan.h
  *
  * Common declarations of the bson index management methods.
  *

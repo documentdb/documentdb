@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/utils/version_utils.h
+ * include/utils/version_utils_private.h
  *
  * Utilities that Provide extension functions to handle version upgrade
  * scenarios.

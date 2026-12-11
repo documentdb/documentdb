@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/planner/bson_aggregation_metadata_queries.c
+ * src/aggregation/bson_aggregation_metadata_queries.c
  *
  * Implementation of the backend query generation for metadata type queries
  * (e.g. listCollections, listIndexes).

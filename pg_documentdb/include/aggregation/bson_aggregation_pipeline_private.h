@@ -2,7 +2,7 @@
  * Copyright (c) Microsoft Corporation.
  * Licensed under the MIT License
  *
- * include/planner/bson_aggregation_pipeline_private.h
+ * include/aggregation/bson_aggregation_pipeline_private.h
  *
  * Private helpers for the bson_aggregation_pipeline definition
  *

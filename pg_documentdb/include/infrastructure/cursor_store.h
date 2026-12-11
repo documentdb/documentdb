@@ -2,7 +2,7 @@
  * Copyright (c) Microsoft Corporation.
  * Licensed under the MIT License
  *
- * include/planner/documentdb_plan_cache.h
+ * include/infrastructure/cursor_store.h
  *
  * Common declarations for the pg_documentdb plan cache.
  *

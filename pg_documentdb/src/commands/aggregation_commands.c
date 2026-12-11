@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
  * Licensed under the MIT License
- * SPDX-License-Identifier: MIT
  *
- * src/commands/aggregation_cursors.c
+ * src/commands/aggregation_commands.c
  *
  * Implementation of the cursor based operations for aggregation/find queries.
  * This wraps around the query

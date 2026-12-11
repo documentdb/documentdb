@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/bson/bson_json_schema_validator.c
+ * src/jsonschema/bson_json_schema_validator.c
  *
  * Implementation of $jsonSchema query operator.
  * Generates a Json Schema tree from given Json Schema and validates given document against the tree.

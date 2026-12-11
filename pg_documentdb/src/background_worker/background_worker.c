@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/backgroundworker/background_worker.c
+ * src/background_worker/background_worker.c
  *
  * Implementation of Background worker.
  *

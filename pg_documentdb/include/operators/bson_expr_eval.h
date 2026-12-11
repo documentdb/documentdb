@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * include/bson/bson_expr_eval.h
+ * include/operators/bson_expr_eval.h
  *
  * Common declarations of functions for handling expression evaluation on values for bson query expressions.
  *

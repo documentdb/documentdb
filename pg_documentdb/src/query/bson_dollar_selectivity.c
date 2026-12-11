@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/query/selectivity.c
+ * src/query/bson_dollar_selectivity.c
  *
  * Implementation of selectivity functions for BSON operators.
  *

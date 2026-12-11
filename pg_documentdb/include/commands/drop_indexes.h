@@ -1,8 +1,9 @@
 
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/metadata/drop_indexes.h
+ * include/commands/drop_indexes.h
  *
  * Internal implementation of ApiSchema.drop_indexes.
  *

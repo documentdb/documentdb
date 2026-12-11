@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/bson/bson_json_schema_tree.c
+ * src/jsonschema/bson_json_schema_tree.c
  *
  * Json Schema Tree generation for $jsonSchema query operator
  *-------------------------------------------------------------------------

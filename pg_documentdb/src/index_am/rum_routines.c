@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/index_am/rum.c
+ * src/index_am/rum_routines.c
  *
  * Rum access method implementations for documentdb_api.
  * See also: https://www.postgresql.org/docs/current/gin-extensibility.html

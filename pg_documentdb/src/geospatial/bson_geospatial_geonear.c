@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/geospatial/bson_geospatial_geonear.c
+ * src/geospatial/bson_geospatial_geonear.c
  *
  * Implementation for methods needed for $geoNear aggregation stage
  *

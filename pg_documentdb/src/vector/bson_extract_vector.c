@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/index/bson_extract_vector.c
+ * src/vector/bson_extract_vector.c
  *
  * vector operator extensions on BSON.
  *

@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
  * Licensed under the MIT License
- * SPDX-License-Identifier: MIT
  *
- * src/oss_backend/infrastructure/feature_counter.c
+ * src/infrastructure/feature_counter.c
  *
  * Utilities to count and log which feature is being used by a customer
  *

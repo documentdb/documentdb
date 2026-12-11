@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/configs/backround_job_configs.c
+ * src/configs/background_job_configs.c
  *
  * Initialization of GUCs that control the configuration behavior of background
  * jobs in the system.

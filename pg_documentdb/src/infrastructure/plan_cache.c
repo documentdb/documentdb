@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/planner/plan_cache.c
+ * src/infrastructure/plan_cache.c
  *
  * Implementation of an SPI query plan cache for documentdb_api.
  *

@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/bson/bson_dollar_operators.h
+ * include/query/bson_dollar_operators.h
  *
  * Common declarations of the bson dollar operators.
  *

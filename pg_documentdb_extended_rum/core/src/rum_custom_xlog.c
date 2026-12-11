@@ -10,7 +10,6 @@
  * Portions Copyright (c) 1996-2016, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
  *
- *
  * Note: Most portions of this file borrow very heavily from GIN's XLog routines
  * for applying and redoing WAL.
  *

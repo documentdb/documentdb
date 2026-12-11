@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/aggregation/bson_expression_date_operators.h
+ * include/operators/bson_expression_date_operators.h
  *
  * Common function declarations for method used for date processing in aggregation expressions
  *

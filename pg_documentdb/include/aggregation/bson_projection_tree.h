@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/bson/bson_projection_tree.h
+ * include/aggregation/bson_projection_tree.h
  *
  * Common declarations of functions for handling bson path trees for projection.
  *

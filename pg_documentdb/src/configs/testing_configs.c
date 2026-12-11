@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/configs/feature_flag_configs.c
+ * src/configs/testing_configs.c
  *
  * Initialization of GUCs that change behavior that will only be used
  * in tests.

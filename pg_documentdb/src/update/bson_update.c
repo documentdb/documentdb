@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * src/bson/bson_update.c
+ * src/update/bson_update.c
  *
  * Implementation of the update operation.
  *

@@ -4,7 +4,6 @@
  *
  * src/opclass/bson_gin_composite_core.c
  *
- *
  * Gin operator implementations of BSON for a composite index
  * See also: https://www.postgresql.org/docs/current/gin-extensibility.html
  *

@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/planner/geospatial_query_operator.c
+ * src/geospatial/geospatial_query_operator.c
  *
  * Implementation of BSON geospatial query to PostGis operators and function conversion.
  *

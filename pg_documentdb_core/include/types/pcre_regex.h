@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/utils/pcre_regex.h
+ * include/types/pcre_regex.h
  *
  * Utilities for PCRE Regex evaluation
  *

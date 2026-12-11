@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * include/planner/documentdb_plan_cache.h
+ * include/infrastructure/documentdb_plan_cache.h
  *
  * Common declarations for the pg_documentdb plan cache.
  *

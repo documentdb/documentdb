@@ -1,8 +1,9 @@
 
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/commands/connection_management.c
+ * src/infrastructure/connection_management.c
  *
  * Functions and callbacks related with connection management.
  *

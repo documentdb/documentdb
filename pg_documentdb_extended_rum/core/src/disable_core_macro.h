@@ -3,7 +3,8 @@
  * disable_core_macro.h
  *	  Support including tuplesort.c from postgresql core code.
  *
- * Portions Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Portions Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  * Copyright (c) 2022, Postgres Professional
  *
  *-------------------------------------------------------------------------

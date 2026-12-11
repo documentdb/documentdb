@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
- * Licensed under the MIT License.
- * SPDX-License-Identifier: MIT
+ * Licensed under the MIT License
  *
- * src/schema_validation.h
+ * include/schema_validation/schema_validation.h
  *
  * Common declarations for schema validation functions.
  *

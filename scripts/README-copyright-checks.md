@@ -4,7 +4,6 @@ Run from the DocumentDB source root with Python 3.8 or newer:
 
 ```sh
 python3 scripts/check_oss_copyright.py --check
-python3 scripts/check_oss_copyright.py --languages shell makefile python sql rust
 python3 scripts/check_oss_copyright.py --fix
 ```
 
@@ -35,7 +34,4 @@ python3 scripts/test_check_oss_copyright.py -v
 ```
 
 The copyright workflow runs these quality gates on Python 3.8 and 3.12.
-During a staged migration, source enforcement is enabled per language as its
-headers are normalized; the `--languages` example above matches the languages
-CI currently checks. Do not replace the workflow's selected languages with an
-unrestricted check until the remaining source batches are ready.
+CI checks every supported language without `--languages`.

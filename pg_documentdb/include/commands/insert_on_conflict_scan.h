@@ -1,5 +1,6 @@
 /*-------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * include/commands/insert_on_conflict_scan.h
  *

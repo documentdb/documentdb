@@ -1,9 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
- * Licensed under the MIT License. See LICENSE in the project root for license information.
- * SPDX-License-Identifier: MIT
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
- * src/sharding.c
+ * src/sharding/sharding.c
  *
  * Implementation of sharding functions.
  *

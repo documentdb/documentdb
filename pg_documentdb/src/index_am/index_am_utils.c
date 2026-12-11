@@ -1,8 +1,8 @@
 /*-------------------------------------------------------------------------
- * Copyright (c) Microsoft Corporation.  All rights reserved.
+ * Copyright (c) Microsoft Corporation.
+ * Licensed under the MIT License
  *
  * src/index_am/index_am_utils.c
- *
  *
  * Utlities for alternate index access methods
  *
