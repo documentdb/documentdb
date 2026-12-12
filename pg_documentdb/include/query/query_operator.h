@@ -121,12 +121,10 @@ typedef struct BsonQueryOperatorContext
 	bool skipObjectArrayFilter;
 
 	/*
-	 * When true, skip coercing _id field expressions to OpExpr for btree
-	 * operators ($eq, $gt, $gte, $lt, $lte). Used when operating on the
-	 * base table so that _id pushdown is handled via support function
-	 * instead of coerced OpExpr. Does not affect $in SAOP generation.
+	 * Base collection Var number for object_id support calls. Keep zero for
+	 * transformed documents and while parsing negated children.
 	 */
-	bool skipIdBtreeCoercion;
+	Index objectIdVarno;
 } BsonQueryOperatorContext;
 
 Var * MakeSimpleDocumentVar(void);
@@ -162,7 +160,8 @@ Expr * CreateShardKeyFiltersForQuery(const bson_value_t *queryDocument, pgbson *
 List * AddShardKeyQual(List *quals, Expr *documentExpr, pgbson *shardKeyBson,
 					   Index collectionVarno);
 Expr * CreateIdFilterForQuery(List *existingQuals,
-							  Index collectionVarno, bool *isCollationAware,
+							  Index collectionVarno, Index objectIdVarno,
+							  bool *isCollationAware,
 							  bool *isPointRead, bool *hasObjectIdFuncExprs);
 Expr * MakeSimpleIdExpr(const bson_value_t *filterValue, Index collectionVarno, Oid
 						operatorId);

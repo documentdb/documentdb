@@ -191,6 +191,366 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ 
    Filter: (document @~ '{ "_id" : { "$regularExpression" : { "pattern" : "^ab", "options" : "" } } }'::bson)
 (3 rows)
 
+-- Regex alternatives in $in require matching, not native equality to a regex value.
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_in(document, object_id, '{ "_id": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] }')
+ORDER BY object_id;
+                          document
+-------------------------------------------------------------
+ { "_id" : "abc", "a" : { "$numberInt" : "60" }, "b" : "u" }
+ { "_id" : "def", "a" : { "$numberInt" : "70" }, "b" : "t" }
+(2 rows)
+
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_in(document, object_id, '{ "_id": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] }')
+$cmd$);
+                                                   run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001
+   Index Cond: (shard_key_value = '25860001'::bigint)
+   Filter: (document @*= '{ "_id" : [ { "$regularExpression" : { "pattern" : "^ab", "options" : "" } }, "def" ] }'::bson)
+(3 rows)
+
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$in": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] } }, "sort": { "_id": 1 } }');
+                          document
+-------------------------------------------------------------
+ { "_id" : "abc", "a" : { "$numberInt" : "60" }, "b" : "u" }
+ { "_id" : "def", "a" : { "$numberInt" : "70" }, "b" : "t" }
+(2 rows)
+
+-- A scalar ID remains indexable under collation; string IDs retain runtime matching.
+SET documentdb_core.enableCollation TO on;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }');
+                                   document
+------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "30" }, "b" : "z" }
+(1 row)
+
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001 collection
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "$or": [{ "_id": 3 }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001 collection
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$not": { "$ne": 3 } } }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001 collection
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$not": { "$ne": "ABC" } } }, "collation": { "locale": "en", "strength": 2 } }');
+                          document
+-------------------------------------------------------------
+ { "_id" : "abc", "a" : { "$numberInt" : "60" }, "b" : "u" }
+(1 row)
+
+-- A serialized collation must remain authoritative when the planning session disables collation.
+SET documentdb_core.enableCollation TO off;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": "ABC", "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+                               run_explain_and_trim
+-----------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001
+   Index Cond: (shard_key_value = '25860001'::bigint)
+   Filter: (document @= '{ "_id" : "ABC", "collation" : "en-u-ks-level2" }'::bson)
+(3 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": 3, "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+RESET documentdb_core.enableCollation;
+-- Transformed documents cannot use the base collection's object_id column.
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_pipeline('id_push_db',
+    '{ "aggregate": "test_coll", "pipeline": [
+        { "$unwind": { "path": "$items", "preserveNullAndEmptyArrays": true } },
+        { "$match": { "_id": { "$gte": 3 } } },
+        { "$group": { "_id": "$a" } }
+    ], "cursor": {} }')
+$cmd$);
+                                                                    run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ HashAggregate
+   Group Key: bson_expression_get(agg_stage_2.document, '{ "" : "$a" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   ->  Subquery Scan on agg_stage_2
+         Filter: (agg_stage_2.document #>= '{ "_id" : { "$numberInt" : "3" } }'::bsonquery)
+         ->  ProjectSet
+               ->  Bitmap Heap Scan on documents_25860001 collection
+                     Recheck Cond: (shard_key_value = '25860001'::bigint)
+                     ->  Bitmap Index Scan on _id_
+                           Index Cond: (shard_key_value = '25860001'::bigint)
+(9 rows)
+
+ROLLBACK;
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_pipeline('id_push_db',
+    '{ "aggregate": "test_coll", "pipeline": [
+        { "$match": { "$or": [{ "_id": { "$gte": 3 } }, { "a": 20 }] } }
+    ], "cursor": {} }')
+$cmd$);
+                                                       run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documents_25860001 collection
+   Recheck Cond: (shard_key_value = '25860001'::bigint)
+   Filter: ((document @>= '{ "_id" : { "$numberInt" : "3" } }'::bson) OR (document @= '{ "a" : { "$numberInt" : "20" } }'::bson))
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (shard_key_value = '25860001'::bigint)
+(5 rows)
+
+ROLLBACK;
+------------------------------------------------------------
+-- Section 1f: Statistics-gated lookup costs
+------------------------------------------------------------
+-- Lookup cost changes require collection statistics and must not hide residual filters.
+SET documentdb.enable_primary_key_lookup_estimates TO on;
+SET documentdb.enableCompositeIndexPlanner TO off;
+SET documentdb.enablePerCollectionPlannerStatistics TO on;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('id_push_db',
+    '{ "createIndexes": "test_coll", "indexes": [{ "key": { "b": 1 }, "name": "idx_cost_stats" }] }', true);
+                                                                                                   create_indexes_non_concurrently
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.coll_mod('id_push_db', 'test_coll', '{ "collMod": "test_coll", "enableStats": true }');
+             coll_mod
+-----------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+ANALYZE documentdb_data.documents_25860001;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.00..0.00 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": { "$in": [1, 3, 5] } }'
+$cmd$);
+                                                                                              run_explain_and_trim
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.00..0.00 rows=3 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = ANY (ARRAY['{ "" : { "$numberInt" : "1" } }'::bson, '{ "" : { "$numberInt" : "3" } }'::bson, '{ "" : { "$numberInt" : "5" } }'::bson])))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.14..8.16 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+   Filter: (document @= '{ "a" : { "$numberInt" : "31" } }'::bson)
+(3 rows)
+
+ROLLBACK;
+-- Disabling the estimate policy retains native costs for an exact lookup.
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.14..8.16 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": { "$gt": 3, "$lt": 6 } }'
+$cmd$);
+                                                                                                                                                 run_explain_and_trim
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.14..8.17 rows=5 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id > '{ "" : { "$numberInt" : "3" } }'::bson) AND (object_id <= '{ "" : { "$numberDouble" : "Infinity" } }'::bson) AND (object_id < '{ "" : { "$numberInt" : "6" } }'::bson) AND (object_id >= '{ "" : { "$numberDouble" : "-Infinity" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb_core.enableBsonSelectivityFromBtreeStats TO on;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001 collection
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb_core.enableBsonSelectivityFromBtreeStats TO on;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": 3, "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.00..0.00 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+   Filter: (document @= '{ "a" : { "$numberInt" : "31" } }'::bson)
+(3 rows)
+
+ROLLBACK;
+SELECT documentdb_api.coll_mod('id_push_db', 'test_coll', '{ "collMod": "test_coll", "enableStats": false }');
+             coll_mod
+-----------------------------------
+ { "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.14..8.16 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.14..8.16 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+   Filter: (document @= '{ "a" : { "$numberInt" : "31" } }'::bson)
+(3 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860001  (cost=0.00..0.00 rows=1 width=22)
+   Index Cond: ((shard_key_value = '25860001'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+   Filter: (document @= '{ "a" : { "$numberInt" : "31" } }'::bson)
+(3 rows)
+
+ROLLBACK;
+CALL documentdb_api.drop_indexes('id_push_db',
+    '{ "dropIndexes": "test_coll", "index": "idx_cost_stats" }');
+                          retval
+----------------------------------------------------------
+ { "ok" : true, "nIndexesWas" : { "$numberLong" : "2" } }
+(1 row)
+
+RESET documentdb.enableCompositeIndexPlanner;
+RESET documentdb.enablePerCollectionPlannerStatistics;
+RESET documentdb.enable_primary_key_lookup_estimates;
 ------------------------------------------------------------
 -- Section 2: Bitmap scan fallback
 ------------------------------------------------------------
@@ -1558,3 +1918,171 @@ SELECT documentdb_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF
    Filter: ((document @= '{ "k_comp" : { "$numberInt" : "1" } }'::bson) AND (document @<= '{ "_id" : { "$numberInt" : "20" } }'::bson))
 (2 rows)
 
+------------------------------------------------------------
+-- Section 10: Branch-local ID pushdown for OR
+------------------------------------------------------------
+-- Keep selective B-tree bounds inside each branch and recheck its other predicates.
+SELECT count(*) FROM (
+    SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds',
+        format('{ "_id": %s, "a": %s }', g, g)::bson)
+    FROM generate_series(1, 2000) g
+) inserted;
+NOTICE:  creating collection
+ count
+-------
+  2000
+(1 row)
+
+SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds', '{ "_id": "ABC", "a": 1 }');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds', '{ "_id": "def", "a": 2 }');
+                              insert_one
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.compact('{ "compact": "or_id_bounds", "$db": "id_push_db", "mode": "updateStats" }');
+                                    compact
+--------------------------------------------------------------------------------
+ { "ok" : { "$numberDouble" : "1.0" }, "bytesFreed" : { "$numberLong" : "0" } }
+(1 row)
+
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 1 }, { "_id": 2, "a": 2 }] } }')
+$cmd$);
+                                                                                                                    run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documents_25860016 collection
+   Recheck Cond: (((shard_key_value = '25860016'::bigint) AND (document @= '{ "_id" : { "$numberInt" : "1" } }'::bson)) OR ((shard_key_value = '25860016'::bigint) AND (document @= '{ "_id" : { "$numberInt" : "2" } }'::bson)))
+   Filter: (((document @= '{ "_id" : { "$numberInt" : "1" } }'::bson) AND (document @= '{ "a" : { "$numberInt" : "1" } }'::bson)) OR ((document @= '{ "_id" : { "$numberInt" : "2" } }'::bson) AND (document @= '{ "a" : { "$numberInt" : "2" } }'::bson)))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on _id_
+               Index Cond: ((shard_key_value = '25860016'::bigint) AND (object_id = '{ "" : { "$numberInt" : "1" } }'::bson))
+         ->  Bitmap Index Scan on _id_
+               Index Cond: ((shard_key_value = '25860016'::bigint) AND (object_id = '{ "" : { "$numberInt" : "2" } }'::bson))
+(8 rows)
+
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 1 }, { "_id": 2, "a": 2 }] }, "sort": { "_id": 1 } }');
+                             document
+------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" } }
+(2 rows)
+
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 2 }, { "_id": 2, "a": 1 }] } }');
+ document
+----------
+(0 rows)
+
+-- Each range branch retains its type bracket, excluding the string IDs.
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": { "$lt": 3 } }, { "_id": { "$gt": 1998 } }] } }')
+$cmd$);
+                                                                                                        run_explain_and_trim
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documents_25860016 collection
+   Recheck Cond: (((shard_key_value = '25860016'::bigint) AND (document @< '{ "_id" : { "$numberInt" : "3" } }'::bson)) OR ((shard_key_value = '25860016'::bigint) AND (document @> '{ "_id" : { "$numberInt" : "1998" } }'::bson)))
+   Filter: ((document @< '{ "_id" : { "$numberInt" : "3" } }'::bson) OR (document @> '{ "_id" : { "$numberInt" : "1998" } }'::bson))
+   ->  BitmapOr
+         ->  Bitmap Index Scan on _id_
+               Index Cond: ((shard_key_value = '25860016'::bigint) AND (object_id < '{ "" : { "$numberInt" : "3" } }'::bson) AND (object_id >= '{ "" : { "$numberDouble" : "-Infinity" } }'::bson))
+         ->  Bitmap Index Scan on _id_
+               Index Cond: ((shard_key_value = '25860016'::bigint) AND (object_id > '{ "" : { "$numberInt" : "1998" } }'::bson) AND (object_id <= '{ "" : { "$numberDouble" : "Infinity" } }'::bson))
+(8 rows)
+
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": { "$lt": 3 } }, { "_id": { "$gt": 1998 } }] }, "sort": { "_id": 1 } }');
+                                document
+------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } }
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "2" } }
+ { "_id" : { "$numberInt" : "1999" }, "a" : { "$numberInt" : "1999" } }
+ { "_id" : { "$numberInt" : "2000" }, "a" : { "$numberInt" : "2000" } }
+(4 rows)
+
+-- Collated string branches must not acquire binary object_id bounds.
+SET documentdb_core.enableCollation TO on;
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": "abc", "a": 1 }, { "_id": "DEF", "a": 2 }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                                                                                                                   run_explain_and_trim
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documents_25860016 collection
+   Recheck Cond: (shard_key_value = '25860016'::bigint)
+   Filter: (((document @= '{ "_id" : "abc", "collation" : "en-u-ks-level2" }'::bson) AND (document @= '{ "a" : { "$numberInt" : "1" }, "collation" : "en-u-ks-level2" }'::bson)) OR ((document @= '{ "_id" : "DEF", "collation" : "en-u-ks-level2" }'::bson) AND (document @= '{ "a" : { "$numberInt" : "2" }, "collation" : "en-u-ks-level2" }'::bson)))
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (shard_key_value = '25860016'::bigint)
+(5 rows)
+
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": "abc", "a": 1 }, { "_id": "DEF", "a": 2 }] }, "collation": { "locale": "en", "strength": 2 }, "sort": { "_id": 1 } }');
+                    document
+-------------------------------------------------
+ { "_id" : "ABC", "a" : { "$numberInt" : "1" } }
+ { "_id" : "def", "a" : { "$numberInt" : "2" } }
+(2 rows)
+
+RESET documentdb_core.enableCollation;
+------------------------------------------------------------
+-- Section 11: Known problem with forcing PK over a compound index
+------------------------------------------------------------
+SELECT documentdb_api_internal.create_indexes_non_concurrently('id_push_db',
+    '{ "createIndexes": "or_id_bounds", "indexes": [{ "key": { "_id": 1, "a": 1 }, "name": "idx_id_a" }] }', true);
+                                                                                                   create_indexes_non_concurrently
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+-- TODO: Retain a competing path that covers the ID and additional predicates.
+-- The forced PK fetches _id=3 only to reject a=31; the hinted compound index
+-- rejects the row before fetching it from the heap.
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO on;
+SET LOCAL documentdb.enableCompositeIndexPlanner TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "_id": 3, "a": 31 } }')
+$cmd$);
+                                               run_explain_and_trim
+------------------------------------------------------------------------------------------------------------------
+ Index Scan using _id_ on documents_25860016 collection (actual rows=0 loops=1)
+   Index Cond: ((shard_key_value = '25860016'::bigint) AND (object_id = '{ "" : { "$numberInt" : "3" } }'::bson))
+   Filter: (document #= '{ "a" : { "$numberInt" : "31" } }'::bsonquery)
+   Rows Removed by Filter: 1
+(4 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO on;
+SET LOCAL documentdb.enableCompositeIndexPlanner TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "_id": 3, "a": 31 }, "hint": "idx_id_a" }')
+$cmd$);
+                                                         run_explain_and_trim
+--------------------------------------------------------------------------------------------------------------------------------------
+ Index Scan using idx_id_a on documents_25860016 collection (actual rows=0 loops=1)
+   Index Cond: ((document @= '{ "_id" : { "$numberInt" : "3" } }'::bson) AND (document @= '{ "a" : { "$numberInt" : "31" } }'::bson))
+(2 rows)
+
+ROLLBACK;

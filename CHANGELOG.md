@@ -7,6 +7,7 @@
 * Exempt gateway connections from IPv4 loopback (`127.0.0.0/8`) and IPv6 loopback (`::1`) peers from connection capacity, connection-rate limits, and runtime connection tracking; retain connection limits for non-loopback TCP peers and Unix-domain sockets. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 2 -->
+* Fix regex `$in` matching, collation handling, predicate construction including OR-branch index bounds, and point-read bounds with `documentdb.enable_support_function_id_pushdown` enabled; gate lookup cost overrides on planner statistics and default-on `documentdb.enable_primary_key_lookup_estimates`, keeping ID support pushdown default off. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 3 -->
 * Fix `$dateFromString` dropping leading zeros from milliseconds (for example parsing `.005` and `.05` as 500 ms instead of 5 ms and 50 ms), which also made `$dateToString` output fail to round-trip. *[Bugfix]*([#854](https://github.com/documentdb/documentdb/issues/854))

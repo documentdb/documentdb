@@ -28,6 +28,7 @@
 
 static bool SetPointReadQualsOnIndexScan(IndexScan *indexScan, Expr *queryQuals);
 static List * FormatProjections(List *targetEntries);
+static Expr * CreateObjectIdIndexQual(Expr *bound);
 
 extern bool EnableSupportFunctionIdPushdown;
 
@@ -194,10 +195,16 @@ FormatProjections(List *targetEntries)
 }
 
 
+/*
+ * An ID equality selects the point-read key, but it does not replace other ID
+ * predicates. Retain their bounds in the index scan and keep lossy predicates
+ * as runtime filters instead of discarding bounds or skipping regex rechecks.
+ */
 static bool
 TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 						Expr **objectIdExp, Expr **objectIdOrigExp,
-						Expr **shardKeyExp, Expr **shardKeyOrigExp)
+						Expr **shardKeyExp, Expr **shardKeyOrigExp,
+						List **additionalIndexQuals, List **additionalIndexQualsOrig)
 {
 	ListCell *cell;
 	foreach(cell, quals)
@@ -323,14 +330,17 @@ TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 						continue;
 					}
 
-					/* Check for the object_id equal function and convert it to the object_id opExpr for Point Lookup. */
 					if (EnableSupportFunctionIdPushdown &&
-						IsClusterVersionAtleast(DocDB_V0, 112, 1) &&
-						funcExpr->funcid == BsonEqualMatchObjectIdRuntimeFunctionId())
+						list_length(funcExpr->args) == 3)
 					{
-						if (*objectIdExp != NULL)
+						const ObjectIdMongoOperatorInfo *objectIdOp =
+							GetObjectIdMongoIndexOperatorByPostgresFuncId(
+								funcExpr->funcid);
+						if (objectIdOp->queryOperator.operatorType ==
+							QUERY_OPERATOR_UNKNOWN)
 						{
-							return false;
+							*queryRuntimeClauses = lappend(*queryRuntimeClauses, expr);
+							continue;
 						}
 
 						pgbsonelement queryElement;
@@ -340,34 +350,54 @@ TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 						if (ExtractExprsForObjectIdFunction(funcExpr, &queryElement,
 															&objectIdVar,
 															&documentVar, &queryValue,
-															allowCollation))
+															allowCollation) &&
+							objectIdVar->varno == 1 && objectIdVar->varlevelsup == 0 &&
+							objectIdVar->varattno ==
+							DOCUMENT_DATA_TABLE_OBJECT_ID_VAR_ATTR_NUMBER &&
+							documentVar->varno == 1 && documentVar->varlevelsup == 0 &&
+							documentVar->varattno ==
+							DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER)
 						{
-							Var *newIndexVar = makeVar(INDEX_VAR, 2, BsonTypeId(), -1,
-													   InvalidOid, 0);
-							pgbson *qualValue = BsonValueToDocumentPgbson(
-								&queryElement.bsonValue);
-							Const *documentIdConst = makeConst(BsonTypeId(), -1,
-															   InvalidOid, -1,
-															   PointerGetDatum(qualValue),
-															   false, false);
-							OpExpr *newObjectIdExp = (OpExpr *) make_opclause(
-								BsonEqualOperatorId(), BOOLOID, false,
-								(Expr *)
-								newIndexVar,
-								(Expr *)
-								documentIdConst, InvalidOid,
-								InvalidOid);
-							newObjectIdExp->opfuncid = BsonEqualFunctionOid();
-							*objectIdExp = (Expr *) newObjectIdExp;
+							BsonIndexStrategy strategy =
+								objectIdOp->indexOperator.indexStrategy;
+							bool lossy;
+							List *bounds = GetBtreeObjectIdBounds(strategy,
+																  &queryElement.bsonValue,
+																  objectIdVar->varno,
+																  &lossy);
+							if (bounds != NIL)
+							{
+								if (strategy == BSON_INDEX_STRATEGY_DOLLAR_EQUAL)
+								{
+									if (*objectIdExp != NULL)
+									{
+										return false;
+									}
 
-							/* objectIdOrigExp is the indexpath->indexqualorig, which is the original expression that was used to generate the indexqual (this is derived from it). Explain shows indexqualorig as the original index condition.
-							 * Given that we are replacing the original funcExpr with a new opExpr, we also update the indexqualorig to point to the new opExpr for consitency.
-							 * However the indexqualorig is the runtime expression, so we need to use the runtime vars, not the index vars.
-							 */
-							OpExpr *origOpExpr = copyObject(newObjectIdExp);
-							origOpExpr->args = list_make2(objectIdVar, documentIdConst);
-							*objectIdOrigExp = (Expr *) origOpExpr;
-							continue;
+									*objectIdOrigExp = linitial(bounds);
+									*objectIdExp = CreateObjectIdIndexQual(
+										*objectIdOrigExp);
+								}
+								else
+								{
+									ListCell *boundCell;
+									foreach(boundCell, bounds)
+									{
+										Expr *bound = lfirst(boundCell);
+										*additionalIndexQuals =
+											lappend(*additionalIndexQuals,
+													CreateObjectIdIndexQual(bound));
+									}
+
+									*additionalIndexQualsOrig =
+										list_concat(*additionalIndexQualsOrig, bounds);
+								}
+
+								if (!lossy)
+								{
+									continue;
+								}
+							}
 						}
 					}
 				}
@@ -383,7 +413,9 @@ TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 				{
 					if (!TraverseQualsAndExtract(boolExpr->args, queryRuntimeClauses,
 												 objectIdExp, objectIdOrigExp,
-												 shardKeyExp, shardKeyOrigExp))
+												 shardKeyExp, shardKeyOrigExp,
+												 additionalIndexQuals,
+												 additionalIndexQualsOrig))
 					{
 						return false;
 					}
@@ -409,6 +441,34 @@ TraverseQualsAndExtract(List *quals, List **queryRuntimeClauses,
 
 
 /*
+ * Copy the expression node before replacing its table Var with an index-column
+ * Var; indexqualorig must keep the table reference for EXPLAIN. Share the
+ * immutable bound value instead of copying its BSON or array payload.
+ */
+static Expr *
+CreateObjectIdIndexQual(Expr *bound)
+{
+	Var *indexVar = makeVar(INDEX_VAR, 2, BsonTypeId(), -1, InvalidOid, 0);
+	if (IsA(bound, OpExpr))
+	{
+		OpExpr *original = (OpExpr *) bound;
+		original->opfuncid = get_opcode(original->opno);
+		OpExpr *indexQual = makeNode(OpExpr);
+		*indexQual = *original;
+		indexQual->args = list_make2(indexVar, lsecond(original->args));
+		return (Expr *) indexQual;
+	}
+
+	Assert(IsA(bound, ScalarArrayOpExpr));
+	ScalarArrayOpExpr *original = (ScalarArrayOpExpr *) bound;
+	ScalarArrayOpExpr *indexQual = makeNode(ScalarArrayOpExpr);
+	*indexQual = *original;
+	indexQual->args = list_make2(indexVar, lsecond(original->args));
+	return (Expr *) indexQual;
+}
+
+
+/*
  * Scan quals and ensure that there's a point read in there.
  * returns false if it couldn't form a point read plan.
  */
@@ -416,6 +476,8 @@ static bool
 SetPointReadQualsOnIndexScan(IndexScan *indexScan, Expr *queryQuals)
 {
 	List *runtimeClauses = NIL;
+	List *additionalIndexQuals = NIL;
+	List *additionalIndexQualsOrig = NIL;
 	List *quals = make_ands_implicit(queryQuals);
 
 	Expr *objectIdExpr = NULL;
@@ -425,7 +487,8 @@ SetPointReadQualsOnIndexScan(IndexScan *indexScan, Expr *queryQuals)
 
 	if (!TraverseQualsAndExtract(quals, &runtimeClauses, &objectIdExpr,
 								 &objectIdOriginalExpr, &shardKeyExpr,
-								 &shardKeyOriginalExpr))
+								 &shardKeyOriginalExpr, &additionalIndexQuals,
+								 &additionalIndexQualsOrig))
 	{
 		return false;
 	}
@@ -437,7 +500,9 @@ SetPointReadQualsOnIndexScan(IndexScan *indexScan, Expr *queryQuals)
 	}
 
 	indexScan->scan.plan.qual = runtimeClauses;
-	indexScan->indexqual = list_make2(shardKeyExpr, objectIdExpr);
-	indexScan->indexqualorig = list_make2(shardKeyOriginalExpr, objectIdOriginalExpr);
+	indexScan->indexqual = list_concat(list_make2(shardKeyExpr, objectIdExpr),
+									   additionalIndexQuals);
+	indexScan->indexqualorig = list_concat(
+		list_make2(shardKeyOriginalExpr, objectIdOriginalExpr), additionalIndexQualsOrig);
 	return true;
 }

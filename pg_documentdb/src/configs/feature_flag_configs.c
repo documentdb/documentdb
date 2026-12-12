@@ -412,6 +412,10 @@ bool EnableDistinctScanForOrderedGroupFirst =
 #define DEFAULT_ENABLE_SUPPORT_FUNCTION_ID_PUSHDOWN false
 bool EnableSupportFunctionIdPushdown = DEFAULT_ENABLE_SUPPORT_FUNCTION_ID_PUSHDOWN;
 
+/* Added on v1.4, enabled on v1.4, remove after v1.6 */
+#define DEFAULT_ENABLE_PRIMARY_KEY_LOOKUP_ESTIMATES true
+bool EnablePrimaryKeyLookupEstimates = DEFAULT_ENABLE_PRIMARY_KEY_LOOKUP_ESTIMATES;
+
 /* Added on v1.2, enabled on v1.2, remove after v1.4 */
 #define DEFAULT_ENABLE_SUPPORT_OBJECT_ID_FUNCTION_PFE_PUSHDOWN true
 bool EnableSupportObjectIdFunctionPfePushdown =
@@ -1913,6 +1917,17 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 		NULL,
 		&EnableSupportFunctionIdPushdown,
 		DEFAULT_ENABLE_SUPPORT_FUNCTION_ID_PUSHDOWN,
+		PGC_USERSET,
+		0,
+		NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_primary_key_lookup_estimates", newGucPrefix),
+		gettext_noop(
+			"Whether primary-key lookup costs and selectivity are adjusted after runtime filter trimming."),
+		NULL,
+		&EnablePrimaryKeyLookupEstimates,
+		DEFAULT_ENABLE_PRIMARY_KEY_LOOKUP_ESTIMATES,
 		PGC_USERSET,
 		0,
 		NULL, NULL, NULL);

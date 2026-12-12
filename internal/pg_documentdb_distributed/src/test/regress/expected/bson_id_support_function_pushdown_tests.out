@@ -1635,3 +1635,116 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($explain$ EXPLAI
 (7 rows)
 
 COMMIT;
+-- Numeric ID bounds and collated string fallback must survive worker planning.
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3, "a": 30 }, "collation": { "locale": "en", "strength": 2 } }');
+                             document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "30" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_unsharded", "filter": { "_id": "ABC" }, "collation": { "locale": "en", "strength": 2 } }');
+                          document
+---------------------------------------------------------------------
+ { "_id" : "abc", "a" : { "$numberInt" : "60" }, "b" : "u" }
+(1 row)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3, "a": 30 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                                run_explain_and_trim
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Index Scan using _id_ on documents_25860003_258600018 collection
+               Index Cond: ((shard_key_value = '-4970023665459033743'::bigint) AND (object_id OPERATOR(documentdb_core.=) '{ "" : { "$numberInt" : "3" } }'::documentdb_core.bson))
+               Filter: (document OPERATOR(documentdb_api_catalog.@=) '{ "a" : { "$numberInt" : "30" }, "collation" : "en-u-ks-level2" }'::documentdb_core.bson)
+(8 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_unsharded", "filter": { "_id": "ABC" }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                              run_explain_and_trim
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Node: host=localhost port=58070 dbname=regression
+         ->  Bitmap Heap Scan on documents_25860001_258600002 collection
+               Recheck Cond: (shard_key_value = '25860001'::bigint)
+               Filter: (document OPERATOR(documentdb_api_catalog.@=) '{ "_id" : "ABC", "collation" : "en-u-ks-level2" }'::documentdb_core.bson)
+               ->  Bitmap Index Scan on _id_
+                     Index Cond: (shard_key_value = '25860001'::bigint)
+(10 rows)
+
+ROLLBACK;
+-- Single-document mutations must find a shard by ID without duplicate physical ID filters.
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT documentdb_api.update('id_push_dist_db',
+    '{ "update": "test_sharded_by_a", "updates": [{ "q": { "_id": 3 }, "u": { "$set": { "b": "updated" } } }] }');
+                                                               update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT documentdb_api.delete('id_push_dist_db',
+    '{ "delete": "test_sharded_by_a", "deletes": [{ "q": { "_id": 5 }, "limit": 1 }] }');
+                                         delete
+---------------------------------------------------------------------
+ ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": { "$in": [3, 4, 5] } }, "sort": { "_id": 1 } }');
+                                      document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "30" }, "b" : "updated" }
+ { "_id" : { "$numberInt" : "4" }, "a" : { "$numberInt" : "40" } }
+(2 rows)
+
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT documentdb_api.update('id_push_dist_db',
+    '{ "update": "test_sharded_by_a", "updates": [{ "q": { "_id": 3 }, "u": { "$set": { "b": "updated" } } }] }');
+                                                               update
+---------------------------------------------------------------------
+ ("{ ""ok"" : { ""$numberDouble"" : ""1.0"" }, ""nModified"" : { ""$numberInt"" : ""1"" }, ""n"" : { ""$numberInt"" : ""1"" } }",t)
+(1 row)
+
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3 } }');
+                                      document
+---------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "3" }, "a" : { "$numberInt" : "30" }, "b" : "updated" }
+(1 row)
+
+ROLLBACK;

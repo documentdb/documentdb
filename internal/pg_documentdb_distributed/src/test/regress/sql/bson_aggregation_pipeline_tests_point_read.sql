@@ -144,3 +144,60 @@ $cmd$);
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_find('agg_db', '{ "find": "aggregation_find_point_read", "filter": { "$and": [ { "_id": "2" }, { "_id": { "$regex": "^\\d+" } } ] } }')
 $cmd$);
+
+-- Additional ID bounds belong in the fast point-read index scan, except lossy predicates.
+-- Session settings keep these statements eligible for direct-shard point-read planning.
+SELECT documentdb_api.insert_one('agg_db', 'aggregation_find_point_read', '{ "_id": "abc" }');
+SET documentdb.enable_support_function_id_pushdown TO on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$gte": "2", "$lte": "2" } }] } }')
+$cmd$);
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$gt": 1 } }] } }')
+$cmd$);
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": ["1", "2"] } }] } }')
+$cmd$);
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$regex": "^2[0-9]" } }] } }')
+$cmd$);
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": [{ "$regularExpression": { "pattern": "^2", "options": "" } }, "3"] } }] } }')
+$cmd$);
+SET documentdb.enable_support_function_id_pushdown TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": ["1", "2"] } }] } }')
+$cmd$);
+SET documentdb.enable_support_function_id_pushdown TO on;
+-- OR-branch equalities do not make the whole query a point read.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "$or": [{ "_id": "1", "int": 10 }, { "_id": "2", "double": 2.0 }] } }')
+$cmd$);
+-- An unconditional ID equality remains a point read beside the OR.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$or": [{ "_id": "1", "int": 10 }, { "_id": "2", "double": 2.0 }] } }')
+$cmd$);
+SET documentdb_core.enableCollation TO on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "ABC", "$and": [{ "_id": { "$gte": "abc" } }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+RESET documentdb_core.enableCollation;
+RESET documentdb.enable_support_function_id_pushdown;

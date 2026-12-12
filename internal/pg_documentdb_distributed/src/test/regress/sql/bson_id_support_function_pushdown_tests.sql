@@ -345,3 +345,56 @@ SELECT documentdb_distributed_test_helpers.run_explain_and_trim($explain$ EXPLAI
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_dist_db', '{ "find": "pfe_negative_exists", "filter": { "k_single": 1, "_id": { "$lte": 20 } } }') $explain$) AS "QUERY PLAN";
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_dist_db', '{ "find": "pfe_negative_exists", "filter": { "k_comp": 1, "_id": { "$lte": 20 } } }') $explain$) AS "QUERY PLAN";
 COMMIT;
+
+-- Numeric ID bounds and collated string fallback must survive worker planning.
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3, "a": 30 }, "collation": { "locale": "en", "strength": 2 } }');
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_unsharded", "filter": { "_id": "ABC" }, "collation": { "locale": "en", "strength": 2 } }');
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3, "a": 30 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SET LOCAL enable_seqscan TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_unsharded", "filter": { "_id": "ABC" }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+
+-- Single-document mutations must find a shard by ID without duplicate physical ID filters.
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO on;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT documentdb_api.update('id_push_dist_db',
+    '{ "update": "test_sharded_by_a", "updates": [{ "q": { "_id": 3 }, "u": { "$set": { "b": "updated" } } }] }');
+SELECT documentdb_api.delete('id_push_dist_db',
+    '{ "delete": "test_sharded_by_a", "deletes": [{ "q": { "_id": 5 }, "limit": 1 }] }');
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": { "$in": [3, 4, 5] } }, "sort": { "_id": 1 } }');
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL citus.propagate_set_commands TO 'local';
+SELECT documentdb_api.update('id_push_dist_db',
+    '{ "update": "test_sharded_by_a", "updates": [{ "q": { "_id": 3 }, "u": { "$set": { "b": "updated" } } }] }');
+SELECT document FROM bson_aggregation_find('id_push_dist_db',
+    '{ "find": "test_sharded_by_a", "filter": { "_id": 3 } }');
+ROLLBACK;

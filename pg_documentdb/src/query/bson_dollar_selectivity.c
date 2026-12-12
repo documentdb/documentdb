@@ -1327,6 +1327,8 @@ GetDollarOperatorSelectivity(PlannerInfo *planner, Oid selectivityOpExpr,
  * GetObjectIdOperatorSelectivity computes selectivity for an object_id
  * FuncExpr using PG's built-in selectivity functions (eqsel, scalargtsel, etc.)
  * based on the index strategy derived from the function OID.
+ * The serialized query can include collation metadata; treating it as strictly
+ * one-field BSON rejects valid collated predicates during selectivity planning.
  */
 double
 GetObjectIdOperatorSelectivity(PlannerInfo *planner, Oid funcId,
@@ -1359,7 +1361,7 @@ GetObjectIdOperatorSelectivity(PlannerInfo *planner, Oid funcId,
 	{
 		pgbson *queryBson = DatumGetPgBson(((Const *) querySpecExpr)->constvalue);
 		pgbsonelement queryElement;
-		PgbsonToSinglePgbsonElement(queryBson, &queryElement);
+		PgbsonToSinglePgbsonElementWithCollation(queryBson, &queryElement);
 
 		selectivity = GetCustomStatisticsSelectivity(planner,
 													 operatorInfo->indexOperator.

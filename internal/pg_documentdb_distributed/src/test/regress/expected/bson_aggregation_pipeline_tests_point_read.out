@@ -78,7 +78,7 @@ $cmd$);
 SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
 EXPLAIN (ANALYZE ON, VERBOSE ON, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF) SELECT document FROM bson_aggregation_find('db', '{ "find": "aggregation_find_point_read_noncoll", "filter": { "_id": "2" }}')
 $cmd$);
-                                                                                                                                                         run_explain_and_trim                                                                                                                                                          
+                                                                                                                                                                                       run_explain_and_trim
 ---------------------------------------------------------------------
  Custom Scan (Citus Adaptive)  (cost=0.00..0.00 rows=0 width=0) (actual rows=1 loops=1)
    Output: remote_scan.document
@@ -434,3 +434,125 @@ $cmd$);
    Filter: bson_dollar_regex(collection.document, collection.object_id, '{ "_id" : { "$regularExpression" : { "pattern" : "^\\d+", "options" : "" } } }'::bsonquery)
 (4 rows)
 
+-- Additional ID bounds belong in the fast point-read index scan, except lossy predicates.
+-- Session settings keep these statements eligible for direct-shard point-read planning.
+SELECT documentdb_api.insert_one('agg_db', 'aggregation_find_point_read', '{ "_id": "abc" }');
+                              insert_one
+---------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SET documentdb.enable_support_function_id_pushdown TO on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$gte": "2", "$lte": "2" } }] } }')
+$cmd$);
+                                                                                                                   run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=1 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson) AND (object_id >= '{ "" : "2" }'::bson) AND (object_id < '{ "" : {  } }'::bson) AND (object_id <= '{ "" : "2" }'::bson) AND (object_id >= '{ "" : "" }'::bson))
+(2 rows)
+
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$gt": 1 } }] } }')
+$cmd$);
+                                                                                                   run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=0 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson) AND (object_id > '{ "" : { "$numberInt" : "1" } }'::bson) AND (object_id <= '{ "" : { "$numberDouble" : "Infinity" } }'::bson))
+(2 rows)
+
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": ["1", "2"] } }] } }')
+$cmd$);
+                                                                        run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=1 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson) AND (object_id = ANY (ARRAY['{ "" : "1" }'::bson, '{ "" : "2" }'::bson])))
+(2 rows)
+
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$regex": "^2[0-9]" } }] } }')
+$cmd$);
+                                                                           run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=0 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson) AND (object_id >= '{ "" : "2" }'::bson) AND (object_id < '{ "" : "3" }'::bson))
+   Filter: bson_dollar_regex(document, object_id, '{ "_id" : { "$regularExpression" : { "pattern" : "^2[0-9]", "options" : "" } } }'::bsonquery)
+   Rows Removed by Filter: 1
+(4 rows)
+
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": [{ "$regularExpression": { "pattern": "^2", "options": "" } }, "3"] } }] } }')
+$cmd$);
+                                                               run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=1 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson))
+   Filter: bson_dollar_in(document, object_id, '{ "_id" : [ { "$regularExpression" : { "pattern" : "^2", "options" : "" } }, "3" ] }'::bsonquery)
+(3 rows)
+
+SET documentdb.enable_support_function_id_pushdown TO off;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$and": [{ "_id": { "$in": ["1", "2"] } }] } }')
+$cmd$);
+                                                               run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection  (cost=123123.00..1231230.00 rows=1 width=0) (actual rows=1 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson))
+   Filter: (bson_dollar_in(document, '{ "_id" : [ "1", "2" ] }'::bson) AND (object_id = ANY (ARRAY['{ "" : "1" }'::bson, '{ "" : "2" }'::bson])))
+(3 rows)
+
+SET documentdb.enable_support_function_id_pushdown TO on;
+-- OR-branch equalities do not make the whole query a point read.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "$or": [{ "_id": "1", "int": 10 }, { "_id": "2", "double": 2.0 }] } }')
+$cmd$);
+                                                                                                       run_explain_and_trim
+---------------------------------------------------------------------
+ Seq Scan on documents_4232_423018 collection (actual rows=2 loops=1)
+   Filter: (((document @= '{ "_id" : "1" }'::bson) AND (document @= '{ "int" : { "$numberInt" : "10" } }'::bson)) OR ((document @= '{ "_id" : "2" }'::bson) AND (document @= '{ "double" : { "$numberDouble" : "2.0" } }'::bson)))
+   Rows Removed by Filter: 2
+(3 rows)
+
+-- An unconditional ID equality remains a point read beside the OR.
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "2", "$or": [{ "_id": "1", "int": 10 }, { "_id": "2", "double": 2.0 }] } }')
+$cmd$);
+                                                                                                                                        run_explain_and_trim
+---------------------------------------------------------------------
+ Index Scan using _id_ on documents_4232_423018 collection (actual rows=1 loops=1)
+   Index Cond: ((shard_key_value = '4232'::bigint) AND (object_id = '{ "" : "2" }'::bson))
+   Filter: ((bson_dollar_eq(document, object_id, '{ "_id" : "1" }'::bsonquery) AND (document #= '{ "int" : { "$numberInt" : "10" } }'::bsonquery)) OR (bson_dollar_eq(document, object_id, '{ "_id" : "2" }'::bsonquery) AND (document #= '{ "double" : { "$numberDouble" : "2.0" } }'::bsonquery)))
+(3 rows)
+
+SET documentdb_core.enableCollation TO on;
+SELECT documentdb_distributed_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS ON, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('agg_db',
+    '{ "find": "aggregation_find_point_read", "filter": { "_id": "ABC", "$and": [{ "_id": { "$gte": "abc" } }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+                                                                       run_explain_and_trim
+---------------------------------------------------------------------
+ Seq Scan on documents_4232_423018 collection  (cost=0.00..1.05 rows=1 width=32) (actual rows=1 loops=1)
+   Filter: ((document @= '{ "_id" : "ABC", "collation" : "en-u-ks-level2" }'::bson) AND (document @>= '{ "_id" : "abc", "collation" : "en-u-ks-level2" }'::bson))
+   Rows Removed by Filter: 3
+(3 rows)
+
+RESET documentdb_core.enableCollation;
+RESET documentdb.enable_support_function_id_pushdown;

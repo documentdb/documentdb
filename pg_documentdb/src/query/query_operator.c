@@ -106,6 +106,9 @@ typedef struct IdFilterWalkerContext
 	/* The index into the RTE where the collection is. */
 	Index collectionVarno;
 
+	/* Precomputed support-call eligibility; zero keeps legacy ID bounds. */
+	Index objectIdVarno;
+
 	/* Whether the _id filter is of a type where collation rules apply, e.g., UTF8 */
 	bool isCollationAware;
 
@@ -554,8 +557,27 @@ CreateQualsForBsonQuery(pgbson *queryDocument, BsonQueryOperatorContext *context
 	context->inputType = MongoQueryOperatorInputType_Bson;
 	context->simplifyOperators = true;
 	context->coerceOperatorExprIfApplicable = true;
-	context->skipIdBtreeCoercion = EnableSupportFunctionIdPushdown &&
-								   IsClusterVersionAtleast(DocDB_V0, 112, 1);
+	bool useObjectIdSupportFunctions = EnableSupportFunctionIdPushdown &&
+									   IsClusterVersionAtleast(DocDB_V0, 112, 1);
+
+	/*
+	 * Resolve the collection before parsing so only its document Var can acquire
+	 * object_id support calls, not a document produced by a subquery.
+	 */
+	Index collectionVarno = 0;
+	bool isCollectionBasedRTE = false;
+	MongoCollection *collection = GetCollectionByDocumentVar(context->documentExpr,
+															 query, &collectionVarno,
+															 boundParams,
+															 &isCollectionBasedRTE);
+	context->objectIdVarno = 0;
+	if (useObjectIdSupportFunctions && collection != NULL &&
+		IsA(context->documentExpr, Var) &&
+		((Var *) context->documentExpr)->varattno ==
+		DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER)
+	{
+		context->objectIdVarno = collectionVarno;
+	}
 
 	bson_iter_t queryDocIter;
 	PgbsonInitIterator(queryDocument, &queryDocIter);
@@ -565,12 +587,6 @@ CreateQualsForBsonQuery(pgbson *queryDocument, BsonQueryOperatorContext *context
 		return quals;
 	}
 
-	Index collectionVarno = 0;
-	bool isCollectionBasedRTE = false;
-	MongoCollection *collection = GetCollectionByDocumentVar(context->documentExpr,
-															 query, &collectionVarno,
-															 boundParams,
-															 &isCollectionBasedRTE);
 	if (collection == NULL)
 	{
 		return quals;
@@ -601,13 +617,13 @@ CreateQualsForBsonQuery(pgbson *queryDocument, BsonQueryOperatorContext *context
 		hasShardKeyFilters = true;
 	}
 
-	/* Support-function pushdown also rewrites ID expressions for scatter queries. */
-	if (hasShardKeyFilters || context->skipIdBtreeCoercion)
+	if (hasShardKeyFilters || context->objectIdVarno != 0)
 	{
 		bool isCollationAware;
 		bool isPointRead;
 		bool hasObjectIdFuncExprs;
 		Expr *idFilter = CreateIdFilterForQuery(quals, collectionVarno,
+												context->objectIdVarno,
 												&isCollationAware, &isPointRead,
 												&hasObjectIdFuncExprs);
 		if (idFilter != NULL &&
@@ -2219,6 +2235,12 @@ CreateBoolExprFromLogicalExpression(bson_iter_t *queryDocIterator,
 			 */
 			if (context->simplifyOperators)
 			{
+				/* Keep a single ID equality recognizable as a point read. */
+				if (context->objectIdVarno != 0 && list_length(innerQuals) == 1)
+				{
+					return linitial(innerQuals);
+				}
+
 				Expr *processedQual = TryProcessOrIntoDollarIn(context, innerQuals);
 				if (processedQual != NULL)
 				{
@@ -2240,9 +2262,13 @@ CreateBoolExprFromLogicalExpression(bson_iter_t *queryDocIterator,
 
 		case QUERY_OPERATOR_NOR:
 		{
+			/* Negated branches cannot contribute conjunctive object_id bounds. */
+			Index objectIdVarno = context->objectIdVarno;
+			context->objectIdVarno = 0;
 			List *innerQuals =
 				CreateQualsFromLogicalExpressionArrayIterator(&logicalExpressionsIterator,
 															  context, traversedPath);
+			context->objectIdVarno = objectIdVarno;
 
 			BoolExpr *orExpr = makeNode(BoolExpr);
 			orExpr->boolop = OR_EXPR;
@@ -2925,6 +2951,10 @@ CreateOpExprFromOperatorDocIteratorCore(bson_iter_t *operatorDocIterator,
 		{
 			Expr *innerExpr;
 
+			/* TODO: Reconsider support eligibility only after simplifying the negation. */
+			Index objectIdVarno = context->objectIdVarno;
+			context->objectIdVarno = 0;
+
 			if (bson_iter_type(operatorDocIterator) == BSON_TYPE_DOCUMENT)
 			{
 				/* open inner document */
@@ -2965,6 +2995,7 @@ CreateOpExprFromOperatorDocIteratorCore(bson_iter_t *operatorDocIterator,
 									"$not needs a regex or a document")));
 			}
 
+			context->objectIdVarno = objectIdVarno;
 			Expr *optimizedExpr = TryOptimizeNotInnerExpr(innerExpr, context);
 			if (optimizedExpr != NULL)
 			{
@@ -3475,10 +3506,18 @@ CreateFuncExprForQueryOperator(BsonQueryOperatorContext *context, const char *pa
 							   operator->mongoOperatorName)));
 	}
 
-	/* If we're doing object_id support functions we skip coercion as we use the original funcExpr to replace the pointer to the new
-	 * object_id funcExpr. PFE index pushdown will be handled at the get_relation_info hook. */
-	bool skipCoercionForId = context->skipIdBtreeCoercion &&
-							 strcmp(path, "_id") == 0;
+	/*
+	 * Leave only eligible ID operators as FuncExprs for CreateIdFilterForQuery.
+	 * Other predicates need ordinary OpExprs for partial-index implication.
+	 */
+	bool skipCoercionForId = false;
+	if (context->objectIdVarno != 0 && strcmp(path, "_id") == 0)
+	{
+		const ObjectIdMongoOperatorInfo *objectIdOp =
+			GetObjectIdMongoQueryOperatorByNonObjectIdFuncId(functionOid);
+		skipCoercionForId = objectIdOp->queryOperator.operatorType !=
+							QUERY_OPERATOR_UNKNOWN;
+	}
 
 	constValue->consttype = operator->operandTypeOid();
 
@@ -4138,6 +4177,11 @@ TryConvertExistingExpression(FuncExpr *expr, IdFilterWalkerContext *context,
 }
 
 
+/*
+ * Translate after parser simplification and collect the same point-read and
+ * collation metadata. The caller supplies the eligible base-document Var so
+ * this walk does not enable support calls from the feature flag alone.
+ */
 static void
 GenerateObjectIdFiltersFromQueryOperator(const ObjectIdMongoOperatorInfo *objectIdOp,
 										 FuncExpr *expr, IdFilterWalkerContext *context)
@@ -4183,7 +4227,7 @@ GenerateObjectIdFiltersFromQueryOperator(const ObjectIdMongoOperatorInfo *object
 	}
 
 	/* Update args to point to the object_id variant and return true*/
-	Var *objectIdVar = makeVar(context->collectionVarno,
+	Var *objectIdVar = makeVar(context->objectIdVarno,
 							   DOCUMENT_DATA_TABLE_OBJECT_ID_VAR_ATTR_NUMBER,
 							   BsonTypeId(), -1, InvalidOid, 0);
 
@@ -4262,6 +4306,7 @@ static bool
 VisitIdFilterExpression(Node *node, IdFilterWalkerContext *context)
 {
 	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
 
 	if (node == NULL)
 	{
@@ -4271,6 +4316,22 @@ VisitIdFilterExpression(Node *node, IdFilterWalkerContext *context)
 	if (IsA(node, BoolExpr))
 	{
 		BoolExpr *boolExpr = (BoolExpr *) node;
+		if (boolExpr->boolop == OR_EXPR && context->objectIdVarno != 0)
+		{
+			/*
+			 * Translate branch predicates for lossy BitmapOr paths, but do not
+			 * promote branch-local bounds or point-read metadata to the parent.
+			 * Report support-call presence so aggregation can retain its shard
+			 * filter even when no unconditional ID bound exists.
+			 */
+			IdFilterWalkerContext branchContext = { 0 };
+			branchContext.collectionVarno = context->collectionVarno;
+			branchContext.objectIdVarno = context->objectIdVarno;
+			expression_tree_walker(node, VisitIdFilterExpression, &branchContext);
+			context->hasObjectIdFuncExprs |= branchContext.hasObjectIdFuncExprs;
+			return false;
+		}
+
 		if (boolExpr->boolop != AND_EXPR)
 		{
 			/* Stop traversing on anything but AND */
@@ -4298,7 +4359,7 @@ VisitIdFilterExpression(Node *node, IdFilterWalkerContext *context)
 	{
 		FuncExpr *funcExpr = (FuncExpr *) node;
 
-		if (!EnableSupportFunctionIdPushdown)
+		if (context->objectIdVarno == 0)
 		{
 			const MongoIndexOperatorInfo *indexOp =
 				GetMongoIndexOperatorInfoByPostgresFuncId(funcExpr->funcid);
@@ -4351,7 +4412,7 @@ VisitIdFilterExpression(Node *node, IdFilterWalkerContext *context)
  */
 Expr *
 CreateIdFilterForQuery(List *existingQuals,
-					   Index collectionVarno,
+					   Index collectionVarno, Index objectIdVarno,
 					   bool *isCollationAware,
 					   bool *isPointRead,
 					   bool *hasObjectIdFuncExprs)
@@ -4359,6 +4420,7 @@ CreateIdFilterForQuery(List *existingQuals,
 	IdFilterWalkerContext walkerContext = { 0 };
 	walkerContext.idQuals = NIL;
 	walkerContext.collectionVarno = collectionVarno;
+	walkerContext.objectIdVarno = objectIdVarno;
 	expression_tree_walker((Node *) existingQuals, VisitIdFilterExpression,
 						   &walkerContext);
 

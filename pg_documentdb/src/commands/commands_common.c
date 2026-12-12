@@ -40,6 +40,7 @@
 #include "planner/documentdb_planner.h"
 #include "utils/hashset_utils.h"
 #include "utils/timeout.h"
+#include "utils/version_utils.h"
 
 extern bool ThrowDeadlockOnCrud;
 extern bool EnableBackendStatementTimeout;
@@ -48,6 +49,7 @@ extern bool RumFailOnLostPath;
 extern bool EnableNullCollectionValidation;
 extern bool EnableRequestIndexNameCache;
 extern bool EnableCollectionOwnerAclCheck;
+extern bool EnableSupportFunctionIdPushdown;
 
 /*
  *  This is a list of command options that are not currently supported.
@@ -256,8 +258,17 @@ BuildShardKeyValueForDocumentIdQuery(MongoCollection *collection,
 
 	/* filter directly by _id if _id is not collation-sensitive */
 	bool applyCollationToIdValue = applyCollation && isIdValueCollationAware;
+	bool useObjectIdSupportFunctions = EnableSupportFunctionIdPushdown &&
+									   IsClusterVersionAtleast(DocDB_V0, 112, 1);
+
+	/*
+	 * Support calls derive object_id equality from the query predicate. Adding
+	 * it here duplicates that bound; retain the explicit predicate and its
+	 * parameter only for the legacy path.
+	 */
+	bool applyObjectIdFilter = !applyCollationToIdValue && !useObjectIdSupportFunctions;
 	int idArgIndex = -1;
-	if (!applyCollationToIdValue)
+	if (applyObjectIdFilter)
 	{
 		idArgIndex = argCount;
 		appendStringInfo(&selectQuery,
@@ -394,7 +405,7 @@ BuildShardKeyValueForDocumentIdQuery(MongoCollection *collection,
 	}
 
 	/* set _id filter */
-	if (!applyCollationToIdValue)
+	if (applyObjectIdFilter)
 	{
 		/* object_id column uses the projected value format */
 		pgbson_writer writer;

@@ -352,6 +352,7 @@ extern bool EnableMultiKeyFilterIndexOnlyScan;
 extern bool EnableExtendedIndexes;
 extern bool EnableCollationWithNonUniqueOrderedIndexes;
 extern bool EnableSupportFunctionIdPushdown;
+extern bool EnablePrimaryKeyLookupEstimates;
 extern bool EnableGroupByMultiKeySortPushdown;
 extern bool EnableDistinctMultiKeySortPushdown;
 extern bool EnableSkipSortPushdownForNonPointEqualities;
@@ -392,6 +393,8 @@ static Path * OptimizeBitmapQualsForBitmapAnd(BitmapAndPath *path,
 											  ReplaceExtensionFunctionContext *context);
 static IndexPath * OptimizeIndexPathForFilters(IndexPath *indexPath,
 											   ReplaceExtensionFunctionContext *context);
+static void UpdatePrimaryKeyLookupEstimates(PlannerInfo *root, IndexPath *indexPath,
+											bool hasRuntimeFilters);
 static Expr * OpExprForAggregationStageSupportFunction(Node *supportRequest);
 static const char * GetJoinFilterArgCollation(Node *matchArg);
 static Path * FindIndexPathForQueryOperator(RelOptInfo *rel, List *pathList,
@@ -1967,7 +1970,12 @@ WalkRestrictionPathsForIndexOperations(List *restrictInfo,
 			rinfo->clause, context, &primaryKeyContext, rinfo);
 	}
 
-	/* Set primary key force pushdown if requested. */
+	/*
+	 * TODO: Keep an existing path that covers the same shard-key and ID quals
+	 * plus additional predicates instead of forcing the primary-key index.
+	 * Section 11 of bson_id_support_function_pushdown_tests.sql demonstrates
+	 * the unnecessary heap filtering compared with a compound index.
+	 */
 	if (context->forceIndexQueryOpData.type == ForceIndexOpType_None &&
 		primaryKeyContext.shardKeyQualExpr != NULL &&
 		primaryKeyContext.objectId.restrictInfo != NULL)
@@ -9568,6 +9576,85 @@ TrimIndexRestrictInfoForBtreePath(PlannerInfo *root, IndexPath *indexPath,
 
 
 /*
+ * Favor exact primary-key lookups only after TrimIndexRestrictInfoForBtreePath
+ * proves that no runtime filters remain. Zeroing costs earlier makes filtered
+ * lookups look free; changing estimates without the statistics gate also
+ * changes path selection for collections using legacy planner estimates.
+ */
+static void
+UpdatePrimaryKeyLookupEstimates(PlannerInfo *root, IndexPath *indexPath,
+								bool hasRuntimeFilters)
+{
+	if (!EnablePrimaryKeyLookupEstimates || !EnableSupportFunctionIdPushdown ||
+		hasRuntimeFilters ||
+		!EnablePlannerCostSelectivityFromRelOptInfo(root, indexPath->path.parent))
+	{
+		return;
+	}
+
+	ListCell *cell;
+	if (indexPath->path.param_info != NULL)
+	{
+		foreach(cell, indexPath->path.param_info->ppi_clauses)
+		{
+			RestrictInfo *rinfo = lfirst_node(RestrictInfo, cell);
+			if (!rinfo->pseudoconstant &&
+				!is_redundant_with_indexclauses(rinfo, indexPath->indexclauses))
+			{
+				return;
+			}
+		}
+	}
+
+	bool hasShardKeyEquality = false;
+	bool hasObjectIdEquality = false;
+	bool hasObjectIdIn = false;
+	foreach(cell, indexPath->indexclauses)
+	{
+		IndexClause *clause = lfirst_node(IndexClause, cell);
+		if (clause->lossy)
+		{
+			continue;
+		}
+
+		ListCell *qualCell;
+		foreach(qualCell, clause->indexquals)
+		{
+			RestrictInfo *rinfo = lfirst_node(RestrictInfo, qualCell);
+			if (IsA(rinfo->clause, OpExpr))
+			{
+				OpExpr *opExpr = (OpExpr *) rinfo->clause;
+				hasShardKeyEquality |= clause->indexcol == 0 &&
+									   opExpr->opno == BigintEqualOperatorId();
+				hasObjectIdEquality |= clause->indexcol == 1 &&
+									   opExpr->opno == BsonEqualOperatorId();
+			}
+			else if (clause->indexcol == 1 &&
+					 IsA(rinfo->clause, ScalarArrayOpExpr))
+			{
+				ScalarArrayOpExpr *opExpr = (ScalarArrayOpExpr *) rinfo->clause;
+				hasObjectIdIn |= opExpr->useOr &&
+								 opExpr->opno == BsonEqualOperatorId();
+			}
+		}
+	}
+
+	if (hasShardKeyEquality && (hasObjectIdEquality || hasObjectIdIn))
+	{
+		indexPath->indextotalcost = 0;
+		indexPath->path.startup_cost = 0;
+		indexPath->path.total_cost = 0;
+		if (hasObjectIdEquality)
+		{
+			indexPath->path.rows = 1;
+			indexPath->indexselectivity = 1.0 /
+										  Max(indexPath->indexinfo->rel->tuples, 1.0);
+		}
+	}
+}
+
+
+/*
  * Prune marker-derived IS NOT NULL/fullScan IndexClauses in set_rel_pathlist_hook.
  * Check IndexClause.rinfo for shard_key_qual provenance; retain real bounds
  * and fullScan clauses carrying ordering, grouping, or projection metadata.
@@ -9830,9 +9917,11 @@ ReplaceFunctionOperatorsInPlanPath(PlannerInfo *root, RelOptInfo *rel, Path *pat
 		/* For btree indexscans ensure that we trim alternate quals */
 		if (isPrimaryKeyIndexPath && indexPath->path.pathtype != T_IndexOnlyScan)
 		{
-			bool hasOtherQualsIgnore = false;
-			path = (Path *) TrimIndexRestrictInfoForBtreePath(root, indexPath,
-															  &hasOtherQualsIgnore);
+			bool hasRuntimeFilters = false;
+			indexPath = TrimIndexRestrictInfoForBtreePath(root, indexPath,
+														  &hasRuntimeFilters);
+			UpdatePrimaryKeyLookupEstimates(root, indexPath, hasRuntimeFilters);
+			path = (Path *) indexPath;
 		}
 	}
 
@@ -11084,13 +11173,15 @@ MatchIndexPathForPrimaryKeyLookup(IndexPath *path, void *matchContext)
  * primary key pushdown. Called when ForceIndexForQueryOperators could not find a
  * matching btree PK path via create_index_paths + MatchIndexPathForPrimaryKeyLookup.
  *
- * It manually constructs a zero-cost btree IndexPath on (shard_key_value, object_id):
+ * It manually constructs a btree IndexPath on (shard_key_value, object_id):
  *  - If an existing PK IndexPath was found during WalkPathsForIndexOperations
  *    (primaryKeyLookupPath), it reuses that path and appends the object_id clause
  *    if missing.
  *  - Otherwise, builds a fresh IndexPath with both shard_key and object_id clauses.
  *
- * Costs are forced to zero so this path always wins in the planner's comparison.
+ * With support-function pushdown and collection statistics, costs are reduced
+ * after trimming only when no runtime filters remain. Otherwise retain legacy
+ * zero costing.
  * For point equality on _id, cardinality is set to 1.
  *
  * After creating the path, removes redundant runtime _id filters from
@@ -11178,17 +11269,23 @@ TryUseAlternateIndexForPrimaryKeyLookup(PlannerInfo *root, RelOptInfo *rel,
 								 loopCount, partialPath);
 	}
 
-	path->indextotalcost = 0;
-	path->path.startup_cost = 0;
-	path->path.total_cost = 0;
-
 	/* Set cardinality for primary key lookup */
 	if (context->objectId.isPrimaryKeyEquality)
 	{
 		path->path.rows = 1;
 	}
 
-	add_path(rel, (Path *) path);
+	/* Preserve legacy fallback costing unless the new estimate policy is eligible. */
+	bool useSupportFunctionCosts = EnablePrimaryKeyLookupEstimates &&
+								   EnableSupportFunctionIdPushdown &&
+								   EnablePlannerCostSelectivityFromRelOptInfo(root, rel);
+	if (!useSupportFunctionCosts)
+	{
+		path->indextotalcost = 0;
+		path->path.startup_cost = 0;
+		path->path.total_cost = 0;
+		add_path(rel, (Path *) path);
+	}
 
 	/* Trim the runtime expr if available */
 	ListCell *runtimeCell;
@@ -11230,6 +11327,13 @@ TryUseAlternateIndexForPrimaryKeyLookup(PlannerInfo *root, RelOptInfo *rel,
 
 	list_free_deep(context->runtimeDollarInRestrictionData);
 	list_free_deep(context->runtimeEqualityRestrictionData);
+
+	if (useSupportFunctionCosts)
+	{
+		/* Keep the forced path until restriction trimming finalizes its cost. */
+		rel->pathlist = list_make1(path);
+		rel->partial_pathlist = NIL;
+	}
 	return true;
 }
 
@@ -11782,9 +11886,18 @@ GetBtreeIndexBoundQuals(BsonIndexStrategy strategy, const bson_value_t *queryVal
 			/* Get the $in values */
 			while (bson_iter_next(&inQualsIter))
 			{
+				const bson_value_t *inValue = bson_iter_value(&inQualsIter);
+				if (inValue->value_type == BSON_TYPE_REGEX)
+				{
+					/*
+					 * Equality to a regex value does not match the strings that
+					 * satisfy that regex. Keep the whole $in as a runtime match.
+					 */
+					return false;
+				}
+
 				inArgs = lappend(inArgs, MakeBsonConst(BsonValueToDocumentPgbson(
-														   bson_iter_value(
-															   &inQualsIter))));
+														   inValue)));
 			}
 
 			if (inArgs != NIL)
@@ -12121,9 +12234,21 @@ ExtractExprsForObjectIdFunction(FuncExpr *expr, pgbsonelement *queryElement,
 	}
 
 	pgbson *queryBson = DatumGetPgBson(exprConst->constvalue);
-	const char *collation = PgbsonToSinglePgbsonElementWithCollation(queryBson,
-																	 queryElement);
-	if (!allowCollation && IsCollationApplicable(collation))
+
+	/*
+	 * A worker's collation GUC can differ from the session that serialized this
+	 * predicate. Read its metadata unconditionally so collated strings cannot
+	 * acquire binary ID bounds, while non-collatable scalar IDs remain indexable.
+	 */
+	const char *collation = NULL;
+	if (!TryGetSinglePgbsonElementFromPgbsonWithCollation(queryBson, queryElement,
+														  &collation))
+	{
+		return false;
+	}
+
+	if (!allowCollation && IsCollationValid(collation) &&
+		IsBsonTypeCollationAware(queryElement->bsonValue.value_type))
 	{
 		return false;
 	}
@@ -12138,7 +12263,7 @@ ExtractExprsForObjectIdFunction(FuncExpr *expr, pgbsonelement *queryElement,
 }
 
 
-static Expr *
+static List *
 HandleRegexBtreeIdPushdown(const bson_value_t *filter, int varno)
 {
 	/* A regex match on _id: regex bounds as needed */
@@ -12177,7 +12302,34 @@ HandleRegexBtreeIdPushdown(const bson_value_t *filter, int varno)
 											BsonLessThanOperatorId());
 
 	/* Now inject clauses for the regex operator based on the bounds formed */
-	return (Expr *) list_make2(lowerBoundExpr, upperBoundExpr);
+	return list_make2(lowerBoundExpr, upperBoundExpr);
+}
+
+
+/*
+ * Share bound generation between support requests and fast point reads so both
+ * retain type-bracketing bounds and mark regex prefix bounds for runtime recheck.
+ */
+List *
+GetBtreeObjectIdBounds(BsonIndexStrategy strategy, const bson_value_t *queryValue,
+					   Index varno, bool *lossy)
+{
+	*lossy = false;
+	Expr *firstBound = NULL;
+	Expr *secondBound = NULL;
+	if (GetBtreeIndexBoundQuals(strategy, queryValue, varno, &firstBound, &secondBound))
+	{
+		return secondBound != NULL ? list_make2(firstBound, secondBound) :
+			   list_make1(firstBound);
+	}
+
+	if (strategy == BSON_INDEX_STRATEGY_DOLLAR_REGEX)
+	{
+		*lossy = true;
+		return HandleRegexBtreeIdPushdown(queryValue, varno);
+	}
+
+	return NIL;
 }
 
 
@@ -12201,29 +12353,11 @@ HandleSupportRequestForBtreeObjectIdCondition(SupportRequestIndexCondition *req)
 		return NULL;
 	}
 
-	/* Assume not lossy, operators can override this.*/
-	req->lossy = false;
-
 	const ObjectIdMongoOperatorInfo *objectIdOp =
 		GetObjectIdMongoIndexOperatorByPostgresFuncId(req->funcid);
-	Expr *lowerBound = NULL;
-	Expr *upperBound = NULL;
-
-	if (GetBtreeIndexBoundQuals(objectIdOp->indexOperator.indexStrategy,
-								&queryElement.bsonValue,
-								objectIdVar->varno, &lowerBound, &upperBound))
-	{
-		return upperBound != NULL ? (Expr *) list_make2(lowerBound, upperBound) :
-			   lowerBound;
-	}
-
-	if (objectIdOp->indexOperator.indexStrategy == BSON_INDEX_STRATEGY_DOLLAR_REGEX)
-	{
-		req->lossy = true;
-		return HandleRegexBtreeIdPushdown(&queryElement.bsonValue, objectIdVar->varno);
-	}
-
-	return NULL;
+	return (Expr *) GetBtreeObjectIdBounds(objectIdOp->indexOperator.indexStrategy,
+										   &queryElement.bsonValue, objectIdVar->varno,
+										   &req->lossy);
 }
 
 

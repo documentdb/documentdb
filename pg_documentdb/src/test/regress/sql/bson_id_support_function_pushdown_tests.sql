@@ -54,6 +54,199 @@ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ 
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ "find": "test_coll", "filter": { "_id": { "$in": [1, 3, 5] } } }');
 EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ "find": "test_coll", "filter": { "_id": { "$regex": "^ab" } } }');
 
+-- Regex alternatives in $in require matching, not native equality to a regex value.
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_in(document, object_id, '{ "_id": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] }')
+ORDER BY object_id;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_in(document, object_id, '{ "_id": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] }')
+$cmd$);
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$in": [{ "$regularExpression": { "pattern": "^ab", "options": "" } }, "def"] } }, "sort": { "_id": 1 } }');
+
+-- A scalar ID remains indexable under collation; string IDs retain runtime matching.
+SET documentdb_core.enableCollation TO on;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }');
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "$or": [{ "_id": 3 }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$not": { "$ne": 3 } } }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": { "$not": { "$ne": "ABC" } } }, "collation": { "locale": "en", "strength": 2 } }');
+
+-- A serialized collation must remain authoritative when the planning session disables collation.
+SET documentdb_core.enableCollation TO off;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": "ABC", "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": 3, "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+ROLLBACK;
+RESET documentdb_core.enableCollation;
+
+-- Transformed documents cannot use the base collection's object_id column.
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_pipeline('id_push_db',
+    '{ "aggregate": "test_coll", "pipeline": [
+        { "$unwind": { "path": "$items", "preserveNullAndEmptyArrays": true } },
+        { "$match": { "_id": { "$gte": 3 } } },
+        { "$group": { "_id": "$a" } }
+    ], "cursor": {} }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_pipeline('id_push_db',
+    '{ "aggregate": "test_coll", "pipeline": [
+        { "$match": { "$or": [{ "_id": { "$gte": 3 } }, { "a": 20 }] } }
+    ], "cursor": {} }')
+$cmd$);
+ROLLBACK;
+
+------------------------------------------------------------
+-- Section 1f: Statistics-gated lookup costs
+------------------------------------------------------------
+-- Lookup cost changes require collection statistics and must not hide residual filters.
+SET documentdb.enable_primary_key_lookup_estimates TO on;
+SET documentdb.enableCompositeIndexPlanner TO off;
+SET documentdb.enablePerCollectionPlannerStatistics TO on;
+SELECT documentdb_api_internal.create_indexes_non_concurrently('id_push_db',
+    '{ "createIndexes": "test_coll", "indexes": [{ "key": { "b": 1 }, "name": "idx_cost_stats" }] }', true);
+SELECT documentdb_api.coll_mod('id_push_db', 'test_coll', '{ "collMod": "test_coll", "enableStats": true }');
+ANALYZE documentdb_data.documents_25860001;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": { "$in": [1, 3, 5] } }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+ROLLBACK;
+-- Disabling the estimate policy retains native costs for an exact lookup.
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": { "$gt": 3, "$lt": 6 } }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb_core.enableBsonSelectivityFromBtreeStats TO on;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "test_coll", "filter": { "_id": 3 }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb_core.enableCollation TO on;
+SET LOCAL documentdb_core.enableBsonSelectivityFromBtreeStats TO on;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll')
+WHERE bson_dollar_eq(document, object_id, '{ "_id": 3, "collation": "en-u-ks-level2" }'::bsonquery)
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+ROLLBACK;
+SELECT documentdb_api.coll_mod('id_push_db', 'test_coll', '{ "collMod": "test_coll", "enableStats": false }');
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3 }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_support_function_id_pushdown TO off;
+SET LOCAL enable_bitmapscan TO off;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS ON)
+SELECT document FROM documentdb_api.collection('id_push_db', 'test_coll') WHERE document @@ '{ "_id": 3, "a": 31 }'
+$cmd$);
+ROLLBACK;
+CALL documentdb_api.drop_indexes('id_push_db',
+    '{ "dropIndexes": "test_coll", "index": "idx_cost_stats" }');
+RESET documentdb.enableCompositeIndexPlanner;
+RESET documentdb.enablePerCollectionPlannerStatistics;
+RESET documentdb.enable_primary_key_lookup_estimates;
+
 ------------------------------------------------------------
 -- Section 2: Bitmap scan fallback
 ------------------------------------------------------------
@@ -385,3 +578,79 @@ SELECT documentdb_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF
 SELECT documentdb_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ "find": "pfe_negative_exists", "filter": { "k_comp": 1, "_id": { "$lt": 20 } } }') $explain$) AS "QUERY PLAN";
 SELECT documentdb_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ "find": "pfe_negative_exists", "filter": { "k_single": 1, "_id": { "$lte": 20 } } }') $explain$) AS "QUERY PLAN";
 SELECT documentdb_test_helpers.run_explain_and_trim($explain$ EXPLAIN (COSTS OFF) SELECT document FROM bson_aggregation_find('id_push_db', '{ "find": "pfe_negative_exists", "filter": { "k_comp": 1, "_id": { "$lte": 20 } } }') $explain$) AS "QUERY PLAN";
+
+------------------------------------------------------------
+-- Section 10: Branch-local ID pushdown for OR
+------------------------------------------------------------
+-- Keep selective B-tree bounds inside each branch and recheck its other predicates.
+SELECT count(*) FROM (
+    SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds',
+        format('{ "_id": %s, "a": %s }', g, g)::bson)
+    FROM generate_series(1, 2000) g
+) inserted;
+SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds', '{ "_id": "ABC", "a": 1 }');
+SELECT documentdb_api.insert_one('id_push_db', 'or_id_bounds', '{ "_id": "def", "a": 2 }');
+SELECT documentdb_api.compact('{ "compact": "or_id_bounds", "$db": "id_push_db", "mode": "updateStats" }');
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 1 }, { "_id": 2, "a": 2 }] } }')
+$cmd$);
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 1 }, { "_id": 2, "a": 2 }] }, "sort": { "_id": 1 } }');
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": 1, "a": 2 }, { "_id": 2, "a": 1 }] } }');
+
+-- Each range branch retains its type bracket, excluding the string IDs.
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": { "$lt": 3 } }, { "_id": { "$gt": 1998 } }] } }')
+$cmd$);
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": { "$lt": 3 } }, { "_id": { "$gt": 1998 } }] }, "sort": { "_id": 1 } }');
+
+-- Collated string branches must not acquire binary object_id bounds.
+SET documentdb_core.enableCollation TO on;
+BEGIN;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (COSTS OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": "abc", "a": 1 }, { "_id": "DEF", "a": 2 }] }, "collation": { "locale": "en", "strength": 2 } }')
+$cmd$);
+ROLLBACK;
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "$or": [{ "_id": "abc", "a": 1 }, { "_id": "DEF", "a": 2 }] }, "collation": { "locale": "en", "strength": 2 }, "sort": { "_id": 1 } }');
+RESET documentdb_core.enableCollation;
+
+------------------------------------------------------------
+-- Section 11: Known problem with forcing PK over a compound index
+------------------------------------------------------------
+SELECT documentdb_api_internal.create_indexes_non_concurrently('id_push_db',
+    '{ "createIndexes": "or_id_bounds", "indexes": [{ "key": { "_id": 1, "a": 1 }, "name": "idx_id_a" }] }', true);
+
+-- TODO: Retain a competing path that covers the ID and additional predicates.
+-- The forced PK fetches _id=3 only to reject a=31; the hinted compound index
+-- rejects the row before fetching it from the heap.
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO on;
+SET LOCAL documentdb.enableCompositeIndexPlanner TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "_id": 3, "a": 31 } }')
+$cmd$);
+ROLLBACK;
+BEGIN;
+SET LOCAL documentdb.enable_primary_key_lookup_estimates TO on;
+SET LOCAL documentdb.enableCompositeIndexPlanner TO on;
+SELECT documentdb_test_helpers.run_explain_and_trim($cmd$
+EXPLAIN (ANALYZE, COSTS OFF, BUFFERS OFF, TIMING OFF, SUMMARY OFF)
+SELECT document FROM bson_aggregation_find('id_push_db',
+    '{ "find": "or_id_bounds", "filter": { "_id": 3, "a": 31 }, "hint": "idx_id_a" }')
+$cmd$);
+ROLLBACK;

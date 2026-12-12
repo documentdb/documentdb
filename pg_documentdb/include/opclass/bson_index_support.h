@@ -152,6 +152,10 @@ bool IsCollationPresentOnQueryOrIndex(const char *queryCollation, bytea *indexOp
 void ConsiderBtreeOrderByPushdown(PlannerInfo *root, IndexPath *indexPath);
 bool GetBtreeIndexBoundQuals(BsonIndexStrategy strategy, const bson_value_t *queryValue,
 							 Index varno, Expr **firstBound, Expr **secondBound);
+
+/* Returned bounds use table Vars; lossy bounds require retaining the runtime predicate. */
+List * GetBtreeObjectIdBounds(BsonIndexStrategy strategy, const bson_value_t *queryValue,
+							  Index varno, bool *lossy);
 bool ExtractExprsForObjectIdFunction(FuncExpr *expr, pgbsonelement *queryElement,
 									 Var **objectIdVar,
 									 Var **documentVar, Datum *queryValue,

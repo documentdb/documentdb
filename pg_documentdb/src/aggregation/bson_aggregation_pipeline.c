@@ -235,12 +235,16 @@ static int CompareStageByStageName(const void *a, const void *b);
 static const AggregationStageDefinition * GetAggregationStageDefinition(const
 																		char *stageName);
 static bool IsSampleScanEligibleJoinTree(Node *node);
-static List * AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
-									  AggregationPipelineBuildContext *context,
-									  TargetEntry *entry, List *existingQuals);
 static bool TryGetSingleShardKeyValueForCursor(MongoCollection *collection,
 											   const bson_value_t *filter,
 											   int64_t *shardKeyValue);
+static Var * GetBaseCollectionVar(Query *query, AggregationPipelineBuildContext *context,
+								  TargetEntry *entry);
+static List * AddShardKeyAndIdFilters(const bson_value_t *existingValue,
+									  AggregationPipelineBuildContext *context,
+									  Var *collectionDocumentVar,
+									  List *existingQuals,
+									  Index objectIdVarno);
 
 /* Stage functions */
 static Query * HandleAddFields(const bson_value_t *existingValue, Query *query,
@@ -5261,9 +5265,14 @@ HandleMatchWithIndexFilter(const bson_value_t *existingValue, Query *query,
 	filterContext.coerceOperatorExprIfApplicable = true;
 	filterContext.requiredFilterPathNameHashSet = requiredFilterPathNameHashSet;
 	filterContext.variableContext = context->variableSpec;
-	filterContext.skipIdBtreeCoercion = EnableSupportFunctionIdPushdown &&
-										IsClusterVersionAtleast(DocDB_V0, 112, 1);
-
+	Var *collectionVar = GetBaseCollectionVar(query, context, entry);
+	if (collectionVar != NULL &&
+		collectionVar->varattno == DOCUMENT_DATA_TABLE_DOCUMENT_VAR_ATTR_NUMBER &&
+		EnableSupportFunctionIdPushdown &&
+		IsClusterVersionAtleast(DocDB_V0, 112, 1))
+	{
+		filterContext.objectIdVarno = collectionVar->varno;
+	}
 	if (EnableCollation)
 	{
 		filterContext.collationString = context->collationString;
@@ -5276,7 +5285,8 @@ HandleMatchWithIndexFilter(const bson_value_t *existingValue, Query *query,
 	UpdateQueryOperatorContextSortList(query, filterContext.sortClauses,
 									   filterContext.targetEntries);
 
-	quals = AddShardKeyAndIdFilters(existingValue, query, context, entry, quals);
+	quals = AddShardKeyAndIdFilters(existingValue, context, collectionVar, quals,
+									filterContext.objectIdVarno);
 	if (query->jointree->quals != NULL)
 	{
 		quals = lappend(quals, query->jointree->quals);
@@ -5582,25 +5592,24 @@ GenerateMultiExpressionRepathExpression(List *repathArgs, bool overrideArrayInPr
 
 
 /*
- * Derive shard_key_value/object_id quals only for a level-zero document Var
- * referencing the collection's RTE_RELATION, not a transformed pipeline target.
- * Call AddShardKeyQual after accepting shard targeting so find and aggregate
- * share the version check and (bson, bson, int8) marker arguments.
+ * Only a level-zero document Var on the collection's RTE_RELATION can use
+ * object_id support functions or derived shard_key_value filters. A $match
+ * after a transforming subquery, such as $unwind, must filter its output
+ * document rather than reference the base table's physical ID column.
  */
-static List *
-AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
-						AggregationPipelineBuildContext *context,
-						TargetEntry *entry, List *existingQuals)
+static Var *
+GetBaseCollectionVar(Query *query, AggregationPipelineBuildContext *context,
+					 TargetEntry *entry)
 {
 	if (context->mongoCollection == NULL || !IsA(entry->expr, Var))
 	{
-		return existingQuals;
+		return NULL;
 	}
 
 	Var *var = (Var *) entry->expr;
 	if (var->varlevelsup != 0)
 	{
-		return existingQuals;
+		return NULL;
 	}
 
 	RangeTblEntry *rtable = rt_fetch(var->varno, query->rtable);
@@ -5608,6 +5617,28 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 	/* Verify still on base RTE */
 	if (rtable->rtekind != RTE_RELATION ||
 		rtable->relid != context->mongoCollection->relationId)
+	{
+		return NULL;
+	}
+
+	return var;
+}
+
+
+/*
+ * Translate eligible ID predicates after parsing and reuse the point-read
+ * and collation metadata collected by CreateIdFilterForQuery.
+ * Keep AddShardKeyQual after accepting shard targeting so find and aggregate
+ * retain its shared version guard and marker arguments.
+ */
+static List *
+AddShardKeyAndIdFilters(const bson_value_t *existingValue,
+						AggregationPipelineBuildContext *context,
+						Var *collectionDocumentVar,
+						List *existingQuals,
+						Index objectIdVarno)
+{
+	if (collectionDocumentVar == NULL)
 	{
 		return existingQuals;
 	}
@@ -5621,7 +5652,7 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 			CreateShardKeyFiltersForQuery(existingValue,
 										  context->mongoCollection->shardKey,
 										  context->mongoCollection->collectionId,
-										  var->varno,
+										  collectionDocumentVar->varno,
 										  &shardKeyFiltersCollationAware);
 		if (shardKeyFilters != NULL)
 		{
@@ -5633,9 +5664,10 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 			{
 				hasShardKeyFilters = true;
 				existingQuals = lappend(existingQuals, shardKeyFilters);
-				existingQuals = AddShardKeyQual(existingQuals, entry->expr,
+				existingQuals = AddShardKeyQual(existingQuals,
+												(Expr *) collectionDocumentVar,
 												context->mongoCollection->shardKey,
-												var->varno);
+												collectionDocumentVar->varno);
 
 				/* Track whether shard key targeting is equality or $in */
 				bool isInFilter = IsA(shardKeyFilters, BoolExpr) &&
@@ -5651,21 +5683,21 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 		hasShardKeyFilters = true;
 	}
 
-	if (hasShardKeyFilters ||
-		(EnableSupportFunctionIdPushdown &&
-		 IsClusterVersionAtleast(DocDB_V0, 112, 1)))
+	if (hasShardKeyFilters || objectIdVarno != 0)
 	{
 		/* Protocol behavior allows collation on _id field. We need to make sure we do that as well. We can't
 		 * push the Id filter to primary key index if the type needs to be collation aware (e.g., _id contains UTF8 )*/
 		bool isCollationAware;
 		bool isPointRead = false;
 		bool hasObjectIdFuncExprs = false;
-		Expr *idFilter = CreateIdFilterForQuery(existingQuals, var->varno,
+		Expr *idFilter = CreateIdFilterForQuery(existingQuals,
+												collectionDocumentVar->varno,
+												objectIdVarno,
 												&isCollationAware, &isPointRead,
 												&hasObjectIdFuncExprs);
 
-		bool considerPrimaryKeyFilters = idFilter != NULL || (hasObjectIdFuncExprs &&
-															  hasShardKeyFilters);
+		bool considerPrimaryKeyFilters = idFilter != NULL ||
+										 (hasObjectIdFuncExprs && hasShardKeyFilters);
 		if (considerPrimaryKeyFilters &&
 			!(isCollationAware && IsCollationApplicable(context->collationString)))
 		{
@@ -5680,7 +5712,7 @@ AddShardKeyAndIdFilters(const bson_value_t *existingValue, Query *query,
 			if (ShouldSkipShardKeyFilterOnBaseTable(context))
 			{
 				Expr *zeroShardKeyFilter = CreateNonShardedShardKeyValueFilter(
-					var->varno,
+					collectionDocumentVar->varno,
 					context->mongoCollection);
 				existingQuals = lappend(existingQuals, zeroShardKeyFilter);
 			}
