@@ -51,7 +51,7 @@ else
             role_probe="$(printf '%s\n' "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles p ON p.oid = m.roleid WHERE m.member = r.oid AND starts_with(p.rolname, 'documentdb_')) THEN 'documentdb' ELSE 'other' END FROM pg_roles r WHERE r.rolname = :'u';" \
                 | psql -p "$port" -U "$owner" -d postgres -X -tA -v "u=${user}")"
             local user_fn=create_user
-            local user_doc='{createUser: $user, pwd: $pwd, roles: [{role: "readWriteAnyDatabase", db: "admin"}, {role: "clusterAdmin", db: "admin"}]}'
+            local user_doc='{createUser: $user, pwd: $pwd, roles: [{role: "readWriteAnyDatabase", db: "admin"}, {role: "clusterAdmin", db: "admin"}], "$db": "admin"}'
             if [ -n "$role_probe" ]; then
                 # The evaluation opt-in must not overwrite a real password set on an earlier boot.
                 if ! setting_is_explicit PASSWORD; then

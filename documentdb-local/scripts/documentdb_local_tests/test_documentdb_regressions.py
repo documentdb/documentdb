@@ -496,6 +496,31 @@ class EntrypointGatewaySelfExitPgStopTests(unittest.TestCase):
                       "the gateway's status, through the cleanup EXIT trap")
 
 
+class SharedAdminUserSetupTests(unittest.TestCase):
+    def test_create_user_supplies_admin_database(self):
+        result = subprocess.run(
+            ["bash", "-c", textwrap.dedent("""\
+                source "$1"
+                psql() {
+                    case "$*" in
+                        *pg_roles*) ;;
+                        *) printf '%s\\n' "${@: -1}" ;;
+                    esac
+                }
+                SetupCustomAdminUser setup_admin fixture_password 5432 owner
+                """), "bash", str(UTILS_SH)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        match = re.search(
+            r"SELECT documentdb_api.create_user\('(.+)'\);", result.stdout,
+        )
+        self.assertIsNotNone(match, result.stdout)
+        command = json.loads(match.group(1))
+        self.assertEqual(command["$db"], "admin")
+        self.assertEqual(command["createUser"], "setup_admin")
+
+
 class EntrypointAdminPasswordHardeningTests(unittest.TestCase):
     """Finding 10: the admin password traveled through psql argv (visible in
     /proc/<pid>/cmdline) and was interpolated unescaped into the create_user

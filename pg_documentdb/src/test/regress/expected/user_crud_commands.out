@@ -113,8 +113,8 @@ SELECT documentdb_api.drop_user('{"dropUser":"saslprep_update_user", "$db":"admi
  { "ok" : { "$numberInt" : "1" } }
 (1 row)
 
---Enable DB admin requirement feature flag
-SET documentdb.enableUsersAdminDBCheck TO ON;
+-- Exercise the default admin database requirement.
+RESET documentdb.enableUsersAdminDBCheck;
 -- Test user APIs with non-admin database - all should fail
 -- Test create_user with non-admin database
 SELECT documentdb_api.create_user('{"createUser":"test_user", "pwd":"test_password", "roles":[{"role":"readAnyDatabase","db":"admin"}], "$db":"nonAdminDatabase"}');
@@ -522,11 +522,7 @@ SELECT documentdb_api.connection_status('{"connectionStatus": 0, "$db":"admin"}'
 
 -- Test connectionStatus command with no $db parameter, should fail
 SELECT documentdb_api.connection_status('{"connectionStatus": 1}');
-                                                                                                                    connection_status                                                                                                                     
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- { "authInfo" : { "authenticatedUsers" : [ { "user" : "adminUser", "db" : "admin" } ], "authenticatedUserRoles" : [ { "role" : "readWriteAnyDatabase", "db" : "admin" }, { "role" : "clusterAdmin", "db" : "admin" } ] }, "ok" : { "$numberInt" : "1" } }
-(1 row)
-
+ERROR:  The required $db property is missing.
 SET documentdb.enableUsersAdminDBCheck TO OFF;
 -- Test connectionStatus command with no $db parameter, should succeed
 SELECT documentdb_api.connection_status('{"connectionStatus": 1}');

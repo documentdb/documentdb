@@ -128,7 +128,7 @@ PGDLLEXPORT bool RumPruneEmptyPages = RUM_DEFAULT_PRUNE_EMPTY_PAGES;
 #define RUM_DEFAULT_ENABLE_NEW_BULK_DELETE true
 PGDLLEXPORT bool RumEnableNewBulkDelete = RUM_DEFAULT_ENABLE_NEW_BULK_DELETE;
 
-/* FeatureFlag: Added in v0.108, Pending stabilization, enable on v1.3 */
+/* FeatureFlag: Added in v0.108, Pending stabilization, enable on v1.4 */
 #define RUM_DEFAULT_ENABLE_NEW_BULK_DELETE_INLINE_DATA_PAGES false
 PGDLLEXPORT bool RumNewBulkDeleteInlineDataPages =
 	RUM_DEFAULT_ENABLE_NEW_BULK_DELETE_INLINE_DATA_PAGES;
@@ -176,7 +176,7 @@ PGDLLEXPORT bool RumEnableSinglePassPostingTreeVacuum =
 PGDLLEXPORT bool RumEnableSinglePassDeferredLeafDelete =
 	RUM_DEFAULT_ENABLE_SINGLE_PASS_DEFERRED_LEAF_DELETE;
 
-/* FeatureFlag: Added in v1.0, Pending stabilization, enable on v1.3 */
+/* FeatureFlag: Added in v1.0, Pending stabilization, enable on v1.4 */
 #define RUM_DEFAULT_ENABLE_VACUUM_CLEANUP_POSTING_TREE_PRUNING_IF_BULK_DELETE_SKIPPED \
 	false
 PGDLLEXPORT bool RumEnableVacuumCleanupPostingTreePruningIfBulkDeleteSkipped =

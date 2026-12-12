@@ -3,6 +3,7 @@
 * Preserve the `BadValue` response for over-depth `$text` queries when PostgreSQL reports its operator-stack limit as a program-limit error. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 1 -->
+* Enable admin-database validation for user-management commands by default and supply the admin database during container and test-server user creation; defer planned enablement of comparable terms, high-key optimization, `_id` support-function pushdown, standalone read-write-any-database role enforcement, vacuum-cleanup posting-tree pruning, and inline bulk-delete data pages by one release. *[Refactor]*
 * Exempt gateway connections from IPv4 loopback (`127.0.0.0/8`) and IPv6 loopback (`::1`) peers from connection capacity, connection-rate limits, and runtime connection tracking; retain connection limits for non-loopback TCP peers and Unix-domain sockets. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 2 -->

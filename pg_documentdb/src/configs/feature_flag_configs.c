@@ -99,15 +99,15 @@ bool EnableUsersInfoPrivileges = DEFAULT_ENABLE_USERS_INFO_PRIVILEGES;
 #define DEFAULT_ENABLE_ROLE_CRUD false
 bool EnableRoleCrud = DEFAULT_ENABLE_ROLE_CRUD;
 
-/* Added in v0.109, pending stabilization, enable in v1.3 */
-#define DEFAULT_ENABLE_USERS_ADMIN_DB_CHECK false
+/* Added in v0.109, enabled in v1.3, remove after v1.5 */
+#define DEFAULT_ENABLE_USERS_ADMIN_DB_CHECK true
 bool EnableUsersAdminDBCheck = DEFAULT_ENABLE_USERS_ADMIN_DB_CHECK;
 
 /* Added on v1.3, enabled on v1.3, remove after v1.5 */
 #define DEFAULT_ENABLE_USER_PASSWORD_EXPIRATION true
 bool EnableUserPasswordExpiration = DEFAULT_ENABLE_USER_PASSWORD_EXPIRATION;
 
-/* Added in v0.116, Pending stabilization, enable on v1.3 */
+/* Added in v0.116, Pending stabilization, enable on v1.4 */
 #define DEFAULT_ENABLE_READWRITE_ANY_DATABASE_ROLE_ENFORCEMENT false
 bool EnableReadWriteAnyDatabaseRoleEnforcement =
 	DEFAULT_ENABLE_READWRITE_ANY_DATABASE_ROLE_ENFORCEMENT;
@@ -299,7 +299,7 @@ bool EnablePlannerStatisticsNewCollections =
 #define DEFAULT_ENABLE_EXTENDED_INDEXES false
 bool EnableExtendedIndexes = DEFAULT_ENABLE_EXTENDED_INDEXES;
 
-/* Added in v0.111, Pending stabilization, enable in v1.3 */
+/* Added in v0.111, Pending stabilization, enable in v1.4 */
 #define DEFAULT_ENABLE_COMPARABLE_TERMS false
 bool EnableComparableTerms = DEFAULT_ENABLE_COMPARABLE_TERMS;
 
@@ -331,7 +331,7 @@ bool EnableFullScanCostAndSelectivity =
 #define DEFAULT_ENABLE_PARTIAL_MATCH_HAS_RECHECK true
 bool EnablePartialMatchHasRecheck = DEFAULT_ENABLE_PARTIAL_MATCH_HAS_RECHECK;
 
-/* Added in v0.117, Pending stabilization, enable in v1.3 */
+/* Added in v0.117, Pending stabilization, enable in v1.4 */
 #define DEFAULT_ENABLE_HIGH_KEY_OPTIMIZATION false
 bool EnableHighKeyOptimization = DEFAULT_ENABLE_HIGH_KEY_OPTIMIZATION;
 
@@ -408,7 +408,7 @@ bool EnableIndexPathKeySummarization = DEFAULT_ENABLE_INDEX_PATH_KEY_SUMMARIZATI
 bool EnableDistinctScanForOrderedGroupFirst =
 	DEFAULT_ENABLE_DISTINCT_SCAN_FOR_ORDERED_GROUP_FIRST;
 
-/* Added in v0.117, Pending stabilization, enable in v1.3 */
+/* Added in v0.117, Pending stabilization, enable in v1.4 */
 #define DEFAULT_ENABLE_SUPPORT_FUNCTION_ID_PUSHDOWN false
 bool EnableSupportFunctionIdPushdown = DEFAULT_ENABLE_SUPPORT_FUNCTION_ID_PUSHDOWN;
 

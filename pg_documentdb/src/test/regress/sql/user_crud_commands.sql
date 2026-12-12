@@ -72,8 +72,8 @@ WHERE rolname = 'saslprep_update_user';
 SELECT pg_has_role('saslprep_update_user', 'documentdb_readonly_role', 'MEMBER') AS membership_unchanged;
 SELECT documentdb_api.drop_user('{"dropUser":"saslprep_update_user", "$db":"admin"}');
 
---Enable DB admin requirement feature flag
-SET documentdb.enableUsersAdminDBCheck TO ON;
+-- Exercise the default admin database requirement.
+RESET documentdb.enableUsersAdminDBCheck;
 
 -- Test user APIs with non-admin database - all should fail
 -- Test create_user with non-admin database

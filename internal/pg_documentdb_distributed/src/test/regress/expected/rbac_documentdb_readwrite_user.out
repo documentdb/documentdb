@@ -18,7 +18,7 @@ SET documentdb.next_collection_id TO 1984100;
 SET documentdb.next_collection_index_id TO 1984100;
 SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog;
 SET documentdb.enable_readwrite_any_database_role_enforcement TO ON;
-SELECT documentdb_api.create_user('{"createUser":"user_rw", "pwd":"Password@9", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}]}');
+SELECT documentdb_api.create_user('{"createUser":"user_rw", "pwd":"Password@9", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}], "$db":"admin"}');
             create_user            
 ---------------------------------------------------------------------
  { "ok" : { "$numberInt" : "1" } }

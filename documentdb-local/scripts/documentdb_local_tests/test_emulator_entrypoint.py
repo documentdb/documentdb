@@ -3182,6 +3182,32 @@ exit 1
         self.assertIn("did not become ready", result.stdout + result.stderr)
         self.assertNotIn("stub-user-created", result.stdout)
 
+    @unittest.skipUnless(shutil.which("jq"), "requires jq")
+    def test_admin_user_creation_supplies_admin_database(self):
+        (self.bin_dir / "jq").unlink()
+        (self.bin_dir / "jq").symlink_to(shutil.which("jq"))
+        self._write_exec(
+            self.gateway_scripts / "utils.sh",
+            "#!/bin/sh\nSetupCustomAdminUser() { documentdb_api.create_user; }\n",
+        )
+        sql_capture = self.root / "admin-user.sql"
+        self._write_exec(
+            self.bin_dir / "psql",
+            f'#!/bin/sh\ncat > "{sql_capture}"\n',
+        )
+
+        result = self._run_entrypoint(extra_env={"CREATE_USER": "true"})
+
+        self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
+        match = re.search(
+            r"SELECT documentdb_api.create_user\('(.+)'\);",
+            sql_capture.read_text(encoding="utf-8"),
+        )
+        self.assertIsNotNone(match)
+        command = json.loads(match.group(1).replace("''", "'"))
+        self.assertEqual(command["createUser"], "default_user")
+        self.assertEqual(command["$db"], "admin")
+
     def test_password_never_passed_to_start_oss_server(self):
         # The child's stock helper would put the password in psql argv, so the
         # entrypoint hands it -u "" and creates the admin user itself.

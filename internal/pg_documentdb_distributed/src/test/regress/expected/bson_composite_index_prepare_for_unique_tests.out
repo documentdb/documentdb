@@ -517,7 +517,7 @@ NOTICE:  creating collection
 (1 row)
 
 -- test with a secondary user
-SELECT documentdb_api.create_user('{"createUser":"newPrepareUniqueUser", "pwd":"Admin123!", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}, {"role":"clusterAdmin","db":"admin"}]}');
+SELECT documentdb_api.create_user('{"createUser":"newPrepareUniqueUser", "pwd":"Admin123!", "roles":[{"role":"readWriteAnyDatabase","db":"admin"}, {"role":"clusterAdmin","db":"admin"}], "$db":"admin"}');
             create_user            
 ---------------------------------------------------------------------
  { "ok" : { "$numberInt" : "1" } }
