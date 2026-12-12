@@ -1,0 +1,327 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
+SET documentdb.next_collection_id TO 4700;
+SET documentdb.next_collection_index_id TO 4700;
+-- An exclusion $project (or $unset) followed by $set/$addFields: the $set expressions
+-- must be evaluated against the document after the exclusion.
+SELECT documentdb_api.insert_one('db', 'excl_addfields', '{ "_id": 1, "a": 1, "b": 2, "c": 3 }');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'excl_addfields_nested', '{ "_id": 1, "n": { "x": 1, "y": 2 }, "arr": [ { "x": 1, "y": 2 }, { "x": 3, "y": 4 } ] }');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- exclusion $project followed by $set reading $$ROOT
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                                document                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+-- exclusion $project followed by $set reading the excluded field
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": "$b" } } ], "cursor": {} }');
+                                            document                                            
+------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } }
+(1 row)
+
+-- $unset followed by $set reading $$CURRENT
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": "b" }, { "$set": { "doc": "$$CURRENT" } } ], "cursor": {} }');
+                                                                                                document                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+-- exclusion $project followed by $addFields reading $$ROOT
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$addFields": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                                document                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+-- $$ROOT and $$CURRENT with a path to the excluded field
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": "$$ROOT.b", "y": "$$CURRENT.b" } } ], "cursor": {} }');
+                                            document                                            
+------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } }
+(1 row)
+
+-- excluded field read inside an operator
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": { "$ifNull": [ "$b", "missing" ] } } } ], "cursor": {} }');
+                                                    document                                                     
+-----------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "x" : "missing" }
+(1 row)
+
+-- excluded field read through a $let variable
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": { "$let": { "vars": { "v": "$b" }, "in": "$$v" } } } } ], "cursor": {} }');
+                                            document                                            
+------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } }
+(1 row)
+
+-- $unset with multiple fields
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": [ "b", "c" ] }, { "$set": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                  document                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" } } }
+(1 row)
+
+-- _id exclusion
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "_id": 0 } }, { "$set": { "x": "$_id", "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                              document                                                                                              
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "a" : { "$numberInt" : "1" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "3" }, "doc" : { "a" : { "$numberInt" : "1" }, "b" : { "$numberInt" : "2" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+-- controls: another stage in between, inclusion projection, $group, $replaceRoot
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "y": 1 } }, { "$set": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                                                              document                                                                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "1" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "1" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "a": 1, "c": 1 } }, { "$set": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                                document                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$group": { "_id": null, "doc": { "$first": "$$ROOT" } } } ], "cursor": {} }');
+                                                         document                                                         
+--------------------------------------------------------------------------------------------------------------------------
+ { "_id" : null, "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$replaceRoot": { "newRoot": { "doc": "$$ROOT" } } } ], "cursor": {} }');
+                                                  document                                                  
+------------------------------------------------------------------------------------------------------------
+ { "doc" : { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" } } }
+(1 row)
+
+-- expressions that do not read an excluded field
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": "$a", "y": "$$ROOT.c" } } ], "cursor": {} }');
+                                                                          document                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": 10, "y": { "$add": [ 1, 2 ] } } } ], "cursor": {} }');
+                                                                          document                                                                           
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "x" : { "$numberInt" : "10" }, "y" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": { "$literal": "$b" } } } ], "cursor": {} }');
+                                                  document                                                  
+------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "x" : "$b" }
+(1 row)
+
+-- an excluded field that is set again goes to the end of the document
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "b": "$a" } } ], "cursor": {} }');
+                                                           document                                                           
+------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "b" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "b": 5, "x": 6 } } ], "cursor": {} }');
+                                                                          document                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "b" : { "$numberInt" : "5" }, "x" : { "$numberInt" : "6" } }
+(1 row)
+
+-- dotted and nested exclusions
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "v": "$n" } } ], "cursor": {} }');
+                                                                                                                            document                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" } }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ], "v" : { "x" : { "$numberInt" : "1" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "v": "$n.x" } } ], "cursor": {} }');
+                                                                                                                       document                                                                                                                       
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" } }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ], "v" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "arr.y": 0 } }, { "$set": { "v": "$arr.y", "w": "$arr" } } ], "cursor": {} }');
+                                                                                                                                      document                                                                                                                                      
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, "arr" : [ { "x" : { "$numberInt" : "1" } }, { "x" : { "$numberInt" : "3" } } ], "v" : [  ], "w" : [ { "x" : { "$numberInt" : "1" } }, { "x" : { "$numberInt" : "3" } } ] }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n": 0 } }, { "$set": { "n.z": 1 } } ], "cursor": {} }');
+                                                                                                        document                                                                                                        
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ], "n" : { "z" : { "$numberInt" : "1" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "arr.y": 0 } }, { "$set": { "arr.z": 1 } } ], "cursor": {} }');
+                                                                                                                       document                                                                                                                       
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, "arr" : [ { "x" : { "$numberInt" : "1" }, "z" : { "$numberInt" : "1" } }, { "x" : { "$numberInt" : "3" }, "z" : { "$numberInt" : "1" } } ] }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n": { "y": 0 } } }, { "$set": { "v": "$n" } } ], "cursor": {} }');
+                                                                                                                            document                                                                                                                            
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" } }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ], "v" : { "x" : { "$numberInt" : "1" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "v": "$n.y" } } ], "cursor": {} }');
+                                                                                                        document                                                                                                        
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "x" : { "$numberInt" : "1" } }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ] }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n": 0 } }, { "$set": { "v": "$n.x" } } ], "cursor": {} }');
+                                                                                    document                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ] }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "n": 5 } } ], "cursor": {} }');
+                                                                                                   document                                                                                                   
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "n" : { "$numberInt" : "5" }, "arr" : [ { "x" : { "$numberInt" : "1" }, "y" : { "$numberInt" : "2" } }, { "x" : { "$numberInt" : "3" }, "y" : { "$numberInt" : "4" } } ] }
+(1 row)
+
+-- $unset does not take the variable spec, a $set after it still sees let variables and $$NOW
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": "b" }, { "$set": { "t": { "$type": "$$NOW" } } } ], "cursor": {} }');
+                                                   document                                                   
+--------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "t" : "date" }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": "b" }, { "$set": { "t": "$$v" } } ], "cursor": {}, "let": { "v": 7 } }');
+                                                           document                                                           
+------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "t" : { "$numberInt" : "7" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "t": "$$v" } } ], "cursor": {}, "let": { "v": 7 } }');
+                                                           document                                                           
+------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "1" }, "c" : { "$numberInt" : "3" }, "t" : { "$numberInt" : "7" } }
+(1 row)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": "b" }, { "$set": { "t": 1 } } ], "cursor": {} }');
+                                                                                                         QUERY PLAN                                                                                                         
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "b" : { "$numberInt" : "0" } }'::bson), '{ "t" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+-- the exclusion is not merged into a $set that reads or writes an excluded field
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "doc": "$$ROOT" } } ], "cursor": {} }');
+                                                                                                                                      QUERY PLAN                                                                                                                                       
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "b" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "doc" : "$$ROOT" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": "$b" } } ], "cursor": {} }');
+                                                                                                                                   QUERY PLAN                                                                                                                                    
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "b" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "x" : "$b" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$unset": "b" }, { "$set": { "doc": "$$CURRENT" } } ], "cursor": {} }');
+                                                                                                    QUERY PLAN                                                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "b" : { "$numberInt" : "0" } }'::bson), '{ "doc" : "$$CURRENT" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "v": "$n" } } ], "cursor": {} }');
+                                                                                                                                    QUERY PLAN                                                                                                                                     
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4701 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "n.y" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "v" : "$n" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4701'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4701'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n": 0 } }, { "$set": { "n.z": 1 } } ], "cursor": {} }');
+                                                                                                                                             QUERY PLAN                                                                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4701 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "n" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "n.z" : { "$numberInt" : "1" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4701'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4701'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "b": 5, "x": 6 } } ], "cursor": {} }');
+                                                                                                                                                           QUERY PLAN                                                                                                                                                            
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "b" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "b" : { "$numberInt" : "5" }, "x" : { "$numberInt" : "6" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "n": 5 } } ], "cursor": {} }');
+                                                                                                                                             QUERY PLAN                                                                                                                                              
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4701 collection
+   Output: bson_dollar_add_fields(bson_dollar_project(document, '{ "n.y" : { "$numberInt" : "0" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson), '{ "n" : { "$numberInt" : "5" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4701'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4701'::bigint)
+(5 rows)
+
+-- the exclusion is still merged into a $set that neither reads nor writes an excluded field
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": "$a", "y": "$$ROOT.c" } } ], "cursor": {} }');
+                                                                                  QUERY PLAN                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(document, '{ "x" : "$a", "y" : "$$ROOT.c", "b" : "$$REMOVE" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields", "pipeline": [ { "$project": { "b": 0 } }, { "$set": { "x": 10, "y": { "$add": [ 1, 2 ] } } } ], "cursor": {} }');
+                                                                                                                      QUERY PLAN                                                                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4700 collection
+   Output: bson_dollar_add_fields(document, '{ "x" : { "$numberInt" : "10" }, "y" : { "$add" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }, "b" : "$$REMOVE" }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4700'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4700'::bigint)
+(5 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "excl_addfields_nested", "pipeline": [ { "$project": { "n.y": 0 } }, { "$set": { "v": "$n.x" } } ], "cursor": {} }');
+                                                                               QUERY PLAN                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Bitmap Heap Scan on documentdb_data.documents_4701 collection
+   Output: bson_dollar_add_fields(document, '{ "v" : "$n.x", "n" : { "y" : "$$REMOVE" } }'::bson, '{ "now" : NOW_SYS_VARIABLE }'::bson)
+   Recheck Cond: (collection.shard_key_value = '4701'::bigint)
+   ->  Bitmap Index Scan on _id_
+         Index Cond: (collection.shard_key_value = '4701'::bigint)
+(5 rows)
+
