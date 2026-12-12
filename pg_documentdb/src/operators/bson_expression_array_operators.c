@@ -2004,18 +2004,12 @@ HandlePreParsedDollarReduce(pgbson *doc, void *arguments,
 									  &childExpression,
 									  isNullOnEmpty);
 
+	/*
+	 * A null or missing initialValue is a valid starting value: it is passed
+	 * to the first evaluation of 'in' as $$value (and is the result for an
+	 * empty input array), so it must not short-circuit the reduction.
+	 */
 	bson_value_t evaluatedInitialValueArg = childExpression.value;
-
-	/* If the input array is null or an undefined path the result is null. */
-	if (IsExpressionResultNullOrUndefined(&evaluatedInitialValueArg))
-	{
-		bson_value_t nullValue = {
-			.value_type = BSON_TYPE_NULL
-		};
-
-		ExpressionResultSetValue(expressionResult, &nullValue);
-		return;
-	}
 
 	StringView thisVariableName = {
 		.string = "this",
@@ -2047,7 +2041,11 @@ HandlePreParsedDollarReduce(pgbson *doc, void *arguments,
 		result = elementExpression.value;
 	}
 
-	ExpressionResultSetValue(expressionResult, &result);
+	/* A missing initialValue or 'in' result leaves the result missing. */
+	if (result.value_type != BSON_TYPE_EOD)
+	{
+		ExpressionResultSetValue(expressionResult, &result);
+	}
 }
 
 

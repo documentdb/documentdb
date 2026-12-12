@@ -1,0 +1,159 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_core,documentdb_api,documentdb_api_catalog,documentdb_api_internal;
+SET documentdb.next_collection_id TO 4200;
+SET documentdb.next_collection_index_id TO 4200;
+-- $reduce with a null or missing initialValue still evaluates 'in' for every element
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": null, "in": "$$this" } } }');
+          bson_dollar_project          
+---------------------------------------
+ { "result" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": null, "in": 5 } } }');
+          bson_dollar_project          
+---------------------------------------
+ { "result" : { "$numberInt" : "5" } }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": "$nofield", "in": "$$this" } } }');
+          bson_dollar_project          
+---------------------------------------
+ { "result" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": false, "in": "$$this" } } }');
+          bson_dollar_project          
+---------------------------------------
+ { "result" : { "$numberInt" : "2" } }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": null, "in": { "$sum": ["$$value", "$$this"] } } } }');
+          bson_dollar_project          
+---------------------------------------
+ { "result" : { "$numberInt" : "3" } }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": null, "in": { "$concatArrays": [{ "$ifNull": ["$$value", []] }, ["$$this"]] } } } }');
+                        bson_dollar_project                        
+-------------------------------------------------------------------
+ { "result" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+(1 row)
+
+-- $$value on the first iteration is null for a null initialValue and missing for a missing one
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [5], "initialValue": null, "in": { "$type": "$$value" } } } }');
+  bson_dollar_project  
+-----------------------
+ { "result" : "null" }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [5], "initialValue": "$nofield", "in": { "$type": "$$value" } } } }');
+   bson_dollar_project    
+--------------------------
+ { "result" : "missing" }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1], "initialValue": null, "in": { "$ifNull": ["$$value", "x"] } } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : "x" }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1], "initialValue": "$nofield", "in": { "$ifNull": ["$$value", "x"] } } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : "x" }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": null, "in": "$$value" } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : null }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": "$nofield", "in": "$$value" } } }');
+ bson_dollar_project 
+---------------------
+ { }
+(1 row)
+
+-- empty input returns the initialValue as is: null stays null, missing stays missing
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [], "initialValue": null, "in": "$$this" } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : null }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [], "initialValue": "$nofield", "in": "$$this" } } }');
+ bson_dollar_project 
+---------------------
+ { }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$type": { "$reduce": { "input": [], "initialValue": "$nofield", "in": "$$this" } } } }');
+   bson_dollar_project    
+--------------------------
+ { "result" : "missing" }
+(1 row)
+
+-- a null or missing input still returns null
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": null, "initialValue": 0, "in": "$$this" } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : null }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": "$nofield", "initialValue": "$nofield", "in": "$$this" } } }');
+ bson_dollar_project 
+---------------------
+ { "result" : null }
+(1 row)
+
+-- document-dependent input and initialValue
+SELECT documentdb_api.insert_one('db', 'reduce_null_initial', '{ "_id": 1, "arr": [1, 2], "n": null, "empty": [] }');
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'reduce_null_initial', '{ "_id": 2, "arr": [3], "n": 10, "empty": [] }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db', 'reduce_null_initial', '{ "_id": 3, "n": null }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db',
+  '{ "aggregate": "reduce_null_initial", "pipeline": [ { "$sort": { "_id": 1 } }, { "$project": {
+      "a": { "$reduce": { "input": "$arr", "initialValue": "$n", "in": "$$this" } },
+      "b": { "$reduce": { "input": "$arr", "initialValue": "$n", "in": { "$add": [{ "$ifNull": ["$$value", 0] }, "$$this"] } } },
+      "c": { "$reduce": { "input": "$arr", "initialValue": "$nofield", "in": { "$type": "$$value" } } },
+      "d": { "$reduce": { "input": "$empty", "initialValue": "$n", "in": "$$this" } },
+      "e": { "$reduce": { "input": "$empty", "initialValue": "$nofield", "in": "$$this" } }
+  } } ] }');
+                                                                    document                                                                     
+-------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "a" : { "$numberInt" : "2" }, "b" : { "$numberInt" : "3" }, "c" : "string", "d" : null }
+ { "_id" : { "$numberInt" : "2" }, "a" : { "$numberInt" : "3" }, "b" : { "$numberInt" : "13" }, "c" : "missing", "d" : { "$numberInt" : "10" } }
+ { "_id" : { "$numberInt" : "3" }, "a" : null, "b" : null, "c" : null, "d" : null, "e" : null }
+(3 rows)
+
+-- an 'in' expression that evaluates to missing leaves $$value and the result missing
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": 0, "in": "$nofield" } } }');
+ bson_dollar_project 
+---------------------
+ { }
+(1 row)
+
+SELECT bson_dollar_project('{}', '{"result": { "$reduce": { "input": [1, 2], "initialValue": 0, "in": { "$cond": [{ "$eq": ["$$this", 1] }, "$nofield", { "$type": "$$value" }] } } } }');
+   bson_dollar_project    
+--------------------------
+ { "result" : "missing" }
+(1 row)
+
