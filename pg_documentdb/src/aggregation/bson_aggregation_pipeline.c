@@ -99,6 +99,7 @@ extern bool EnableOrderByIndexTerm;
 extern bool EnableScalarAggregateIndexPushdown;
 extern bool EnableScalarAggregateAccumulatorPathCollection;
 extern bool EnableProjectPushUpBeforeUnwindWithGroup;
+extern bool EnableProjectPushUpBeforeUnwindWithReplaceRoot;
 extern bool EnableSampleScanPushdownForDynamicCursor;
 extern bool EnableDistinctExistsFilterPushdown;
 extern bool EnableSubqueryPushdownForMatchOnPersistedCursors;
@@ -348,15 +349,20 @@ static void RewriteFillToSetWindowFieldsSpec(const bson_value_t *fillSpec,
 											 bson_value_t *partitionByFields);
 static bool IsPipelineStageFollowedByOtherStage(Stage firstStage, Stage secondStage,
 												int curIndx, List *stagesList);
-static List * TryInjectProjectBeforeUnwindForGroup(List *aggregationStages,
-												   int unwindIdx, int groupIdx,
-												   AggregationPipelineBuildContext *
-												   context);
-static List * TryInjectProjectBeforeUnwindForGroupCore(List *aggregationStages,
-													   int unwindIdx, int groupIdx,
-													   AggregationPipelineBuildContext *
-													   context,
-													   HTAB *consumedFields);
+static bool IsProjectPushupReshapeStage(Stage stageEnum);
+static void ReportProjectPushupReshapeFeatureUsage(Stage reshapeKind);
+static bool IsProjectPushupReshapeEnabled(Stage reshapeKind);
+static List * TryInjectProjectBeforeUnwind(List *aggregationStages,
+										   int unwindIdx, int reshapeIdx,
+										   Stage reshapeKind,
+										   const AggregationPipelineBuildContext *
+										   context);
+static List * TryInjectProjectBeforeUnwindCore(List *aggregationStages,
+											   int unwindIdx, int reshapeIdx,
+											   Stage reshapeKind,
+											   const AggregationPipelineBuildContext *
+											   context,
+											   HTAB *consumedFields);
 static AggregationStage * BuildSyntheticInclusionProjectStage(HTAB *consumedFields,
 															  bool includeId);
 static bool ValueReferencesNoSourceFields(const bson_value_t *value);
@@ -7155,17 +7161,20 @@ TryGetDollarFieldPathView(const bson_value_t *value, StringView *fieldPath)
 
 
 /*
- * Extracts the unprefixed group-by field paths from a $group _id value
- * (scalar "$f" or document { f: "$f", ... }).  Returns false (and leaves
- * *numFieldPaths == 0) when _id isn't a string or document, an entry isn't
- * a "$"-prefixed field reference, an entry is a "$$" variable ref, or the
- * field count would exceed maxFieldPaths.
+ * Extracts the unprefixed field paths from a non-nested reshape expression: a
+ * scalar "$f" or a one-level document { k: "$f", ... }.  Shared by $group's
+ * _id key and $replaceRoot / $replaceWith's newRoot, which reference source
+ * fields using the same non-nested form.  Returns false (and leaves
+ * *numFieldPaths == 0)
+ * when the value isn't a string or document, an entry isn't a "$"-prefixed
+ * field reference, an entry is a "$$" variable ref, or the field count would
+ * exceed maxFieldPaths.
  */
 static bool
-TryExtractGroupByFieldPaths(const bson_value_t *idValue,
-							StringView *fieldPaths,
-							int maxFieldPaths,
-							int *numFieldPaths)
+TryExtractFlatDollarFieldPaths(const bson_value_t *value,
+							   StringView *fieldPaths,
+							   int maxFieldPaths,
+							   int *numFieldPaths)
 {
 	*numFieldPaths = 0;
 
@@ -7174,11 +7183,11 @@ TryExtractGroupByFieldPaths(const bson_value_t *idValue,
 		return false;
 	}
 
-	if (idValue->value_type == BSON_TYPE_UTF8)
+	if (value->value_type == BSON_TYPE_UTF8)
 	{
-		/* Scalar _id (e.g. "$f3"): a simple "$field" reference (rejects "$$"
+		/* Scalar value (e.g. "$f3"): a simple "$field" reference (rejects "$$"
 		 * variable refs like "$$ROOT"). */
-		if (!TryGetDollarFieldPathView(idValue, &fieldPaths[0]))
+		if (!TryGetDollarFieldPathView(value, &fieldPaths[0]))
 		{
 			return false;
 		}
@@ -7186,11 +7195,25 @@ TryExtractGroupByFieldPaths(const bson_value_t *idValue,
 		*numFieldPaths = 1;
 		return true;
 	}
-	else if (idValue->value_type == BSON_TYPE_DOCUMENT)
+	else if (value->value_type == BSON_TYPE_DOCUMENT)
 	{
-		/* Compound _id: e.g., { f3: "$f3", f4: "$f4" } */
+		/* Match ParseDocumentAggregationExpressionData: a document whose first
+		 * key starts with '$' is an operator expression, not a flat object
+		 * mapping output keys to source field paths. For example,
+		 * { $getField: "$selector" } is an operator expression, not a mapping
+		 * from the output key "$getField" to the source field "selector". */
+		bson_iter_t expressionIter;
+		BsonValueInitIterator(value, &expressionIter);
+		if (bson_iter_next(&expressionIter) &&
+			bson_iter_key_len(&expressionIter) > 1 &&
+			bson_iter_key(&expressionIter)[0] == '$')
+		{
+			return false;
+		}
+
+		/* Compound value: e.g., { f3: "$f3", f4: "$f4" } */
 		bson_iter_t idIter;
-		BsonValueInitIterator(idValue, &idIter);
+		BsonValueInitIterator(value, &idIter);
 		int count = 0;
 		while (bson_iter_next(&idIter))
 		{
@@ -7321,8 +7344,8 @@ TryBuildSuffixSortSpec(const bson_value_t *groupValue,
 	/* Step 2: Extract the group-by field paths from _id. */
 	StringView groupKeys[MAX_SUFFIX_SORT_GROUP_KEYS];
 	int numGroupKeys = 0;
-	if (!TryExtractGroupByFieldPaths(&idValue, groupKeys,
-									 MAX_SUFFIX_SORT_GROUP_KEYS, &numGroupKeys))
+	if (!TryExtractFlatDollarFieldPaths(&idValue, groupKeys,
+										MAX_SUFFIX_SORT_GROUP_KEYS, &numGroupKeys))
 	{
 		return false;
 	}
@@ -8535,11 +8558,11 @@ HandleGroupCore(const bson_value_t *existingValue, Query *query,
 		/* TODO: Consider lifting the INDEX_MAX_KEYS cap -
 		 * in the case where there are more than INDEX_MAX_KEYS fields, we
 		 * can still do partial index pushdown on the first INDEX_MAX_KEYS
-		 * fields. TryExtractGroupByFieldPaths currently bails entirely. */
+		 * fields. TryExtractFlatDollarFieldPaths currently bails entirely. */
 		isValidForIndexPushdownWithGroupKey =
-			TryExtractGroupByFieldPaths(&idValue, groupByFieldPaths,
-										INDEX_MAX_KEYS,
-										&numGroupByFields);
+			TryExtractFlatDollarFieldPaths(&idValue, groupByFieldPaths,
+										   INDEX_MAX_KEYS,
+										   &numGroupByFields);
 	}
 
 	ParseState *parseState = make_parsestate(NULL);
@@ -11530,17 +11553,20 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 	int nextIndex = 0;
 	int currentIndex = 0;
 
-	/* Project-pushup-before-unwind-with-group state. The per-stage walk
-	 * below detects the $unwind ... $match* ... $group shape: unwindIdx is
-	 * set on the first $unwind, groupIdx on the first $group after it.
+	/* Project-pushup-before-unwind state. The per-stage walk below detects
+	 * the [ $unwind ... <reshape> ] shape: one or more $unwind stages,
+	 * optionally interleaved with $match, closed by a single reshape stage,
+	 * where <reshape> is a closing $group, $replaceRoot or $replaceWith. unwindIdx is set on the first $unwind; reshapeIdx/reshapeKind
+	 * on the first reshape stage after it.
 	 * projectPushupDisqualified flips true on a non-$unwind/$match stage
 	 * between them, suppressing the rewrite for the whole pipeline.
-	 * Additional $unwind stages before the $group are allowed; each one's
+	 * Additional $unwind stages before the reshape are allowed; each one's
 	 * referenced top-level field is collected during project injection. The
 	 * rewrite is applied after the loop, so foreach_delete_current calls in
 	 * the merge cases can't invalidate the recorded indices. */
 	int unwindIdx = -1;
-	int groupIdx = -1;
+	int reshapeIdx = -1;
+	Stage reshapeKind = Stage_Invalid;
 	bool projectPushupDisqualified = false;
 
 	ListCell *cell;
@@ -11561,12 +11587,16 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 		AggregationStage *stage = (AggregationStage *) lfirst(cell);
 		Stage stageEnum = stage->stageDefinition->stageEnum;
 
-		/* Project-pushup disqualifier: any non-Unwind/Match/Group
-		 * stage inside the tracking window kills the rewrite. */
-		if (unwindIdx >= 0 && groupIdx < 0 &&
+		/* Project-pushup disqualifier: inside the tracking window (after the
+		 * first $unwind, before the closing reshape stage) only $unwind,
+		 * $match and the reshape stages ($group / $replaceRoot / $replaceWith)
+		 * are allowed; anything else kills the rewrite. For example,
+		 * $unwind -> $sort -> $unwind -> $match -> $group is disqualified
+		 * because $sort appears inside the tracking window. */
+		if (unwindIdx >= 0 && reshapeIdx < 0 &&
 			stageEnum != Stage_Unwind &&
 			stageEnum != Stage_Match &&
-			stageEnum != Stage_Group)
+			!IsProjectPushupReshapeStage(stageEnum))
 		{
 			projectPushupDisqualified = true;
 		}
@@ -11576,7 +11606,7 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 			case Stage_Unwind:
 			{
 				/* The first $unwind opens the tracking window. Additional
-				 * $unwind stages before the $group are allowed; their
+				 * $unwind stages before the reshape stage are allowed; their
 				 * referenced top-level fields are collected during project
 				 * injection so they survive the synthetic $project. */
 				if (unwindIdx < 0)
@@ -11593,12 +11623,17 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 			}
 
 			case Stage_Group:
+			case Stage_ReplaceRoot:
+			case Stage_ReplaceWith:
 			{
-				/* Completes the $unwind ... $match* ... $group shape if
-				 * we're tracking a $unwind. */
-				if (unwindIdx >= 0 && groupIdx < 0)
+				/* The first reshape stage after the tracked $unwind(s) closes
+				 * the window and records its kind; the injection uses the kind
+				 * to collect the right referenced-field set. */
+				if (!projectPushupDisqualified &&
+					unwindIdx >= 0 && reshapeIdx < 0)
 				{
-					groupIdx = currentIndex;
+					reshapeIdx = currentIndex;
+					reshapeKind = stageEnum;
 				}
 				continue;
 			}
@@ -11699,27 +11734,27 @@ TryOptimizeAggregationPipelines(List *aggregationStages,
 	}
 
 	/* The rewrite can fire iff no disqualifying event was seen and the
-	 * per-stage walk found the complete $unwind ... $match* ... $group
+	 * per-stage walk found the complete $unwind ... $match* ... <reshape>
 	 * shape.
-	 * The groupIdx > unwindIdx check is defensive: the walk already
-	 * guarantees the $group is recorded after the $unwind. */
+	 * The reshapeIdx > unwindIdx check is defensive: the walk already
+	 * guarantees the reshape is recorded after the $unwind. */
 	bool canPushProject = !projectPushupDisqualified &&
-						  unwindIdx >= 0 && groupIdx >= 0 &&
-						  groupIdx > unwindIdx;
+						  unwindIdx >= 0 && reshapeIdx >= 0 &&
+						  reshapeIdx > unwindIdx;
 
+	/* The shape is detected purely from the stages' state, so we know this
+	 * pipeline is a candidate before the deeper spec validation runs. Feature
+	 * usage is reported per reshape kind; the matching GUC gates whether the
+	 * rewrite is actually applied. */
 	if (canPushProject)
 	{
-		/* The $unwind ... $match* ... $group shape is detected purely from
-		 * the stages' state, so we know this pipeline is a candidate before
-		 * the deeper spec validation runs.
-		 */
-		ReportFeatureUsage(FEATURE_STAGE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_GROUP);
+		ReportProjectPushupReshapeFeatureUsage(reshapeKind);
 
-		if (EnableProjectPushUpBeforeUnwindWithGroup)
+		if (IsProjectPushupReshapeEnabled(reshapeKind))
 		{
-			stagesList = TryInjectProjectBeforeUnwindForGroup(stagesList,
-															  unwindIdx, groupIdx,
-															  context);
+			stagesList = TryInjectProjectBeforeUnwind(stagesList,
+													  unwindIdx, reshapeIdx,
+													  reshapeKind, context);
 		}
 	}
 
@@ -12064,56 +12099,28 @@ CollectAccumulatorArgPath(const bson_value_t *argValue,
 {
 	*outReferencesId = false;
 
-	switch (argValue->value_type)
+	/* A simple "$field" argument (e.g. { $sum: "$price" }) reads that field;
+	 * record its top-level. */
+	StringView fieldPath;
+	if (TryGetDollarFieldPathView(argValue, &fieldPath))
 	{
-		case BSON_TYPE_UTF8:
+		StringView topLevel;
+		if (!AddFieldPathTopLevelToSet(consumedFields, fieldPath, &topLevel))
 		{
-			const char *path = argValue->value.v_utf8.str;
-			uint32_t pathLen = argValue->value.v_utf8.len;
-			if (pathLen > 0 && path[0] == '$')
-			{
-				if (pathLen < 2 || path[1] == '$')
-				{
-					/* Example: { $first: "$$ROOT" } — "$$ROOT", "$$CURRENT",
-					 * and similar variable refs. */
-					return false;
-				}
-
-				/* Example: { $sum: "$price" } */
-				StringView fieldPath = {
-					.string = path + 1, .length = pathLen - 1
-				};
-				StringView topLevel;
-				if (!AddFieldPathTopLevelToSet(consumedFields, fieldPath, &topLevel))
-				{
-					return false;
-				}
-
-				if (StringViewEquals(&topLevel, &IdFieldStringView))
-				{
-					*outReferencesId = true;
-				}
-				return true;
-			}
-
-			/* Literal non-'$' string (e.g. { $sum: "label" }): not an
-			 * accumulator path, so fall through to the shared classifier
-			 * below rather than deciding it here. */
-			break;
+			return false;
 		}
 
-		default:
+		if (StringViewEquals(&topLevel, &IdFieldStringView))
 		{
-			/* Scalars, {}, arrays, non-empty docs: no accumulator-specific
-			 * handling; fall through to the shared classifier below. */
-			break;
+			*outReferencesId = true;
 		}
+		return true;
 	}
 
-	/* "$path" extraction above is the only behavior unique to accumulators.
-	 * Everything else — scalars, literal strings, {} (e.g. { $count: {} }) —
-	 * references no source fields and needs nothing collected; non-empty docs
-	 * (sub-expression trees) and arrays may reference fields and bail. */
+	/* Anything else: literal scalars/strings and {} (e.g. { $count: {} })
+	 * reference no source fields and need nothing collected; "$$ROOT" /
+	 * "$$CURRENT" variable refs, sub-expression documents and arrays may
+	 * reference fields we can't bound, so bail. */
 	return ValueReferencesNoSourceFields(argValue);
 }
 
@@ -12259,6 +12266,56 @@ ValueReferencesNoSourceFields(const bson_value_t *value)
 
 
 /*
+ * Collects the top-level source fields referenced by a non-nested reshape
+ * expression: a scalar "$field" or a one-level object
+ * { key: "$field", ... }. A value that provably references no source fields
+ * (a constant or {}) is accepted and contributes nothing. Any other shape —
+ * nested objects, entries mixing constants with "$field"s, "$$variables" or
+ * operator expressions — bails. Sets *outReferencesId if any referenced
+ * top-level is "_id". Returns true when the expression is fully accounted for
+ * and all source dependencies have been collected, including values that
+ * reference no source fields. Returns false when the dependencies cannot be
+ * bounded or collected, in which case the caller must skip the rewrite.
+ */
+static bool
+CollectFlatFieldPathExpression(const bson_value_t *value, HTAB *consumedFields,
+							   bool *outReferencesId)
+{
+	*outReferencesId = false;
+
+	/* Constants and {} reference no source fields (e.g. a $group _id: null that
+	 * buckets every row, or a constant newRoot), so nothing is collected. */
+	if (ValueReferencesNoSourceFields(value))
+	{
+		return true;
+	}
+
+	StringView fieldPaths[INDEX_MAX_KEYS] = { 0 };
+	int numFieldPaths = 0;
+	if (!TryExtractFlatDollarFieldPaths(value, fieldPaths, INDEX_MAX_KEYS,
+										&numFieldPaths))
+	{
+		return false;
+	}
+
+	for (int i = 0; i < numFieldPaths; i++)
+	{
+		StringView topLevel;
+		if (!AddFieldPathTopLevelToSet(consumedFields, fieldPaths[i], &topLevel))
+		{
+			return false;
+		}
+		if (StringViewEquals(&topLevel, &IdFieldStringView))
+		{
+			*outReferencesId = true;
+		}
+	}
+
+	return true;
+}
+
+
+/*
  * Adds the top-level fields referenced by the $group _id and accumulator
  * args to the set. Sets *outReferencesId if any reference's top-level is
  * "_id". Returns false on unsupported shapes (duplicate _id, non-document
@@ -12331,59 +12388,186 @@ CollectGroupReferencedPaths(const bson_value_t *groupStageValue,
 		return false;
 	}
 
-	/* Constant _id values ($group{_id:null}, {_id:42}, {_id:"label"} without
-	 * a leading '$', or {_id:{}}) group every input row into a single bucket
-	 * and reference no source fields, so they contribute nothing to the
-	 * consumed-field set. Skip TryExtractGroupByFieldPaths in that case —
-	 * it would otherwise reject these forms and bail the whole rewrite. */
-	if (!ValueReferencesNoSourceFields(&idValue))
+	/* The _id key follows the same flat "$path" reshape contract as a
+	 * $replaceRoot newRoot: a scalar "$field", a one-level object, or a
+	 * constant single-bucket key. */
+	bool idReferencesId = false;
+	if (!CollectFlatFieldPathExpression(&idValue, consumedFields,
+										&idReferencesId))
 	{
-		StringView idKeys[INDEX_MAX_KEYS] = { 0 };
-		int numIdKeys = 0;
-		if (!TryExtractGroupByFieldPaths(&idValue, idKeys, INDEX_MAX_KEYS,
-										 &numIdKeys))
-		{
-			return false;
-		}
-
-		for (int i = 0; i < numIdKeys; i++)
-		{
-			StringView topLevel;
-			if (!AddFieldPathTopLevelToSet(consumedFields, idKeys[i],
-										   &topLevel))
-			{
-				return false;
-			}
-			if (StringViewEquals(&topLevel, &IdFieldStringView))
-			{
-				*outReferencesId = true;
-			}
-		}
+		return false;
 	}
+	*outReferencesId = *outReferencesId || idReferencesId;
 
 	return true;
 }
 
 
 /*
- * Splices a synthetic $project before stages[unwindIdx] that keeps only
- * the top-level fields referenced by the $unwind, any $match stages
- * between it and stages[groupIdx], and the $group itself. Bails on
- * anything not provably safe to push across (complex match operators,
- * complex group accumulators, $$ROOT/$$CURRENT, joins/unions).
+ * True for the closing "reshape" stages the project-pushup rewrite
+ * knows how to bound: $group, $replaceRoot and $replaceWith.
+ * A reshape stage fully reshapes the document, so fields it does not
+ * reference can be pruned before the $unwind without affecting anything
+ * downstream of it.
+ */
+static bool
+IsProjectPushupReshapeStage(Stage stageEnum)
+{
+	return stageEnum == Stage_Group ||
+		   stageEnum == Stage_ReplaceRoot ||
+		   stageEnum == Stage_ReplaceWith;
+}
+
+
+/*
+ * Reports feature usage for a project-pushup candidate's reshape kind.
+ * reshapeKind must be one of the kinds IsProjectPushupReshapeStage() accepts.
+ */
+static void
+ReportProjectPushupReshapeFeatureUsage(Stage reshapeKind)
+{
+	switch (reshapeKind)
+	{
+		case Stage_Group:
+		{
+			ReportFeatureUsage(
+				FEATURE_STAGE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_GROUP);
+			return;
+		}
+
+		case Stage_ReplaceRoot:
+		case Stage_ReplaceWith:
+		{
+			ReportFeatureUsage(
+				FEATURE_STAGE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_REPLACE_ROOT);
+			return;
+		}
+
+
+		default:
+		{
+			Assert(false);
+			return;
+		}
+	}
+}
+
+
+/*
+ * Returns whether the GUC gating project pushup for a reshape kind is enabled.
+ * reshapeKind must be one of the kinds IsProjectPushupReshapeStage() accepts.
+ */
+static bool
+IsProjectPushupReshapeEnabled(Stage reshapeKind)
+{
+	switch (reshapeKind)
+	{
+		case Stage_Group:
+		{
+			return EnableProjectPushUpBeforeUnwindWithGroup;
+		}
+
+		case Stage_ReplaceRoot:
+		case Stage_ReplaceWith:
+		{
+			return EnableProjectPushUpBeforeUnwindWithReplaceRoot;
+		}
+
+		default:
+		{
+			Assert(false);
+			return false;
+		}
+	}
+}
+
+
+/*
+ * Collects the top-level source fields referenced by a $replaceRoot or
+ * $replaceWith reshape. $replaceWith's stage value is the newRoot expression
+ * directly; $replaceRoot wraps it as { newRoot: <expr> }. Once unwrapped, the
+ * newRoot follows the same flat "$path" contract as a $group _id, so the
+ * shared collector does the field extraction. Bails on a malformed $replaceRoot
+ * spec or a newRoot shape that can't be statically bounded. Sets
+ * *outReferencesId if the newRoot references "_id".
+ */
+static bool
+CollectReplaceRootOrReplaceWithReferencedPaths(const bson_value_t *stageValue,
+											   Stage reshapeKind,
+											   HTAB *consumedFields,
+											   bool *outReferencesId)
+{
+	Assert(reshapeKind == Stage_ReplaceRoot || reshapeKind == Stage_ReplaceWith);
+	*outReferencesId = false;
+
+	bson_value_t newRootValue = *stageValue;
+	if (reshapeKind == Stage_ReplaceRoot)
+	{
+		/* $replaceRoot spec must be a document with a single "newRoot" key. */
+		if (stageValue->value_type != BSON_TYPE_DOCUMENT)
+		{
+			return false;
+		}
+
+		StringView newRootView = { .string = "newRoot", .length = 7 };
+		bson_iter_t specIter;
+		BsonValueInitIterator(stageValue, &specIter);
+		bool sawNewRoot = false;
+		while (bson_iter_next(&specIter))
+		{
+			StringView keyView = bson_iter_key_string_view(&specIter);
+			if (!StringViewEquals(&keyView, &newRootView) || sawNewRoot)
+			{
+				/* Unknown or duplicate key in the $replaceRoot spec. */
+				return false;
+			}
+			newRootValue = *bson_iter_value(&specIter);
+			sawNewRoot = true;
+		}
+
+		if (!sawNewRoot)
+		{
+			return false;
+		}
+	}
+
+	return CollectFlatFieldPathExpression(&newRootValue, consumedFields,
+										  outReferencesId);
+}
+
+
+/*
+ * Attempts to insert a synthetic inclusion $project before
+ * stages[unwindIdx] that keeps only the top-level fields referenced by the
+ * $unwind(s), any $match stages up to stages[reshapeIdx], and the reshape
+ * stage itself (a $group, $replaceRoot or $replaceWith). Bails when
+ * dependencies cannot be bounded, for example:
+ *   Complex $match expression:
+ *     $match: { $expr: { $gt: [ "$a", "$b" ] } }
+ *   Complex accumulator argument:
+ *     $group: { _id: "$ownerId",
+ *               total: { $sum: { $multiply: [ "$items.qty", 2 ] } } }
+ *   Operator newRoot expression:
+ *     $replaceWith: { $mergeObjects: [ "$customer", "$metadata" ] }
+ *   Nested newRoot document:
+ *     $replaceWith: { customer: { name: "$customer.name" } }
+ * It also bails on $$ROOT/$$CURRENT and pipelines with joins or unions.
  *
- * Caller is responsible for detecting the eligible $unwind/$group shape.
+ * Caller is responsible for detecting the eligible $unwind ... <reshape>
+ * shape and passing the matching reshapeKind.
  */
 static List *
-TryInjectProjectBeforeUnwindForGroup(List *aggregationStages,
-									 int unwindIdx, int groupIdx,
-									 AggregationPipelineBuildContext *context)
+TryInjectProjectBeforeUnwind(List *aggregationStages,
+							 int unwindIdx, int reshapeIdx,
+							 Stage reshapeKind,
+							 const AggregationPipelineBuildContext *context)
 {
 	HTAB *consumedFields = CreateStringViewHashSet();
 
-	List *stages = TryInjectProjectBeforeUnwindForGroupCore(aggregationStages,
-															unwindIdx, groupIdx,
-															context, consumedFields);
+	List *stages = TryInjectProjectBeforeUnwindCore(aggregationStages,
+													unwindIdx, reshapeIdx,
+													reshapeKind, context,
+													consumedFields);
 
 	hash_destroy(consumedFields);
 
@@ -12392,15 +12576,16 @@ TryInjectProjectBeforeUnwindForGroup(List *aggregationStages,
 
 
 /*
- * Core implementation of TryInjectProjectBeforeUnwindForGroup. The caller owns
+ * Core implementation of TryInjectProjectBeforeUnwind. The caller owns
  * the consumedFields hashset and is responsible for destroying it; this lets
  * the various early-return bail-out paths below avoid freeing it individually.
  */
 static List *
-TryInjectProjectBeforeUnwindForGroupCore(List *aggregationStages,
-										 int unwindIdx, int groupIdx,
-										 AggregationPipelineBuildContext *context,
-										 HTAB *consumedFields)
+TryInjectProjectBeforeUnwindCore(List *aggregationStages,
+								 int unwindIdx, int reshapeIdx,
+								 Stage reshapeKind,
+								 const AggregationPipelineBuildContext *context,
+								 HTAB *consumedFields)
 {
 	List *stages = aggregationStages;
 
@@ -12411,17 +12596,18 @@ TryInjectProjectBeforeUnwindForGroupCore(List *aggregationStages,
 		return stages;
 	}
 
-	AggregationStage *groupStage = (AggregationStage *) list_nth(stages, groupIdx);
+	AggregationStage *reshapeStage = (AggregationStage *) list_nth(stages, reshapeIdx);
 
 	/* Synthetic $project keeps _id iff any of the unwind/match analyses
 	 * below reports a reference to it. */
 	bool includeId = false;
 
-	/* Analyze every stage in [unwindIdx, groupIdx): the $unwind itself plus
-	 * any $unwind/$match stages the state machine allowed between it and the
-	 * $group. Each contributes the top-level source fields it needs so they
-	 * survive the synthetic $project; anything unexpected bails. */
-	for (int i = unwindIdx; i < groupIdx; i++)
+	/* Analyze every stage in [unwindIdx, reshapeIdx): the $unwind itself
+	 * plus any $unwind/$match stages the state machine allowed between it
+	 * and the reshape. Each contributes the top-level source fields it
+	 * needs so they survive the synthetic $project; anything unexpected
+	 * bails. */
+	for (int i = unwindIdx; i < reshapeIdx; i++)
 	{
 		AggregationStage *interStage = (AggregationStage *) list_nth(stages, i);
 
@@ -12462,15 +12648,42 @@ TryInjectProjectBeforeUnwindForGroupCore(List *aggregationStages,
 		}
 	}
 
-	bool groupReferencesId = false;
-	if (!CollectGroupReferencedPaths(&groupStage->stageValue,
-									 consumedFields,
-									 &groupReferencesId))
+	bool reshapeReferencesId = false;
+	switch (reshapeKind)
 	{
-		return stages;
-	}
-	includeId = includeId || groupReferencesId;
+		case Stage_Group:
+		{
+			if (!CollectGroupReferencedPaths(&reshapeStage->stageValue,
+											 consumedFields,
+											 &reshapeReferencesId))
+			{
+				return stages;
+			}
+			break;
+		}
 
+		case Stage_ReplaceRoot:
+		case Stage_ReplaceWith:
+		{
+			if (!CollectReplaceRootOrReplaceWithReferencedPaths(
+					&reshapeStage->stageValue,
+					reshapeKind,
+					consumedFields, &reshapeReferencesId))
+			{
+				return stages;
+			}
+			break;
+		}
+
+		default:
+		{
+			return stages;
+		}
+	}
+	includeId = includeId || reshapeReferencesId;
+
+	/* A valid candidate should contribute at least the first $unwind path.
+	* Bail defensively rather than inject an empty inclusion projection. */
 	if (hash_get_num_entries(consumedFields) == 0)
 	{
 		return stages;

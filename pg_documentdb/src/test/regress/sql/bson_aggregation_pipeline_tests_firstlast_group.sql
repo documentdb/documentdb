@@ -284,6 +284,17 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_test", "pipeline": [ { "$sort": { "seq": 1 } }, { "$group": { "_id": "$g", "firstVal": { "$first": "$val" }, "total": { "$sum": "$seq" } } } ] }');
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_test", "pipeline": [ { "$sort": { "seq": 1 } }, { "$group": { "_id": "$g", "firstVal": { "$first": "$val" }, "total": { "$sum": "$seq" } } } ] }');
 
+-- 30d. An operator-expression group key is not the same as its referenced
+-- field. The explicit date sort must remain so $first returns the earliest
+-- document in each year.
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 1, "date": { "$date": "2024-12-01T00:00:00Z" }, "name": "late-2024" }', NULL);
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 2, "date": { "$date": "2024-01-01T00:00:00Z" }, "name": "early-2024" }', NULL);
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 3, "date": { "$date": "2025-06-01T00:00:00Z" }, "name": "only-2025" }', NULL);
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_operator_key", "pipeline": [ { "$sort": { "date": 1 } }, { "$group": { "_id": { "$year": "$date" }, "firstName": { "$first": "$name" } } }, { "$sort": { "_id": 1 } } ] }');
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_operator_key", "pipeline": [ { "$sort": { "date": 1 } }, { "$group": { "_id": { "$year": "$date" }, "firstName": { "$first": "$name" } } }, { "$sort": { "_id": 1 } } ] }');
+SELECT documentdb_api.drop_collection('db', 'fl_sortgroup_operator_key');
+
 -- =============================================================================
 -- 31. Descending sort.  31a uses sort {seq} (non-prefix, Sort node remains);
 --     31b/31c use sort {g, seq} (prefix-eligible, suffix {seq} pushed into

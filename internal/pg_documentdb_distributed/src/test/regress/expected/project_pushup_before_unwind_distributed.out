@@ -14,6 +14,8 @@ SET documentdb.next_collection_index_id TO 87100;
 --   Section D1 — sharded basic correctness (4 cases)
 --   Section D2 — single-shard routing
 --   Section D4 — bail-outs preserved on sharded data
+--   Section D6 — $replaceRoot / $replaceWith reshape stage
+--   Section D7 — reshape bail-out preserved on sharded data
 --
 -- Index pushdown on sharded data (originally Section D3) is omitted: the
 -- structural property — that the upstream $match's filter stays bound to
@@ -915,6 +917,221 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                Output: documentdb_core.bson_repath_and_build(intermediate_result.c1, intermediate_result.c2, intermediate_result.c3, intermediate_result.c4)
                Function Call: read_intermediate_result('147_1'::text, 'binary'::citus_copy_format)
 (32 rows)
+
+-- ============================================================================
+-- Section D6 — $replaceRoot / $replaceWith reshape stage (sharded)
+--
+-- The reshape stage that bounds the window can also be $replaceRoot or
+-- $replaceWith, gated by
+-- documentdb.enable_project_pushup_before_unwind_with_replace_root. orders_coll is
+-- already sharded by _id (hashed) from D1.1, so the synthetic per-shard
+-- $project applies locally on each worker before the cross-shard combine.
+-- Run GUC-off then GUC-on for result equality, then inspect the GUC-on plan.
+-- ============================================================================
+-- D6.1 $replaceRoot with an object-literal newRoot referencing bounded fields.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+            document             
+---------------------------------------------------------------------
+ { "owner" : "A", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+(3 rows)
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+            document             
+---------------------------------------------------------------------
+ { "owner" : "A", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+(3 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } }
+    ],
+    "cursor": {}
+}');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Output: remote_scan.document
+   Task Count: 8
+   Tasks Shown: One of 8
+   ->  Task
+         Query: SELECT documentdb_api_internal.bson_dollar_replace_root(worker_column_1, '{ "newRoot" : { "owner" : "$ownerId", "kind" : "$items.kind" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "regionId" : "north" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_3 WHERE (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)) worker_subquery
+         Node: host=localhost port=58070 dbname=regression
+         ->  Subquery Scan on agg_stage_3
+               Output: documentdb_api_internal.bson_dollar_replace_root(agg_stage_3.document, '{ "newRoot" : { "owner" : "$ownerId", "kind" : "$items.kind" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
+               Filter: (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)
+               ->  ProjectSet
+                     Output: documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text)
+                     ->  Seq Scan on documentdb_data.documents_87101_87100004 collection
+                           Output: collection.shard_key_value, collection.object_id, collection.document
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@=) '{ "regionId" : "north" }'::documentdb_core.bson)
+(15 rows)
+
+-- D6.2 $replaceWith with an object-literal expression referencing bounded
+-- fields. $replaceWith takes the new root document directly, without the
+-- $replaceRoot { newRoot: ... } wrapper, and is bounded the same way.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+            document             
+---------------------------------------------------------------------
+ { "owner" : "A", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+(3 rows)
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+            document             
+---------------------------------------------------------------------
+ { "owner" : "A", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+ { "owner" : "B", "kind" : "x" }
+(3 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } }
+    ],
+    "cursor": {}
+}');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Output: remote_scan.document
+   Task Count: 8
+   Tasks Shown: One of 8
+   ->  Task
+         Query: SELECT documentdb_api_internal.bson_dollar_replace_root(worker_column_1, '{ "newRoot" : { "owner" : "$ownerId", "kind" : "$items.kind" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT agg_stage_3.document AS worker_column_1 FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text) AS document FROM documentdb_data.documents_87101_87100004 collection WHERE ((collection.document OPERATOR(documentdb_api_catalog.#=) '{ "regionId" : "north" }'::documentdb_core.bsonquery) AND documentdb_api_internal.bson_indexopt_scan(collection.document))) agg_stage_3 WHERE (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)) worker_subquery
+         Node: host=localhost port=58070 dbname=regression
+         ->  Subquery Scan on agg_stage_3
+               Output: documentdb_api_internal.bson_dollar_replace_root(agg_stage_3.document, '{ "newRoot" : { "owner" : "$ownerId", "kind" : "$items.kind" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
+               Filter: (agg_stage_3.document OPERATOR(documentdb_api_catalog.#=) '{ "items.kind" : "x" }'::documentdb_core.bsonquery)
+               ->  ProjectSet
+                     Output: documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_project(collection.document, '{ "ownerId" : { "$numberInt" : "1" }, "items" : { "$numberInt" : "1" }, "_id" : { "$numberInt" : "0" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson), '$items'::text)
+                     ->  Seq Scan on documentdb_data.documents_87101_87100004 collection
+                           Output: collection.shard_key_value, collection.object_id, collection.document
+                           Filter: (collection.document OPERATOR(documentdb_api_catalog.@=) '{ "regionId" : "north" }'::documentdb_core.bson)
+(15 rows)
+
+-- ============================================================================
+-- Section D7 — reshape bail-out preserved on sharded data
+--
+-- An upstream $lookup makes the pipeline a join (HasJoinsOrUnions), which
+-- disqualifies the pushup rewrite. Even with the GUC on, the $unwind ...
+-- $replaceRoot window must not get a synthetic $project injected between the
+-- scan and the $unwind. lookup_target was created in D4.
+-- ============================================================================
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$lookup": { "from": "lookup_target", "localField": "ownerId", "foreignField": "ownerId", "as": "owner_doc" } },
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId" } } }
+    ],
+    "cursor": {}
+}');
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
+---------------------------------------------------------------------
+ Custom Scan (Citus Adaptive)
+   Output: remote_scan.document
+   ->  Distributed Subplan 157_1
+         ->  Custom Scan (Citus Adaptive)
+               Output: remote_scan.document, remote_scan.lookup_filter
+               Task Count: 8
+               Tasks Shown: One of 8
+               ->  Task
+                     Query: SELECT document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(document, '{ "ownerId" : "ownerId" }'::documentdb_core.bson) AS lookup_filter FROM documentdb_data.documents_87101_87100004 collection WHERE documentdb_api_internal.bson_indexopt_scan(document)
+                     Node: host=localhost port=58070 dbname=regression
+                     ->  Seq Scan on documentdb_data.documents_87101_87100004 collection
+                           Output: document, documentdb_api_internal.bson_dollar_lookup_extract_filter_expression(document, '{ "ownerId" : "ownerId" }'::documentdb_core.bson)
+   ->  Distributed Subplan 157_2
+         ->  Custom Scan (Citus Adaptive)
+               Output: remote_scan.document
+               Task Count: 1
+               Tasks Shown: All
+               ->  Task
+                     Query: SELECT document FROM documentdb_data.documents_87103_87100022 collection_0_1 WHERE ((shard_key_value OPERATOR(pg_catalog.=) '87103'::bigint) AND documentdb_api_internal.bson_indexopt_scan(document))
+                     Node: host=localhost port=58070 dbname=regression
+                     ->  Bitmap Heap Scan on documentdb_data.documents_87103_87100022 collection_0_1
+                           Output: document
+                           Recheck Cond: (collection_0_1.shard_key_value = '87103'::bigint)
+                           ->  Bitmap Index Scan on _id_
+                                 Index Cond: (collection_0_1.shard_key_value = '87103'::bigint)
+   Task Count: 1
+   Tasks Shown: All
+   ->  Task
+         Query: SELECT documentdb_api_internal.bson_dollar_replace_root(document, '{ "newRoot" : { "owner" : "$ownerId" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson) AS document FROM (SELECT documentdb_api_catalog.bson_dollar_unwind(agg_stage_1.document, '$items'::text) AS document FROM (SELECT documentdb_api_internal.bson_dollar_merge_documents(lookup_stage_1.document, "lookupRight_stage_1".document, true) AS document FROM ((SELECT intermediate_result.document, intermediate_result.lookup_filter FROM read_intermediate_result('157_1'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson, lookup_filter documentdb_core.bson)) lookup_stage_1 JOIN LATERAL (SELECT COALESCE(documentdb_api_catalog.bson_array_agg(lookup_right_query_stage_0.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson) AS document FROM (SELECT intermediate_result.document FROM read_intermediate_result('157_2'::text, 'binary'::citus_copy_format) intermediate_result(document documentdb_core.bson)) lookup_right_query_stage_0 WHERE documentdb_api_internal.bson_dollar_lookup_join_filter(lookup_right_query_stage_0.document, lookup_stage_1.lookup_filter, 'ownerId'::text)) "lookupRight_stage_1" ON (true))) agg_stage_1) agg_stage_2
+         Node: host=localhost port=58070 dbname=regression
+         ->  Subquery Scan on agg_stage_2
+               Output: documentdb_api_internal.bson_dollar_replace_root(agg_stage_2.document, '{ "newRoot" : { "owner" : "$ownerId" } }'::documentdb_core.bson, '{ "now" : NOW_SYS_VARIABLE }'::documentdb_core.bson)
+               ->  ProjectSet
+                     Output: documentdb_api_catalog.bson_dollar_unwind(documentdb_api_internal.bson_dollar_merge_documents(intermediate_result.document, (COALESCE(documentdb_api_catalog.bson_array_agg(intermediate_result_1.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson)), true), '$items'::text)
+                     ->  Nested Loop
+                           Output: intermediate_result.document, (COALESCE(documentdb_api_catalog.bson_array_agg(intermediate_result_1.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson))
+                           ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result
+                                 Output: intermediate_result.document, intermediate_result.lookup_filter
+                                 Function Call: read_intermediate_result('157_1'::text, 'binary'::citus_copy_format)
+                           ->  Aggregate
+                                 Output: COALESCE(documentdb_api_catalog.bson_array_agg(intermediate_result_1.document, 'owner_doc'::text), '{ "owner_doc" : [  ] }'::documentdb_core.bson)
+                                 ->  Function Scan on pg_catalog.read_intermediate_result intermediate_result_1
+                                       Output: intermediate_result_1.document
+                                       Function Call: read_intermediate_result('157_2'::text, 'binary'::citus_copy_format)
+                                       Filter: documentdb_api_internal.bson_dollar_lookup_join_filter(intermediate_result_1.document, intermediate_result.lookup_filter, 'ownerId'::text)
+(45 rows)
 
 -- ============================================================================
 -- Clean up

@@ -486,6 +486,11 @@ bool EnableRumDynamicIndexScansSkipToTid =
 bool EnableProjectPushUpBeforeUnwindWithGroup =
 	DEFAULT_ENABLE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_GROUP;
 
+/* Added in v1.4, pending stabilization, enable in v1.5. */
+#define DEFAULT_ENABLE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_REPLACE_ROOT false
+bool EnableProjectPushUpBeforeUnwindWithReplaceRoot =
+	DEFAULT_ENABLE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_REPLACE_ROOT;
+
 /* Added in v0.116, Pending stabilization, enable in v1.7 */
 #define DEFAULT_ENABLE_MERGE_SORT_FOR_IN_PREFIX false
 bool EnableMergeSortForInPrefix = DEFAULT_ENABLE_MERGE_SORT_FOR_IN_PREFIX;
@@ -1365,6 +1370,19 @@ InitializeFeatureFlagConfigurations(const char *prefix, const char *newGucPrefix
 			"that are referenced downstream so the unwound rows are smaller."),
 		NULL, &EnableProjectPushUpBeforeUnwindWithGroup,
 		DEFAULT_ENABLE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_GROUP,
+		PGC_USERSET, 0, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+		psprintf("%s.enable_project_pushup_before_unwind_with_replace_root",
+				 newGucPrefix),
+		gettext_noop(
+			"Whether to inject a synthetic $project before the first $unwind "
+			"when only additional $unwind and $match stages appear before a "
+			"$replaceRoot or $replaceWith. Later stages may follow the reshape "
+			"stage. The project keeps only the top-level fields referenced "
+			"downstream so the unwound rows are smaller."),
+		NULL, &EnableProjectPushUpBeforeUnwindWithReplaceRoot,
+		DEFAULT_ENABLE_PROJECT_PUSHUP_BEFORE_UNWIND_WITH_REPLACE_ROOT,
 		PGC_USERSET, 0, NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(

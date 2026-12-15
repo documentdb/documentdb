@@ -7,7 +7,7 @@ SET documentdb.next_collection_id TO 87000;
 SET documentdb.next_collection_index_id TO 87000;
 
 -- ============================================================================
--- Project push-up before $unwind (with $group) — single-node tests
+-- Project push-up before $unwind — single-node tests
 --
 -- Covers:
 --   Section 1 — positive trigger cases (rewrite fires, result equality,
@@ -16,6 +16,9 @@ SET documentdb.next_collection_index_id TO 87000;
 --   Section 3 — multiple $unwind stages before the $group
 --   Section 4 — telemetry (applicability counter)
 --   Section 5 — index-pushdown preservation
+--   Section 6 — project push-up across a view boundary
+--   Section 7 — $replaceRoot / $replaceWith reshape stage
+--   Section 8 — telemetry for the new reshape stages
 --
 -- The synthetic $project, when emitted, looks like:
 --   bson_dollar_project(collection.document,
@@ -54,6 +57,8 @@ SELECT documentdb_api.insert_one('proj_pushup_db', 'orders_coll',
        "noise": "wide-payload-ddddd",
        "tag": "t4",
        "items": [ {"kind": "y", "qty": 6}, {"kind": "x", "qty": 7} ] }', NULL);
+SELECT documentdb_api.insert_one('proj_pushup_db', 'dynamic_field_coll',
+    '{ "_id": 1, "items": [0], "selector": "payload", "payload": { "x": 1 } }', NULL);
 
 -- Index on regionId, used by Section 5 to assert the pre-unwind $match still
 -- pushes to the index after our $project is injected above $unwind.
@@ -583,6 +588,21 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }');
 
 
+-- 2.5a Once $sort disqualifies the tracking window, later allowed stages do
+-- not make the pipeline eligible again.
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$sort": { "items.qty": 1 } },
+        { "$unwind": "$items" },
+        { "$match": { "ownerId": "A" } },
+        { "$group": { "_id": "$ownerId" } }
+    ],
+    "cursor": {}
+}');
+
+
 -- 2.6 $group _id is $$ROOT — the rewrite cannot infer a safe projection.
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
     "aggregate": "orders_coll",
@@ -594,7 +614,7 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 }');
 
 
--- 2.7 $group _id is a complex expression — TryExtractGroupByFieldPaths
+-- 2.7 $group _id is a complex expression — TryExtractFlatDollarFieldPaths
 -- returns false, we bail (the simple-paths-only constant special case in
 -- ValueReferencesNoSourceFields does not match arbitrary expression docs).
 EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
@@ -752,6 +772,39 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     "pipeline": [
         { "$unwind": { "path": "$items", "includeArrayIndex": "items" } },
         { "$group": { "_id": "$ownerId" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 2.17 $group _id is an operator expression with a simple "$path" argument.
+-- The operator can have dependencies beyond that direct path, so the rewrite
+-- must bail rather than treating it as a compound object.
+SET documentdb.enableProjectPushUpBeforeUnwindWithGroup TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$group": { "_id": { "$getField": "$selector" }, "n": { "$sum": 1 } } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enableProjectPushUpBeforeUnwindWithGroup TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$group": { "_id": { "$getField": "$selector" }, "n": { "$sum": 1 } } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$group": { "_id": { "$getField": "$selector" }, "n": { "$sum": 1 } } }
     ],
     "cursor": {}
 }');
@@ -1108,6 +1161,466 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
 
 
 -- ============================================================================
+-- Section 7 — $replaceRoot / $replaceWith reshape stage
+--
+-- The optimization also fires when the closing stage that reshapes the
+-- document is a $replaceRoot or $replaceWith. Both are gated by
+-- documentdb.enable_project_pushup_before_unwind_with_replace_root and report the
+-- project_pushup_before_unwind_with_replace_root feature counter.
+--
+-- Same pattern as Section 1: run GUC-off then GUC-on for result equality, then
+-- inspect the GUC-on EXPLAIN for the synthetic $project. A tail $sort keeps
+-- ordering deterministic.
+-- ============================================================================
+
+-- 7.1 $replaceRoot with an object-literal newRoot referencing bounded fields.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.2 $replaceRoot with a "$path" newRoot (the unwound sub-document itself).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": "$items" } },
+        { "$sort": { "kind": 1, "qty": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": "$items" } },
+        { "$sort": { "kind": 1, "qty": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": "$items" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.3 $replaceWith (bare newRoot expression) with an object literal.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "o": "$ownerId", "q": "$items.qty" } },
+        { "$sort": { "o": 1, "q": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "o": "$ownerId", "q": "$items.qty" } },
+        { "$sort": { "o": 1, "q": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "o": "$ownerId", "q": "$items.qty" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.3a $replaceWith with a constant empty document. The reshape contributes
+-- no source dependencies; the first $unwind path still makes the synthetic
+-- inclusion projection non-empty.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": {} }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": {} }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": {} }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.4 Bail-out: newRoot references $$ROOT — the whole document is needed, so
+-- the rewrite must NOT fire (no synthetic bson_dollar_project under $unwind).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": "$$ROOT" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.5 Bail-out: newRoot is an operator expression ($mergeObjects) whose inputs
+-- we can't statically bound.
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "$mergeObjects": [ "$items", { "o": "$ownerId" } ] } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.6 Bail-out: $replaceRoot spec with an unknown key (malformed) must not fire.
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "o": "$ownerId" }, "bogus": 1 } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.7 GUC gating: applicable shape with the ReplaceRoot GUC OFF must not inject
+-- the synthetic $project, even though the shape matches.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "o": "$ownerId" } } }
+    ],
+    "cursor": {}
+}');
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+
+
+-- 7.8 $replaceWith with a bare "$path" newRoot (the $replaceWith analog of 7.2,
+-- which exercised the same bare-path shape via $replaceRoot).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": "$items" },
+        { "$sort": { "kind": 1, "qty": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": "$items" },
+        { "$sort": { "kind": 1, "qty": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": "$items" }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.9 Bail-out: $replaceRoot newRoot is a NESTED object literal
+-- ({ "a": { "b": "$items.kind" } }). A newRoot follows the same flat "$path"
+-- contract as a $group compound _id: only a scalar "$field" or a one-level
+-- object of "$field"s is bounded. A nested sub-document is not, so the rewrite
+-- bails (consistent with $group's compound _id, which also bounds only flat,
+-- one-level references). $replaceRoot does not recurse into the sub-document
+-- (unlike $project, cf. case 7.13).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "a": { "b": "$items.kind" } } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.10 Bail-out: $replaceRoot newRoot mixes a literal constant with a "$path"
+-- ({ "label": "x", "o": "$ownerId" }). A flat newRoot must reference only
+-- "$field"s; a constant-valued entry is not a bounded reference, so — like a
+-- $group compound _id with a non-"$field" key — the rewrite bails.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "label": "x", "o": "$ownerId" } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.11 $replaceRoot newRoot references the source "_id" ($_id) — the synthetic
+-- $project must therefore keep _id (_id: 1). (No prior $replaceRoot/$replaceWith
+-- case referenced _id.)
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "id": "$_id", "k": "$items.kind" } } },
+        { "$sort": { "id": 1, "k": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "id": "$_id", "k": "$items.kind" } } },
+        { "$sort": { "id": 1, "k": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "id": "$_id", "k": "$items.kind" } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.12 Bail-out: a newRoot entry has a sub-document value holding an operator
+-- expression ({ "a": { "$concat": [...] } }). A flat newRoot only bounds
+-- one-level "$field" entries, so any sub-document value bails regardless of its
+-- contents (cf. the plain nested object in 6.9).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "a": { "$concat": [ "$ownerId", "$regionId" ] } } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.13 Bail-out: a newRoot entry value is an array ({ "arr": [...] }). A flat
+-- newRoot only bounds scalar "$field" entries, so an array value bails (the
+-- stage itself stays valid, unlike a top-level array newRoot, which $replaceRoot
+-- rejects outright).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "arr": [ "$ownerId", "$items" ] } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.14 Bail-out: $replaceRoot newRoot is a top-level operator expression
+-- ($mergeObjects) — the $replaceRoot analog of 6.5 (which used $replaceWith).
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "$mergeObjects": [ "$items", { "o": "$ownerId" } ] } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.15 Multiple $unwind stages before $replaceRoot — the multi-$unwind window
+-- also applies to $replaceRoot. Both unwound top-level fields ("items", "tags")
+-- must survive the synthetic $project, along with the newRoot's "ownerId".
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "multi_unwind_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$unwind": "$tags" },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "q": "$items.qty", "t": "$tags" } } },
+        { "$sort": { "owner": 1, "q": 1, "t": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "multi_unwind_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$unwind": "$tags" },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "q": "$items.qty", "t": "$tags" } } },
+        { "$sort": { "owner": 1, "q": 1, "t": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "multi_unwind_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$unwind": "$tags" },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "q": "$items.qty", "t": "$tags" } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- 7.16 Bail-out: $replaceWith is an operator expression with a simple "$path"
+-- argument. $getField uses that path to choose another source field at runtime,
+-- so the dependency set cannot be bounded statically.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "$getField": "$selector" } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "$getField": "$selector" } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_db', '{
+    "aggregate": "dynamic_field_coll",
+    "pipeline": [
+        { "$unwind": "$items" },
+        { "$replaceWith": { "$getField": "$selector" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- ============================================================================
+-- Section 8 — telemetry for $replaceRoot and $replaceWith
+--
+-- Applicability counters bump whenever the pipeline shape matches, regardless
+-- of the GUC. $replaceRoot and $replaceWith share the
+-- project_pushup_before_unwind_with_replace_root counter.
+-- ============================================================================
+
+-- 8.1 $replaceRoot bumps the replace_root counter (GUC on).
+SELECT count(*) * 0 AS reset
+FROM documentdb_api_internal.command_feature_counter_stats(true);
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+DO $body$
+BEGIN
+    PERFORM document FROM bson_aggregation_pipeline(
+        'proj_pushup_db',
+        '{ "aggregate": "orders_coll", "pipeline": [ { "$unwind": "$items" }, { "$replaceRoot": { "newRoot": { "o": "$ownerId" } } } ], "cursor": {} }'
+    );
+END $body$;
+
+SELECT feature_name, usage_count
+FROM documentdb_api_internal.command_feature_counter_stats(false)
+WHERE feature_name = 'project_pushup_before_unwind_with_replace_root';
+
+
+-- 8.2 $replaceWith bumps the same replace_root counter with the GUC off.
+SELECT count(*) * 0 AS reset
+FROM documentdb_api_internal.command_feature_counter_stats(true);
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+DO $body$
+BEGIN
+    PERFORM document FROM bson_aggregation_pipeline(
+        'proj_pushup_db',
+        '{ "aggregate": "orders_coll", "pipeline": [ { "$unwind": "$items" }, { "$replaceWith": { "o": "$ownerId" } } ], "cursor": {} }'
+    );
+END $body$;
+
+SELECT feature_name, usage_count
+FROM documentdb_api_internal.command_feature_counter_stats(false)
+WHERE feature_name = 'project_pushup_before_unwind_with_replace_root';
+
+
 -- Clean up
 -- ============================================================================
 

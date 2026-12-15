@@ -8,6 +8,7 @@
 
 <!-- changelog v1.4-0 slot 2 -->
 * Fix regex `$in` matching, collation handling, predicate construction including OR-branch index bounds, and point-read bounds with `documentdb.enable_support_function_id_pushdown` enabled; gate lookup cost overrides on planner statistics and default-on `documentdb.enable_primary_key_lookup_estimates`, keeping ID support pushdown default off. *[Bugfix]*
+* Inject a field-pruning `$project` before `$unwind` when the downstream reshape stage is `$replaceRoot` or `$replaceWith` (with only `$match` and additional `$unwind` stages in between), keeping only the top-level fields consumed downstream so the unwound rows are smaller. Guarded by the `enable_project_pushup_before_unwind_with_replace_root` feature flag, disabled by default while pending stabilization. *[Perf]*
 
 <!-- changelog v1.4-0 slot 3 -->
 * Fix `$dateFromString` dropping leading zeros from milliseconds (for example parsing `.005` and `.05` as 500 ms instead of 5 ms and 50 ms), which also made `$dateToString` output fail to round-trip. *[Bugfix]*([#854](https://github.com/documentdb/documentdb/issues/854))

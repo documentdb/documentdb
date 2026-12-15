@@ -927,6 +927,67 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                                  Index Cond: (collection.shard_key_value = '25701010'::bigint)
 (16 rows)
 
+-- 30d. An operator-expression group key is not the same as its referenced
+-- field. The explicit date sort must remain so $first returns the earliest
+-- document in each year.
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 1, "date": { "$date": "2024-12-01T00:00:00Z" }, "name": "late-2024" }', NULL);
+NOTICE:  creating collection
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 2, "date": { "$date": "2024-01-01T00:00:00Z" }, "name": "early-2024" }', NULL);
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('db','fl_sortgroup_operator_key','{ "_id": 3, "date": { "$date": "2025-06-01T00:00:00Z" }, "name": "only-2025" }', NULL);
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_operator_key", "pipeline": [ { "$sort": { "date": 1 } }, { "$group": { "_id": { "$year": "$date" }, "firstName": { "$first": "$name" } } }, { "$sort": { "_id": 1 } } ] }');
+                             document                              
+-------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2024" }, "firstName" : "early-2024" }
+ { "_id" : { "$numberInt" : "2025" }, "firstName" : "only-2025" }
+(2 rows)
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "fl_sortgroup_operator_key", "pipeline": [ { "$sort": { "date": 1 } }, { "$group": { "_id": { "$year": "$date" }, "firstName": { "$first": "$name" } } }, { "$sort": { "_id": 1 } } ] }');
+                                                                                                                                                                                                                                                                                                                                                  QUERY PLAN                                                                                                                                                                                                                                                                                                                                                   
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort
+   Output: agg_stage_1.document, (bson_orderby(agg_stage_1.document, '{ "_id" : { "$numberInt" : "1" } }'::bson))
+   Sort Key: (bson_orderby(agg_stage_1.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+   ->  Subquery Scan on agg_stage_1
+         Output: agg_stage_1.document, bson_orderby(agg_stage_1.document, '{ "_id" : { "$numberInt" : "1" } }'::bson)
+         ->  GroupAggregate
+               Output: bson_repath_and_build('_id'::text, (documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), 'firstName'::text, documentdb_api_internal.bson_expression_get(bsonfirst(agg_stage_0.document, '{"{ \"date\" : { \"$numberInt\" : \"1\" } }"}'::bson[]), '{ "" : "$name" }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), (documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+               Group Key: (documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+               ->  Sort
+                     Output: (documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson)), agg_stage_0.document
+                     Sort Key: (documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson))
+                     ->  Subquery Scan on agg_stage_0
+                           Output: documentdb_api_internal.bson_expression_get(agg_stage_0.document, '{ "" : { "$year" : "$date" } }'::bson, true, '{ "now" : NOW_SYS_VARIABLE }'::bson), agg_stage_0.document
+                           ->  Sort
+                                 Output: collection.document, (bson_orderby(collection.document, '{ "date" : { "$numberInt" : "1" } }'::bson))
+                                 Sort Key: (bson_orderby(collection.document, '{ "date" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
+                                 ->  Bitmap Heap Scan on documentdb_data.documents_25701011 collection
+                                       Output: collection.document, bson_orderby(collection.document, '{ "date" : { "$numberInt" : "1" } }'::bson)
+                                       Recheck Cond: (collection.shard_key_value = '25701011'::bigint)
+                                       ->  Bitmap Index Scan on _id_
+                                             Index Cond: (collection.shard_key_value = '25701011'::bigint)
+(21 rows)
+
+SELECT documentdb_api.drop_collection('db', 'fl_sortgroup_operator_key');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
 -- =============================================================================
 -- 31. Descending sort.  31a uses sort {seq} (non-prefix, Sort node remains);
 --     31b/31c use sort {g, seq} (prefix-eligible, suffix {seq} pushed into
@@ -1428,11 +1489,11 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
                ->  Sort
                      Output: collection.document, (bson_orderby(collection.document, '{ "info.priority" : { "$numberInt" : "1" } }'::bson))
                      Sort Key: (bson_orderby(collection.document, '{ "info.priority" : { "$numberInt" : "1" } }'::bson)) NULLS FIRST
-                     ->  Bitmap Heap Scan on documentdb_data.documents_25701011 collection
+                     ->  Bitmap Heap Scan on documentdb_data.documents_25701012 collection
                            Output: collection.document, bson_orderby(collection.document, '{ "info.priority" : { "$numberInt" : "1" } }'::bson)
-                           Recheck Cond: (collection.shard_key_value = '25701011'::bigint)
+                           Recheck Cond: (collection.shard_key_value = '25701012'::bigint)
                            ->  Bitmap Index Scan on _id_
-                                 Index Cond: (collection.shard_key_value = '25701011'::bigint)
+                                 Index Cond: (collection.shard_key_value = '25701012'::bigint)
 (16 rows)
 
 SELECT documentdb_api.drop_collection('db', 'fl_nested_sort');

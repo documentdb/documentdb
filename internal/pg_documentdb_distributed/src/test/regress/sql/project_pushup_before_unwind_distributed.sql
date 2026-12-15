@@ -17,6 +17,8 @@ SET documentdb.next_collection_index_id TO 87100;
 --   Section D1 — sharded basic correctness (4 cases)
 --   Section D2 — single-shard routing
 --   Section D4 — bail-outs preserved on sharded data
+--   Section D6 — $replaceRoot / $replaceWith reshape stage
+--   Section D7 — reshape bail-out preserved on sharded data
 --
 -- Index pushdown on sharded data (originally Section D3) is omitted: the
 -- structural property — that the upstream $match's filter stays bound to
@@ -421,6 +423,117 @@ EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('
     "cursor": {}
 }');
 
+
+
+-- ============================================================================
+-- Section D6 — $replaceRoot / $replaceWith reshape stage (sharded)
+--
+-- The reshape stage that bounds the window can also be $replaceRoot or
+-- $replaceWith, gated by
+-- documentdb.enable_project_pushup_before_unwind_with_replace_root. orders_coll is
+-- already sharded by _id (hashed) from D1.1, so the synthetic per-shard
+-- $project applies locally on each worker before the cross-shard combine.
+-- Run GUC-off then GUC-on for result equality, then inspect the GUC-on plan.
+-- ============================================================================
+
+-- D6.1 $replaceRoot with an object-literal newRoot referencing bounded fields.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId", "kind": "$items.kind" } } }
+    ],
+    "cursor": {}
+}');
+
+
+-- D6.2 $replaceWith with an object-literal expression referencing bounded
+-- fields. $replaceWith takes the new root document directly, without the
+-- $replaceRoot { newRoot: ... } wrapper, and is bounded the same way.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO off;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } },
+        { "$sort": { "owner": 1, "kind": 1 } }
+    ],
+    "cursor": {}
+}');
+
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$match": { "regionId": "north" } },
+        { "$unwind": "$items" },
+        { "$match": { "items.kind": "x" } },
+        { "$replaceWith": { "owner": "$ownerId", "kind": "$items.kind" } }
+    ],
+    "cursor": {}
+}');
+
+
+-- ============================================================================
+-- Section D7 — reshape bail-out preserved on sharded data
+--
+-- An upstream $lookup makes the pipeline a join (HasJoinsOrUnions), which
+-- disqualifies the pushup rewrite. Even with the GUC on, the $unwind ...
+-- $replaceRoot window must not get a synthetic $project injected between the
+-- scan and the $unwind. lookup_target was created in D4.
+-- ============================================================================
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+EXPLAIN (COSTS OFF, VERBOSE ON) SELECT document FROM bson_aggregation_pipeline('proj_pushup_dist_db', '{
+    "aggregate": "orders_coll",
+    "pipeline": [
+        { "$lookup": { "from": "lookup_target", "localField": "ownerId", "foreignField": "ownerId", "as": "owner_doc" } },
+        { "$unwind": "$items" },
+        { "$replaceRoot": { "newRoot": { "owner": "$ownerId" } } }
+    ],
+    "cursor": {}
+}');
 
 
 -- ============================================================================

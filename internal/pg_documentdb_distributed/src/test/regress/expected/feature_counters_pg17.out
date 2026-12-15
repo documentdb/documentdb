@@ -411,9 +411,23 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 
 RESET documentdb.skipFailOnCollation;
 RESET documentdb_core.enablecollation;
+-- A qualifying $unwind/$replaceRoot window reports the project-pushup counter.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+DO $body$
+BEGIN
+    PERFORM document
+    FROM bson_aggregation_pipeline(
+        'db',
+        '{ "aggregate": "feature_counter_col2", "pipeline": [
+            { "$unwind": "$a" },
+            { "$replaceRoot": { "newRoot": { "id": "$_id" } } }
+        ], "cursor": {} }');
+END
+$body$;
+RESET documentdb.enable_project_pushup_before_unwind_with_replace_root;
 -- Create TTL index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "feature_counter_col2", "indexes": [{"key": {"ttl": 1}, "name": "ttl_index", "v" : 1, "expireAfterSeconds": 5}]}', true);
-psql:sql/feature_counters.sql:156: NOTICE:  creating collection
+psql:sql/feature_counters.sql:170: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -428,16 +442,16 @@ SELECT documentdb_api.validate('db', '{ "validate" : "feature_counter_col2", "re
 
 -- Print without resetting the counters
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(false);
-                                                                                                                                                                                                                                                                                                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                       
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                          get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                                                           
 ---------------------------------------------------------------------
- {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
+ {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 4}, {"project_pushup_before_unwind_with_replace_root" : 1}, {"replace_root" : 3}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"unwind" : 1}, {"vector_search_native" : 3}]}
 (1 row)
 
 -- print and reset the counters
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
-                                                                                                                                                                                                                                                                                                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                       
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                          get_feature_counter_pretty                                                                                                                                                                                                                                                                                                                                                                                                                                                                           
 ---------------------------------------------------------------------
- {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 3}, {"replace_root" : 2}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"vector_search_native" : 3}]}
+ {"Feature_usage":[{"agg_operator_eq" : 1}, {"agg_operator_mod" : 7}, {"agg_operator_toint" : 7}, {"group_count" : 4}, {"group_first" : 1}, {"group_first_n" : 2}, {"group_last" : 1}, {"group_last_n" : 2}, {"group_max" : 3}, {"group_push" : 1}, {"group_scalar_agg_index_pushdown" : 1}, {"group_sum" : 2}, {"collation" : 3}, {"collation_unsupported_group_accumulator" : 1}, {"validate_repair" : 1}, {"create_index_composite_based_term" : 2}, {"create_index_ttl" : 2}, {"query_operator_eq" : 4}, {"query_operator_gt" : 4}, {"query_operator_or" : 2}, {"add_fields" : 5}, {"count" : 1}, {"group" : 10}, {"firstN_acc_GT10" : 1}, {"lastN_acc_GT10" : 1}, {"limit" : 3}, {"lookup" : 2}, {"match" : 6}, {"project" : 4}, {"project_pushup_before_unwind_with_replace_root" : 1}, {"replace_root" : 3}, {"replace_with" : 1}, {"skip" : 3}, {"sort" : 6}, {"sort_by_count" : 1}, {"sort_by_id" : 5}, {"unset" : 1}, {"unwind" : 1}, {"vector_search_native" : 3}]}
 (1 row)
 
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
@@ -501,7 +515,7 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorInde
 
 -- Query on a non-existent collection
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "vectorCollNonExistent", "pipeline": [{ "$vectorSearch": { "queryVector": [8.0, 1.0, 8.0, 7], "limit": 1, "path": "myvector4", "numCandidates": 10 } }, { "$project": { "myvector4": 1, "_id": 0 }} ]}');
-psql:sql/feature_counters.sql:188: ERROR:  The $vectorSearch needs to appear as the initial stage in the processing pipeline.
+psql:sql/feature_counters.sql:202: ERROR:  The $vectorSearch needs to appear as the initial stage in the processing pipeline.
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
                                                                                                                                                      get_feature_counter_pretty                                                                                                                                                     
 ---------------------------------------------------------------------
@@ -625,7 +639,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- aggregation operators counters
 SELECT documentdb_api.insert_one('db', 'feature_counter_col3', '{"a": 1}');
-psql:sql/feature_counters.sql:238: NOTICE:  creating collection
+psql:sql/feature_counters.sql:252: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -705,7 +719,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- should not count for non-existent operators
 SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_counter_col3", "pipeline": [ {"$project": {"result": { "$nonExistent": {"input": [1, 2, 3, 4], "cond": {"$eq": ["$$this", 3]}}}}}], "cursor": {} }');
-psql:sql/feature_counters.sql:259: ERROR:  Unrecognized expression format: $nonExistent
+psql:sql/feature_counters.sql:273: ERROR:  Unrecognized expression format: $nonExistent
 SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
      get_feature_counter_pretty      
 ---------------------------------------------------------------------
@@ -800,7 +814,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- TTL index usage tests
 SELECT documentdb_api.insert_one('db','feature_usage_ttlcoll', '{ "_id" : 0, "ttl" : { "$date": { "$numberLong": "-1000" } } }', NULL);
-psql:sql/feature_counters.sql:290: NOTICE:  creating collection
+psql:sql/feature_counters.sql:304: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -924,7 +938,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 SELECT documentdb_api.insert('db', '{"insert":"writeFC", "documents":[
    { "_id" : 1, "movie": "Iron Man 3", "Budget": 180000000, "year": 2011 }
 ]}');
-psql:sql/feature_counters.sql:331: NOTICE:  creating collection
+psql:sql/feature_counters.sql:345: NOTICE:  creating collection
                                          insert                                         
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""1"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -1135,7 +1149,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- Test: Feature counter for saop queries that didn't meet the treshold for $in
 SELECT documentdb_api.insert_one('saop_feature', 'counter_value', '{"_id": 1, "a": 1, "b": 10}');
-psql:sql/feature_counters.sql:388: NOTICE:  creating collection
+psql:sql/feature_counters.sql:402: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1195,7 +1209,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 
 -- Local unsharded: find on an unsharded collection (first page)
 SELECT documentdb_api.insert_one('topo_db', 'unshard_coll', '{"_id": 1, "a": 1}');
-psql:sql/feature_counters.sql:409: NOTICE:  creating collection
+psql:sql/feature_counters.sql:423: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1245,7 +1259,7 @@ SELECT documentdb_distributed_test_helpers.get_feature_counter_pretty(true);
 RESET documentdb.enableDynamicCursors;
 -- Sharded with shard key equality (first page)
 SELECT documentdb_api.shard_collection('topo_db', 'shard_coll', '{"sk": "hashed"}', false);
-psql:sql/feature_counters.sql:429: NOTICE:  creating collection
+psql:sql/feature_counters.sql:443: NOTICE:  creating collection
  shard_collection 
 ---------------------------------------------------------------------
  
@@ -1370,7 +1384,7 @@ SELECT documentdb_api.drop_database('topo_db');
 -- $sample heap skip feature counter: an Index Scan child with no residual filter engages heap
 -- skip, recording sample_heap_skip. Oversampling then sorting keeps the output deterministic.
 SELECT COUNT(*) FROM (SELECT documentdb_api.insert_one('feature_counter_hs_db', 'sampleHeapSkipColl', FORMAT('{ "_id": %s, "a": %s }', g, g)::documentdb_core.bson) FROM generate_series(1, 40) g) ig;
-psql:sql/feature_counters.sql:478: NOTICE:  creating collection
+psql:sql/feature_counters.sql:492: NOTICE:  creating collection
  count 
 ---------------------------------------------------------------------
     40
@@ -1453,7 +1467,7 @@ SELECT documentdb_api.insert('db', '{"insert":"updateMany", "documents":[
     { "_id" : 14, "a": 1, "b": "noChange", "c": 14 },
     { "_id" : 15, "a": 1, "b": "noChange", "c": 15 }
 ]}');
-psql:sql/feature_counters.sql:521: NOTICE:  creating collection
+psql:sql/feature_counters.sql:535: NOTICE:  creating collection
                                          insert                                          
 ---------------------------------------------------------------------
  ("{ ""n"" : { ""$numberInt"" : ""15"" }, ""ok"" : { ""$numberDouble"" : ""1.0"" } }",t)
@@ -1526,7 +1540,7 @@ SELECT documentdb_api.drop_collection('db', 'updateMany');
 
 -- Ordered $first distinct-scan candidates suppressed by the feature flag.
 SELECT documentdb_api.insert_one('db', 'orderedFirstCandidate', '{ "_id": 1, "x": "a", "y": 10 }');
-psql:sql/feature_counters.sql:544: NOTICE:  creating collection
+psql:sql/feature_counters.sql:558: NOTICE:  creating collection
                               insert_one                              
 ---------------------------------------------------------------------
  { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
@@ -1592,7 +1606,7 @@ SELECT documentdb_api_internal.create_indexes_non_concurrently(
     'db',
     '{"createIndexes":"collatedTruncationCounter","indexes":[{"key":{"a":1},"name":"collated_a_1","collation":{"locale":"en","strength":1},"enableCompositeTerm":true}]}',
     true);
-psql:sql/feature_counters.sql:571: NOTICE:  creating collection
+psql:sql/feature_counters.sql:585: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
@@ -1632,7 +1646,7 @@ SELECT documentdb_api.drop_collection('db', 'collatedTruncationCounter');
 -- multi-key, which is counted when the empty array is the only array value.
 SET documentdb.enableIndexMetadataGlobalTracking TO off;
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{ "createIndexes": "emptyArrayMultiKey", "indexes": [ { "key": { "val": 1 }, "name": "val_1", "enableOrderedIndex": 1 } ] }', true);
-psql:sql/feature_counters.sql:586: NOTICE:  creating collection
+psql:sql/feature_counters.sql:600: NOTICE:  creating collection
                                                                                                    create_indexes_non_concurrently                                                                                                   
 ---------------------------------------------------------------------
  { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : true, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }

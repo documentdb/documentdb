@@ -151,6 +151,20 @@ SELECT document FROM bson_aggregation_pipeline('db', '{ "aggregate": "feature_co
 RESET documentdb.skipFailOnCollation;
 RESET documentdb_core.enablecollation;
 
+-- A qualifying $unwind/$replaceRoot window reports the project-pushup counter.
+SET documentdb.enable_project_pushup_before_unwind_with_replace_root TO on;
+DO $body$
+BEGIN
+    PERFORM document
+    FROM bson_aggregation_pipeline(
+        'db',
+        '{ "aggregate": "feature_counter_col2", "pipeline": [
+            { "$unwind": "$a" },
+            { "$replaceRoot": { "newRoot": { "id": "$_id" } } }
+        ], "cursor": {} }');
+END
+$body$;
+RESET documentdb.enable_project_pushup_before_unwind_with_replace_root;
 
 -- Create TTL index
 SELECT documentdb_api_internal.create_indexes_non_concurrently('db', '{"createIndexes": "feature_counter_col2", "indexes": [{"key": {"ttl": 1}, "name": "ttl_index", "v" : 1, "expireAfterSeconds": 5}]}', true);
