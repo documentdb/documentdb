@@ -2070,11 +2070,14 @@ EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('
                Filter: (collection.document OPERATOR(documentdb_api_catalog.@=) '{ "a" : "RANDOM_A" }'::documentdb_core.bson)
 (10 rows)
 
-SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$project": { "a" : 1 } } ] }');
+WITH projected AS MATERIALIZED (
+    SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$project": { "a" : 1 } } ] }')
+)
+SELECT document FROM projected ORDER BY document;
                        document                       
 ---------------------------------------------------------------------
- { "_id" : { "$numberInt" : "2" }, "a" : "RANDOM_B" }
  { "_id" : { "$numberInt" : "1" }, "a" : "RANDOM_A" }
+ { "_id" : { "$numberInt" : "2" }, "a" : "RANDOM_B" }
 (2 rows)
 
 EXPLAIN (VERBOSE ON, COSTS OFF) SELECT document FROM bson_aggregation_pipeline('pipelineDB', '{ "aggregate": "agg_pipeline_optimizations", "pipeline": [ { "$project": { "a" : 1 } } ] }');
