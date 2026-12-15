@@ -37,6 +37,7 @@ PG_LOG_TAIL_PID=""
 SYSTEM_PG_LOG_TAIL_PID=""
 OSS_LOG_TAIL_PID=""
 USAGE_TELEMETRY_PID=""
+USAGE_METRICS_PID=""
 # Set just before this boot starts PostgreSQL, so a postmaster.pid this boot
 # did not create is never stopped.
 POSTGRES_STARTED=false
@@ -88,6 +89,10 @@ cleanup() {
     if [ -n "${gateway_pid:-}" ]; then
         echo "Stopping gateway process (PID: $gateway_pid)"
         kill $gateway_pid 2>/dev/null
+    fi
+
+    if [ -n "${USAGE_METRICS_PID:-}" ]; then
+        stop_usage_metrics
     fi
 
     stop_owned_postgresql
@@ -179,7 +184,9 @@ else
     echo "Skipping PostgreSQL server start."
 fi
 
+prepare_usage_metrics
 write_gateway_config
+start_usage_metrics
 
 # Sourced at script scope, not called as functions: see lib/serve.sh.
 # shellcheck source=lib/serve.sh

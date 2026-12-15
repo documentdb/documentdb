@@ -1,0 +1,15 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+# Shared usage controls, also supported as an explicit Compose overlay.
+services:
+  documentdb:
+    environment:
+      DOCUMENTDB_ERROR_TELEMETRY: ${DOCUMENTDB_ERROR_TELEMETRY-true}
+      DOCUMENTDB_USAGE_TELEMETRY: ${DOCUMENTDB_USAGE_TELEMETRY:-true}
+      DOCUMENTDB_USAGE_TELEMETRY_ENDPOINT: ${DOCUMENTDB_USAGE_TELEMETRY_ENDPOINT:-https://documentdb.gateway.scarf.sh/telemetry}
+      NO_ANALYTICS: ${NO_ANALYTICS-0}
+      DO_NOT_TRACK: ${DO_NOT_TRACK-0}
+      CI: ${CI-}
+      GITHUB_ACTIONS: ${GITHUB_ACTIONS-}
+      TF_BUILD: ${TF_BUILD-}
+      DOCUMENTDB_ERROR_TELEMETRY_INTERVAL_S: ${DOCUMENTDB_ERROR_TELEMETRY_INTERVAL_S:-3600}

@@ -5,6 +5,11 @@ A ready-to-use `docker compose` setup for the
 container health check, persistent storage, and readiness gating for dependent
 services.
 
+The stack includes default-on usage and metrics-summary collection. Read the
+[privacy statement](../../PRIVACY.md) and [opt-out controls](#operation-and-error-summaries)
+before startup. The metrics collector ships inside the database image; no
+companion container or local build is required.
+
 ### Index creation latency
 
 On a fresh or existing volume, the image shortens both bundled index-build cron
@@ -137,6 +142,22 @@ To move to a newer release, `docker compose pull && docker compose up -d`
 keeps the volume, and the container updates the extensions on it at start.
 Going back to an older image on the same volume is not supported; see
 [After upgrading](../../../packaging/README.md#after-upgrading).
+
+## Operation and error summaries
+
+The image starts a [bundled metrics collector](../../telemetry/README.md)
+and enables allowlisted operation, error and authentication summaries unless
+you opt out, whether started with Compose or plain `docker run`. It does not
+inspect query/document payloads or replace an operator's metrics exporter.
+Read the [privacy statement](../../PRIVACY.md) before starting the stack.
+
+Set `DOCUMENTDB_USAGE_TELEMETRY=false`, `NO_ANALYTICS=1`, or `DO_NOT_TRACK=1`
+in the Compose environment before startup to disable both launch/liveness and
+summary collection. To disable only summaries, set
+`DOCUMENTDB_ERROR_TELEMETRY=false`. Recreate the database container after changing these
+settings. A disabled collector does not start, bind a receiver, or send
+events. CI markers are forwarded by this Compose setup and suppress collection
+when nonempty. The same controls work with `docker run -e NAME=value`.
 
 ## The health check
 

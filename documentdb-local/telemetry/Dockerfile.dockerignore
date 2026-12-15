@@ -1,0 +1,5 @@
+**/__pycache__/
+**/*.pyc
+sample-data/
+test-init-data/
+functional-tests/

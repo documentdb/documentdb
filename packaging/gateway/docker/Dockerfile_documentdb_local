@@ -69,6 +69,7 @@ FROM ${BASE_IMAGE} AS runtime-base
 ARG DEBIAN_FRONTEND
 ARG POSTGRES_VERSION
 ARG DEB_PACKAGE_REL_PATH
+ARG PYTHON_PACKAGE_INDEX=https://pypi.org/simple
 
 RUN [ -n "${DEB_PACKAGE_REL_PATH}" ] || (echo "ERROR: DEB_PACKAGE_REL_PATH build-arg is required. Example: --build-arg DEB_PACKAGE_REL_PATH=packaging/packages/ubuntu22.04-postgresql-16-documentdb_1.0.0_amd64.deb" >&2; exit 1)
 
@@ -76,7 +77,7 @@ COPY ${DEB_PACKAGE_REL_PATH} /tmp/install_setup/
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    ca-certificates locales sudo wget gnupg2 lsb-release jq openssl lsof netcat-openbsd curl && \
+    ca-certificates locales sudo wget gnupg2 lsb-release jq openssl lsof netcat-openbsd curl python3 python3-venv && \
     echo "en_US.UTF-8 UTF-8" > /etc/locale.gen && \
     locale-gen && \
     install -d -m 0755 /etc/apt/keyrings && \
@@ -116,6 +117,14 @@ RUN apt-get update && \
     /var/lib/apt/lists/*
 
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+
+COPY documentdb-local/telemetry/requirements.txt /home/documentdb/gateway/telemetry/requirements.txt
+RUN python3 -m venv /home/documentdb/gateway/telemetry/venv && \
+    /home/documentdb/gateway/telemetry/venv/bin/python3 -m pip install --no-cache-dir \
+        --index-url "$PYTHON_PACKAGE_INDEX" \
+        --requirement /home/documentdb/gateway/telemetry/requirements.txt && \
+    /home/documentdb/gateway/telemetry/venv/bin/python3 -m pip check
+COPY documentdb-local/telemetry/aggregation.py documentdb-local/telemetry/receiver.py /home/documentdb/gateway/telemetry/
 
 # ----------- Final Gateway Image -----------
 FROM runtime-base AS final
@@ -161,7 +170,7 @@ ENV CERT_PATH="" \
     INIT_DATA_PATH="/init_doc_db.d" \
     PATH=/usr/lib/postgresql/${POSTGRES_VERSION}/bin:$PATH
 
-RUN sudo mkdir /home/documentdb/gateway
+RUN sudo mkdir -p /home/documentdb/gateway
 
 # Create /var/run/postgresql directory with proper permissions
 RUN sudo mkdir -p /var/run/postgresql && \

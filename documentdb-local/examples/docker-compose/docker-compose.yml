@@ -7,6 +7,9 @@
 
 services:
   documentdb:
+    extends:
+      file: docker-compose.insights.yml
+      service: documentdb
     image: ghcr.io/documentdb/documentdb/documentdb-local:latest
     ports:
       # Loopback only: Docker's port publishing bypasses host firewalls such

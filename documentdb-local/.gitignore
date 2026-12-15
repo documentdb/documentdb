@@ -1,0 +1,2 @@
+# The companion dependency pins are part of its reproducible build inputs.
+!telemetry/requirements.txt
