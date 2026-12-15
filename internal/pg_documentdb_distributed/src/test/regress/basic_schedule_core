@@ -1,5 +1,7 @@
 test: bson_base_operators bson_insert_basic_types bson_deduplicate bson_expr_eval_tests bson_sequence_tests
 
+test: repair_table_schema
+
 test: bson_dollar_ops_basic_compare_tests_explain_runtime
 test: bson_dollar_ops_basic_compare_tests_runtime
 test: bson_dollar_ops_basic_compare_tests_explain_index

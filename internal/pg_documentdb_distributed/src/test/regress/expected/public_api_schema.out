@@ -14,8 +14,9 @@
  documentdb_api_distributed | rebalancer_status               | documentdb_core.bson | p_spec documentdb_core.bson               | func
  documentdb_api_distributed | rebalancer_stop                 | documentdb_core.bson | p_spec documentdb_core.bson               | func
  documentdb_api_distributed | repair_collections_table_schema |                      |                                           | proc
+ documentdb_api_distributed | repair_table_schema             |                      | IN table_name text                        | proc
  documentdb_api_distributed | update_postgres_index_worker    | documentdb_core.bson | p_local_function_arg documentdb_core.bson | func
-(10 rows)
+(11 rows)
 
 -- show all aggregates exported
 \da+ documentdb_api_distributed.*
