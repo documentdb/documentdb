@@ -409,6 +409,17 @@ const DateFormatParser presetDateFormatParser[] = {
 	{ "%B %D, %Y %h", 17, 25 },
 	{ "%m/%d/%y", 6, 10 },
 	{ "%d-%m-%Y", 10, 10 },
+
+	/*
+	 * day-first date with a time part. ".%L%z" is tried before ".%LZ" so that
+	 * a 'Z' after 3 fractional digits is parsed as a timezone, and ".%LZ" is
+	 * tried before "%S%z" so that "%z" does not read a short fraction.
+	 */
+	{ "%d-%m-%YT%H:%M:%S", 19, 19 },
+	{ "%d-%m-%YT%H:%M:%S.%L", 21, 23 },
+	{ "%d-%m-%YT%H:%M:%S.%L%z", 23, 33 },
+	{ "%d-%m-%YT%H:%M:%S.%LZ", 22, 24 },
+	{ "%d-%m-%YT%H:%M:%S%z", 20, 29 },
 	{ "%Y-%b-%d %h", 15, 16 },
 	{ "%Y-%m-%d %H:%M:%S%z", 21, 29 },
 
