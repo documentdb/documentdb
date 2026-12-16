@@ -2665,7 +2665,16 @@ ParseFindQuery(pgbson *findSpec, QueryData *queryData,
 				else if (StringViewEqualsCString(&keyView, "sort"))
 				{
 					EnsureTopLevelFieldType("sort", &findIterator, BSON_TYPE_DOCUMENT);
-					sort = *value;
+
+					/*
+					 * An empty sort document on find means no sort (unlike an
+					 * empty $sort stage, which is an error).
+					 */
+					if (!IsBsonValueEmptyDocument(value))
+					{
+						sort = *value;
+					}
+
 					continue;
 				}
 				else if (StringViewEqualsCString(&keyView, "singleBatch"))
