@@ -61,8 +61,11 @@ typedef struct TraverseBsonPositionalQualState
 	int32_t matchIndex;
 
 	/* When traversing intermediate arrays, holds the currently
-	 * matching array index */
+	 * matching index of the outermost intermediate array */
 	int32_t currentIntermediateIndex;
+
+	/* The number of intermediate arrays currently being traversed */
+	int32_t intermediateArrayDepth;
 
 	/* Whether or not this qual is a match on an array */
 	bool isArrayMatch;
@@ -91,6 +94,7 @@ static bool PositionalQueryContinueProcessIntermediateArray(void *state, const
 															bson_value_t *value, bool
 															isArrayIndexSearch);
 static void PositionalSetIntermediateArrayIndex(void *state, int32_t index);
+static void PositionalSetIntermediateArrayStartEnd(void *state, bool isStart);
 
 /* --------------------------------------------------------- */
 /* Top level exports */
@@ -147,7 +151,7 @@ MatchPositionalQueryAgainstDocument(const BsonPositionalQueryData *data, const
 		.VisitTopLevelField = PositionalQueryVisitTopLevelField,
 		.SetIntermediateArrayIndex = PositionalSetIntermediateArrayIndex,
 		.HandleIntermediateArrayPathNotFound = NULL,
-		.SetIntermediateArrayStartEnd = NULL,
+		.SetIntermediateArrayStartEnd = PositionalSetIntermediateArrayStartEnd,
 	};
 
 	/* Walk the quals and find a match */
@@ -162,6 +166,7 @@ MatchPositionalQueryAgainstDocument(const BsonPositionalQueryData *data, const
 			.evalState = qual->evalState,
 			.matchIndex = -1,
 			.currentIntermediateIndex = -1,
+			.intermediateArrayDepth = 0,
 			.isArrayMatch = qual->isArrayMatch,
 			.isEmptyElemMatch = qual->isEmptyElemMatch
 		};
@@ -357,8 +362,10 @@ ProcessSingleFuncExpr(FuncExpr *expr, List **finalList, bool isArrayMatch, const
 
 /*
  * Handle intermediate arrays during document traversal.
- * When we encounter an intermediate array, we reset the intermediate
- * array index and continue traversing if needed (no match has been found).
+ * When we finish an element of the outermost intermediate array, we reset
+ * the intermediate array index and continue traversing if needed (no match
+ * has been found). Elements of nested intermediate arrays keep the index of
+ * the outermost array since that is what the positional $ resolves to.
  */
 static bool
 PositionalQueryContinueProcessIntermediateArray(void *state, const
@@ -368,8 +375,11 @@ PositionalQueryContinueProcessIntermediateArray(void *state, const
 	TraverseBsonPositionalQualState *queryState =
 		(TraverseBsonPositionalQualState *) state;
 
-	/* Not currently processing an index */
-	queryState->currentIntermediateIndex = -1;
+	if (queryState->intermediateArrayDepth <= 1 && !isArrayIndexSearch)
+	{
+		/* Not currently processing an index */
+		queryState->currentIntermediateIndex = -1;
+	}
 
 	/* Continue if there hasn't been a match */
 	return queryState->matchIndex < 0;
@@ -435,7 +445,12 @@ PositionalQueryVisitArrayField(pgbsonelement *element, const StringView *filterP
 
 	if (result)
 	{
-		queryState->matchIndex = arrayIndex;
+		/* If the array is reached through an intermediate array (e.g. a.b : 5 where
+		 * both a and b are arrays), the positional $ resolves to the index in the
+		 * outermost array.
+		 */
+		queryState->matchIndex = queryState->currentIntermediateIndex >= 0 ?
+								 queryState->currentIntermediateIndex : arrayIndex;
 
 		/* Found a match can stop traversing */
 		return false;
@@ -449,12 +464,38 @@ PositionalQueryVisitArrayField(pgbsonelement *element, const StringView *filterP
 /*
  * When traversing an intermediate array, we store the index
  * we are currently traversing here. That way, when there is a match
- * we can return that index on a leaf path.
+ * we can return that index on a leaf path. Only the index of the
+ * outermost intermediate array is stored: when the path goes through
+ * nested arrays (e.g. a.b.c where a and b are arrays), the positional $
+ * refers to the element of the first array traversed.
  */
 static void
 PositionalSetIntermediateArrayIndex(void *state, int32_t index)
 {
 	TraverseBsonPositionalQualState *queryState =
 		(TraverseBsonPositionalQualState *) state;
-	queryState->currentIntermediateIndex = index;
+	if (queryState->intermediateArrayDepth == 1)
+	{
+		queryState->currentIntermediateIndex = index;
+	}
+}
+
+
+/*
+ * Tracks the number of intermediate arrays currently being traversed so that
+ * the index of the outermost array is not overwritten by nested arrays.
+ */
+static void
+PositionalSetIntermediateArrayStartEnd(void *state, bool isStart)
+{
+	TraverseBsonPositionalQualState *queryState =
+		(TraverseBsonPositionalQualState *) state;
+	if (isStart)
+	{
+		queryState->intermediateArrayDepth++;
+	}
+	else
+	{
+		queryState->intermediateArrayDepth--;
+	}
 }
