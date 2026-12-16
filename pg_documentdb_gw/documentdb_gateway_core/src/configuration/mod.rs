@@ -141,6 +141,12 @@ pub trait SetupConfiguration: DynClone + Send + Sync + Debug {
 
     /// Returns whether refreshing settings from `pg_file_settings` is enabled.
     fn enable_pg_file_settings_refresh(&self) -> Option<bool>;
+
+    /// Returns the setup-time default for allowing `readConcern: snapshot` in transactions
+    /// (`AllowTransactionSnapshot`), used when no `mongoAllowTransactionSnapshot` setting is loaded.
+    fn allow_transaction_snapshot(&self) -> Option<bool> {
+        None
+    }
 }
 
 clone_trait_object!(SetupConfiguration);

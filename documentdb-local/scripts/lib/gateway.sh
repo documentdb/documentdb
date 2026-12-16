@@ -32,6 +32,10 @@ write_gateway_config() {
         mv "$configFile.tmp" "$configFile"
     fi
 
+    # documentdb-local is a single PostgreSQL node, where a snapshot transaction is one REPEATABLE READ
+    # transaction, so it accepts readConcern snapshot (#736).
+    jq '.AllowTransactionSnapshot = true' "$configFile" > "$configFile.tmp" && \
+    mv "$configFile.tmp" "$configFile"
     echo "Setting TLS mode to '$TLS_MODE'..."
     # The gateway has no TlsMode field; only EnforceTls below is read. requireTLS
     # enforces TLS for every connection; allowTLS and disabled let the gateway

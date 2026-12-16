@@ -19,6 +19,7 @@ use bson::{doc, Document};
 use futures::StreamExt;
 use mongodb::{
     error::{Error, ErrorKind},
+    options::{ReadConcern, TransactionOptions},
     Client, Database,
 };
 
@@ -201,4 +202,67 @@ pub async fn validate_move_collection_blocked_in_transaction(client: &Client) ->
         doc! { "moveCollection": "txn_move_test.some_collection", "toShard": "shard_1" },
     )
     .await
+}
+
+fn snapshot_transaction() -> TransactionOptions {
+    TransactionOptions::builder()
+        .read_concern(ReadConcern::snapshot())
+        .build()
+}
+
+/// With `AllowTransactionSnapshot`, a `readConcern: snapshot` transaction reads one snapshot: a write
+/// another connection commits between two of its reads stays invisible to the second read.
+pub async fn validate_snapshot_read_concern_reads_a_stable_snapshot(
+    client: &Client,
+    db: &Database,
+) -> Result<(), Error> {
+    let coll = db.collection::<Document>("snapshot");
+    coll.insert_one(doc! {"_id": 1}).await?;
+
+    let mut session = client.start_session().await?;
+    session
+        .start_transaction()
+        .with_options(snapshot_transaction())
+        .await?;
+    let before = coll.count_documents(doc! {}).session(&mut session).await?;
+    coll.insert_one(doc! {"_id": 2}).await?;
+    let after = coll.count_documents(doc! {}).session(&mut session).await?;
+    session.commit_transaction().await?;
+
+    assert_eq!(before, 1);
+    assert_eq!(
+        after, 1,
+        "a write committed outside the snapshot transaction must not be visible inside it"
+    );
+    assert_eq!(coll.count_documents(doc! {}).await?, 2);
+    Ok(())
+}
+
+/// Without `AllowTransactionSnapshot`, `readConcern: snapshot` is still rejected with
+/// `CommandNotSupported` (115).
+pub async fn validate_snapshot_read_concern_rejected_when_not_allowed(
+    client: &Client,
+    db: &Database,
+) -> Result<(), Error> {
+    let coll = db.collection::<Document>("snapshot");
+    let mut session = client.start_session().await?;
+    session
+        .start_transaction()
+        .with_options(snapshot_transaction())
+        .await?;
+    match coll.find_one(doc! {}).session(&mut session).await {
+        Err(e) => {
+            if let ErrorKind::Command(ref cmd_err) = *e.kind {
+                assert_eq!(
+                    cmd_err.code, 115,
+                    "Expected error code 115 (CommandNotSupported), got: {}",
+                    cmd_err.code
+                );
+            } else {
+                panic!("Expected a Command error with code 115, got: {e:?}");
+            }
+        }
+        Ok(doc) => panic!("Expected readConcern snapshot to be rejected, got: {doc:?}"),
+    }
+    Ok(())
 }
