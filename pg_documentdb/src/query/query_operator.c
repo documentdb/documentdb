@@ -4836,8 +4836,11 @@ ValidateRegexArgument(const bson_value_t *argBsonValue)
 							"$regex must be provided with a string value")));
 	}
 
-	/* Validate options when input type is BSON_TYPE_REGEX. */
-	/* This is different from options validation as we support less flags when bson type is regex as per mongo behaviour */
+	/*
+	 * Validate options when input type is BSON_TYPE_REGEX. The flags allowed
+	 * here are the same as for $options (i, m, x, s, u): only JavaScript regex
+	 * literals lack the s and x flags, a BSON regex value can carry them.
+	 */
 	if (argBsonValue->value_type == BSON_TYPE_REGEX)
 	{
 		char *optionStr = argBsonValue->value.v_regex.options;
@@ -4845,6 +4848,7 @@ ValidateRegexArgument(const bson_value_t *argBsonValue)
 		for (int index = 0; index < lenOptionStr; index++)
 		{
 			if (optionStr[index] == 'i' || optionStr[index] == 'm' ||
+				optionStr[index] == 'x' || optionStr[index] == 's' ||
 				optionStr[index] == 'u')
 			{
 				continue;
