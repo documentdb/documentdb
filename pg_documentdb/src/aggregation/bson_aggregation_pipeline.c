@@ -3940,8 +3940,24 @@ HandleSimpleProjectionStage(const bson_value_t *existingValue, Query *query,
 
 	Expr *currentProjection = firstEntry->expr;
 
-	/* Projection followed by projection - try to inline */
-	if (TryInlineProjection((Node *) currentProjection, functionOid, existingValue))
+	/* if valid collation is specified, we use the function with both variables and collation support, if applicable */
+	/* else if only variableSpec is given, we use the function with let support, if applicable */
+	/* else the base function */
+	Const *collationConst = IsCollationApplicable(context->collationString) ?
+							MakeTextConst(context->collationString,
+										  strlen(context->collationString)) : NULL;
+
+	/*
+	 * Projection followed by projection - try to inline. The inlined expression
+	 * keeps the arguments of the current projection, so only try this if it has
+	 * the same arguments as this stage would get (e.g. $unset doesn't take the
+	 * variable spec, a $set that follows it may need it).
+	 */
+	int stageNumArgs = (collationConst && functionOidWithLetAndCollation) ? 4 :
+					   (context->variableSpec && functionOidWithLet) ? 3 : 2;
+	if (IsA(currentProjection, FuncExpr) &&
+		list_length(((FuncExpr *) currentProjection)->args) == stageNumArgs &&
+		TryInlineProjection((Node *) currentProjection, functionOid, existingValue))
 	{
 		return query;
 	}
@@ -3952,13 +3968,6 @@ HandleSimpleProjectionStage(const bson_value_t *existingValue, Query *query,
 	Const *addFieldsProcessed = MakeBsonConst(docBson);
 
 	List *args;
-
-	/* if valid collation is specified, we use the function with both variables and collation support, if applicable */
-	/* else if only variableSpec is given, we use the function with let support, if applicable */
-	/* else the base function */
-	Const *collationConst = IsCollationApplicable(context->collationString) ?
-							MakeTextConst(context->collationString,
-										  strlen(context->collationString)) : NULL;
 
 	if (collationConst && functionOidWithLetAndCollation)
 	{

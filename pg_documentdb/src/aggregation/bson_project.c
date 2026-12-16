@@ -163,6 +163,13 @@ static void SetVariableSpec(ExpressionVariableContext **state,
 							const pgbson *variableSpec);
 static inline bool IsBsonDollarProjectFunctionOid(Oid functionOid);
 static inline bool IsBsonDollarAddFieldsFunctionOid(Oid functionOid);
+static bool CanInlineExclusionIntoAddFields(const pgbson *exclusionSpec,
+											const bson_value_t *addFieldsSpec);
+static bool CollectExcludedPaths(bson_iter_t *exclusionSpecIter, const char *prefix,
+								 List **excludedPaths);
+static bool ExpressionReadsExcludedPath(const bson_value_t *expression,
+										List *excludedPaths);
+static bool IsDottedPathPrefix(const StringView *prefix, const StringView *path);
 static pgbson * MergeDocumentWithArrayOverride(pgbson *sourceDocument,
 											   const BsonIntermediatePathNode *
 											   pathSpecTree,
@@ -1653,6 +1660,19 @@ TryInlineProjection(Node *currentExprNode, Oid functionOid, const
 		/* TODO: Need to address inclusion projection handling */
 		if (!projectionState.hasExclusion || projectionState.hasInclusion)
 		{
+			MemoryContextSwitchTo(oldContext);
+			MemoryContextDelete(tempContext);
+			return false;
+		}
+
+		/*
+		 * The merged $addFields below is evaluated against the input of the
+		 * exclusion, so only merge if the $addFields can't tell the difference.
+		 */
+		if (!CanInlineExclusionIntoAddFields(pathSpec, projectValue))
+		{
+			MemoryContextSwitchTo(oldContext);
+			MemoryContextDelete(tempContext);
 			return false;
 		}
 
@@ -1745,6 +1765,206 @@ TryInlineProjection(Node *currentExprNode, Oid functionOid, const
 	 *  functionOid == BsonDollarAddFieldsFunctionOid()
 	 */
 	return false;
+}
+
+
+/*
+ * Checks whether an exclusion projection followed by an $addFields can be
+ * merged into a single $addFields that removes the excluded fields.
+ *
+ * The merged stage evaluates the $addFields expressions against the document
+ * before the exclusion, so this is only possible when the $addFields does not
+ * read an excluded field (by path or through $$ROOT / $$CURRENT) and does not
+ * write a path that overlaps an excluded one. e.g.
+ *   { $project: { b: 0 } }, { $set: { x: "$b" } } must not see "b".
+ *   { $project: { n: 0 } }, { $set: { "n.z": 1 } } must not keep the rest of "n".
+ *   { $project: { b: 0 } }, { $set: { b: 1 } } appends "b" at the end of the
+ *   document instead of replacing it in place.
+ *   { $project: { "n.y": 0 } }, { $set: { n: 1 } } can't be expressed as a
+ *   single $addFields (the paths collide).
+ */
+static bool
+CanInlineExclusionIntoAddFields(const pgbson *exclusionSpec,
+								const bson_value_t *addFieldsSpec)
+{
+	List *excludedPaths = NIL;
+	bson_iter_t specIter;
+	PgbsonInitIterator(exclusionSpec, &specIter);
+	if (!CollectExcludedPaths(&specIter, NULL, &excludedPaths))
+	{
+		return false;
+	}
+
+	BsonValueInitIterator(addFieldsSpec, &specIter);
+	while (bson_iter_next(&specIter))
+	{
+		StringView fieldPath = bson_iter_key_string_view(&specIter);
+
+		ListCell *cell;
+		foreach(cell, excludedPaths)
+		{
+			StringView *excludedPath = lfirst(cell);
+			if (IsDottedPathPrefix(excludedPath, &fieldPath) ||
+				IsDottedPathPrefix(&fieldPath, excludedPath))
+			{
+				return false;
+			}
+		}
+
+		if (ExpressionReadsExcludedPath(bson_iter_value(&specIter), excludedPaths))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
+/*
+ * Appends the dotted paths excluded by an exclusion projection spec
+ * (e.g. { "a": 0, "b.c": 0, "d": { "e": 0 } }) to excludedPaths.
+ * Returns false if the spec has anything other than plain exclusions.
+ */
+static bool
+CollectExcludedPaths(bson_iter_t *exclusionSpecIter, const char *prefix,
+					 List **excludedPaths)
+{
+	check_stack_depth();
+
+	while (bson_iter_next(exclusionSpecIter))
+	{
+		const char *key = bson_iter_key(exclusionSpecIter);
+		if (key[0] == '$')
+		{
+			return false;
+		}
+
+		char *path = prefix == NULL ? pstrdup(key) : psprintf("%s.%s", prefix, key);
+		if (BSON_ITER_HOLDS_DOCUMENT(exclusionSpecIter))
+		{
+			bson_iter_t childIter;
+			if (!bson_iter_recurse(exclusionSpecIter, &childIter) ||
+				!CollectExcludedPaths(&childIter, path, excludedPaths))
+			{
+				return false;
+			}
+		}
+		else
+		{
+			StringView *excludedPath = palloc(sizeof(StringView));
+			excludedPath->string = path;
+			excludedPath->length = strlen(path);
+			*excludedPaths = lappend(*excludedPaths, excludedPath);
+		}
+	}
+
+	return true;
+}
+
+
+/*
+ * Returns true if the (unparsed) aggregation expression may read one of the
+ * excluded paths of the current document: a field path that overlaps an
+ * excluded path, or $$ROOT / $$CURRENT. This is conservative: any string that
+ * looks like a field path is treated as one (e.g. inside $literal).
+ * Other variables don't refer to the current document; where they are bound
+ * to an expression (e.g. $let, $map), that expression is checked as well.
+ */
+static bool
+ExpressionReadsExcludedPath(const bson_value_t *expression, List *excludedPaths)
+{
+	check_stack_depth();
+
+	switch (expression->value_type)
+	{
+		case BSON_TYPE_UTF8:
+		{
+			StringView expressionView = {
+				.string = expression->value.v_utf8.str,
+				.length = expression->value.v_utf8.len
+			};
+
+			if (expressionView.length < 2 || expressionView.string[0] != '$')
+			{
+				return false;
+			}
+
+			StringView readPath;
+			if (expressionView.string[1] == '$')
+			{
+				StringView variableName = StringViewFindPrefix(&expressionView, '.');
+				if (variableName.length == 0)
+				{
+					variableName = expressionView;
+				}
+
+				if (!StringViewEqualsCString(&variableName, "$$ROOT") &&
+					!StringViewEqualsCString(&variableName, "$$CURRENT"))
+				{
+					return false;
+				}
+
+				readPath = StringViewFindSuffix(&expressionView, '.');
+				if (readPath.length == 0)
+				{
+					/* The whole document is read */
+					return true;
+				}
+			}
+			else
+			{
+				readPath = StringViewSubstring(&expressionView, 1);
+			}
+
+			ListCell *cell;
+			foreach(cell, excludedPaths)
+			{
+				StringView *excludedPath = lfirst(cell);
+				if (IsDottedPathPrefix(excludedPath, &readPath) ||
+					IsDottedPathPrefix(&readPath, excludedPath))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		case BSON_TYPE_DOCUMENT:
+		case BSON_TYPE_ARRAY:
+		{
+			bson_iter_t expressionIter;
+			BsonValueInitIterator(expression, &expressionIter);
+			while (bson_iter_next(&expressionIter))
+			{
+				if (ExpressionReadsExcludedPath(bson_iter_value(&expressionIter),
+												excludedPaths))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		default:
+		{
+			return false;
+		}
+	}
+}
+
+
+/*
+ * Returns true if prefix is path itself or a parent path of it
+ * (e.g. "a" for "a" and "a.b", but not for "ab").
+ */
+static bool
+IsDottedPathPrefix(const StringView *prefix, const StringView *path)
+{
+	return StringViewStartsWithStringView(path, prefix) &&
+		   (path->length == prefix->length || path->string[prefix->length] == '.');
 }
 
 
