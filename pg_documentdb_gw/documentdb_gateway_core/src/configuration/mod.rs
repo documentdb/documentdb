@@ -23,7 +23,7 @@ pub use dynamic::{
 };
 pub use pg_configuration::{ConfigurationRefreshObserver, PgConfiguration};
 pub use setup::{env_keys, DocumentDBSetupConfiguration};
-pub use version::Version;
+pub use version::{Version, DEFAULT_MAX_WIRE_VERSION, DEFAULT_SERVER_VERSION};
 
 use crate::telemetry::TelemetrySettings;
 
