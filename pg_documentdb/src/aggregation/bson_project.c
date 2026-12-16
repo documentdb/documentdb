@@ -307,9 +307,18 @@ bson_dollar_lookup_expression_eval_merge(PG_FUNCTION_ARGS)
 	queryState.projectNonMatchingFields = false;
 	queryState.variableContext = &variableContext;
 
-	ParseAggregationExpressionContext parseContext = { 0 };
-	bson_value_t variableSpecValue = ConvertPgbsonToBsonValue(variableSpec);
-	ParseVariableSpec(&variableSpecValue, queryState.variableContext, &parseContext);
+	/*
+	 * The parent variable spec is of the form { "now": ..., "let": { ... } }:
+	 * only the "let" sub-document holds the variables visible to the current
+	 * lookup's let expressions.
+	 */
+	bson_iter_t letVarsIter;
+	if (PgbsonInitIteratorAtPath(variableSpec, "let", &letVarsIter))
+	{
+		ParseAggregationExpressionContext parseContext = { 0 };
+		const bson_value_t *letVariables = bson_iter_value(&letVarsIter);
+		ParseVariableSpec(letVariables, queryState.variableContext, &parseContext);
+	}
 
 	pgbson *evaluatedInputSpec = ProjectDocumentWithState(document, &queryState);
 
