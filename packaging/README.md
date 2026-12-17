@@ -323,6 +323,8 @@ each workflow.
 > require the administrator to assign distinct public gateway ports for the
 > non-default instances (manual configuration, not automatic allocation).
 
+<a id="upgrading"></a>
+
 ## After upgrading
 
 A package upgrade replaces the extension library and SQL
