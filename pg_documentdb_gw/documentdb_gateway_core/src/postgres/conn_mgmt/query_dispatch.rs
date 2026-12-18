@@ -13,7 +13,7 @@ use std::{future::Future, io, sync::Arc};
 
 use deadpool_postgres::{PoolError, TimeoutType};
 use tokio::time::{Duration, Instant};
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{Severity, SqlState};
 
 use crate::{
     configuration::DynamicConfiguration,
@@ -111,6 +111,60 @@ fn is_connectivity_error(error: &tokio_postgres::Error) -> bool {
 
 fn is_timeout_error(error: &tokio_postgres::Error) -> bool {
     backend_io_error_kind(error).is_some_and(|kind| kind == io::ErrorKind::TimedOut)
+}
+
+/// Whether a failure after the statement reached the backend leaves open if it
+/// took effect.
+///
+/// Only an error the backend reported on a live session tells that the
+/// statement's transaction did not commit. Everything else is unknown: no
+/// backend error at all (the connection closed or broke, the gateway's own
+/// deadline expired), an error that ended the session (`FATAL` or `PANIC`, e.g.
+/// a backend terminated while its commit waited for synchronous replication,
+/// after the local commit), or the backend saying so itself.
+fn is_outcome_unknown(error: &DocumentDBError) -> bool {
+    let Some(pg_error) = extract_pg_error(error) else {
+        return true;
+    };
+    if pg_error.is_closed() {
+        return true;
+    }
+    let Some(db_error) = pg_error.as_db_error() else {
+        return true;
+    };
+    matches!(
+        db_error.parsed_severity(),
+        Some(Severity::Fatal | Severity::Panic)
+    ) || db_error.code() == &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
+}
+
+/// Whether a failed request must not be replayed.
+///
+/// Only a request whose statement reached the backend can be affected. It is
+/// not replayed when it allows no replay after execution at all, or when it
+/// allows none after an unknown outcome and the outcome is unknown
+/// ([`is_outcome_unknown`]).
+fn replay_prohibited_after(
+    error: &DocumentDBError,
+    query_options: QueryOptions,
+    core_command_execution_started: bool,
+) -> bool {
+    core_command_execution_started
+        && (!query_options.retry_after_execution()
+            || (!query_options.retry_after_unknown_outcome() && is_outcome_unknown(error)))
+}
+
+/// Marks a failure that must not be replayed ([`replay_prohibited_after`]).
+fn guard_replay(
+    error: DocumentDBError,
+    query_options: QueryOptions,
+    core_command_execution_started: bool,
+) -> DocumentDBError {
+    if replay_prohibited_after(&error, query_options, core_command_execution_started) {
+        error.prohibit_replay()
+    } else {
+        error
+    }
 }
 
 fn classify_retry(
@@ -307,9 +361,13 @@ fn map_terminal_error(
     let error =
         if let Err(timeout_error) = check_for_command_timeout_error(&request_options, elapsed) {
             timeout_error
-        } else {
+        } else if can_replay {
             map_shutdown_connectivity_error(extract_pg_error(&error), dynamic_configuration)
                 .unwrap_or(error)
+        } else {
+            // ShutdownInProgress is a code drivers treat as retryable: a request
+            // that may already have been applied keeps its own error.
+            error
         };
 
     if can_replay {
@@ -557,12 +615,7 @@ where
             Ok(value) => return Ok(value),
 
             Err(error) => {
-                let error =
-                    if !query_options.retry_after_execution() && core_command_execution_started {
-                        error.prohibit_replay()
-                    } else {
-                        error
-                    };
+                let error = guard_replay(error, query_options, core_command_execution_started);
                 if on_failure(&error) == QueryFailureAction::Return {
                     mark_span_error(&tracing::Span::current());
                     return Err(error);
@@ -682,14 +735,16 @@ where
         if !in_gateway_txn {
             // Retain a handle only for replay protection or write diagnostics.
             // Ordinary reads need neither, so move their connection without a clone.
-            let result =
-                if !query_options.retry_after_execution() || query_options.is_write_command() {
-                    let result = run_func(Arc::clone(&connection)).await;
-                    core_command_execution_started = connection.execution_started();
-                    result
-                } else {
-                    run_func(connection).await
-                };
+            let result = if !query_options.retry_after_execution()
+                || !query_options.retry_after_unknown_outcome()
+                || query_options.is_write_command()
+            {
+                let result = run_func(Arc::clone(&connection)).await;
+                core_command_execution_started = connection.execution_started();
+                result
+            } else {
+                run_func(connection).await
+            };
             request_context
                 .tracker
                 .record_duration(RequestIntervalKind::ProcessRequest, started);
@@ -1152,6 +1207,59 @@ mod tests {
 
         let error = error.prohibit_replay();
         assert!(retry_for(&error, default_query_context(), non_replica_options()).is_none());
+    }
+
+    fn write_query_context() -> QueryOptions {
+        QueryOptions::builder()
+            .is_write_command(true)
+            .retry_after_unknown_outcome(false)
+            .build()
+    }
+
+    #[tokio::test]
+    async fn a_write_that_lost_its_session_after_execution_is_not_replayed() {
+        let error = mapped_connectivity_error().await;
+        assert!(is_outcome_unknown(&error));
+
+        assert!(replay_prohibited_after(&error, write_query_context(), true));
+        // Before its statement reached the backend it is still retried.
+        assert!(!replay_prohibited_after(
+            &error,
+            write_query_context(),
+            false
+        ));
+        // Reads keep their replay.
+        assert!(!replay_prohibited_after(
+            &error,
+            default_query_context(),
+            true
+        ));
+    }
+
+    #[test]
+    fn a_write_the_gateway_timed_out_after_execution_is_not_replayed() {
+        let error = map_statement_error(
+            StatementError::Timeout(Duration::from_secs(1)),
+            false,
+            false,
+            "test-activity",
+        );
+        assert!(is_outcome_unknown(&error));
+        assert!(replay_prohibited_after(&error, write_query_context(), true));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_may_have_been_applied_is_not_turned_into_a_shutdown_response() {
+        // ShutdownInProgress is a code drivers treat as retryable.
+        let error = mapped_connectivity_error().await.prohibit_replay();
+        let configuration = TestDynamicConfiguration::default();
+        configuration.set_send_shutdown_responses(true);
+
+        let error =
+            map_terminal_error(error, non_replica_options(), Duration::ZERO, &configuration);
+
+        assert_ne!(error.error_code(), ErrorCode::ShutdownInProgress);
+        assert!(error.is_replay_prohibited());
     }
 
     #[test]

@@ -369,6 +369,8 @@ impl PgDataClient for DocumentDBDataClient {
             PullConnection::PoolOrTransaction,
             QueryOptions::builder()
                 .supports_backend_timeout(true)
+                .is_write_command(true)
+                .retry_after_unknown_outcome(false)
                 .build(),
             run_delete,
         )
@@ -409,6 +411,8 @@ impl PgDataClient for DocumentDBDataClient {
             PullConnection::PoolOrTransaction,
             QueryOptions::builder()
                 .supports_backend_timeout(true)
+                .is_write_command(true)
+                .retry_after_unknown_outcome(false)
                 .build(),
             run_delete_readonly,
         )
@@ -676,6 +680,8 @@ impl PgDataClient for DocumentDBDataClient {
             self.service_context.query_catalog().find_and_modify(),
             QueryOptions::builder()
                 .supports_backend_timeout(true)
+                .is_write_command(true)
+                .retry_after_unknown_outcome(false)
                 .build(),
         )
         .await
@@ -738,9 +744,11 @@ impl PgDataClient for DocumentDBDataClient {
         let doc = request.document();
         let extra = request.extra();
 
+        // A write whose reply was lost may have committed: never replay it then.
         let mut query_options_builder = QueryOptions::builder()
             .supports_backend_timeout(true)
-            .is_write_command(true);
+            .is_write_command(true)
+            .retry_after_unknown_outcome(false);
         if is_batch_commit {
             query_options_builder = query_options_builder.retry_after_execution(false);
         }
@@ -856,9 +864,13 @@ impl PgDataClient for DocumentDBDataClient {
             enable_write_procedures_with_batch_commit && connection_context.transaction.is_none();
 
         let mut query_str: &str = self.service_context.query_catalog().process_update();
+        // A write whose reply was lost may have committed: never replay it then.
+        // A deadlock the backend reported rolled the statement back, so it is
+        // still retried.
         let mut query_options_builder = QueryOptions::builder()
             .supports_backend_timeout(true)
             .is_write_command(true)
+            .retry_after_unknown_outcome(false)
             .retry_deadlock(true);
 
         if is_batch_commit {

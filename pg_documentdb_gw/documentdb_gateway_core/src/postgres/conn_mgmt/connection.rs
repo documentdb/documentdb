@@ -270,7 +270,7 @@ impl Connection {
             .prepare_typed_cached(query, parameter_types)
             .await?;
 
-        self.execution_started.store(true, Ordering::Relaxed);
+        self.mark_execution_started();
         self.client()
             .query(&statement, params)
             .await
@@ -301,13 +301,21 @@ impl Connection {
     /// [`StatementError::Timeout`] if the deadline expires first.
     pub async fn batch_execute(&self, query: &str) -> std::result::Result<(), StatementError> {
         self.with_command_deadline(async {
-            self.execution_started.store(true, Ordering::Relaxed);
+            self.mark_execution_started();
             self.client()
                 .batch_execute(query)
                 .await
                 .map_err(StatementError::Postgres)
         })
         .await
+    }
+
+    /// Records that a statement is about to be sent. A client that is already
+    /// closed sends nothing, so the request stays safe to replay.
+    fn mark_execution_started(&self) {
+        if !self.client().is_closed() {
+            self.execution_started.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Starts tracking business execution after side-effect-free request setup.
@@ -415,6 +423,7 @@ impl RequestOptions {
 #[derive(Debug, Clone, Copy)]
 pub struct QueryOptions {
     retry_after_execution: bool,
+    retry_after_unknown_outcome: bool,
     is_write_command: bool,
     retry_deadlock: bool,
     /// If true, the backend extension handles timeout internally via the command
@@ -430,6 +439,7 @@ impl Default for QueryOptions {
     fn default() -> Self {
         Self {
             retry_after_execution: true,
+            retry_after_unknown_outcome: true,
             is_write_command: false,
             retry_deadlock: false,
             supports_backend_timeout: false,
@@ -453,6 +463,17 @@ impl QueryOptionsBuilder {
     #[must_use]
     pub const fn retry_after_execution(mut self, value: bool) -> Self {
         self.inner.retry_after_execution = value;
+        self
+    }
+
+    /// Controls replay of a request whose statement reached the backend but
+    /// whose outcome the gateway cannot know: the session ended or the reply was
+    /// lost. A write that failed this way may already be committed, so a replay
+    /// can apply it twice. Failures the backend reported on a live session (the
+    /// statement's transaction was rolled back) are not affected.
+    #[must_use]
+    pub const fn retry_after_unknown_outcome(mut self, value: bool) -> Self {
+        self.inner.retry_after_unknown_outcome = value;
         self
     }
 
@@ -500,6 +521,13 @@ impl QueryOptions {
     #[must_use]
     pub const fn retry_after_execution(self) -> bool {
         self.retry_after_execution
+    }
+
+    /// Whether a request whose statement reached the backend may be replayed
+    /// when its outcome is unknown.
+    #[must_use]
+    pub const fn retry_after_unknown_outcome(self) -> bool {
+        self.retry_after_unknown_outcome
     }
 
     /// Whether retry diagnostics should identify this request as a write command.
