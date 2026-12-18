@@ -272,3 +272,70 @@ async fn explicit_and_configured_timeouts_bound_dispatched_work() {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }
+
+#[tokio::test]
+async fn a_write_keeps_its_deadlock_retry_when_the_backend_reported_the_failure() {
+    // The backend reported the deadlock on a live session: the statement's
+    // transaction was rolled back, so the outcome is known and the write is
+    // retried as before.
+    let (result, attempts) = dispatched_failure(
+        "40P01",
+        QueryOptions::builder()
+            .is_write_command(true)
+            .retry_after_unknown_outcome(false)
+            .retry_deadlock(true)
+            .build(),
+        false,
+        1,
+        QueryFailureAction::UseRetryPolicy,
+    )
+    .await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(attempts, 2);
+}
+
+/// Runs `statement` once through the pool as a write that must not be replayed
+/// after an unknown outcome; returns the error and the number of attempts.
+async fn dispatched_write_failure(statement: &str) -> (DocumentDBError, usize) {
+    let setup = config::setup_configuration();
+    let pool = pools::build_connection_pool(&setup, &setup.postgres_system_user, 2).await;
+    let request = request();
+    let tracker = RequestTracker::new();
+    let context = RequestContext::new("", &request, &tracker);
+    let configuration = pools::TestConfiguration::default();
+    let calls = AtomicUsize::new(0);
+    let error = conn_mgmt::run_request_with_retries(
+        conn_mgmt::ConnectionSource::Pool(&pool),
+        QueryOptions::builder()
+            .is_write_command(true)
+            .retry_after_unknown_outcome(false)
+            .build(),
+        RequestOptions::new(false, None),
+        Duration::from_secs(30),
+        &configuration,
+        &context,
+        |selected| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async move { selected.batch_execute(statement).await }
+        },
+    )
+    .await
+    .unwrap_err();
+    (error, calls.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn a_write_whose_session_was_terminated_is_not_replayed() {
+    // FATAL 57P01: the session ended, whatever the statement did is unknown.
+    let (error, attempts) =
+        dispatched_write_failure("SELECT pg_terminate_backend(pg_backend_pid())").await;
+    assert!(error.is_replay_prohibited());
+    assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn a_write_whose_completion_is_unknown_is_not_replayed() {
+    let (error, attempts) = dispatched_write_failure(&failure_statement("40003")).await;
+    assert!(error.is_replay_prohibited());
+    assert_eq!(attempts, 1);
+}
