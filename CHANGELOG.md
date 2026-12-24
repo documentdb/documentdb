@@ -14,6 +14,7 @@
 <!-- changelog v1.4-0 slot 6 -->
 
 <!-- changelog v1.4-0 slot 7 -->
+* Register `documentdb.gateway_max_client_connections` and `documentdb.gateway_max_client_connection_per_second` so the gateway connection limits can be configured in PostgreSQL. Defaults are unchanged, and the gateway applies changes when it restarts. *[Feature]*
 
 <!-- changelog v1.4-0 slot 8 -->
 * Support dynamic cursors for sharded finds and aggregation pipelines with shard-key equality, controlled by the default-off `documentdb.enable_dynamic_cursors_on_shard_key_equals` setting and requiring dynamic cursors to be enabled. Aggregation requires equality in consecutive leading `$match` stages and excludes joins, unions, and other multi-collection stages. Indexed sorts stream when their order can be pushed into the index; other sorts use remote file cursors. GetMore revalidates eligibility and the original routing hash before resuming. Count successful first-page dispatches, including exhausted cursors, with `cursor_dynamic_shard_key_equality`. Queries without eligible shard-key equality retain their existing cursor behavior. *[Feature]*
