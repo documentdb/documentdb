@@ -62,6 +62,7 @@ test: bson_mem_vtable_palloc_test collection_cache_validity_test
 
 test: documentdb_guc_naming_conventions
 test: command_validation_flags
+test: gateway_connection_limits
 
 test: bson_text_meta_state_cleanup_tests
 

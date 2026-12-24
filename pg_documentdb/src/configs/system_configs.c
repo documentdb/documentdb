@@ -50,6 +50,18 @@ int QueryPlanCacheSizeLimit = DEFAULT_QUERY_PLAN_CACHE_SIZE_LIMIT;
 int MaxExplainIndexCosts = DEFAULT_MAX_EXPLAIN_INDEX_COSTS;
 
 /*
+ * Connection limits enforced by the gateway. The gateway reads them through
+ * pg_settings when it starts; the backend only registers them so they can be
+ * configured. Keep the defaults in sync with the gateway's dynamic.rs.
+ */
+#define DEFAULT_GATEWAY_MAX_CLIENT_CONNECTIONS 128000
+int GatewayMaxClientConnections = DEFAULT_GATEWAY_MAX_CLIENT_CONNECTIONS;
+
+#define DEFAULT_GATEWAY_MAX_CLIENT_CONNECTION_PER_SECOND 1500
+int GatewayMaxClientConnectionPerSecond =
+	DEFAULT_GATEWAY_MAX_CLIENT_CONNECTION_PER_SECOND;
+
+/*
  * Caps the BSON array size for which $in/$nin selectivity is estimated
  * element by element. The estimator runs once per applicable index.
  */
@@ -670,4 +682,26 @@ InitializeSystemConfigurations(const char *prefix, const char *newGucPrefix)
 		PGC_USERSET,
 		0,
 		NULL, NULL, NULL);
+
+	DefineCustomIntVariable(
+		psprintf("%s.gateway_max_client_connections", newGucPrefix),
+		gettext_noop(
+			"The maximum number of concurrent client connections the gateway accepts."),
+		gettext_noop(
+			"A value of 0 uses the gateway's built-in maximum. TCP loopback "
+			"connections are exempt. Restart the gateway to apply a change."),
+		&GatewayMaxClientConnections,
+		DEFAULT_GATEWAY_MAX_CLIENT_CONNECTIONS,
+		0, INT_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
+
+	DefineCustomIntVariable(
+		psprintf("%s.gateway_max_client_connection_per_second", newGucPrefix),
+		gettext_noop(
+			"The maximum number of new client connections the gateway accepts per second."),
+		gettext_noop(
+			"A value of 0 uses the maximum number of concurrent connections. TCP "
+			"loopback connections are exempt. Restart the gateway to apply a change."),
+		&GatewayMaxClientConnectionPerSecond,
+		DEFAULT_GATEWAY_MAX_CLIENT_CONNECTION_PER_SECOND,
+		0, INT_MAX, PGC_SIGHUP, 0, NULL, NULL, NULL);
 }
