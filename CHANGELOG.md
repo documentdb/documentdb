@@ -26,6 +26,7 @@
 <!-- changelog v1.4-0 slot 11 -->
 
 <!-- changelog v1.4-0 slot 12 -->
+* Return error code 40517 instead of 40533 when the `timezone` of a single-part date operator such as `$year` or `$hour` is not a string. *[Bugfix]*
 
 <!-- changelog v1.4-0 slot 13 -->
 
