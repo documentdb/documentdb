@@ -2195,7 +2195,7 @@ GetTimezoneToApply(const bson_value_t *timezoneValue, const char *operatorName,
 
 	if (timezoneValue->value_type != BSON_TYPE_UTF8)
 	{
-		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION40533), errmsg(
+		ereport(ERROR, (errcode(ERRCODE_DOCUMENTDB_LOCATION40517), errmsg(
 							"%s requires a string for the timezone argument, but was given a %s (%s)",
 							operatorName, BsonTypeName(
 								timezoneValue->value_type),
