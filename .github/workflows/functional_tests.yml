@@ -318,3 +318,37 @@ jobs:
             --dir "$RUNNER_TEMP/legs" \
             --artifact-prefix functional-test-results- \
             --expected-splits "${{ env.PARALLEL_SPLITS }}"
+
+  # Read-only page for whoever picks the next fix. It must never gate:
+  # continue-on-error keeps the run green even if this job breaks.
+  failure-groups:
+    name: Failure groups report
+    needs: functional-gate
+    if: >
+      !cancelled() && needs.functional-gate.result != 'skipped' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    continue-on-error: true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+      - name: Download gate results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: functional-test-results-*
+          path: ${{ runner.temp }}/legs
+      - name: Write the report to the run summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow functional_tests.yml \
+            --branch main --event schedule --limit 20 --json databaseId,headSha,conclusion \
+            --jq "[.[] | select(.databaseId < $GITHUB_RUN_ID and .conclusion == \"success\")][0].headSha // \"\"" || true)
+          cd documentdb-local/functional-tests
+          python3 tools/failure_groups.py report --results "$RUNNER_TEMP/legs" \
+            --failing config/oss_ci_failing_tests.txt --causes config/failure_causes.json \
+            --sha "$GITHUB_SHA" --previous-sha "$previous" --out "$GITHUB_STEP_SUMMARY"

@@ -21,15 +21,17 @@ entries so it survives suite pin bumps.
 ```
 config/    Pinned upstream image + source_sha (image.yml); the OSS gateway's
            failing/flaky pair (oss_ci_failing_tests.txt, oss_ci_flaky_tests.txt),
-           the engine-level crash skip list (ci_crash_tests.txt), and pytest
-           args (oss_pytest.args).
-tools/     conftest_known_failures.py (the xfail plugin) and functional_gate.py
+           the engine-level crash skip list (ci_crash_tests.txt), pytest
+           args (oss_pytest.args), and reviewed causes of known failures
+           (failure_causes.json).
+tools/     conftest_known_failures.py (the xfail plugin), functional_gate.py
            (report-failures / merge-reports / reconcile / split-collection /
-           recover-and-gate / verify-split-universes / compare-engines).
+           recover-and-gate / verify-split-universes / compare-engines), and
+           failure_groups.py (known failures grouped by cause).
 scripts/   run-functional-tests.sh — local runner;
            run_pytest_split.sh — one CI matrix leg (slice + gate), used by
            .github/workflows/functional_tests.yml.
-tests/     Unit tests for functional_gate.py + the split runner's guard tests
+tests/     Unit tests for the Python tools + the split runner's guard tests
            (test_run_pytest_split.sh).
 ```
 
@@ -116,3 +118,36 @@ tests, preserves comments/prefix style, and flags anything needing a human
 (listed tests that *errored*, failures already on the flaky list). Re-run the
 gate afterward — strict xfail proves the list is exactly right (an over- or
 under-edited list cannot pass).
+
+## Pick what to fix next
+
+The nightly run ends with a **Failure groups report** job. Its summary lists the
+ten reviewed causes that would clear the most known failures, and how earlier
+predictions turned out. It never fails the run and sends no notifications.
+
+To look for new causes, group one run's failures locally:
+
+```bash
+gh run download <run-id> --repo documentdb/documentdb \
+  --pattern 'functional-test-results-*' --dir /tmp/run
+
+cd documentdb-local/functional-tests
+python3 tools/failure_groups.py groups --results /tmp/run \
+  --failing config/oss_ci_failing_tests.txt --out /tmp/groups.json
+```
+
+Each group names the rule that formed it. `source line` and `log text` groups are
+the most reliable. `response` groups share a symptom that may come from several
+places, and `guess` groups only share a test folder and an outcome. Read the code
+before trusting any of them. `missing feature` groups are commands or options the
+server does not support or has switched off.
+
+Record a cause with `draft`, complete it in `config/failure_causes.json`, and
+remove tests the fix would not clear. Only `reviewed` (a person agrees) and
+`confirmed` (a fix made the tests pass) causes are reported. Use `declined` for
+one the team will not fix.
+
+```bash
+python3 tools/failure_groups.py draft --groups /tmp/groups.json --id <group-id> \
+  --title "Short name" --causes config/failure_causes.json
+```
