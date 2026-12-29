@@ -1,0 +1,161 @@
+-- Copyright (c) Microsoft Corporation.
+-- Licensed under the MIT License.
+SET search_path TO documentdb_api,documentdb_core,documentdb_api_catalog,documentdb_api_internal;
+SET documentdb.next_collection_id TO 27130000;
+SET documentdb.next_collection_index_id TO 27130000;
+-- In a find projection, $meta is neither an inclusion nor an exclusion.
+SELECT documentdb_api.create_collection('find_meta_db', 'articles');
+NOTICE:  creating collection
+ create_collection 
+-------------------
+ t
+(1 row)
+
+SELECT documentdb_api_internal.create_indexes_non_concurrently(
+    'find_meta_db',
+    '{ "createIndexes": "articles", "indexes": [ { "key": { "subject": "text" }, "name": "subject_text" } ] }',
+    TRUE);
+                                                                                                   create_indexes_non_concurrently                                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "raw" : { "defaultShard" : { "numIndexesBefore" : { "$numberInt" : "1" }, "numIndexesAfter" : { "$numberInt" : "2" }, "createdCollectionAutomatically" : false, "ok" : { "$numberInt" : "1" } } }, "ok" : { "$numberInt" : "1" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('find_meta_db', 'articles', '{ "_id": 1, "subject": "coffee", "author": "xyz", "views": 50 }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.insert_one('find_meta_db', 'articles', '{ "_id": 2, "subject": "Baking a cake", "author": "abc", "views": 90, "tags": [1, 2, 3], "other": [5, 6, 7] }');
+                              insert_one                              
+----------------------------------------------------------------------
+ { "n" : { "$numberInt" : "1" }, "ok" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta alone projects the whole document
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "score": { "$meta": "textScore" } } }');
+                                                                                                                                                                document                                                                                                                                                                
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta with an exclusion is an exclusion projection
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "views": 0, "score": { "$meta": "textScore" } } }');
+                                                                                                                                              document                                                                                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "score": { "$meta": "textScore" }, "views": 0 } }');
+                                                                                                                                              document                                                                                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta with an inclusion is an inclusion projection
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "author": 1, "score": { "$meta": "textScore" } } }');
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "author" : "abc", "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "score": { "$meta": "textScore" }, "author": 1 } }');
+                                          document                                           
+---------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "author" : "abc", "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta with _id excluded only
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "_id": 0, "score": { "$meta": "textScore" } } }');
+                                                                                                                                                document                                                                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta on a nested path
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "meta.score": { "$meta": "textScore" } } }');
+                                                                                                                                                                      document                                                                                                                                                                       
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "meta" : { "score" : { "$numberDouble" : "1.0" } } }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "meta": { "score": { "$meta": "textScore" } } } }');
+                                                                                                                                                                      document                                                                                                                                                                       
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "meta" : { "score" : { "$numberDouble" : "1.0" } } }
+(1 row)
+
+-- $meta next to $slice is an exclusion projection
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "tags": { "$slice": 1 }, "score": { "$meta": "textScore" } } }');
+                                                                                                                                        document                                                                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta next to $elemMatch is an inclusion projection, whatever the order
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "tags": { "$elemMatch": { "$gt": 1 } }, "score": { "$meta": "textScore" } } }');
+                                                    document                                                    
+----------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "score" : { "$numberDouble" : "1.0" }, "tags" : [ { "$numberInt" : "2" } ] }
+(1 row)
+
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "score": { "$meta": "textScore" }, "tags": { "$elemMatch": { "$gt": 1 } } } }');
+                                                    document                                                    
+----------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "score" : { "$numberDouble" : "1.0" }, "tags" : [ { "$numberInt" : "2" } ] }
+(1 row)
+
+-- $slice wins over $elemMatch
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "tags": { "$slice": 1 }, "other": { "$elemMatch": { "$gt": 5 } }, "score": { "$meta": "textScore" } } }');
+                                                                                                                document                                                                                                                
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" } ], "other" : [ { "$numberInt" : "6" } ], "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+-- $meta alone with a sort on the text score
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "coffee cake" } }, "projection": { "score": { "$meta": "textScore" } }, "sort": { "score": { "$meta": "textScore" }, "_id": 1 } }');
+                                                                                                                                                                document                                                                                                                                                                
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "1" }, "subject" : "coffee", "author" : "xyz", "views" : { "$numberInt" : "50" }, "score" : { "$numberDouble" : "1.0" } }
+ { "_id" : { "$numberInt" : "2" }, "subject" : "Baking a cake", "author" : "abc", "views" : { "$numberInt" : "90" }, "tags" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" }, { "$numberInt" : "3" } ], "other" : [ { "$numberInt" : "5" }, { "$numberInt" : "6" }, { "$numberInt" : "7" } ], "score" : { "$numberDouble" : "1.0" } }
+(2 rows)
+
+-- inclusion and exclusion together are still rejected
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "$text": { "$search": "cake" } }, "projection": { "author": 1, "views": 0, "score": { "$meta": "textScore" } } }');
+ERROR:  exclusion cannot be applied to field views within the inclusion projection.
+-- other expressions still count as an inclusion
+SELECT document FROM bson_aggregation_find('find_meta_db',
+    '{ "find": "articles", "filter": { "_id": 2 }, "projection": { "upper": { "$toUpper": "$author" } } }');
+                      document                       
+-----------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "upper" : "ABC" }
+(1 row)
+
+-- $project in an aggregation is unchanged: $meta alone keeps only _id and the score
+SELECT document FROM bson_aggregation_pipeline('find_meta_db',
+    '{ "aggregate": "articles", "pipeline": [ { "$match": { "$text": { "$search": "cake" } } }, { "$project": { "score": { "$meta": "textScore" } } } ] }');
+                                 document                                  
+---------------------------------------------------------------------------
+ { "_id" : { "$numberInt" : "2" }, "score" : { "$numberDouble" : "1.0" } }
+(1 row)
+
+SELECT documentdb_api.drop_collection('find_meta_db', 'articles');
+ drop_collection 
+-----------------
+ t
+(1 row)
+
