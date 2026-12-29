@@ -22,6 +22,8 @@ typedef enum FindProjectionOperators
 	FindProjectionOperators_Positional = 0x2,
 
 	FindProjectionOperators_Slice = 0x4,
+
+	FindProjectionOperators_Meta = 0x8,
 } FindProjectionOperators;
 
 /* Macros for operator flag handling */
@@ -31,6 +33,8 @@ typedef enum FindProjectionOperators
 								 FindProjectionOperators_Positional)
 #define IsSliceIncluded(x) ((x & FindProjectionOperators_Slice) == \
 							FindProjectionOperators_Slice)
+#define IsMetaIncluded(x) ((x & FindProjectionOperators_Meta) == \
+						   FindProjectionOperators_Meta)
 #define SetOperatorFlag(flag, operator) (flag = flag | operator)
 
 /*
@@ -90,6 +94,9 @@ typedef struct ProjectFindBsonPathTreeState
 
 	/* Whether or not current projection is positional projection */
 	bool isPositional;
+
+	/* Whether or not current projection is a $meta expression */
+	bool isMeta;
 
 	/* query Spec for positional projection */
 	pgbson *querySpec;
@@ -346,6 +353,7 @@ PreProcessPathForFind(const StringView *path, const bson_value_t *pathValue,
 {
 	ProjectFindBsonPathTreeState *treeState = (ProjectFindBsonPathTreeState *) state;
 	*skipInclusionExclusionValidation = false;
+	treeState->isMeta = false;
 	if (StringViewEndsWithString(path, ".$"))
 	{
 		treeState->isPositional = true;
@@ -364,7 +372,10 @@ PreProcessPathForFind(const StringView *path, const bson_value_t *pathValue,
 			*isFindOperator =
 				(StringViewEqualsCString(&key, "$slice") ||
 				 StringViewEqualsCString(&key, "$elemMatch"));
-			*skipInclusionExclusionValidation = *isFindOperator;
+
+			/* $meta is evaluated, but is neither an inclusion nor an exclusion */
+			treeState->isMeta = StringViewEqualsCString(&key, "$meta");
+			*skipInclusionExclusionValidation = *isFindOperator || treeState->isMeta;
 		}
 	}
 
@@ -523,6 +534,24 @@ PostProcessLeafNodeForFind(void *state, const StringView *path, BsonPathNode *ch
 
 		ValidateFindProjectionSpecAndSetNodeContext(
 			leafPathNode, treeState, isExclusionIfNoInclusion, hasFieldsForIntermediate);
+
+		/*
+		 * With no inclusion or exclusion, $slice makes an exclusion projection,
+		 * else $elemMatch an inclusion one, else $meta an exclusion one.
+		 */
+		if (treeState->isMeta)
+		{
+			SetOperatorFlag(treeState->operatorExistenceFlag,
+							FindProjectionOperators_Meta);
+		}
+
+		if (IsMetaIncluded(treeState->operatorExistenceFlag))
+		{
+			*isExclusionIfNoInclusion =
+				IsSliceIncluded(treeState->operatorExistenceFlag) ||
+				!IsElemMatchIncluded(treeState->operatorExistenceFlag);
+		}
+
 		if (treeState->isPositional)
 		{
 			if (treeState->positionalLeaf == NULL)
