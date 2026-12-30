@@ -9,23 +9,23 @@ set -u
 set -e
 
 # declare all the versions of dependencies
-LIBBSON_VERSION=1.28.0
+LIBBSON_VERSION=1.30.17
 
 # This maps to REL_19_0:fd90c3221850d9ee1d05f4ce3f5420a54b3e471c
 #TODO(PG19): Move this to a release version.
 POSTGRES_19_REF="REL_19_STABLE"
 
-# This maps to REL_18_0:3d6a828938a5fa0444275d3d2f67b64ec3199eb7
-POSTGRES_18_REF="REL_18_0"
+# This maps to REL_18_7:f5c41f6681c910b3f69951bf6fb97c6d74605d25
+POSTGRES_18_REF="REL_18_7"
 
-# This maps to REL_17_6:7885b94dd81b98bbab9ed878680d156df7bf857f
-POSTGRES_17_REF="REL_17_6"
+# This maps to REL_17_12:702b3dc86d35bcc08c8e23cffa3c4d9fe9d32c85
+POSTGRES_17_REF="REL_17_12"
 
-# This maps to REL_16_10:c13dd7d50f21268dc64b4b3edbce31993985ab12
-POSTGRES_16_REF="REL_16_10"
+# This maps to REL_16_16:c0534eb02de050ac1035ad7b3ad7c3f02980f153
+POSTGRES_16_REF="REL_16_16"
 
-# This maps to REL_15_14:0ab43b548237b3791261480d6a023f6b95b53942
-POSTGRES_15_REF="REL_15_14"
+# This maps to REL_15_20:6a84c5137e820f46f0123276f546eec5b9a56e70
+POSTGRES_15_REF="REL_15_20"
 
 # This contains the fix for supporting extended stats on expressions.
 CITUS_12_VERSION=cf0e6c359c07a0273e3946fadaed170e77fa5eea
@@ -38,25 +38,25 @@ CITUS_14_3_VERSION=b960093dd67db2634778a807b414cab1cde2ffe2
 # PG18 special version is required until we have a fix for https://github.com/citusdata/citus/pull/8676 (Keep orphan cleanup snapshot active on PostgreSQL 18)
 CITUS_14_PG18_VERSION=5c292aaf0eda3c5e1744d6f47390cf11bffb978d
 
-# This is commit 6a065fd8dfb280680304991aa30d7f72787fdb04
-RUM_VERSION=1.3.14
-# This is commit 465b38c737f584d520229f5a1d69d1d44649e4e5
-PG_CRON_VERSION=v1.6.7
+# This is commit d66640112d88572d21dc93ff873cafe3b11c9521
+RUM_VERSION=1.3.15
+# This is commit 5cedfa472ccc83567aa23ec645925ed8489a7797
+PG_CRON_VERSION=v1.6.8
 
 #TODO(PG19): Move this to a stable version.
 PG_CRON_PG19_VERSION=16618e69cb38f69abd6512b90e8c742010582e0e
 
-# This is commit 778dacf20c07caf904557a88705142631818d8cb
-PGVECTOR_VERSION=v0.8.1
+# This is commit f37c13f68b57d2c3472b2214fbcff699d6d34876
+PGVECTOR_VERSION=v0.8.7
 
 # This is commit 8ee86c96f0fd72390f890aa8a336fda6d3ab4c6c
 PGVECTOR_PG19_VERSION=v0.8.6
 
 #TODO(PG19): Move this to a stable version.
 POSTGIS_PG19_VERSION=3.7.0beta1
-POSTGIS_VERSION=3.6.0
+POSTGIS_VERSION=3.6.5
 INTEL_DECIMAL_MATH_LIB_VERSION=applied/2.0u3-1
-PCRE2_VERSION=10.49
+PCRE2_VERSION=10.50
 UNCRUSTIFY_VERSION=uncrustify-0.68.1
 
 function GetPostgresSourceRef()
